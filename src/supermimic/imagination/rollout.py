@@ -1,17 +1,19 @@
-"""Imagined rollouts through the world model (paper §3.3)."""
+"""Imagined rollouts through the world model (paper §3.3 + V1 omni-walk hybrid rollout)."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import Callable
 
 import torch
 
 from supermimic.data.replay_buffer import StartBatch
 from supermimic.envs.imu_model import ImuImagCfg, imu_gravity_step, imu_observation, random_tilt
 from supermimic.envs.mdp.motion_library import MotionLibrary
-from supermimic.imagination.compiled import REWARD_TERM_NAMES, ImagStep
+from supermimic.imagination.compiled import OMNI_REWARD_TERM_NAMES, REWARD_TERM_NAMES, ImagStep
+from supermimic.kinematics.rotations import projected_gravity, quat_apply_inverse
 from supermimic.policy.nets import Policy
-from supermimic.kinematics.rotations import projected_gravity
 from supermimic.world_model.heads import ReferenceFrame, analytic_observation, anchor_relative_obs, flatten_history_term_major
 from supermimic.world_model.wm_trainer import reference_at
 from supermimic.world_model.world_model import WorldModel
@@ -28,16 +30,190 @@ class ImagRollout:
     rewards: torch.Tensor  # (H, n)      r_{t+1}
     dhat: torch.Tensor  # (H+1, n)    predicted termination prob of s_t (d_0 = 0)
     survival: torch.Tensor  # (H+1, n)    c_t
-    goals: torch.Tensor  # (H+1, n, 680)
-    e_root: torch.Tensor  # (H+1, n, 4)
+    goals: torch.Tensor  # (H+1, n, 680|692)
+    e_root: torch.Tensor  # (H+1, n, 4|8)
     frames: torch.Tensor  # (H+1, n)
     reward_terms: dict  # mean of each reward term over the rollout (diagnostics)
+    obs_hists: torch.Tensor | None = None  # (H, n, 1395) flattened policy obs histories when omni_walk=True
+    xi_norms: torch.Tensor | None = None  # (H+1, n, 41) normalized per-step contexts when omni_walk=True
+
+
+@dataclass
+class OmniHorizonTargets:
+    """Pre-rolled (H+1)-step reference frames and 692-d hybrid goals for omni_walk imagination."""
+
+    goals: torch.Tensor  # (H+1, n, 692) = [g_kin(680) | c_cmd(12)]
+    cmd_vel: torch.Tensor  # (H+1, n, 3)   = instantaneous target v*_t
+    walk_mask: torch.Tensor  # (H+1, n)      = m_walk_t in {0, 1}
+    refs: list[ReferenceFrame]  # len H+1
+    frames: torch.Tensor | None = None  # (H+1, n) optional frame indices
+
+
+@torch.no_grad()
+def omni_targets_from_ref71(wm: WorldModel, ref_71_seq: torch.Tensor, goals_seq: torch.Tensor) -> OmniHorizonTargets:
+    """Convert batched synthesizer output ``ref_71_seq`` (H+1, n, 71) (compact library layout where [39:42]
+    is world-frame root angular velocity) and ``goals_seq`` (H+1, n, 692) into ``OmniHorizonTargets``."""
+    H1, n, _ = ref_71_seq.shape
+    flat = ref_71_seq.reshape(H1 * n, 71)
+    root_pos_w = flat[:, 0:3]
+    root_quat_w = flat[:, 3:7]
+    joint_pos = flat[:, 7:36]
+    root_lin_w = flat[:, 36:39]
+    root_ang_b = quat_apply_inverse(root_quat_w, flat[:, 39:42])
+    joint_vel = flat[:, 42:71]
+    qpos = torch.cat([root_pos_w, root_quat_w, joint_pos], dim=-1)
+    qvel = torch.cat([root_lin_w, root_ang_b, joint_vel], dim=-1)
+    fk_out = wm.heads.fk(qpos, qvel)
+    idx = wm.heads.tracked_idx
+    pos_all = fk_out["pos"][:, idx, :].reshape(H1, n, -1, 3)
+    quat_all = fk_out["quat"][:, idx, :].reshape(H1, n, -1, 4)
+    lin_all = fk_out["lin_vel"][:, idx, :].reshape(H1, n, -1, 3)
+    ang_all = fk_out["ang_vel"][:, idx, :].reshape(H1, n, -1, 3)
+    rpos_all = root_pos_w.reshape(H1, n, 3)
+    rquat_all = root_quat_w.reshape(H1, n, 4)
+    refs = [ReferenceFrame(pos_all[t], quat_all[t], lin_all[t], ang_all[t], rpos_all[t], rquat_all[t]) for t in range(H1)]
+    cmd_vel = goals_seq[..., 680:683]
+    walk_mask = goals_seq[..., 691]
+    return OmniHorizonTargets(goals=goals_seq, cmd_vel=cmd_vel, walk_mask=walk_mask, refs=refs)
+
+
+@torch.no_grad()
+def _coerce_omni_targets(wm: WorldModel, raw, n: int, horizon: int, device) -> OmniHorizonTargets:
+    if isinstance(raw, OmniHorizonTargets):
+        return raw
+    if hasattr(raw, "goals") and hasattr(raw, "ref_at") and callable(raw.ref_at):
+        goals = raw.goals
+        H1 = goals.shape[0]
+        refs = [raw.ref_at(t) for t in range(H1)]
+        return OmniHorizonTargets(
+            goals=goals,
+            cmd_vel=getattr(raw, "cmd_vel", goals[..., 680:683]),
+            walk_mask=getattr(raw, "walk_mask", goals[..., 691]),
+            refs=refs,
+            frames=getattr(raw, "frames", None),
+        )
+    if isinstance(raw, tuple) and len(raw) == 2:
+        return omni_targets_from_ref71(wm, raw[0], raw[1])
+    if isinstance(raw, dict):
+        if "refs" in raw and "goals" in raw:
+            goals = raw["goals"]
+            return OmniHorizonTargets(
+                goals=goals,
+                cmd_vel=raw.get("cmd_vel", goals[..., 680:683]),
+                walk_mask=raw.get("walk_mask", goals[..., 691]),
+                refs=raw["refs"],
+                frames=raw.get("frames"),
+            )
+        if "ref_71" in raw and "goal" in raw:
+            return omni_targets_from_ref71(wm, raw["ref_71"], raw["goal"])
+        if "ref_71" in raw and "goals" in raw:
+            return omni_targets_from_ref71(wm, raw["ref_71"], raw["goals"])
+    raise TypeError(f"Unsupported goal_rollout_fn return type: {type(raw)!r}")
+
+
+@torch.no_grad()
+def _default_omni_targets_from_library(
+    lib: MotionLibrary,
+    start: StartBatch,
+    horizon: int,
+    future_frames: int,
+    dt: float,
+) -> OmniHorizonTargets:
+    """Fallback horizon builder from ``MotionLibrary`` when no external ``VelocityMotionSynthesizerTorch``
+    is injected (used in standalone unit tests and clip-derived omni rollouts)."""
+    device = start.state.device
+    n = start.state.shape[0]
+    H1 = horizon + 1
+    last = lib.last_frame_of(start.frame)
+    frames_all = torch.minimum(start.frame[None, :] + torch.arange(H1, device=device)[:, None], last[None, :])  # (H+1, n)
+    ref_all = reference_at(lib, frames_all.reshape(-1))
+    refs = [
+        ReferenceFrame(
+            ref_all.body_pos_w[t * n : (t + 1) * n],
+            ref_all.body_quat_w[t * n : (t + 1) * n],
+            ref_all.body_lin_vel_w[t * n : (t + 1) * n],
+            ref_all.body_ang_vel_w[t * n : (t + 1) * n],
+            ref_all.root_pos_w[t * n : (t + 1) * n],
+            ref_all.root_quat_w[t * n : (t + 1) * n],
+        )
+        for t in range(H1)
+    ]
+    g_kin = lib.goal_window(frames_all.reshape(-1), future_frames).reshape(H1, n, future_frames * 68)
+    if start.c_cmd is not None and start.c_cmd.abs().sum() > 0:
+        # Advance gait phase causally along the rollout while holding the current command target.
+        c0 = start.c_cmd  # (n, 12)
+        v_star = c0[:, 0:3]
+        v_prev5 = c0[:, 3:6]
+        m_walk = c0[:, 11:12]
+        phi0 = torch.atan2(c0[:, 9], c0[:, 10])
+        v_xy_norm = torch.sqrt((v_star[:, :2] ** 2).sum(-1))
+        cadence = (1.7 + 0.35 * v_xy_norm) * m_walk.squeeze(-1)
+        t_steps = torch.arange(H1, device=device, dtype=c0.dtype)[:, None]
+        phi = phi0[None, :] + (2.0 * math.pi * dt) * t_steps * cadence[None, :]
+        # Smooth exponential decay of v*_t toward v*_{t+5} over the horizon (tau = 0.16s).
+        decay = torch.exp(-t_steps * dt / 0.16)[..., None]
+        vt = v_prev5[None] + (v_star[None] - v_prev5[None]) * decay
+        vt5 = v_prev5[None].expand(H1, n, 3)
+        dvt = (v_prev5[None] - vt) / 0.16
+        c_cmd = torch.cat(
+            [vt, vt5, dvt, torch.sin(phi)[..., None], torch.cos(phi)[..., None], m_walk[None].expand(H1, n, 1)],
+            dim=-1,
+        )
+    else:
+        # Synthesize causal (vx*, vy*, wz*) directly from the clip's reference heading lin_vel & body_z ang_vel.
+        vx_vy = g_kin[..., 64:66]
+        wz = g_kin[..., 63:64]
+        v_t = torch.cat([vx_vy, wz], dim=-1)
+        off5 = min(5, future_frames - 1)
+        v_t5 = torch.cat([g_kin[..., off5 * 68 + 64 : off5 * 68 + 66], g_kin[..., off5 * 68 + 63 : off5 * 68 + 64]], dim=-1)
+        dv_t = torch.zeros_like(v_t)
+        dv_t[:-1] = (v_t[1:] - v_t[:-1]) / dt
+        dv_t[-1] = dv_t[-2] if H1 >= 2 else 0.0
+        speed_mag = (v_t[..., 0].abs() > 0.06) | (v_t[..., 1].abs() > 0.05) | (v_t[..., 2].abs() > 0.10)
+        m_walk = speed_mag.to(g_kin.dtype)
+        phi = (2.0 * math.pi * 1.8 * dt) * frames_all.to(g_kin.dtype)
+        c_cmd = torch.cat([v_t, v_t5, dv_t, torch.sin(phi)[..., None], torch.cos(phi)[..., None], m_walk[..., None]], dim=-1)
+
+    goals = torch.cat([g_kin, c_cmd], dim=-1)
+    return OmniHorizonTargets(goals=goals, cmd_vel=c_cmd[..., 0:3], walk_mask=c_cmd[..., 11], refs=refs, frames=frames_all)
+
+
+@torch.no_grad()
+def _sample_split_mu_xi(xi0: torch.Tensor, horizon: int, split_mu_prob: float) -> torch.Tensor:
+    """Build (H+1, n, 41) context trajectory with a 25%-probability mid-imagination friction/split-mu step switch
+    at t_sw ~ U{4..min(20, H-1)} on xi[..., 0:4] = [mu_slide_L, mu_slide_R, mu_tor_L, mu_tor_R]."""
+    n = xi0.shape[0]
+    device = xi0.device
+    H1 = horizon + 1
+    xi_traj = xi0[None].expand(H1, n, -1).clone()
+    if split_mu_prob <= 0.0 or horizon < 5:
+        return xi_traj
+    hi = min(21, horizon)
+    do_sw = torch.rand(n, device=device) < split_mu_prob
+    if not do_sw.any():
+        return xi_traj
+    t_sw = torch.randint(4, hi, (n,), device=device)
+    # 50% split-foot asymmetric friction, 50% uniform floor transition across [0.20, 1.35].
+    mu_L = 0.20 + 1.15 * torch.rand(n, device=device, dtype=xi0.dtype)
+    mu_R_indep = 0.20 + 1.15 * torch.rand(n, device=device, dtype=xi0.dtype)
+    is_split = torch.rand(n, device=device) < 0.5
+    mu_R = torch.where(is_split, mu_R_indep, mu_L)
+    r_eff_L = 0.015 + 0.023 * torch.rand(n, device=device, dtype=xi0.dtype)
+    r_eff_R = 0.015 + 0.023 * torch.rand(n, device=device, dtype=xi0.dtype)
+    xi_sw = xi0.clone()
+    xi_sw[:, 0] = mu_L
+    xi_sw[:, 1] = mu_R
+    xi_sw[:, 2] = r_eff_L * mu_L
+    xi_sw[:, 3] = r_eff_R * mu_R
+    steps = torch.arange(H1, device=device)[:, None]
+    sw_mask = do_sw[None, :] & (steps >= t_sw[None, :])
+    return torch.where(sw_mask[..., None], xi_sw[None], xi_traj)
 
 
 def imagine(
     wm: WorldModel,
     policy: Policy,
-    lib: MotionLibrary,
+    lib: MotionLibrary | None,
     start: StartBatch,
     horizon: int,
     future_frames: int = 10,
@@ -45,13 +221,20 @@ def imagine(
     step_fn: ImagStep | None = None,
     anchor_obs: bool = False,
     imu: ImuImagCfg | None = None,
+    *,
+    omni_walk: bool | None = None,
+    goal_rollout_fn: Callable | None = None,
+    split_mu_prob: float = 0.25,
+    ema_alpha: float = 0.08,
+    default_joint_pos: torch.Tensor | None = None,
 ) -> ImagRollout:
     device = start.state.device
     n = start.state.shape[0]
-    q0 = lib.default_joint_pos
-    step_fn = step_fn or ImagStep(wm, q0)
+    is_omni = wm.cfg.omni_walk if omni_walk is None else bool(omni_walk)
+    q0 = default_joint_pos if default_joint_pos is not None else (lib.default_joint_pos if lib is not None else wm.heads.default_joint_pos)
+    step_fn = step_fn or ImagStep(wm, q0, omni_walk=is_omni, ema_alpha=ema_alpha)
     noise_half = OBS_NOISE_HALF.to(device)
-    if wm.spec.locked_joints:  # waist-locked: those joints read exactly 0 (no sensor noise), like the real lowstate
+    if wm.spec.locked_joints:
         noise_half = noise_half.clone()
         for j in wm.spec.locked_joints:
             noise_half[j] = 0.0
@@ -64,21 +247,6 @@ def imagine(
             return o + (torch.rand_like(o) * 2 - 1) * noise_half
         return o
 
-    def make_goal(frame_t, ref_t, anchor_pose):
-        g = lib.goal_window(frame_t, future_frames)
-        if not anchor_obs:
-            return g
-        rel = anchor_relative_obs(anchor_pose[..., 0:3], anchor_pose[..., 3:7], ref_t.body_pos_w[..., ai, :], ref_t.body_quat_w[..., ai, :])
-        if obs_noise:
-            rel = rel + (torch.rand_like(rel) * 2 - 1) * anchor_noise_half
-        return torch.cat([g, rel], dim=-1)
-
-    # Saturating-IMU model (DEVIATION when imu.prob > 0, envs/imu_model.py): for flagged rollouts the policy reads the
-    # clipped gyro and a gravity estimate integrated from it, started from the true gravity of the oldest history state
-    # tilted by U[0, init_tilt_deg] and propagated through the logged history, then per 50 Hz step from the predicted
-    # angular velocity. Only the policy input changes (states, rewards, critic keep the true quantities). The estimate
-    # stays differentiable: it is a smooth function of the predicted angular velocity (zero gradient where clipped, as on
-    # the sensor), and the rotations are norm-preserving, so it adds no unstable path over the short horizon.
     use_imu = imu is not None and imu.prob > 0.0
     if use_imu:
         imu_flag = torch.rand(n, device=device) < imu.prob
@@ -101,66 +269,155 @@ def imagine(
         if use_imu:
             o, g_est = imu_obs(o, start.hist_states[i], g_est, first=i == 0)
         hist.append(add_noise(o))
+
     s = start.state
-    frame = start.frame.clone()
     a_prev = start.prev_action
     c = torch.ones(n, device=device)
-
     states = [s]
     actions, rewards = [], []
-    dhats, survivals, frames = [torch.zeros(n, device=device)], [c], [frame]
-    # All target frames of the rollout are known up front (frame + t, clamped at the clip end):
-    # gather / FK the references for every step in one batched call.
-    last = lib.last_frame_of(frame)
-    frames_all = torch.minimum(frame[None, :] + torch.arange(horizon + 1, device=device)[:, None], last[None, :])  # (H+1, n)
-    ref_all = reference_at(lib, frames_all.reshape(-1))
+    dhats, survivals = [torch.zeros(n, device=device)], [c]
 
-    def ref_at(t):
-        sl = slice(t * n, (t + 1) * n)
-        return ReferenceFrame(ref_all.body_pos_w[sl], ref_all.body_quat_w[sl], ref_all.body_lin_vel_w[sl], ref_all.body_ang_vel_w[sl], ref_all.root_pos_w[sl], ref_all.root_quat_w[sl])
+    if not is_omni:
+        assert lib is not None, "MotionLibrary required when omni_walk=False"
 
-    ref = ref_at(0)
-    if anchor_obs:
-        b0 = wm.heads.robot_bodies(s)
-        anchor_pose = torch.cat([b0["pos"][..., ai, :], b0["quat"][..., ai, :]], dim=-1)
+        def make_goal(frame_t, ref_t, anchor_pose):
+            g = lib.goal_window(frame_t, future_frames)
+            if not anchor_obs:
+                return g
+            rel = anchor_relative_obs(anchor_pose[..., 0:3], anchor_pose[..., 3:7], ref_t.body_pos_w[..., ai, :], ref_t.body_quat_w[..., ai, :])
+            if obs_noise:
+                rel = rel + (torch.rand_like(rel) * 2 - 1) * anchor_noise_half
+            return torch.cat([g, rel], dim=-1)
+
+        frame = start.frame.clone()
+        frames = [frame]
+        last = lib.last_frame_of(frame)
+        frames_all = torch.minimum(frame[None, :] + torch.arange(horizon + 1, device=device)[:, None], last[None, :])
+        ref_all = reference_at(lib, frames_all.reshape(-1))
+
+        def ref_at(t):
+            sl = slice(t * n, (t + 1) * n)
+            return ReferenceFrame(ref_all.body_pos_w[sl], ref_all.body_quat_w[sl], ref_all.body_lin_vel_w[sl], ref_all.body_ang_vel_w[sl], ref_all.root_pos_w[sl], ref_all.root_quat_w[sl])
+
+        ref = ref_at(0)
+        if anchor_obs:
+            b0 = wm.heads.robot_bodies(s)
+            anchor_pose = torch.cat([b0["pos"][..., ai, :], b0["quat"][..., ai, :]], dim=-1)
+        else:
+            anchor_pose = None
+        goals = [make_goal(frame, ref, anchor_pose)]
+        e_roots = [wm.heads.root_error_features(s, ref)]
+        term_sum = torch.zeros(len(REWARD_TERM_NAMES), device=device)
+
+        for t in range(horizon):
+            obs_flat = flatten_history_term_major(torch.stack(hist, 0))
+            a = policy(obs_flat, goals[-1])
+            s_next, r, term_vec, logits, obs_clean, anchor_pose = step_fn(s, a, a_prev, start.xi, ref)
+            d = torch.sigmoid(logits)
+            c = c * (1.0 - d)
+            term_sum += term_vec.detach().mean(-1)
+
+            frame = frames_all[t + 1]
+            ref = ref_at(t + 1)
+            if use_imu:
+                obs_clean, g_est = imu_obs(obs_clean, s_next, g_est)
+            hist = hist[1:] + [add_noise(obs_clean)]
+            a_prev = a
+            s = s_next
+            states.append(s)
+            actions.append(a)
+            rewards.append(r)
+            dhats.append(d)
+            survivals.append(c)
+            goals.append(make_goal(frame, ref, anchor_pose))
+            e_roots.append(wm.heads.root_error_features(s, ref))
+            frames.append(frame)
+
+        return ImagRollout(
+            states=torch.stack(states),
+            actions=torch.stack(actions),
+            rewards=torch.stack(rewards),
+            dhat=torch.stack(dhats),
+            survival=torch.stack(survivals),
+            goals=torch.stack(goals),
+            e_root=torch.stack(e_roots),
+            frames=torch.stack(frames),
+            reward_terms={k: float(v / horizon) for k, v in zip(REWARD_TERM_NAMES, term_sum.tolist())},
+        )
+
+    # ---- omni_walk=True hybrid rollout -------------------------------------------------
+    if goal_rollout_fn is not None:
+        targets = _coerce_omni_targets(wm, goal_rollout_fn(start, horizon, future_frames), n, horizon, device)
     else:
-        anchor_pose = None
-    goals = [make_goal(frame, ref, anchor_pose)]
-    e_roots = [wm.heads.root_error_features(s, ref)]
-    term_sum = torch.zeros(len(REWARD_TERM_NAMES), device=device)
+        assert lib is not None, "Either goal_rollout_fn or MotionLibrary is required for omni_walk imagine()"
+        targets = _default_omni_targets_from_library(lib, start, horizon, future_frames, wm.spec.dt)
+
+    xi_traj = _sample_split_mu_xi(start.xi, horizon, split_mu_prob)
+    xi_norms = [wm.spec.normalize_xi(xi_traj[t]) for t in range(horizon + 1)]
+    a_prev_prev = start.prev_prev_action if start.prev_prev_action is not None else torch.zeros_like(a_prev)
+    ema_vel = start.ema_vel_err.clone() if start.ema_vel_err is not None else torch.zeros(n, 3, device=device, dtype=s.dtype)
+    ref0 = targets.refs[0]
+    e_vel_privs = [
+        wm.heads.vel_error_features(
+            s,
+            targets.cmd_vel[0],
+            ema_vel,
+            ref0.root_pos_w[..., 2],
+            roughness_amp=xi_traj[0, :, 5],
+            ref_root_quat_w=ref0.root_quat_w,
+        )
+    ]
+    obs_hists = []
+    term_sum = torch.zeros(len(OMNI_REWARD_TERM_NAMES), device=device)
 
     for t in range(horizon):
         obs_flat = flatten_history_term_major(torch.stack(hist, 0))
-        a = policy(obs_flat, goals[-1])
-        s_next, r, term_vec, logits, obs_clean, anchor_pose = step_fn(s, a, a_prev, start.xi, ref)
+        obs_hists.append(obs_flat)
+        a = policy(obs_flat, targets.goals[t])
+        s_next, r, term_vec, logits, obs_clean, _anchor_pose, ema_next, e_vp = step_fn(
+            s,
+            a,
+            a_prev,
+            xi_traj[t],
+            targets.refs[t],
+            a_prev_prev=a_prev_prev,
+            ema_vel_err=ema_vel,
+            cmd_vel=targets.cmd_vel[t],
+            walk_mask=targets.walk_mask[t],
+        )
         d = torch.sigmoid(logits)
         c = c * (1.0 - d)
         term_sum += term_vec.detach().mean(-1)
 
-        frame = frames_all[t + 1]
-        ref = ref_at(t + 1)
         if use_imu:
             obs_clean, g_est = imu_obs(obs_clean, s_next, g_est)
         hist = hist[1:] + [add_noise(obs_clean)]
+        a_prev_prev = a_prev
         a_prev = a
+        ema_vel = ema_next
         s = s_next
         states.append(s)
         actions.append(a)
         rewards.append(r)
         dhats.append(d)
         survivals.append(c)
-        goals.append(make_goal(frame, ref, anchor_pose))
-        e_roots.append(wm.heads.root_error_features(s, ref))
-        frames.append(frame)
+        e_vel_privs.append(e_vp)
 
+    frames_out = (
+        targets.frames
+        if targets.frames is not None
+        else (start.frame[None, :] + torch.arange(horizon + 1, device=device)[:, None])
+    )
     return ImagRollout(
         states=torch.stack(states),
         actions=torch.stack(actions),
         rewards=torch.stack(rewards),
         dhat=torch.stack(dhats),
         survival=torch.stack(survivals),
-        goals=torch.stack(goals),
-        e_root=torch.stack(e_roots),
-        frames=torch.stack(frames),
-        reward_terms={k: float(v / horizon) for k, v in zip(REWARD_TERM_NAMES, term_sum.tolist())},
+        goals=targets.goals,
+        e_root=torch.stack(e_vel_privs),
+        frames=frames_out,
+        reward_terms={k: float(v / horizon) for k, v in zip(OMNI_REWARD_TERM_NAMES, term_sum.tolist())},
+        obs_hists=torch.stack(obs_hists),
+        xi_norms=torch.stack(xi_norms),
     )

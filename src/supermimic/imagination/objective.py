@@ -8,7 +8,8 @@ from supermimic.imagination.rollout import ImagRollout
 
 
 def policy_objective(ro: ImagRollout, terminal_values: torch.Tensor | None, gamma: float) -> torch.Tensor:
-    """J = mean_n [ sum_t gamma^t c_t r_{t+1} + gamma^H c_H V_H ] (SHAC-style; V_H keeps the gradient w.r.t. s_H).
+    """J = mean_n [ sum_t gamma^t c_t r_{t+1} + gamma^H c_H V_H ] (SHAC-style; V_H keeps the gradient w.r.t. s_H
+    and, when omni_walk=True, w.r.t. differentiable causal EMA velocity error in e_vel_priv_H).
 
     terminal_values: (n,) critic estimate at s_H, or None for the critic-free variant.
     """

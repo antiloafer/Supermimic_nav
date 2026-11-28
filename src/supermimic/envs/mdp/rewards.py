@@ -1,23 +1,52 @@
-"""Analytic BeyondMimic tracking reward in torch (plan D4/D7).
+"""Analytic BeyondMimic & V1 Omnidirectional Walking reward suite in torch.
 
-One differentiable implementation shared by the simulator side (tests / logging)
-and the imagination side (world-model reward head). Mirrors mjlab's
-``tasks/tracking/mdp/rewards.py`` term by term, including the re-anchoring of the
-reference bodies to the robot anchor in xy + yaw only
-(``MotionCommand.update_relative_body_poses``).
+One differentiable implementation shared by the simulator side (ManagerBasedRlEnv / tests / logging)
+and the imagination side (world-model AnalyticHeads / ImagStep BPTT).
 
-Inputs are world-frame link quantities of the *tracked* bodies (same ordering as
-``TRACKED_BODIES``), the anchor being one of them (``anchor_index``).
-Rewards are returned already weighted and multiplied by ``dt`` like mjlab's reward
-manager (``scale_rewards_by_dt=True``).
+When ``cfg.omni_walk=False`` (default), reproduces ``mjlab.tasks.tracking.mdp.rewards`` and all
+paper / ``lean35kfs`` deviations identically for 100% backward compatibility.
+
+When ``cfg.omni_walk=True``, computes the reconciled V1 omnidirectional agile walking reward suite:
+  * Dual-scale coarse-Gaussian + fine-Charbonnier local heading linear velocity & world-Z yaw-rate tracking;
+  * Causal EMA windowed velocity-drift penalty ``omni_vel_win``;
+  * Decoupled local torso height & gravity upright prior (``w_root_pos = w_root_ori = 0``), yaw-reanchored
+    body linear/angular velocities, and anisotropic 14-body style weights (ankles XY=0.15 vs swing Z=0.85);
+  * 3-point lever-arm transported sole stance slip penalty ``omni_slip``, asymmetric swing-foot clearance
+    shaping ``omni_clear``, and quiet stand-lock penalty ``omni_stand``;
+  * 2nd-order action smoothness ``action_acc_l2``, command-relative yaw-rate overshoot hinge ``yaw_err_hinge``,
+    and 3-axis body-frame IMU gyro saturation hinge ``gyro_sat_hinge``.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
-from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_box_minus, quat_inv, quat_mul, yaw_quat
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse, quat_inv, quat_mul, yaw_quat
+
+from supermimic.kinematics.rotations import heading_quat, rotvec_from_quat
+
+# Three sole keypoints in ankle_roll_link frame (g1.xml foot capsules sit at z=-0.025, r=0.01 -> sole z=-0.035 m):
+# heel (-0.04, 0, -0.035), center (+0.04, 0, -0.035), toe (+0.12, 0, -0.035).
+SOLE_OFFSETS: tuple[tuple[float, float, float], ...] = (
+    (-0.04, 0.0, -0.035),
+    (0.04, 0.0, -0.035),
+    (0.12, 0.0, -0.035),
+)
+
+OMNI_EXTRA_REWARD_NAMES: tuple[str, ...] = (
+    "omni_lin_vel",
+    "omni_ang_vel",
+    "omni_vel_win",
+    "omni_upright",
+    "omni_slip",
+    "omni_clear",
+    "omni_stand",
+    "action_acc_l2",
+    "yaw_err_hinge",
+    "gyro_sat_hinge",
+)
 
 
 @dataclass
@@ -53,14 +82,49 @@ class TrackingRewardCfg:
     w_joint_vel_hinge: float = 0.0
     joint_vel_hinge_ids: tuple[int, ...] = ()
     joint_vel_hinge_thr: float = 12.0
+    joint_vel_hinge_thrs: tuple[float, ...] = ()  # optional per-joint thresholds matching joint_vel_hinge_ids
     # DEVIATION from the paper when w_yaw_rate_hinge != 0 (default off): -|w| * max(0, |w_z| - thr)^2 with w_z the
     # pelvis body-frame z angular velocity [rad/s], aimed at the yaw spins that saturate the real gyro (500 deg/s).
     w_yaw_rate_hinge: float = 0.0
     yaw_rate_hinge_thr: float = 7.5
+    # V1 Omnidirectional Agile Walking mode (default off -> 100% backward compatible).
+    omni_walk: bool = False
+    w_omni_lin_vel: float = 1.0
+    w_omni_ang_vel: float = 1.0
+    w_omni_vel_win: float = -2.5
+    w_omni_upright: float = 1.0
+    w_omni_slip: float = -0.5
+    w_omni_clear: float = -12.0
+    w_omni_stand: float = -0.8
+    w_action_acc: float = -0.05
+    w_yaw_err_hinge: float = -0.15
+    yaw_err_hinge_thr: float = 0.60
+    w_gyro_sat_hinge: float = -0.10
+    gyro_sat_thr: float = 7.5
+    # Indices in TRACKED_BODIES: left_ankle_roll_link=3, right_ankle_roll_link=6; hips/knees=(1, 2, 4, 5).
+    ankle_body_indices: tuple[int, int] = (3, 6)
+    hip_knee_body_indices: tuple[int, ...] = (1, 2, 4, 5)
 
     @property
     def max_step_reward(self) -> float:
-        return self.dt * (self.w_body_pos + self.w_body_ori + self.w_body_lin_vel + self.w_body_ang_vel + self.w_root_pos + self.w_root_ori)
+        if not self.omni_walk:
+            return self.dt * (
+                self.w_body_pos
+                + self.w_body_ori
+                + self.w_body_lin_vel
+                + self.w_body_ang_vel
+                + self.w_root_pos
+                + self.w_root_ori
+            )
+        return self.dt * (
+            2.5 * self.w_omni_lin_vel
+            + 1.5 * self.w_omni_ang_vel
+            + 0.7 * self.w_omni_upright
+            + self.w_body_pos
+            + self.w_body_ori
+            + self.w_body_lin_vel
+            + self.w_body_ang_vel
+        )
 
 
 def reanchor_reference(
@@ -87,17 +151,21 @@ def reanchor_reference(
 
 
 def _sq_quat_err(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
-    """Squared geodesic angle between quaternions, smooth at zero (== quat_error_magnitude**2)."""
-    v = quat_box_minus(q1, q2)
+    """Squared geodesic angle between quaternions, smooth with finite gradient at exact zero error."""
+    v = rotvec_from_quat(quat_mul(q1, quat_inv(q2)))
     return (v * v).sum(-1)
+
+
+def _proj_grav(q_wxyz: torch.Tensor) -> torch.Tensor:
+    g = torch.zeros_like(q_wxyz[..., :3])
+    g[..., 2] = -1.0
+    return quat_apply_inverse(q_wxyz, g)
 
 
 def tilt_error_angle(robot_root_quat_w: torch.Tensor, ref_root_quat_w: torch.Tensor) -> torch.Tensor:
     """Angle [rad] between robot and reference pelvis projected gravity (deploy/core.py tilt check), smooth at 0."""
-    g = torch.zeros_like(robot_root_quat_w[..., :3])
-    g[..., 2] = -1.0
-    gr = quat_apply_inverse(robot_root_quat_w, g)
-    gm = quat_apply_inverse(ref_root_quat_w, g)
+    gr = _proj_grav(robot_root_quat_w)
+    gm = _proj_grav(ref_root_quat_w)
     cross = torch.sqrt((torch.cross(gr, gm, dim=-1) ** 2).sum(-1) + 1e-12)
     return torch.atan2(cross, (gr * gm).sum(-1))
 
@@ -105,6 +173,56 @@ def tilt_error_angle(robot_root_quat_w: torch.Tensor, ref_root_quat_w: torch.Ten
 def yaw_rate_hinge_value(root_ang_vel_b: torch.Tensor, thr: float) -> torch.Tensor:
     """max(0, |w_z| - thr)^2 of the pelvis body-frame angular velocity (…, 3)."""
     return (root_ang_vel_b[..., 2].abs() - thr).clamp(min=0.0) ** 2
+
+
+def sole_points_fk(
+    ankle_pos_w: torch.Tensor,
+    ankle_quat_w: torch.Tensor,
+    ankle_lin_vel_w: torch.Tensor,
+    ankle_ang_vel_w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute world-frame positions and lever-arm transported linear velocities of the 3 sole keypoints.
+
+    Args:
+        ankle_pos_w: (..., 3) world position of ``ankle_roll_link`` origin(s).
+        ankle_quat_w: (..., 4) world orientation (wxyz) of ``ankle_roll_link``.
+        ankle_lin_vel_w: (..., 3) world linear velocity of ``ankle_roll_link`` origin(s).
+        ankle_ang_vel_w: (..., 3) world angular velocity of ``ankle_roll_link``.
+
+    Returns:
+        sole_pos_w: (..., 3, 3) world positions for [heel, center, toe].
+        sole_vel_w: (..., 3, 3) world linear velocities ``v_ankle + omega_ankle x (R_ankle r_p)``.
+    """
+    offs = torch.tensor(SOLE_OFFSETS, dtype=ankle_pos_w.dtype, device=ankle_pos_w.device)  # (3, 3)
+    lead = ankle_pos_w.shape[:-1]
+    q_exp = ankle_quat_w[..., None, :].expand(*lead, 3, 4)
+    r_exp = offs.reshape(*(1,) * len(lead), 3, 3).expand(*lead, 3, 3)
+    r_w = quat_apply(q_exp, r_exp)  # (..., 3, 3)
+    sole_pos_w = ankle_pos_w[..., None, :] + r_w
+    omega_exp = ankle_ang_vel_w[..., None, :].expand_as(r_w)
+    sole_vel_w = ankle_lin_vel_w[..., None, :] + torch.cross(omega_exp, r_w, dim=-1)
+    return sole_pos_w, sole_vel_w
+
+
+def compute_omni_vel_error_vec(
+    root_quat_w: torch.Tensor,
+    root_lin_vel_w: torch.Tensor,
+    root_ang_vel_b: torch.Tensor,
+    cmd_vel: torch.Tensor,
+) -> torch.Tensor:
+    """Weighted 3-axis local velocity error ``[vx_h - vx*, sqrt(1.5)*(vy_h - vy*), 0.5*(wz_w - wz*)]``."""
+    hq = heading_quat(root_quat_w)
+    v_h = quat_apply_inverse(hq, root_lin_vel_w)
+    wz_w = quat_apply(root_quat_w, root_ang_vel_b)[..., 2]
+    ex = v_h[..., 0] - cmd_vel[..., 0]
+    ey = math.sqrt(1.5) * (v_h[..., 1] - cmd_vel[..., 1])
+    ew = 0.5 * (wz_w - cmd_vel[..., 2])
+    return torch.stack([ex, ey, ew], dim=-1)
+
+
+def update_ema_vel_err(ema_prev: torch.Tensor, e_v_vec: torch.Tensor, alpha: float = 0.08) -> torch.Tensor:
+    """Causal EMA velocity-bias accumulator ``(1 - alpha) * ema_prev + alpha * e_v_vec``."""
+    return (1.0 - alpha) * ema_prev + alpha * e_v_vec
 
 
 def tracking_reward_terms(
@@ -128,64 +246,247 @@ def tracking_reward_terms(
     pd: dict[str, torch.Tensor] | None = None,  # kp, kd, effort, scale, q0, jw: (29,) each
     joint_vel: torch.Tensor | None = None,
     root_ang_vel_b: torch.Tensor | None = None,  # (N, 3) pelvis angular velocity, body frame
+    cmd_vel: torch.Tensor | None = None,  # (N, 3) commanded [vx*, vy*, wz*]
+    walk_mask: torch.Tensor | None = None,  # (N,) or (N, 1) walk gate m_walk in [0, 1]
+    ema_vel_err: torch.Tensor | None = None,  # (N, 3) causal EMA velocity error
+    prev_prev_action: torch.Tensor | None = None,  # (N, 29) action a_{t-2}
+    roughness_amp: torch.Tensor | float | None = None,  # (N,) or scalar [m]
+    root_lin_vel_w: torch.Tensor | None = None,  # (N, 3) pelvis linear velocity, world frame
 ) -> dict[str, torch.Tensor]:
     """Per-term weighted, dt-scaled rewards (N,) plus 'total'."""
     ra_pos = robot_body_pos_w[..., anchor_index, :]
     ra_quat = robot_body_quat_w[..., anchor_index, :]
     ma_pos = ref_body_pos_w[..., anchor_index, :]
     ma_quat = ref_body_quat_w[..., anchor_index, :]
+    nb = ref_body_pos_w.shape[-2]
+    delta_ori = yaw_quat(quat_mul(ra_quat, quat_inv(ma_quat)))  # (..., 4)
+    delta_ori_b = delta_ori[..., None, :].expand(*delta_ori.shape[:-1], nb, 4)
     rel_pos, rel_quat = reanchor_reference(ref_body_pos_w, ref_body_quat_w, ma_pos, ma_quat, ra_pos, ra_quat)
 
     e_root_pos = ((ma_pos - ra_pos) ** 2).sum(-1)
     e_root_ori = _sq_quat_err(ma_quat, ra_quat)
-    e_body_pos = ((rel_pos - robot_body_pos_w) ** 2).sum(-1).mean(-1)
-    e_body_ori = _sq_quat_err(rel_quat, robot_body_quat_w).mean(-1)
-    e_body_lin = ((ref_body_lin_vel_w - robot_body_lin_vel_w) ** 2).sum(-1).mean(-1)
-    e_body_ang = ((ref_body_ang_vel_w - robot_body_ang_vel_w) ** 2).sum(-1).mean(-1)
+
+    if not cfg.omni_walk:
+        e_body_pos_norm = ((rel_pos - robot_body_pos_w) ** 2).sum(-1).mean(-1) / (cfg.std_body_pos**2)
+        e_body_ori_norm = _sq_quat_err(rel_quat, robot_body_quat_w).mean(-1) / (cfg.std_body_ori**2)
+        e_body_lin_norm = ((ref_body_lin_vel_w - robot_body_lin_vel_w) ** 2).sum(-1).mean(-1) / (cfg.std_body_lin_vel**2)
+        e_body_ang_norm = ((ref_body_ang_vel_w - robot_body_ang_vel_w) ** 2).sum(-1).mean(-1) / (cfg.std_body_ang_vel**2)
+    else:
+        # Yaw-reanchor reference body linear & angular velocities so heading drift after slip is never falsely penalized.
+        ref_lin_re = quat_apply(delta_ori_b, ref_body_lin_vel_w)
+        ref_ang_re = quat_apply(delta_ori_b, ref_body_ang_vel_w)
+        pos_diff = rel_pos - robot_body_pos_w  # (..., B, 3)
+        ori_sq = _sq_quat_err(rel_quat, robot_body_quat_w)  # (..., B)
+        lin_sq = ((ref_lin_re - robot_body_lin_vel_w) ** 2).sum(-1)  # (..., B)
+        ang_sq = ((ref_ang_re - robot_body_ang_vel_w) ** 2).sum(-1)  # (..., B)
+
+        max_ank = max(cfg.ankle_body_indices) if cfg.ankle_body_indices else -1
+        if nb > max_ank and max_ank >= 0:
+            dtype, dev = robot_body_pos_w.dtype, robot_body_pos_w.device
+            w_other = torch.ones(nb, dtype=dtype, device=dev)
+            for hk in cfg.hip_knee_body_indices:
+                if 0 <= hk < nb:
+                    w_other[hk] = 0.45
+            w_pos = w_other.clone()
+            for ak in cfg.ankle_body_indices:
+                w_pos[ak] = 0.0  # ankles handled separately with split XY (0.15, std=0.45) vs swing Z (0.85, std=0.05)
+                w_other[ak] = 0.35
+
+            ank_idx = list(cfg.ankle_body_indices)
+            ank_diff = pos_diff[..., ank_idx, :]  # (..., 2, 3)
+            ank_xy_sq = (ank_diff[..., :2] ** 2).sum(-1)  # (..., 2)
+            ank_z_sq = ank_diff[..., 2] ** 2  # (..., 2)
+            ank_pos_term = (0.15 * (ank_xy_sq / (0.45**2)) + 0.85 * (ank_z_sq / (0.05**2))).sum(-1)
+            non_ank_pos_term = (w_pos * (pos_diff**2).sum(-1) / (cfg.std_body_pos**2)).sum(-1)
+            pos_denom = w_pos.sum() + float(len(ank_idx)) * (0.15 + 0.85)
+            e_body_pos_norm = (non_ank_pos_term + ank_pos_term) / pos_denom
+
+            w_sum = w_other.sum()
+            e_body_ori_norm = (w_other * ori_sq).sum(-1) / (w_sum * (cfg.std_body_ori**2))
+            e_body_lin_norm = (w_other * lin_sq).sum(-1) / (w_sum * (cfg.std_body_lin_vel**2))
+            e_body_ang_norm = (w_other * ang_sq).sum(-1) / (w_sum * (cfg.std_body_ang_vel**2))
+        else:
+            e_body_pos_norm = (pos_diff**2).sum(-1).mean(-1) / (cfg.std_body_pos**2)
+            e_body_ori_norm = ori_sq.mean(-1) / (cfg.std_body_ori**2)
+            e_body_lin_norm = lin_sq.mean(-1) / (cfg.std_body_lin_vel**2)
+            e_body_ang_norm = ang_sq.mean(-1) / (cfg.std_body_ang_vel**2)
 
     lo = soft_limits[..., 0]
     hi = soft_limits[..., 1]
     out = (-(joint_pos - lo)).clamp(min=0.0) + (joint_pos - hi).clamp(min=0.0)
     joint_limit = out.sum(-1)
     action_rate = ((action - prev_action) ** 2).sum(-1)
+    zeros = torch.zeros_like(action_rate)
+
     if cfg.locked_action_ids and cfg.w_locked_action != 0.0:
         locked_action = (action[..., list(cfg.locked_action_ids)] ** 2).sum(-1)
     else:
-        locked_action = torch.zeros_like(action_rate)
-    if cfg.w_tilt_hinge != 0.0 and robot_root_quat_w is not None and ref_root_quat_w is not None:
-        tilt_hinge = (tilt_error_angle(robot_root_quat_w, ref_root_quat_w) - cfg.tilt_hinge_knee).clamp(min=0.0)
+        locked_action = zeros
+
+    rq_w = robot_root_quat_w if robot_root_quat_w is not None else robot_body_quat_w[..., 0, :]
+    mq_w = ref_root_quat_w if ref_root_quat_w is not None else ref_body_quat_w[..., 0, :]
+
+    if cfg.w_tilt_hinge != 0.0 and (robot_root_quat_w is not None or cfg.omni_walk) and (ref_root_quat_w is not None or cfg.omni_walk):
+        tilt_hinge_val = (tilt_error_angle(rq_w, mq_w) - cfg.tilt_hinge_knee).clamp(min=0.0)
     else:
-        tilt_hinge = torch.zeros_like(action_rate)
+        tilt_hinge_val = zeros
+
     if cfg.w_joint_torque != 0.0 and pd is not None and joint_vel is not None:
         tau = pd["kp"] * (pd["q0"] + pd["scale"] * action - joint_pos) - pd["kd"] * joint_vel
-        joint_torque = (pd["jw"] * (tau / pd["effort"]) ** 2).sum(-1)
+        joint_torque_val = (pd["jw"] * (tau / pd["effort"]) ** 2).sum(-1)
     else:
-        joint_torque = torch.zeros_like(action_rate)
+        joint_torque_val = zeros
+
     if cfg.w_joint_vel_hinge != 0.0 and cfg.joint_vel_hinge_ids and joint_vel is not None:
         dq = joint_vel[..., list(cfg.joint_vel_hinge_ids)]
-        joint_vel_hinge = ((dq.abs() - cfg.joint_vel_hinge_thr).clamp(min=0.0) ** 2).sum(-1)
+        if cfg.joint_vel_hinge_thrs and len(cfg.joint_vel_hinge_thrs) == len(cfg.joint_vel_hinge_ids):
+            thr_t = torch.tensor(cfg.joint_vel_hinge_thrs, dtype=dq.dtype, device=dq.device)
+            joint_vel_hinge_val = ((dq.abs() - thr_t).clamp(min=0.0) ** 2).sum(-1)
+        else:
+            joint_vel_hinge_val = ((dq.abs() - cfg.joint_vel_hinge_thr).clamp(min=0.0) ** 2).sum(-1)
     else:
-        joint_vel_hinge = torch.zeros_like(action_rate)
+        joint_vel_hinge_val = zeros
+
     if cfg.w_yaw_rate_hinge != 0.0 and root_ang_vel_b is not None:
-        yaw_rate_hinge = yaw_rate_hinge_value(root_ang_vel_b, cfg.yaw_rate_hinge_thr)
+        yaw_rate_hinge_val = yaw_rate_hinge_value(root_ang_vel_b, cfg.yaw_rate_hinge_thr)
     else:
-        yaw_rate_hinge = torch.zeros_like(action_rate)
+        yaw_rate_hinge_val = zeros
 
     dt = cfg.dt
+
+    # Omnidirectional locomotion & smoothness terms (all identically 0 when omni_walk=False).
+    if cfg.omni_walk:
+        rv_w = root_lin_vel_w if root_lin_vel_w is not None else robot_body_lin_vel_w[..., 0, :]
+        rw_b = root_ang_vel_b if root_ang_vel_b is not None else quat_apply_inverse(rq_w, robot_body_ang_vel_w[..., 0, :])
+        hq_rob = heading_quat(rq_w)
+        v_h = quat_apply_inverse(hq_rob, rv_w)  # (..., 3)
+        wz_w = quat_apply(rq_w, rw_b)[..., 2]  # (...,)
+
+        if cmd_vel is None:
+            ref_v_h = quat_apply_inverse(heading_quat(mq_w), ref_body_lin_vel_w[..., 0, :])
+            cmd = torch.stack([ref_v_h[..., 0], ref_v_h[..., 1], ref_body_ang_vel_w[..., 0, 2]], dim=-1)
+        else:
+            cmd = cmd_vel
+
+        if walk_mask is None:
+            m_walk = ((cmd[..., :2].norm(dim=-1) > 0.06) | (cmd[..., 2].abs() > 0.10)).to(action.dtype)
+        else:
+            m_walk = walk_mask.squeeze(-1).to(action.dtype) if walk_mask.dim() > action_rate.dim() else walk_mask.to(action.dtype)
+
+        # 1. Dual-scale local velocity tracking (Gaussian coarse + smooth-Charbonnier fine):
+        exy_sq = (v_h[..., 0] - cmd[..., 0]) ** 2 + 1.5 * ((v_h[..., 1] - cmd[..., 1]) ** 2)
+        epsi = wz_w - cmd[..., 2]
+        r_lin_raw = 1.2 * torch.exp(-exy_sq / (0.50**2)) + 1.3 * torch.exp(-(torch.sqrt(exy_sq + 1e-4) - 0.01) / 0.12)
+        r_ang_raw = 0.7 * torch.exp(-(epsi**2) / (0.80**2)) + 0.8 * torch.exp(-(torch.sqrt(epsi**2 + 1e-4) - 0.01) / 0.18)
+        omni_lin_vel = dt * cfg.w_omni_lin_vel * r_lin_raw
+        omni_ang_vel = dt * cfg.w_omni_ang_vel * r_ang_raw
+
+        # 2. Causal EMA windowed velocity-drift penalty:
+        if ema_vel_err is None:
+            e_v_now = torch.stack(
+                [v_h[..., 0] - cmd[..., 0], math.sqrt(1.5) * (v_h[..., 1] - cmd[..., 1]), 0.5 * epsi], dim=-1
+            )
+            ema_used = 0.08 * e_v_now
+        else:
+            ema_used = ema_vel_err
+        omni_vel_win = -dt * abs(cfg.w_omni_vel_win) * (ema_used**2).sum(-1)
+
+        # 3. Yaw-invariant local torso height & upright gravity prior:
+        dz_torso = ra_pos[..., 2] - ma_pos[..., 2]
+        dg_torso = ((_proj_grav(ra_quat) - _proj_grav(ma_quat)) ** 2).sum(-1)
+        omni_upright = dt * cfg.w_omni_upright * (
+            0.30 * torch.exp(-(dz_torso**2) / (0.12**2)) + 0.40 * torch.exp(-dg_torso / (0.25**2))
+        )
+
+        # 4. 3-point lever-arm transported sole slip, swing clearance, and quiet stand-lock:
+        if nb > max(cfg.ankle_body_indices):
+            ank_idx = list(cfg.ankle_body_indices)
+        else:
+            ank_idx = [0, min(1, nb - 1)]
+        sole_pos_w, sole_vel_w = sole_points_fk(
+            robot_body_pos_w[..., ank_idx, :],
+            robot_body_quat_w[..., ank_idx, :],
+            robot_body_lin_vel_w[..., ank_idx, :],
+            robot_body_ang_vel_w[..., ank_idx, :],
+        )  # (..., 2, 3, 3)
+        if roughness_amp is None:
+            r_amp = 0.0
+        elif isinstance(roughness_amp, torch.Tensor):
+            r_amp = roughness_amp.reshape(*action_rate.shape, 1, 1)
+        else:
+            r_amp = float(roughness_amp)
+
+        c_st_fp = torch.sigmoid((0.020 + r_amp - sole_pos_w[..., 2]) / 0.005)  # (..., 2, 3)
+        v_sole_xy_sq = (sole_vel_w[..., :2] ** 2).sum(-1)  # (..., 2, 3)
+        omni_slip = -dt * (abs(cfg.w_omni_slip) / 3.0) * (c_st_fp * v_sole_xy_sq).sum(dim=(-2, -1))
+
+        c_st_f = c_st_fp.amax(dim=-1)  # (..., 2)
+        z_min_f = sole_pos_w[..., 2].amin(dim=-1)  # (..., 2)
+        v_center_xy = torch.sqrt((sole_vel_w[..., 1, :2] ** 2).sum(-1) + 1e-8)  # (..., 2), index 1 = sole center
+        cmd_vxy = torch.sqrt(cmd[..., 0] ** 2 + cmd[..., 1] ** 2 + 1e-8)
+        h_des = 0.055 + 0.025 * cmd_vxy  # (...,)
+        clear_def = (h_des[..., None] - z_min_f).clamp(min=0.0) ** 2  # (..., 2)
+        omni_clear = -dt * abs(cfg.w_omni_clear) * m_walk * ((1.0 - c_st_f) * v_center_xy * clear_def).sum(-1)
+
+        qd_sq = (joint_vel**2).sum(-1) if joint_vel is not None else zeros
+        omni_stand = -dt * abs(cfg.w_omni_stand) * (1.0 - m_walk) * (v_h[..., 0] ** 2 + v_h[..., 1] ** 2 + 0.1 * qd_sq)
+
+        # 5. 2nd-order action smoothness + command-relative yaw hinge + 3-axis body gyro saturation hinge:
+        if cfg.w_action_acc != 0.0 and prev_prev_action is not None:
+            action_acc = -dt * abs(cfg.w_action_acc) * ((action - 2.0 * prev_action + prev_prev_action) ** 2).sum(-1)
+        else:
+            action_acc = zeros
+
+        if cfg.w_yaw_err_hinge != 0.0:
+            yaw_err_hinge = -dt * abs(cfg.w_yaw_err_hinge) * ((epsi.abs() - cfg.yaw_err_hinge_thr).clamp(min=0.0) ** 2)
+        else:
+            yaw_err_hinge = zeros
+
+        if cfg.w_gyro_sat_hinge != 0.0:
+            gyro_sat_hinge = -dt * abs(cfg.w_gyro_sat_hinge) * (((rw_b.abs() - cfg.gyro_sat_thr).clamp(min=0.0) ** 2).sum(-1))
+        else:
+            gyro_sat_hinge = zeros
+
+        root_pos_term = zeros
+        root_ori_term = zeros
+    else:
+        omni_lin_vel = zeros
+        omni_ang_vel = zeros
+        omni_vel_win = zeros
+        omni_upright = zeros
+        omni_slip = zeros
+        omni_clear = zeros
+        omni_stand = zeros
+        action_acc = zeros
+        yaw_err_hinge = zeros
+        gyro_sat_hinge = zeros
+        root_pos_term = dt * cfg.w_root_pos * torch.exp(-e_root_pos / (cfg.std_root_pos**2))
+        root_ori_term = dt * cfg.w_root_ori * torch.exp(-e_root_ori / (cfg.std_root_ori**2))
+
     terms = {
-        "motion_global_root_pos": dt * cfg.w_root_pos * torch.exp(-e_root_pos / cfg.std_root_pos**2),
-        "motion_global_root_ori": dt * cfg.w_root_ori * torch.exp(-e_root_ori / cfg.std_root_ori**2),
-        "motion_body_pos": dt * cfg.w_body_pos * torch.exp(-e_body_pos / cfg.std_body_pos**2),
-        "motion_body_ori": dt * cfg.w_body_ori * torch.exp(-e_body_ori / cfg.std_body_ori**2),
-        "motion_body_lin_vel": dt * cfg.w_body_lin_vel * torch.exp(-e_body_lin / cfg.std_body_lin_vel**2),
-        "motion_body_ang_vel": dt * cfg.w_body_ang_vel * torch.exp(-e_body_ang / cfg.std_body_ang_vel**2),
+        "motion_global_root_pos": root_pos_term,
+        "motion_global_root_ori": root_ori_term,
+        "motion_body_pos": dt * cfg.w_body_pos * torch.exp(-e_body_pos_norm),
+        "motion_body_ori": dt * cfg.w_body_ori * torch.exp(-e_body_ori_norm),
+        "motion_body_lin_vel": dt * cfg.w_body_lin_vel * torch.exp(-e_body_lin_norm),
+        "motion_body_ang_vel": dt * cfg.w_body_ang_vel * torch.exp(-e_body_ang_norm),
         "action_rate_l2": dt * cfg.w_action_rate * action_rate,
         "joint_limit": dt * cfg.w_joint_limit * joint_limit,
         "locked_action_l2": dt * cfg.w_locked_action * locked_action,
-        "tilt_hinge": dt * cfg.w_tilt_hinge * tilt_hinge,
-        "joint_torque": dt * cfg.w_joint_torque * joint_torque,
-        "joint_vel_hinge": dt * cfg.w_joint_vel_hinge * joint_vel_hinge,
-        "yaw_rate_hinge": -dt * abs(cfg.w_yaw_rate_hinge) * yaw_rate_hinge,
+        "tilt_hinge": dt * cfg.w_tilt_hinge * tilt_hinge_val,
+        "joint_torque": dt * cfg.w_joint_torque * joint_torque_val,
+        "joint_vel_hinge": dt * cfg.w_joint_vel_hinge * joint_vel_hinge_val,
+        "yaw_rate_hinge": -dt * abs(cfg.w_yaw_rate_hinge) * yaw_rate_hinge_val,
+        "omni_lin_vel": omni_lin_vel,
+        "omni_ang_vel": omni_ang_vel,
+        "omni_vel_win": omni_vel_win,
+        "omni_upright": omni_upright,
+        "omni_slip": omni_slip,
+        "omni_clear": omni_clear,
+        "omni_stand": omni_stand,
+        "action_acc_l2": action_acc,
+        "yaw_err_hinge": yaw_err_hinge,
+        "gyro_sat_hinge": gyro_sat_hinge,
     }
     total = terms["motion_global_root_pos"]
     for k, v in terms.items():
@@ -196,8 +497,7 @@ def tracking_reward_terms(
 
 
 def locked_action_l2(env, action_ids: tuple[int, ...]) -> torch.Tensor:
-    """Sum of squared (clean) actions at the slots of locked joints (waist-locked robot): they move nothing, so the
-    only thing that keeps them small is this term (env-side twin of ``tracking_reward_terms``' locked_action_l2)."""
+    """Sum of squared (clean) actions at the slots of locked joints (waist-locked robot)."""
     return env.action_manager.action[:, list(action_ids)].square().sum(-1)
 
 
@@ -208,13 +508,21 @@ def tilt_hinge(env, command_name: str, knee: float) -> torch.Tensor:
 
 
 def yaw_rate_hinge(env, thr: float) -> torch.Tensor:
-    """max(0, |pelvis body-z angular velocity| - thr)^2 on the simulator (env-side twin of ``tracking_reward_terms``'
-    yaw_rate_hinge; register with a negative weight)."""
+    """max(0, |pelvis body-z angular velocity| - thr)^2 on the simulator (register with a negative weight)."""
     return yaw_rate_hinge_value(env.scene["robot"].data.root_link_ang_vel_b, thr)
 
 
-def joint_torque_constants(jw: tuple[tuple[str, float], ...], jw_default: float, device) -> dict[str, torch.Tensor]:
-    """PD constants of the joint-torque term (29-joint G1_JOINT_NAMES order) from mjlab's g1_constants."""
+def joint_torque_constants(
+    jw: tuple[tuple[str, float], ...],
+    jw_default: float,
+    device,
+    unitree_hip_roll_effort: bool = False,
+) -> dict[str, torch.Tensor]:
+    """PD constants of the joint-torque term (29-joint G1_JOINT_NAMES order) from mjlab's g1_constants.
+
+    When ``unitree_hip_roll_effort=True``, overrides ``left/right_hip_roll_joint`` effort limit from mjlab's
+    139 Nm to 88 Nm (matching Unitree's 29-DoF MJCF and real G1 hardware).
+    """
     from supermimic.data.motion_convert import G1_JOINT_NAMES
     from supermimic.deploy.export import constants_from_mjlab
 
@@ -222,6 +530,203 @@ def joint_torque_constants(jw: tuple[tuple[str, float], ...], jw_default: float,
     c = constants_from_mjlab(names)
     w = dict(jw)
     assert set(w) <= set(names), sorted(set(w) - set(names))
-    out = {"kp": c["kp"], "kd": c["kd"], "effort": c["effort_limit"], "scale": c["action_scale"], "q0": c["default_joint_pos"]}
-    out["jw"] = [w.get(n, jw_default) for n in names]
+    effort = list(c["effort_limit"])
+    if unitree_hip_roll_effort:
+        for i, nm in enumerate(names):
+            if "hip_roll" in nm:
+                effort[i] = 88.0
+    out = {
+        "kp": c["kp"],
+        "kd": c["kd"],
+        "effort": effort,
+        "scale": c["action_scale"],
+        "q0": c["default_joint_pos"],
+        "jw": [w.get(n, jw_default) for n in names],
+    }
     return {k: torch.as_tensor(v, dtype=torch.float32, device=device) for k, v in out.items()}
+
+
+def leg_joint_vel_hinge_spec(
+    vel_frac: float = 0.70,
+    knee_cap: float = 12.0,
+) -> tuple[tuple[int, ...], tuple[float, ...]]:
+    """Return ``(leg_joint_ids, per_joint_vel_thrs)`` for all 12 G1 leg joints (indices 0..11)."""
+    from supermimic.data.motion_convert import G1_JOINT_NAMES
+    from supermimic.deploy.export import constants_from_mjlab
+
+    names = list(G1_JOINT_NAMES)
+    vlim = constants_from_mjlab(names)["velocity_limit"]
+    ids, thrs = [], []
+    for i in range(12):
+        ids.append(i)
+        thr = float(vel_frac) * float(vlim[i])
+        if "knee" in names[i]:
+            thr = min(thr, float(knee_cap))
+        thrs.append(thr)
+    return tuple(ids), tuple(thrs)
+
+
+# ---------------------------------------------------------------------- Simulator-side omni_walk parity wrappers
+
+
+class OmniEnvRewardTracker:
+    """Per-env state tracker for ``prev_prev_action`` and fallback ``ema_vel_err`` on ``ManagerBasedRlEnv``,
+    plus single-evaluation per-step cache of ``tracking_reward_terms`` so sim rewards match ``AnalyticHeads.reward``
+    to ``< 2e-5`` in fp32 without recomputing FK/quaternions per reward term."""
+
+    def __init__(self, env, command_name: str, reward_cfg: TrackingRewardCfg, tracked_bodies: tuple[str, ...]):
+        self.env = env
+        self.command_name = command_name
+        self.reward_cfg = reward_cfg
+        self.robot = env.scene["robot"]
+        bnames = [nm.split("/")[-1] for nm in self.robot.body_names]
+        self.tracked_body_ids = torch.tensor([bnames.index(nm) for nm in tracked_bodies], dtype=torch.long, device=env.device)
+
+        n, dev = env.num_envs, env.device
+        self.prev_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
+        self.last_seen_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
+        self.ema_vel_err = torch.zeros((n, 3), dtype=torch.float32, device=dev)
+        self._cached_step: int = -1
+        self._cached_terms: dict[str, torch.Tensor] | None = None
+
+        from supermimic.config import EnvCfg
+
+        ec = EnvCfg()
+        self.pd = (
+            joint_torque_constants(ec.joint_torque_jw, ec.joint_torque_jw_default, dev, unitree_hip_roll_effort=True)
+            if reward_cfg.w_joint_torque != 0.0
+            else None
+        )
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev_prev_action[ids] = 0.0
+        self.last_seen_prev_action[ids] = 0.0
+        self.ema_vel_err[ids] = 0.0
+        self._cached_step = -1
+
+    def evaluate(self) -> dict[str, torch.Tensor]:
+        step_now = int(getattr(self.env, "common_step_counter", -1))
+        if self._cached_terms is not None and step_now == self._cached_step and step_now >= 0:
+            return self._cached_terms
+
+        env = self.env
+        robot = self.robot
+        cmd = env.command_manager.get_term(self.command_name)
+        origins = env.scene.env_origins  # (N, 3)
+
+        # Shift world positions by -env_origins so sole Z and torso Z match StateIO / AnalyticHeads exactly.
+        idx = self.tracked_body_ids
+        rob_pos_w = robot.data.body_link_pos_w[:, idx, :] - origins[:, None, :]
+        rob_quat_w = robot.data.body_link_quat_w[:, idx, :]
+        rob_lin_w = robot.data.body_link_lin_vel_w[:, idx, :]
+        rob_ang_w = robot.data.body_link_ang_vel_w[:, idx, :]
+
+        ref_pos_w = cmd.body_pos_w - origins[:, None, :]
+        ref_quat_w = cmd.body_quat_w
+        ref_lin_w = cmd.body_lin_vel_w
+        ref_ang_w = cmd.body_ang_vel_w
+
+        rob_root_q = robot.data.root_link_quat_w
+        ref_root_q = cmd.root_quat_w
+        rob_root_v_w = robot.data.root_link_lin_vel_w
+        rob_root_w_b = robot.data.root_link_ang_vel_b
+
+        if len(robot.joint_names) == 29:
+            q_j = robot.data.joint_pos
+            qd_j = robot.data.joint_vel
+            soft_lim = robot.data.soft_joint_pos_limits
+        else:
+            from supermimic.envs.lock_waist import expand_joints, full_joint_constants, joint_slots
+
+            slots = torch.tensor(joint_slots(robot.joint_names), dtype=torch.long, device=env.device)
+            q_j = expand_joints(robot.data.joint_pos, slots, 0.0)
+            qd_j = expand_joints(robot.data.joint_vel, slots, 0.0)
+            soft_lim, _ = full_joint_constants(env)
+
+        action = env.action_manager.action
+        prev_action = env.action_manager.prev_action
+        prev_prev = self.last_seen_prev_action.clone()
+        self.prev_prev_action.copy_(prev_prev)
+        self.last_seen_prev_action.copy_(prev_action)
+
+        cmd_vel = getattr(cmd, "cmd_vel", None)
+        walk_mask = getattr(cmd, "walk_mask", None)
+        if cmd_vel is None:
+            ref_vh = quat_apply_inverse(heading_quat(ref_root_q), ref_lin_w[:, 0, :])
+            cmd_vel = torch.stack([ref_vh[:, 0], ref_vh[:, 1], ref_ang_w[:, 0, 2]], dim=-1)
+
+        cmd_ema = getattr(cmd, "ema_vel_err", None)
+        if cmd_ema is not None:
+            ema_err = cmd_ema
+        else:
+            ev = compute_omni_vel_error_vec(rob_root_q, rob_root_v_w, rob_root_w_b, cmd_vel)
+            self.ema_vel_err = update_ema_vel_err(self.ema_vel_err, ev)
+            ema_err = self.ema_vel_err
+
+        trib = getattr(env, "_sm_tribology", None)
+        rough_amp = trib.roughness_amp if trib is not None else None
+
+        terms = tracking_reward_terms(
+            robot_body_pos_w=rob_pos_w,
+            robot_body_quat_w=rob_quat_w,
+            robot_body_lin_vel_w=rob_lin_w,
+            robot_body_ang_vel_w=rob_ang_w,
+            ref_body_pos_w=ref_pos_w,
+            ref_body_quat_w=ref_quat_w,
+            ref_body_lin_vel_w=ref_lin_w,
+            ref_body_ang_vel_w=ref_ang_w,
+            anchor_index=self.reward_cfg.ankle_body_indices[1] + 1 if len(self.tracked_body_ids) == 14 else 0,
+            action=action,
+            prev_action=prev_action,
+            joint_pos=q_j,
+            soft_limits=soft_lim,
+            cfg=self.reward_cfg,
+            robot_root_quat_w=rob_root_q,
+            ref_root_quat_w=ref_root_q,
+            pd=self.pd,
+            joint_vel=qd_j,
+            root_ang_vel_b=rob_root_w_b,
+            cmd_vel=cmd_vel,
+            walk_mask=walk_mask,
+            ema_vel_err=ema_err,
+            prev_prev_action=prev_prev,
+            roughness_amp=rough_amp,
+            root_lin_vel_w=rob_root_v_w,
+        )
+        self._cached_step = step_now
+        self._cached_terms = terms
+        return terms
+
+
+def get_omni_reward_tracker(
+    env,
+    command_name: str,
+    reward_cfg: TrackingRewardCfg,
+    tracked_bodies: tuple[str, ...],
+) -> OmniEnvRewardTracker:
+    tracker = getattr(env, "_sm_omni_reward_tracker", None)
+    if tracker is None:
+        tracker = OmniEnvRewardTracker(env, command_name, reward_cfg, tracked_bodies)
+        env._sm_omni_reward_tracker = tracker
+    return tracker
+
+
+def reset_omni_reward_tracker(env, env_ids: torch.Tensor | None = None, **_) -> None:
+    """Reset event hook clearing ``prev_prev_action`` and fallback ``ema_vel_err`` on episode reset."""
+    tracker = getattr(env, "_sm_omni_reward_tracker", None)
+    if tracker is not None:
+        tracker.reset(env_ids)
+
+
+def omni_reward_term_unscaled(
+    env,
+    term_name: str,
+    command_name: str,
+    reward_cfg: TrackingRewardCfg,
+    tracked_bodies: tuple[str, ...],
+) -> torch.Tensor:
+    """Env-side RewardManager wrapper returning ``terms[term_name] / dt`` (RewardManager multiplies by ``dt``)."""
+    tracker = get_omni_reward_tracker(env, command_name, reward_cfg, tracked_bodies)
+    terms = tracker.evaluate()
+    return terms[term_name] / reward_cfg.dt

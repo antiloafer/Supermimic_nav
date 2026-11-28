@@ -1,7 +1,8 @@
-"""SuperMimic training loop (paper Algorithm A.1): collect -> fit world model -> improve policy."""
+"""SuperMimic training loop (paper Algorithm A.1 + V1 omni-walk warm-start & 4-stage curriculum)."""
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from dataclasses import asdict
@@ -19,18 +20,28 @@ from supermimic.envs.mdp.rewards import TrackingRewardCfg, joint_torque_constant
 from supermimic.envs.tracking_env_cfg import ANCHOR_BODY, ROOT_BODY, TRACKED_BODIES
 from supermimic.imagination.policy_trainer import PolicyTrainer
 from supermimic.kinematics.g1_fk import G1Kinematics
-from supermimic.policy.nets import Critic, Policy
-from supermimic.training.distributed import allreduce_mean, broadcast_params, finalize, init_distributed, world_size
+from supermimic.policy.nets import Critic, Policy, warmstart_omni_from_mimic_ckpt
+from supermimic.training.distributed import allreduce_mean, broadcast_params, finalize, init_distributed
 from supermimic.training.schedule import cosine_lr
 from supermimic.world_model.heads import AnalyticHeads
 from supermimic.world_model.wm_trainer import WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel
 
+_ENV_CFG_FIELDS = frozenset(SuperMimicEnvCfgArgs.__dataclass_fields__)
+_REW_CFG_FIELDS = frozenset(TrackingRewardCfg.__dataclass_fields__)
+_JT_CONST_PARAMS = frozenset(inspect.signature(joint_torque_constants).parameters)
+
 
 class Trainer:
     def __init__(self, cfg: TrainConfig):
         self.cfg = cfg
-        cfg.policy.goal_dim = cfg.env.future_frames * 68 + (9 if cfg.env.anchor_obs else 0)
+        if cfg.omni_walk:
+            cfg.apply_omni_walk_preset()
+            cfg.policy.goal_dim = cfg.env.future_frames * 68 + cfg.policy.cmd_dim
+            cfg.policy.history = cfg.env.obs_history
+            cfg.policy_trainer.history = cfg.env.obs_history
+        else:
+            cfg.policy.goal_dim = cfg.env.future_frames * 68 + (9 if cfg.env.anchor_obs else 0)
         cfg.policy_trainer.anchor_obs = cfg.env.anchor_obs
         cfg.policy_trainer.imu_sat_prob = cfg.env.imu_sat_prob
         cfg.policy_trainer.imu_gyro_limit = cfg.env.imu_gyro_limit
@@ -67,6 +78,19 @@ class Trainer:
             files = discover_npz(cfg.data.npz_dir, limit=cfg.data.limit, names=cfg.data.clips, manifest=cfg.data.manifest)
         if not files:
             raise FileNotFoundError(f"no clips under {cfg.data.npz_dir}")
+
+        env_extra: dict = {}
+        if "history_length" in _ENV_CFG_FIELDS:
+            env_extra["history_length"] = cfg.env.obs_history
+        if "omni_walk" in _ENV_CFG_FIELDS:
+            env_extra["omni_walk"] = cfg.env.omni_walk
+        if "obs_history" in _ENV_CFG_FIELDS:
+            env_extra["obs_history"] = cfg.env.obs_history
+        if "rough_flat" in _ENV_CFG_FIELDS:
+            env_extra["rough_flat"] = cfg.env.rough_flat
+        if "max_roughness_m" in _ENV_CFG_FIELDS:
+            env_extra["max_roughness_m"] = cfg.env.max_roughness_m
+
         self.env = make_env(
             SuperMimicEnvCfgArgs(
                 npz_files=[str(f) for f in files],
@@ -109,6 +133,7 @@ class Trainer:
                 dr_waist_roll_damping=cfg.env.dr_waist_roll_damping,
                 dr_waist_roll_friction=cfg.env.dr_waist_roll_friction,
                 seed=cfg.seed + 1000 * self.rank,
+                **env_extra,
                 extra_command_kwargs=dict(
                     gmax_mode=cfg.env.sampler_gmax_mode,
                     softmax_temp=cfg.env.sampler_softmax_temp,
@@ -138,21 +163,25 @@ class Trainer:
         )
         env = self.env
         self.command = env.command_manager.get_term("motion")
-        self.lib = self.command.library
+        self.lib = getattr(self.command, "library", None)
         self.recorder = env.recorder_manager.get_term("replay")
         self.buffer = self.recorder.buffer
         robot = env.scene["robot"]
 
         fk = G1Kinematics(load_g1_model(), device=self.device)
-        # 29-joint constants (identical to robot.data for the unlocked robot; locked joints filled in otherwise).
         q0_full, soft_full = full_joint_constants(robot)
-        reward_cfg = TrackingRewardCfg(
-            w_tilt_hinge=cfg.env.tilt_hinge_weight, tilt_hinge_knee=cfg.env.tilt_hinge_knee, w_joint_torque=cfg.env.joint_torque_weight
+        rew_kw = dict(
+            w_tilt_hinge=cfg.env.tilt_hinge_weight,
+            tilt_hinge_knee=cfg.env.tilt_hinge_knee,
+            w_joint_torque=cfg.env.joint_torque_weight,
         )
+        if cfg.omni_walk and "omni_walk" in _REW_CFG_FIELDS:
+            rew_kw["omni_walk"] = True
+        reward_cfg = TrackingRewardCfg(**rew_kw)
         if cfg.env.joint_vel_hinge_weight != 0.0:
             from supermimic.data.motion_convert import G1_JOINT_NAMES
 
-            assert list(robot.joint_names) == list(G1_JOINT_NAMES), "state joint order != G1_JOINT_NAMES"
+            assert list(robot.joint_names) == list(G1_JOINT_NAMES) or cfg.env.lock_waist, "state joint order != G1_JOINT_NAMES"
             reward_cfg.w_joint_vel_hinge = cfg.env.joint_vel_hinge_weight
             reward_cfg.joint_vel_hinge_ids = tuple(G1_JOINT_NAMES.index(n) for n in cfg.env.joint_vel_hinge_joints)
             reward_cfg.joint_vel_hinge_thr = cfg.env.joint_vel_hinge_thr
@@ -160,9 +189,11 @@ class Trainer:
         reward_cfg.yaw_rate_hinge_thr = cfg.env.yaw_rate_hinge_thr
         pd = None
         if cfg.env.joint_torque_weight != 0.0:
-            pd = joint_torque_constants(cfg.env.joint_torque_jw, cfg.env.joint_torque_jw_default, self.device)
+            jt_kw = {"unitree_hip_roll_effort": True} if (cfg.omni_walk and "unitree_hip_roll_effort" in _JT_CONST_PARAMS) else {}
+            pd = joint_torque_constants(cfg.env.joint_torque_jw, cfg.env.joint_torque_jw_default, self.device, **jt_kw)
             assert torch.allclose(pd["q0"], q0_full.to(pd["q0"]), atol=1e-6), "mjlab default pose != robot default pose"
-            assert torch.allclose(pd["q0"], self.lib.default_joint_pos.to(pd["q0"]), atol=1e-6), "mjlab default pose != library q0"
+            if self.lib is not None and hasattr(self.lib, "default_joint_pos"):
+                assert torch.allclose(pd["q0"], self.lib.default_joint_pos.to(pd["q0"]), atol=1e-6), "mjlab default pose != library q0"
         if cfg.env.lock_waist:
             reward_cfg.locked_action_ids = cfg.world_model.state_spec.locked_joints
             reward_cfg.w_locked_action = cfg.env.locked_action_weight
@@ -170,32 +201,108 @@ class Trainer:
         self.wm = WorldModel(cfg.world_model, heads, self.device)
         self.policy = Policy(cfg.policy).to(self.device)
         self.critic = Critic(cfg.critic, pcfg=cfg.policy).to(self.device)
+
+        if cfg.warmstart_ckpt is not None and cfg.resume is None:
+            ws_info = warmstart_omni_from_mimic_ckpt(self.policy, self.wm, cfg.warmstart_ckpt)
+            if self.is_main:
+                print(f"[INFO] warm-started omni policy & world model from {cfg.warmstart_ckpt}: {ws_info}", flush=True)
+
         for m in (self.wm, self.policy, self.critic):
             broadcast_params(m)
+
+        goal_rollout_fn = self._make_goal_rollout_fn() if cfg.omni_walk else None
         self.wm_trainer = WorldModelTrainer(self.wm, self.lib, cfg.wm_trainer)
-        self.policy_trainer = PolicyTrainer(self.wm, self.policy, self.critic, self.lib, cfg.policy_trainer)
+        self.policy_trainer = PolicyTrainer(
+            self.wm,
+            self.policy,
+            self.critic,
+            self.lib,
+            cfg.policy_trainer,
+            goal_rollout_fn=goal_rollout_fn,
+            default_joint_pos=q0_full,
+        )
         n_params = lambda m: sum(p.numel() for p in m.parameters())  # noqa: E731
         if self.is_main:
             print(f"[INFO] params: world model {n_params(self.wm)/1e6:.2f}M, policy {n_params(self.policy)/1e6:.2f}M, critic {n_params(self.critic)/1e6:.3f}M")
 
-        self.tail_bins = self.lib.bin_end == self.lib.clip_last[self.lib.bin_clip] + 1  # last bin of each clip
-        # Episode statistics of the training env (paper's "training return").
+        if self.lib is not None and hasattr(self.lib, "bin_end") and hasattr(self.lib, "clip_last"):
+            self.tail_bins = self.lib.bin_end == self.lib.clip_last[self.lib.bin_clip] + 1
+        else:
+            self.tail_bins = None
         self.ep_reward_sum = torch.zeros(env.num_envs, device=self.device)
         self.ep_len = torch.zeros(env.num_envs, device=self.device)
         self.max_step_reward = heads.reward_cfg.max_step_reward
         self.iteration = 0
         self.num_updates = 0
         self._utd_acc = 0.0
+        self._curriculum_stage = 0
         if cfg.resume is not None:
             self.load(cfg.resume)
-        # Warm-up counts from this run's start: a resumed run starts with an empty replay buffer too.
         self.start_iteration = self.iteration
+
+    # ------------------------------------------------------------------ omni hooks
+
+    def _make_goal_rollout_fn(self):
+        cmd = self.command
+        if hasattr(cmd, "imagination_rollout") and callable(cmd.imagination_rollout):
+            return cmd.imagination_rollout
+        if hasattr(cmd, "rollout_horizon") and callable(cmd.rollout_horizon):
+            return cmd.rollout_horizon
+        synth = getattr(cmd, "synthesizer", None)
+        if synth is not None and hasattr(synth, "rollout_horizon"):
+            def _roll(start, horizon: int, future_frames: int):
+                st = start.synth_state or {}
+                c_raw = start.cmd_raw if start.cmd_raw is not None else torch.zeros(start.state.shape[0], 3, device=start.state.device)
+                return synth.rollout_horizon(st.get("synth"), st.get("filter"), c_raw, H=horizon, K=future_frames)
+            return _roll
+        return None
+
+    def curriculum_stage_at(self, iteration: int) -> int:
+        s1, s2, s3 = self.cfg.env.curriculum_stages
+        if iteration < s1:
+            return 1
+        if iteration < s2:
+            return 2
+        if iteration < s3:
+            return 3
+        return 4
+
+    def _apply_curriculum(self, iteration: int) -> None:
+        if not self.cfg.omni_walk:
+            return
+        stage = self.curriculum_stage_at(iteration)
+        if stage == self._curriculum_stage:
+            return
+        self._curriculum_stage = stage
+        for obj in (self.command, getattr(self.command, "sampler", None)):
+            if obj is None:
+                continue
+            if hasattr(obj, "set_curriculum_stage") and callable(obj.set_curriculum_stage):
+                obj.set_curriculum_stage(stage)
+            elif hasattr(obj, "set_stage") and callable(obj.set_stage):
+                obj.set_stage(stage)
+            elif hasattr(obj, "maybe_advance_stage") and callable(obj.maybe_advance_stage):
+                try:
+                    obj.maybe_advance_stage(iteration)
+                except TypeError:
+                    pass
+        ev_mgr = getattr(self.env, "event_manager", None)
+        if ev_mgr is not None:
+            for term in getattr(ev_mgr, "_terms", {}).values() if isinstance(getattr(ev_mgr, "_terms", None), dict) else ():
+                fn = getattr(term, "func", term)
+                if hasattr(fn, "set_curriculum_stage") and callable(fn.set_curriculum_stage):
+                    fn.set_curriculum_stage(stage)
+        if self.is_main:
+            if self.writer is not None:
+                self.writer.add_scalar("curriculum/stage", stage, iteration)
+            print(f"[INFO] omni_walk curriculum advanced to Stage {stage} at iteration {iteration}", flush=True)
 
     # ------------------------------------------------------------------ checkpoints
 
     def save(self, name: str = "ckpt_latest.pt") -> None:
         if not self.is_main:
             return
+        sampler_dict = self.command.sampler_state() if hasattr(self.command, "sampler_state") else {}
         torch.save(
             {
                 "iteration": self.iteration,
@@ -206,7 +313,7 @@ class Trainer:
                 "wm_opt": self.wm_trainer.opt.state_dict(),
                 "policy_opt": self.policy_trainer.opt.state_dict(),
                 "critic_opt": self.policy_trainer.critic_opt.state_dict(),
-                **self.command.sampler_state(),  # bin_return, bin_memory, bin_visits
+                **sampler_dict,
                 "config": asdict(self.cfg),
             },
             self.log_dir / name,
@@ -220,11 +327,12 @@ class Trainer:
         self.wm_trainer.opt.load_state_dict(ck["wm_opt"])
         self.policy_trainer.opt.load_state_dict(ck["policy_opt"])
         self.policy_trainer.critic_opt.load_state_dict(ck["critic_opt"])
-        nb = self.command.bin_return.shape[0]
-        if self.cfg.resume_reset_sampler:
+        sampler = "no sampler state"
+        if hasattr(self.command, "reset_sampler_state") and self.cfg.resume_reset_sampler:
             self.command.reset_sampler_state()
-            sampler = f"sampler reset (G_b = G_max, memory uniform, n_b = 0 over {nb} bins)"
-        else:
+            nb = self.command.bin_return.shape[0] if hasattr(self.command, "bin_return") else 0
+            sampler = f"sampler reset (over {nb} bins)"
+        elif hasattr(self.command, "load_sampler_state"):
             sampler = self.command.load_sampler_state(ck)
         self.iteration = ck["iteration"]
         self.num_updates = ck["num_updates"]
@@ -234,7 +342,6 @@ class Trainer:
     # ------------------------------------------------------------------ learning rates
 
     def lr_at(self, iteration: int) -> tuple[float, float]:
-        """(world-model lr, policy/critic lr) at an iteration: cosine schedule, or the constant fine-tuning rate."""
         cfg, sch = self.cfg, self.cfg.schedule
         if sch.lr_constant is not None:
             lr = sch.lr_constant
@@ -249,7 +356,6 @@ class Trainer:
         return lr_wm
 
     def effective_lrs(self) -> dict[str, float]:
-        """Learning rates currently in the optimizers' param groups."""
         return {
             "world_model": self.wm_trainer.opt.param_groups[0]["lr"],
             "policy": self.policy_trainer.opt.param_groups[0]["lr"],
@@ -266,8 +372,8 @@ class Trainer:
         cfg = self.cfg
         sch = cfg.schedule
         env = self.env
+        self._apply_curriculum(self.iteration)
         obs, _ = env.reset()
-        # Apply (and report) the learning rates now: after a resume the optimizers hold the checkpoint's rates.
         self.apply_lr(self.iteration)
         if self.is_main:
             mode = f"constant {sch.lr_constant:.3g}" if sch.lr_constant is not None else "cosine"
@@ -282,6 +388,7 @@ class Trainer:
         last_log = time.time()
 
         while self.iteration < sch.total_iterations:
+            self._apply_curriculum(self.iteration)
             # ---------------- (1) collect one vectorised env step
             t0 = time.perf_counter()
             action = self.act(obs)
@@ -329,7 +436,6 @@ class Trainer:
                 it = self.iteration
                 elapsed = time.time() - t_start
                 if self.world > 1:
-                    # Every rank must issue the same collectives: reduce (sum, count) unconditionally.
                     tot = allreduce_mean(float(sum(finished_returns))) * self.world
                     cnt = allreduce_mean(float(len(finished_returns))) * self.world
                     finished_returns = [tot / cnt] if cnt > 0 else []
@@ -363,12 +469,13 @@ class Trainer:
                         self.writer.add_scalar(f"time/{k}_s_per_iter", v / sch.log_interval, it)
                     self.writer.add_scalar("time/hours", elapsed / 3600, it)
                     self.writer.add_scalar("time/updates", self.num_updates, it)
-                    self.writer.add_scalar("sampler/entropy", float(self.command.metrics["sampling_entropy"][0]), it)
-                    self.writer.add_scalar("sampler/bin_return_mean", float(self.command.bin_return.mean()), it)
-                    self.writer.add_scalar("sampler/visited_frac", float((self.command.bin_visits > 0).float().mean()), it)
-                    if self.command.cfg.sampling_mode == "return":
-                        # Share of the hard distribution on the last bin of each clip (measured 94% under
-                        # gmax_mode const at 144k) and on the most-favoured clip.
+                    if hasattr(self.command, "metrics") and "sampling_entropy" in self.command.metrics:
+                        self.writer.add_scalar("sampler/entropy", float(self.command.metrics["sampling_entropy"][0]), it)
+                    if hasattr(self.command, "bin_return"):
+                        self.writer.add_scalar("sampler/bin_return_mean", float(self.command.bin_return.mean()), it)
+                    if hasattr(self.command, "bin_visits"):
+                        self.writer.add_scalar("sampler/visited_frac", float((self.command.bin_visits > 0).float().mean()), it)
+                    if getattr(self.command.cfg, "sampling_mode", None) == "return" and hasattr(self.command, "hard_distribution") and self.tail_bins is not None:
                         hard = self.command.hard_distribution()
                         self.writer.add_scalar("sampler/hard_share_last_bin", float(hard[self.tail_bins].sum()), it)
                         per_clip = torch.zeros(self.lib.num_clips, device=self.device).index_add_(0, self.lib.bin_clip, hard)
@@ -392,7 +499,7 @@ class Trainer:
             if sch.max_hours is not None and self.iteration % sch.log_interval == 0:
                 stop = float((time.time() - t_start) / 3600 > sch.max_hours)
                 if self.world > 1:
-                    stop = allreduce_mean(stop)  # rank 0's clock decides (all ranks agree on the mean > 0)
+                    stop = allreduce_mean(stop)
                 if stop > 0:
                     if self.is_main:
                         print("[INFO] max_hours reached, stopping")

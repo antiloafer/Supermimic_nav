@@ -1,10 +1,12 @@
-"""Short-horizon actor–critic through the frozen world model (paper §3.3, Table A.5)."""
+"""Short-horizon actor–critic through the frozen world model (paper §3.3, Table A.5 + V1 omni-walk)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 import torch
+import torch.nn.functional as F
 
 from supermimic.data.replay_buffer import ReplayBuffer
 from supermimic.envs.mdp.motion_library import MotionLibrary
@@ -40,16 +42,37 @@ class PolicyTrainerCfg:
     imu_gyro_limit: float = 8.727
     imu_accel_k_max: float = 0.5
     imu_init_tilt_deg: float = 8.0
+    # V1 omnidirectional walking extensions.
+    omni_walk: bool = False
+    aux_contact_weight: float = 0.1
+    split_mu_prob: float = 0.25
+    ema_vel_alpha: float = 0.08
+
+    def __post_init__(self) -> None:
+        if self.omni_walk and self.history == 10:
+            self.history = 15
 
 
 class PolicyTrainer:
-    def __init__(self, wm: WorldModel, policy: Policy, critic: Critic, lib: MotionLibrary, cfg: PolicyTrainerCfg):
+    def __init__(
+        self,
+        wm: WorldModel,
+        policy: Policy,
+        critic: Critic,
+        lib: MotionLibrary | None,
+        cfg: PolicyTrainerCfg,
+        *,
+        goal_rollout_fn: Callable | None = None,
+        default_joint_pos: torch.Tensor | None = None,
+    ):
         self.wm, self.policy, self.critic, self.lib, self.cfg = wm, policy, critic, lib, cfg
+        self.goal_rollout_fn = goal_rollout_fn
+        self.q0 = default_joint_pos if default_joint_pos is not None else (lib.default_joint_pos if lib is not None else wm.heads.default_joint_pos)
         self.opt = torch.optim.Adam(policy.parameters(), lr=cfg.lr, betas=cfg.betas)
         self.critic_opt = torch.optim.Adam(critic.parameters(), lr=cfg.critic_lr)
         from supermimic.imagination.compiled import ImagStep
 
-        self.step_fn = ImagStep(wm, lib.default_joint_pos, compile_mode=cfg.compile)
+        self.step_fn = ImagStep(wm, self.q0, compile_mode=cfg.compile, omni_walk=cfg.omni_walk, ema_alpha=cfg.ema_vel_alpha)
 
     def set_lr(self, lr: float) -> None:
         for g in self.opt.param_groups:
@@ -75,14 +98,39 @@ class PolicyTrainer:
             from supermimic.envs.imu_model import ImuImagCfg
 
             imu = ImuImagCfg(cfg.imu_sat_prob, cfg.imu_gyro_limit, cfg.imu_accel_k_max, cfg.imu_init_tilt_deg)
-        ro = imagine(self.wm, self.policy, self.lib, start, cfg.horizon, cfg.future_frames, obs_noise=cfg.obs_noise, step_fn=self.step_fn, anchor_obs=cfg.anchor_obs, imu=imu)
+        ro = imagine(
+            self.wm,
+            self.policy,
+            self.lib,
+            start,
+            cfg.horizon,
+            cfg.future_frames,
+            obs_noise=cfg.obs_noise,
+            step_fn=self.step_fn,
+            anchor_obs=cfg.anchor_obs,
+            imu=imu,
+            omni_walk=cfg.omni_walk,
+            goal_rollout_fn=self.goal_rollout_fn,
+            split_mu_prob=cfg.split_mu_prob,
+            ema_alpha=cfg.ema_vel_alpha,
+            default_joint_pos=self.q0,
+        )
         feat, goals, e_root = self._critic_inputs(ro)
+        xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
         if cfg.use_critic:
-            v_H = self.critic(feat[-1], goals[-1], xi_norm, e_root[-1])
+            v_H = self.critic(feat[-1], goals[-1], xi_H, e_root[-1])
         else:
             v_H = None
         J = policy_objective(ro, v_H, cfg.gamma)
         loss = -J / cfg.horizon
+        aux_loss = None
+        if cfg.omni_walk and cfg.aux_contact_weight > 0.0 and ro.obs_hists is not None and ro.xi_norms is not None:
+            H, n, _ = ro.obs_hists.shape
+            pred_xi6 = self.policy.predict_contact_xi(ro.obs_hists.detach().reshape(H * n, -1))
+            target_xi6 = ro.xi_norms[:-1, :, :6].detach().reshape(H * n, 6)
+            aux_loss = F.mse_loss(pred_xi6, target_xi6)
+            loss = loss + cfg.aux_contact_weight * aux_loss
+
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         allreduce_grads(self.policy)
@@ -101,6 +149,8 @@ class PolicyTrainer:
             "policy_grad_norm": float(gn),
             "action_abs_mean": float(ro.actions.abs().mean().detach()),
         }
+        if aux_loss is not None:
+            metrics["aux_contact_mse"] = float(aux_loss.detach())
         if self.wm.spec.locked_joints:
             metrics["locked_action_abs_mean"] = float(ro.actions[..., list(self.wm.spec.locked_joints)].abs().mean().detach())
         for k, v in ro.reward_terms.items():
@@ -111,13 +161,18 @@ class PolicyTrainer:
             with torch.no_grad():
                 feat_d, goals_d, e_root_d = feat.detach(), goals.detach(), e_root.detach()
                 H1, n, _ = feat_d.shape
-                xi_rep = xi_norm[None].expand(H1, n, -1)
-                values = self.critic(feat_d.reshape(H1 * n, -1), goals_d.reshape(H1 * n, -1), xi_rep.reshape(H1 * n, -1), e_root_d.reshape(H1 * n, -1)).reshape(H1, n)
-                targets = gae_targets(ro.rewards.detach(), ro.dhat[1:].detach(), values, cfg.gamma, cfg.gae_lambda)  # (H, n)
+                xi_rep = ro.xi_norms.detach() if ro.xi_norms is not None else xi_norm[None].expand(H1, n, -1)
+                values = self.critic(
+                    feat_d.reshape(H1 * n, -1),
+                    goals_d.reshape(H1 * n, -1),
+                    xi_rep.reshape(H1 * n, -1),
+                    e_root_d.reshape(H1 * n, -1),
+                ).reshape(H1, n)
+                targets = gae_targets(ro.rewards.detach(), ro.dhat[1:].detach(), values, cfg.gamma, cfg.gae_lambda)
                 X_feat = feat_d[:-1].reshape(-1, feat_d.shape[-1])
                 X_goal = goals_d[:-1].reshape(-1, goals_d.shape[-1])
                 X_xi = xi_rep[:-1].reshape(-1, xi_rep.shape[-1])
-                X_er = e_root_d[:-1].reshape(-1, 4)
+                X_er = e_root_d[:-1].reshape(-1, e_root_d.shape[-1])
                 Y = targets.reshape(-1)
             N = Y.shape[0]
             mb = N // cfg.critic_minibatches
@@ -127,7 +182,7 @@ class PolicyTrainer:
                 for i in range(cfg.critic_minibatches):
                     idx = perm[i * mb : (i + 1) * mb]
                     pred = self.critic(X_feat[idx], X_goal[idx], X_xi[idx], X_er[idx])
-                    closs = torch.nn.functional.mse_loss(pred, Y[idx])
+                    closs = F.mse_loss(pred, Y[idx])
                     self.critic_opt.zero_grad(set_to_none=True)
                     closs.backward()
                     allreduce_grads(self.critic)

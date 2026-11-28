@@ -1,4 +1,4 @@
-"""Analytic heads of the world model (plan D4): observation, reward, termination.
+"""Analytic heads of the world model (plan D4 + V1 omni-walk): observation, reward, termination, drift features.
 
 Everything here is a pure differentiable function of the 71-d simulator state
 ``s = [qpos(36) | qvel(35)]`` (root position expressed relative to the env origin,
@@ -9,17 +9,32 @@ imagined rollouts.
 
 from __future__ import annotations
 
+import inspect
+import math
 from dataclasses import dataclass
 
 import torch
 
-from supermimic.envs.mdp.rewards import TrackingRewardCfg, tracking_reward_terms
+from supermimic.envs.mdp.rewards import TrackingRewardCfg, reanchor_reference, tilt_error_angle, tracking_reward_terms
 from supermimic.kinematics.g1_fk import G1Kinematics
-from supermimic.kinematics.rotations import projected_gravity, quat_apply_inverse
+from supermimic.kinematics.rotations import (
+    heading_quat,
+    projected_gravity,
+    quat_apply,
+    quat_apply_inverse,
+    quat_inv,
+    quat_mul,
+    quat_normalize,
+    yaw_quat,
+)
+from supermimic.world_model.state_spec import OMNI_ENC_BIAS_SLICE, OMNI_XI_DIM
 
 OBS_DIM = 93
 # Term layout of the ``policy`` observation group (order matters: term-major history).
 OBS_TERMS = (("joint_pos", 29), ("joint_vel", 29), ("base_ang_vel", 3), ("projected_gravity", 3), ("actions", 29))
+
+_REWARD_FN_PARAMS = frozenset(inspect.signature(tracking_reward_terms).parameters)
+_SOLE_OFFSETS = ((-0.04, 0.0, -0.035), (0.04, 0.0, -0.035), (0.12, 0.0, -0.035))
 
 
 def split_state(s: torch.Tensor):
@@ -28,21 +43,32 @@ def split_state(s: torch.Tensor):
 
 
 def analytic_observation(
-    s: torch.Tensor, prev_action: torch.Tensor, xi: torch.Tensor, default_joint_pos: torch.Tensor
+    s: torch.Tensor,
+    prev_action: torch.Tensor,
+    xi: torch.Tensor,
+    default_joint_pos: torch.Tensor,
+    bias_slice: slice | None = None,
 ) -> torch.Tensor:
     """Noise-free 93-d proprioceptive observation (paper Table A.1) from state + context.
 
-    xi[..., 1:30] is the encoder bias: observed joint positions are ``q + bias - q0``.
+    Encoder bias lives at ``xi[..., 1:30]`` in standard 33-d context and ``xi[..., 8:37]`` in 41-d omni context.
     """
     _, root_quat, q, _, ang_b, qd = split_state(s)
-    bias = xi[..., 1:30]
+    if bias_slice is None:
+        bias_slice = OMNI_ENC_BIAS_SLICE if xi.shape[-1] == OMNI_XI_DIM else slice(1, 30)
+    bias = xi[..., bias_slice]
     return torch.cat([q + bias - default_joint_pos, qd, ang_b, projected_gravity(root_quat), prev_action], dim=-1)
 
 
-def anchor_relative_obs(robot_anchor_pos: torch.Tensor, robot_anchor_quat: torch.Tensor, ref_anchor_pos: torch.Tensor, ref_anchor_quat: torch.Tensor) -> torch.Tensor:
+def anchor_relative_obs(
+    robot_anchor_pos: torch.Tensor,
+    robot_anchor_quat: torch.Tensor,
+    ref_anchor_pos: torch.Tensor,
+    ref_anchor_quat: torch.Tensor,
+) -> torch.Tensor:
     """Reference anchor pose expressed in the robot anchor frame: [pos (3), rot6d (6)] (= mjlab's
     motion_anchor_pos_b / motion_anchor_ori_b, plan D5 alternative)."""
-    from supermimic.kinematics.rotations import matrix_from_quat, quat_inv, quat_mul
+    from supermimic.kinematics.rotations import matrix_from_quat
 
     q10 = quat_inv(robot_anchor_quat)
     pos = quat_apply_inverse(robot_anchor_quat, ref_anchor_pos - robot_anchor_pos)
@@ -55,7 +81,7 @@ ANCHOR_OBS_DIM = 9
 
 
 def flatten_history_term_major(hist: torch.Tensor) -> torch.Tensor:
-    """(H, N, 93) oldest→newest  ->  (N, 930) in mjlab's term-major layout [A_t0..A_tH-1, B_t0..]."""
+    """(H, N, 93) oldest→newest  ->  (N, H*93) in mjlab's term-major layout [A_t0..A_tH-1, B_t0..]."""
     H, N, _ = hist.shape
     chunks = []
     start = 0
@@ -63,6 +89,155 @@ def flatten_history_term_major(hist: torch.Tensor) -> torch.Tensor:
         chunks.append(hist[:, :, start : start + d].permute(1, 0, 2).reshape(N, H * d))
         start += d
     return torch.cat(chunks, dim=-1)
+
+
+def compute_vel_step_error(s: torch.Tensor, cmd_vel: torch.Tensor) -> torch.Tensor:
+    """Weighted instantaneous local velocity residual e_{v,t} (…, 3) driving the causal EMA drift state:
+    [v_{x,h} - v*_x, sqrt(1.5)*(v_{y,h} - v*_y), 0.5*(w_{z,w} - w*_z)].
+    """
+    _, q, _, v_w, w_b, _ = split_state(s)
+    q = quat_normalize(q)
+    v_h = quat_apply_inverse(heading_quat(q), v_w)
+    w_zw = quat_apply(q, w_b)[..., 2]
+    evx = v_h[..., 0] - cmd_vel[..., 0]
+    evy = math.sqrt(1.5) * (v_h[..., 1] - cmd_vel[..., 1])
+    ewz = 0.5 * (w_zw - cmd_vel[..., 2])
+    return torch.stack([evx, evy, ewz], dim=-1)
+
+
+def _sole_points_fk_fallback(
+    ankle_pos_w: torch.Tensor,
+    ankle_quat_w: torch.Tensor,
+    ankle_lin_vel_w: torch.Tensor,
+    ankle_ang_vel_w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(..., F, 3) -> sole world positions (..., F, 3, 3) and lever-arm transported world velocities (..., F, 3, 3)."""
+    offs = torch.tensor(_SOLE_OFFSETS, dtype=ankle_pos_w.dtype, device=ankle_pos_w.device)  # (3, 3)
+    shape = ankle_pos_w.shape[:-1] + (3, 3)
+    q_exp = ankle_quat_w.unsqueeze(-2).expand(*ankle_quat_w.shape[:-1], 3, 4)
+    r_w = quat_apply(q_exp, offs.expand(*shape))
+    pos_pt = ankle_pos_w.unsqueeze(-2) + r_w
+    vel_pt = ankle_lin_vel_w.unsqueeze(-2) + torch.cross(ankle_ang_vel_w.unsqueeze(-2).expand_as(r_w), r_w, dim=-1)
+    return pos_pt, vel_pt
+
+
+def _omni_reward_fallback(
+    terms: dict[str, torch.Tensor],
+    *,
+    s_next: torch.Tensor,
+    action: torch.Tensor,
+    prev_action: torch.Tensor,
+    prev_prev_action: torch.Tensor | None,
+    bodies: dict[str, torch.Tensor],
+    ref: ReferenceFrame,
+    anchor_index: int,
+    ankle_indices: tuple[int, int],
+    cmd_vel: torch.Tensor,
+    walk_mask: torch.Tensor | None,
+    ema_vel_err: torch.Tensor | None,
+    roughness_amp: torch.Tensor | float | None,
+    dt: float,
+) -> dict[str, torch.Tensor]:
+    """Standalone pre-merge omni-walk reward formula matching the reconciled V1 design (#12) when
+    envs/mdp/rewards.py has not yet been merged with impl-env's extensions."""
+    _, q_root, _, v_w, w_b, qd = split_state(s_next)
+    q_root = quat_normalize(q_root)
+    v_h = quat_apply_inverse(heading_quat(q_root), v_w)
+    w_zw = quat_apply(q_root, w_b)[..., 2]
+
+    ex = v_h[..., 0] - cmd_vel[..., 0]
+    ey_scaled = math.sqrt(1.5) * (v_h[..., 1] - cmd_vel[..., 1])
+    e_xy_sq = ex * ex + ey_scaled * ey_scaled
+    e_psi = w_zw - cmd_vel[..., 2]
+
+    r_lin = 1.2 * torch.exp(-e_xy_sq / (0.50 * 0.50)) + 1.3 * torch.exp(-(torch.sqrt(e_xy_sq + 1e-4) - 0.01) / 0.12)
+    r_ang = 0.7 * torch.exp(-(e_psi * e_psi) / (0.80 * 0.80)) + 0.8 * torch.exp(-(torch.sqrt(e_psi * e_psi + 1e-4) - 0.01) / 0.18)
+
+    if ema_vel_err is None:
+        ema_vel_err = torch.stack([ex, ey_scaled, 0.5 * e_psi], dim=-1)
+    r_vel_win = -2.5 * (ema_vel_err * ema_vel_err).sum(-1)
+
+    ra_pos = bodies["pos"][..., anchor_index, :]
+    ra_quat = bodies["quat"][..., anchor_index, :]
+    ma_pos = ref.body_pos_w[..., anchor_index, :]
+    ma_quat = ref.body_quat_w[..., anchor_index, :]
+    r_amp = 0.0 if roughness_amp is None else roughness_amp
+    dz_torso = ra_pos[..., 2] - r_amp - ma_pos[..., 2]
+    grav_diff_sq = ((projected_gravity(ra_quat) - projected_gravity(ma_quat)) ** 2).sum(-1)
+    r_upright = 0.30 * torch.exp(-(dz_torso * dz_torso) / (0.12 * 0.12)) + 0.40 * torch.exp(-grav_diff_sq / (0.25 * 0.25))
+
+    # Yaw-reanchored body linear/angular velocities and anisotropic body position tracking.
+    delta_ori = yaw_quat(quat_mul(ra_quat, quat_inv(ma_quat)))
+    delta_ori_b = delta_ori[..., None, :].expand_as(ref.body_quat_w)
+    rel_pos, rel_quat = reanchor_reference(ref.body_pos_w, ref.body_quat_w, ma_pos, ma_quat, ra_pos, ra_quat)
+    ref_lin_re = quat_apply(delta_ori_b, ref.body_lin_vel_w)
+    ref_ang_re = quat_apply(delta_ori_b, ref.body_ang_vel_w)
+
+    nb = bodies["pos"].shape[-2]
+    dp = rel_pos - bodies["pos"]
+    e_bp_nom = (dp * dp).sum(-1) / (0.30 * 0.30)
+    e_bp_ank = 0.15 * ((dp[..., :2] ** 2).sum(-1) / (0.45 * 0.45)) + 0.85 * ((dp[..., 2] ** 2) / (0.05 * 0.05))
+    ank_mask = torch.tensor([i in ankle_indices for i in range(nb)], dtype=torch.bool, device=s_next.device)
+    bw_list = [1.0 if (i >= 7 or i in ankle_indices) else 0.45 for i in range(nb)]
+    bw = torch.tensor(bw_list, dtype=s_next.dtype, device=s_next.device)
+    e_bp_per = torch.where(ank_mask, e_bp_ank, e_bp_nom)
+    e_bp = (e_bp_per * bw).sum(-1) / bw.sum()
+
+    terms["motion_global_root_pos"] = torch.zeros_like(r_lin)
+    terms["motion_global_root_ori"] = torch.zeros_like(r_lin)
+    terms["motion_body_pos"] = dt * 0.6 * torch.exp(-e_bp)
+    terms["motion_body_ori"] = terms["motion_body_ori"] * 0.5
+    terms["motion_body_lin_vel"] = dt * 0.4 * torch.exp(-((ref_lin_re - bodies["lin_vel"]) ** 2).sum(-1).mean(-1) / 1.0**2)
+    terms["motion_body_ang_vel"] = dt * 0.3 * torch.exp(-((ref_ang_re - bodies["ang_vel"]) ** 2).sum(-1).mean(-1) / 3.14**2)
+    terms["action_rate_l2"] = dt * (-0.12) * ((action - prev_action) ** 2).sum(-1)
+
+    # 3-point sole slip & swing clearance.
+    f_idx = list(ankle_indices)
+    pos_pt, vel_pt = _sole_points_fk_fallback(
+        bodies["pos"][..., f_idx, :],
+        bodies["quat"][..., f_idx, :],
+        bodies["lin_vel"][..., f_idx, :],
+        bodies["ang_vel"][..., f_idx, :],
+    )
+    r_amp_t = r_amp[..., None, None] if isinstance(r_amp, torch.Tensor) else r_amp
+    c_st = torch.sigmoid((0.020 + r_amp_t - pos_pt[..., 2]) / 0.005)  # (N, 2, 3)
+    v_xy_sq = (vel_pt[..., :2] ** 2).sum(-1)
+    r_slip = -(0.5 / 3.0) * (c_st * v_xy_sq).sum(dim=(-1, -2))
+
+    m_walk = torch.ones_like(r_lin) if walk_mask is None else walk_mask.to(r_lin.dtype)
+    v_cmd_xy = torch.sqrt((cmd_vel[..., :2] ** 2).sum(-1) + 1e-8)
+    h_des = (0.055 + 0.025 * v_cmd_xy).unsqueeze(-1)
+    z_min_f = pos_pt[..., 2].min(dim=-1).values - (r_amp.unsqueeze(-1) if isinstance(r_amp, torch.Tensor) else r_amp)
+    c_st_f = c_st.max(dim=-1).values
+    v_ctr_xy = torch.sqrt((vel_pt[..., 1, :2] ** 2).sum(-1) + 1e-8)
+    r_clear = -12.0 * m_walk * ((1.0 - c_st_f) * v_ctr_xy * ((h_des - z_min_f).clamp(min=0.0) ** 2)).sum(-1)
+    r_stand = -0.8 * (1.0 - m_walk) * ((v_h[..., :2] ** 2).sum(-1) + 0.1 * (qd * qd).sum(-1))
+
+    if prev_prev_action is not None:
+        r_acc = -0.05 * ((action - 2.0 * prev_action + prev_prev_action) ** 2).sum(-1)
+    else:
+        r_acc = torch.zeros_like(r_lin)
+    r_yaw_err = -0.15 * ((e_psi.abs() - 0.60).clamp(min=0.0) ** 2)
+    r_gyro_sat = -0.10 * ((w_b.abs() - 7.5).clamp(min=0.0) ** 2).sum(-1)
+    terms["yaw_rate_hinge"] = torch.zeros_like(r_lin)
+
+    terms["omni_lin_vel"] = dt * r_lin
+    terms["omni_ang_vel"] = dt * r_ang
+    terms["omni_vel_win"] = dt * r_vel_win
+    terms["omni_upright"] = dt * r_upright
+    terms["omni_slip"] = dt * r_slip
+    terms["omni_clear"] = dt * r_clear
+    terms["omni_stand"] = dt * r_stand
+    terms["action_acc_l2"] = dt * r_acc
+    terms["yaw_err_hinge"] = dt * r_yaw_err
+    terms["gyro_sat_hinge"] = dt * r_gyro_sat
+
+    total = torch.zeros_like(r_lin)
+    for k, v in terms.items():
+        if k != "total":
+            total = total + v
+    terms["total"] = total
+    return terms
 
 
 @dataclass
@@ -95,6 +270,11 @@ class AnalyticHeads:
         self.tracked_idx = fk.body_indices(tracked_body_names)
         self.anchor_index = tracked_body_names.index(anchor_body_name)
         self.root_fk_index = fk.body_index(root_body_name)
+        self.ankle_indices = tuple(
+            tracked_body_names.index(n)
+            for n in ("left_ankle_roll_link", "right_ankle_roll_link")
+            if n in tracked_body_names
+        ) or (3, 6)
         self.soft_limits = soft_limits
         self.default_joint_pos = default_joint_pos
         self.reward_cfg = reward_cfg or TrackingRewardCfg()
@@ -112,10 +292,38 @@ class AnalyticHeads:
             "root_quat": out["quat"][..., self.root_fk_index, :],
         }
 
-    def reward(self, s_next: torch.Tensor, action: torch.Tensor, prev_action: torch.Tensor, ref: ReferenceFrame, bodies=None):
+    def reward(
+        self,
+        s_next: torch.Tensor,
+        action: torch.Tensor,
+        prev_action: torch.Tensor,
+        ref: ReferenceFrame,
+        bodies=None,
+        *,
+        cmd_vel: torch.Tensor | None = None,
+        walk_mask: torch.Tensor | None = None,
+        ema_vel_err: torch.Tensor | None = None,
+        prev_prev_action: torch.Tensor | None = None,
+        roughness_amp: torch.Tensor | float | None = None,
+    ):
         """Reward r_{t+1} of reaching s_next (= s_{t+1}) under target frame g_t. Returns dict with 'total'."""
         b = bodies if bodies is not None else self.robot_bodies(s_next)
-        return tracking_reward_terms(
+        extra_kw = {}
+        if "cmd_vel" in _REWARD_FN_PARAMS:
+            if cmd_vel is not None:
+                extra_kw["cmd_vel"] = cmd_vel
+            if walk_mask is not None and "walk_mask" in _REWARD_FN_PARAMS:
+                extra_kw["walk_mask"] = walk_mask
+            if ema_vel_err is not None and "ema_vel_err" in _REWARD_FN_PARAMS:
+                extra_kw["ema_vel_err"] = ema_vel_err
+            if prev_prev_action is not None and "prev_prev_action" in _REWARD_FN_PARAMS:
+                extra_kw["prev_prev_action"] = prev_prev_action
+            if roughness_amp is not None and "roughness_amp" in _REWARD_FN_PARAMS:
+                extra_kw["roughness_amp"] = roughness_amp
+            if "root_lin_vel_w" in _REWARD_FN_PARAMS:
+                extra_kw["root_lin_vel_w"] = s_next[..., 36:39]
+
+        terms = tracking_reward_terms(
             robot_body_pos_w=b["pos"],
             robot_body_quat_w=b["quat"],
             robot_body_lin_vel_w=b["lin_vel"],
@@ -135,7 +343,28 @@ class AnalyticHeads:
             pd=self.pd,
             joint_vel=s_next[..., 42:71],
             root_ang_vel_b=s_next[..., 39:42],
+            **extra_kw,
         )
+        if "cmd_vel" not in _REWARD_FN_PARAMS and (cmd_vel is not None or getattr(self.reward_cfg, "omni_walk", False)):
+            if cmd_vel is None:
+                cmd_vel = torch.zeros_like(s_next[..., 36:39])
+            terms = _omni_reward_fallback(
+                terms,
+                s_next=s_next,
+                action=action,
+                prev_action=prev_action,
+                prev_prev_action=prev_prev_action,
+                bodies=b,
+                ref=ref,
+                anchor_index=self.anchor_index,
+                ankle_indices=self.ankle_indices,
+                cmd_vel=cmd_vel,
+                walk_mask=walk_mask,
+                ema_vel_err=ema_vel_err,
+                roughness_amp=roughness_amp,
+                dt=self.reward_cfg.dt,
+            )
+        return terms
 
     @staticmethod
     def termination_features(root_pos: torch.Tensor, root_quat: torch.Tensor, ref: ReferenceFrame) -> torch.Tensor:
@@ -153,8 +382,36 @@ class AnalyticHeads:
     def root_error_features(s: torch.Tensor, ref: ReferenceFrame) -> torch.Tensor:
         """Critic-only privileged drift features (plan D10): root position error in the reference
         heading frame (3) and yaw error (1). (N, 4)"""
-        from supermimic.kinematics.rotations import heading_yaw, quat_apply_inverse, wrap_to_pi, yaw_quat
+        from supermimic.kinematics.rotations import heading_yaw, wrap_to_pi
 
         dp = quat_apply_inverse(yaw_quat(ref.root_quat_w), s[..., 0:3] - ref.root_pos_w)
         dyaw = wrap_to_pi(heading_yaw(s[..., 3:7]) - heading_yaw(ref.root_quat_w))
         return torch.cat([dp, dyaw[..., None]], dim=-1)
+
+    @staticmethod
+    def vel_error_features(
+        s: torch.Tensor,
+        cmd_vel: torch.Tensor,
+        ema_vel_err: torch.Tensor,
+        ref_root_z: torch.Tensor | float,
+        roughness_amp: torch.Tensor | float = 0.0,
+        ref_root_quat_w: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Critic-only privileged local velocity & posture drift features ``e_vel_priv`` (…, 8):
+        [v_{x,h} - v*_x, v_{y,h} - v*_y, w_{z,w} - w*_z, ema_e_vx, ema_e_vy, ema_e_wz,
+         z_pelvis - roughness_amp - ref_root_z, tilt_err].
+        """
+        p, q, _, v_w, w_b, _ = split_state(s)
+        q = quat_normalize(q)
+        v_h = quat_apply_inverse(heading_quat(q), v_w)
+        w_zw = quat_apply(q, w_b)[..., 2]
+        e_inst = torch.stack([v_h[..., 0] - cmd_vel[..., 0], v_h[..., 1] - cmd_vel[..., 1], w_zw - cmd_vel[..., 2]], dim=-1)
+        if isinstance(ref_root_z, torch.Tensor) and ref_root_z.dim() > p[..., 2].dim():
+            ref_root_z = ref_root_z.squeeze(-1)
+        if isinstance(roughness_amp, torch.Tensor) and roughness_amp.dim() > p[..., 2].dim():
+            roughness_amp = roughness_amp.squeeze(-1)
+        dz = (p[..., 2] - roughness_amp - ref_root_z).unsqueeze(-1)
+        if ref_root_quat_w is None:
+            ref_root_quat_w = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=q.dtype, device=q.device).expand_as(q)
+        tilt = tilt_error_angle(q, ref_root_quat_w).unsqueeze(-1)
+        return torch.cat([e_inst, ema_vel_err, dz, tilt], dim=-1)

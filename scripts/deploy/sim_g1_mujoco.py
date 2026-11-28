@@ -61,6 +61,11 @@ ap.add_argument("--mode-machine", type=int, default=None)
 ap.add_argument("--motor-temp", type=int, default=None, help="temperature of the live motors (default 30 with --lock-waist, else 0)")
 ap.add_argument("--waist-active-file", default=None)
 ap.add_argument("--temp-file", default=None)
+ap.add_argument("--cmd-vel-file", default=None, help="velocity schedule file ('vx vy wz' or 't vx vy wz' lines) packed into wireless_remote[4:24]")
+ap.add_argument("--roughness", choices=["flat", "uniform_4mm", "uniform_8mm", "seams_6mm"], default="flat",
+                help="flat-ground surface roughness heightfield / tile-seam profile")
+ap.add_argument("--friction-patches", choices=["none", "checker", "split_025_120"], default="none",
+                help="spatial contact tribology profile (enables condim=6 elliptic cone + per-foot spatial friction)")
 args = ap.parse_args()
 if args.mode_machine is None:
     args.mode_machine = 6 if args.lock_waist else 5
@@ -101,25 +106,34 @@ m_full = mujoco.MjModel.from_xml_path(args.scene)
 # motor order = actuator order of the full 29-DoF model (what the upstream bridge assumes)
 MOTOR_JOINTS = [_short(mujoco.mj_id2name(m_full, mujoco.mjtObj.mjOBJ_JOINT, m_full.actuator_trnid[i, 0])) for i in range(m_full.nu)]
 assert len(MOTOR_JOINTS) == NM, MOTOR_JOINTS
-if args.lock_waist:
+need_spec = bool(args.lock_waist or args.roughness != "flat" or args.friction_patches != "none")
+if need_spec:
     spec = mujoco.MjSpec.from_file(args.scene)
-    for a_ in list(spec.actuators):
-        if _short(a_.target) in LOCKED_NAMES:
-            spec.delete(a_)
-    for s_ in list(spec.sensors):
-        if _short(s_.objname) in LOCKED_NAMES:
-            spec.delete(s_)
-    for k_ in list(spec.keys):
-        spec.delete(k_)
-    for j_ in list(spec.joints):
-        if _short(j_.name) in LOCKED_NAMES:
-            spec.delete(j_)
+    if args.lock_waist:
+        for a_ in list(spec.actuators):
+            if _short(a_.target) in LOCKED_NAMES:
+                spec.delete(a_)
+        for s_ in list(spec.sensors):
+            if _short(s_.objname) in LOCKED_NAMES:
+                spec.delete(s_)
+        for k_ in list(spec.keys):
+            spec.delete(k_)
+        for j_ in list(spec.joints):
+            if _short(j_.name) in LOCKED_NAMES:
+                spec.delete(j_)
+    gc.apply_mjcf_roughness_and_condim6(
+        spec,
+        roughness=args.roughness,
+        enable_condim6=(args.roughness != "flat" or args.friction_patches != "none"),
+    )
     m = spec.compile()
-    assert m.nu == NM - 2 and not set(LOCKED_NAMES) & {_short(m.joint(i).name) for i in range(m.njnt)}
+    if args.lock_waist:
+        assert m.nu == NM - 2 and not set(LOCKED_NAMES) & {_short(m.joint(i).name) for i in range(m.njnt)}
 else:
     m = m_full
 m.opt.timestep = args.dt
 d = mujoco.MjData(m)
+patcher = gc.StepFrictionPatcher(m, mode=args.friction_patches)
 nu = m.nu
 # actuator i drives motor ACT_MOTOR[i]; motor sensors are jointpos/jointvel/jointactuatorfrc in actuator order (checked)
 ACT_MOTOR = np.array([MOTOR_JOINTS.index(_short(mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, m.actuator_trnid[i, 0])))
@@ -130,7 +144,7 @@ for i in range(nu):
         assert m.sensor_objid[sid] == m.actuator_trnid[i, 0], ("sensor layout", i, blk)
 LOCKED_MOTORS = sorted(set(range(NM)) - set(ACT_MOTOR.tolist()))
 if args.init == "knees_bent":
-    d.qpos[2] = args.pelvis_z
+    d.qpos[2] = args.pelvis_z + (0.009 if args.roughness != "flat" else 0.0)
     for name, val in KNEES_BENT.items():
         d.qpos[m.jnt_qposadr[m.joint(name).id]] = val
 mujoco.mj_forward(m, d)
@@ -138,6 +152,7 @@ lock = threading.Lock()
 buttons = {"b2": 0, "b3": 0, "txt": ""}
 waist = {"active": False}
 temps = {"txt": "", "t0": 0.0, "rows": []}  # --temp-file: (motor, base, rate, offset)
+cmd_sched = {"txt": "", "rows": []}  # --cmd-vel-file: (t, vx, vy, wz)
 
 
 def temp_of(i):
@@ -172,6 +187,10 @@ class Bridge(UnitreeSdk2Bridge):
         ls = self.low_state
         ls.wireless_remote[2] = buttons["b2"]
         ls.wireless_remote[3] = buttons["b3"]
+        if args.cmd_vel_file:
+            vx, vy, wz = gc.eval_cmd_vel_schedule(cmd_sched["rows"], float(self.mj_data.time))
+            lx, rx, ly = gc.sticks_from_cmd_vel(vx, vy, wz)
+            gc.pack_remote_axes(ls.wireless_remote, lx=lx, rx=rx, ly=ly)
         ls.mode_machine = args.mode_machine
         if not args.lock_waist:
             if args.motor_temp or temps["rows"]:
@@ -232,6 +251,16 @@ def button_loop():
             except KeyError as e:
                 print(f"[sim] unknown button {e}", flush=True)
             buttons["txt"] = txt
+        cv = ""
+        if args.cmd_vel_file and os.path.exists(args.cmd_vel_file):
+            try:
+                cv = open(args.cmd_vel_file).read().strip()
+            except OSError:
+                cv = cmd_sched["txt"]
+        if cv != cmd_sched["txt"]:
+            cmd_sched["rows"] = gc.parse_cmd_vel_schedule(cv)
+            cmd_sched["txt"] = cv
+            print(f"[sim] cmd_vel schedule -> {cmd_sched['rows'] or 'zero'}", flush=True)
         time.sleep(0.01)
 
 
@@ -291,6 +320,7 @@ while True:
         c = bridge.cmd[:, ACT_MOTOR]  # commands for locked (absent) motors are ignored
         d.ctrl[:] = c[4] + c[2] * (c[0] - q) + c[3] * (c[1] - dq)
         d.xfrc_applied[band_body, :3] = band.Advance(d.qpos[:3], d.qvel[:3]) if band_on else 0.0
+        patcher.step(d)
         mujoco.mj_step(m, d)
         if args.log_tau:
             tlog["tau_t"].append(d.time)
