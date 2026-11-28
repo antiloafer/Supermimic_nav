@@ -1,4 +1,4 @@
-"""Shared helpers for the G1 29-DoF real-robot tools (check_robot.py, g1_runner.py, sim_g1_mujoco.py).
+"""Shared helpers for the G1 29-DoF real-robot tools (check_robot.py, g1_runner.py, g1_runner_bridge.py, sim_g1_mujoco.py).
 
 Runs in the deploy venv (python3.10 on the deploy PC, python3.8 on the robot's onboard computer; set up under
 $G1_DEPLOY_HOME, default ~/workspace/g1_deploy, activated by $G1_DEPLOY_HOME/env.sh): numpy + unitree_sdk2py (+ mujoco, optional).
@@ -7,9 +7,11 @@ No torch. supermimic.deploy.core is imported by adding <repo>/src to sys.path.
 
 from __future__ import annotations
 
+import math
+import struct
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -18,28 +20,21 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
+from supermimic.deploy.core import VelCommandFilterDeploy, project_feasible_vel_np  # noqa: E402, F401
+
 NUM_JOINTS = 29
 NUM_MOTORS_HG = 35
 DEFAULT_ARTIFACTS = REPO / "deploy_artifacts" / "ckpt_0116000"
+DEFAULT_VEL_TABLE = REPO / "deploy_artifacts" / "loco_v1_deploy_table.npz"
 DEFAULT_MJCF = REPO / "deploy_artifacts" / "models" / "g1_train_scene.xml"
 
 # ---------------------------------------------------------------------------------------------- waist-locked G1
-# lowstate.mode_machine -> model, from unitree_rl_gym/resources/robots/g1_description/README.md (docs/DEPLOY_G1.md#g1-model-ai-mode-and-debug-mode):
-#   5 = g1_29dof_rev_1_0 (3-DoF waist), 6 = g1_29dof_lock_waist_rev_1_0 (waist roll/pitch fixed, motors 13/14 absent).
 MODE_MACHINE_FULL = 5
 MODE_MACHINE_LOCK_WAIST = 6
 LOCKED_WAIST_IDX = (13, 14)  # waist_roll_joint, waist_pitch_joint
-# A locked/absent motor reads q = dq = 0 and temperature 0/0 on the real robot (check_robot, 2026-10-23). Anything
-# else means the waist is NOT what we think it is.
 WAIST_ACTIVE_Q = 0.02  # rad
-# --lock-waist clip policy (docs/SIM2SIM.md#sim2sim-evaluation-of-the-waist-locked-g1, ckpt_0144000): only these run without an override;
-# the pelvis leans 7-10 deg forward on all of them. idle_loop_002 / itching / walk_sideway need --i-know-clip <name>
-# (tilt margin to the 20 deg abort only ~3 deg; walk_sideway false-aborts under kp/mass perturbation).
 LOCK_WAIST_ALLOWED_CLIPS = ("neutral_idle_loop_001__A081", "shoulder_clap_004__A041_M")
-# never with a locked waist (sim2sim: jog_sideway fell, dance/jog tilt-aborted); no override flag on purpose.
 LOCK_WAIST_FORBIDDEN_CLIPS = ("wave_R_001__A431", "jog_sideway_045_loop_002__A025", "dance_hiphop_alt_stump_R_fast_001__A318_M")
-# --lock-waist: clips allowed to use POLICY STANDBY (R1+A -> STANDBY_PRE -> R1+X). Empty until a lock-waist standby sim gate
-# passes (review 2026-10-24: shoulder_clap after-motion standby 0/6, idle pre-standby R1+X check 79% / 82 cm drift).
 LOCK_WAIST_STANDBY_ALLOWED_CLIPS: tuple[str, ...] = ()
 
 
@@ -77,25 +72,103 @@ def lock_waist_clip_check(clip_paths, allow_file=None, i_know=()) -> list[str]:
                              f"--i-know-clip {name} only with explicit approval (docs/DEPLOY_G1.md#waist-locked-g1-mode_machine--6).")
     return notes
 
-# ---------------------------------------------------------------------------------------------- buttons
-# Bit index in the uint16 formed by wireless_remote[2] | wireless_remote[3] << 8.
-# Verified against the cloned sources (see docs/DEPLOY_G1.md#runner-state-machine-and-remote-controller-buttons):
-#   unitree_sdk2_python/example/wireless_controller/wireless_controller.py  parse_botton(data1=wr[2], data2=wr[3])
-#   unitree_sdk2_python/unitree_sdk2py/utils/joystick.py                    extract()/combine() (MSB-first strings)
-#   unitree_sdk2_python/example/h2/low_level/h2_ankle_swing_example.py      struct "<H" at offset 2, A = 1 << 8
-#   unitree_mujoco/simulate_python/unitree_sdk2py_bridge.py                 key_map + wireless_remote[2]/[3] packing
-# X (R1+X = start the motion from policy standby) re-checked 2026-10-24 in the same four files: wireless_controller.py
-# X = (data2 >> 2) & 1 (data2 = wr[3] -> bit 8 + 2 = 10); joystick.py X(button2[5]) with button2 = f'{wr[3]:08b}' (MSB first,
-# index 5 = bit 2 -> 10); the bridge packs wr[3] MSB first as [left, down, right, up, Y, X, B, A] (X = bit 2 -> 10) and its
-# key_map has "X": 10; h2_ankle_swing_example.py gamepad_X = btn_value & (1 << 10). On the real remote: UNVERIFIED (6.1).
+
+# ---------------------------------------------------------------------------------------------- buttons & analog sticks
 BUTTON_BITS = {
     "R1": 0, "L1": 1, "start": 2, "select": 3, "R2": 4, "L2": 5, "F1": 6, "F2": 7,
     "A": 8, "B": 9, "X": 10, "Y": 11, "up": 12, "right": 13, "down": 14, "left": 15,
 }
+STICK_DEADZONE_DEFAULT = 0.08
 
 
 def remote_keys(wireless_remote) -> int:
     return int(wireless_remote[2]) | (int(wireless_remote[3]) << 8)
+
+
+def remote_axes(wireless_remote) -> dict[str, float]:
+    """Unpack the 5 IEEE-754 float32 analog axes ``(lx, rx, ry, l2, ly)`` from ``wireless_remote[4:24]``
+    (Unitree ``xRockerBtnDataStruct`` layout; ``g1_bridge_shm.h:40`` copies all 40 bytes into ``G1BSnap``)."""
+    raw = bytes(int(x) & 0xFF for x in wireless_remote[4:24]) if not isinstance(wireless_remote, (bytes, bytearray)) else bytes(wireless_remote[4:24])
+    if len(raw) < 20:
+        raw = bytes(wireless_remote)
+        if len(raw) == 20:
+            pass
+        else:
+            return {"lx": 0.0, "rx": 0.0, "ry": 0.0, "l2": 0.0, "ly": 0.0}
+    lx, rx, ry, l2, ly = struct.unpack_from("<5f", raw, 0)
+    clean = lambda v: float(np.clip(v, -1.0, 1.0)) if math.isfinite(v) else 0.0  # noqa: E731
+    return {"lx": clean(lx), "rx": clean(rx), "ry": clean(ry), "l2": clean(l2), "ly": clean(ly)}
+
+
+def pack_remote_axes(
+    wireless_remote,
+    *,
+    lx: float = 0.0,
+    rx: float = 0.0,
+    ry: float = 0.0,
+    l2: float = 0.0,
+    ly: float = 0.0,
+) -> None:
+    """Pack float32 analog stick axes ``(lx, rx, ry, l2, ly)`` into ``wireless_remote[4:24]`` in place."""
+    buf = struct.pack("<5f", float(lx), float(rx), float(ry), float(l2), float(ly))
+    for i, b in enumerate(buf):
+        wireless_remote[4 + i] = int(b)
+
+
+def sticks_from_cmd_vel(
+    vx: float,
+    vy: float,
+    wz: float,
+    vx_pos: float = 1.40,
+    vx_neg: float = 0.80,
+    vy_max: float = 0.60,
+    wz_max: float = 1.60,
+    deadzone: float = STICK_DEADZONE_DEFAULT,
+) -> tuple[float, float, float]:
+    """Inverse mapping from desired ``(vx, vy, wz)`` to Unitree remote ``(lx, rx, ly)`` sticks (for ``sim_g1_mujoco``)."""
+    def inv_dz(val: float, lim: float) -> float:
+        if abs(val) < 1e-6 or lim <= 0.0:
+            return 0.0
+        u = min(1.0, abs(val) / lim)
+        s = deadzone + u * (1.0 - deadzone)
+        return math.copysign(min(1.0, s), val)
+
+    ly = inv_dz(vx, vx_pos if vx >= 0.0 else vx_neg)
+    lx = inv_dz(-vy, vy_max)
+    rx = inv_dz(-wz, wz_max)
+    return lx, rx, ly
+
+
+def sticks_neutral(axes_or_wr, deadzone: float = STICK_DEADZONE_DEFAULT) -> tuple[bool, float]:
+    """Return ``(is_neutral, max_abs_deflection)`` for the ``R1+X`` neutral-stick start gate."""
+    ax = axes_or_wr if isinstance(axes_or_wr, dict) else remote_axes(axes_or_wr)
+    m = max(abs(ax["lx"]), abs(ax["ly"]), abs(ax["rx"]), abs(ax["ry"]))
+    return m < deadzone, float(m)
+
+
+def _apply_deadzone(u: float, dz: float) -> float:
+    if abs(u) <= dz:
+        return 0.0
+    return math.copysign((abs(u) - dz) / max(1.0 - dz, 1e-6), u)
+
+
+def raw_vel_from_sticks(
+    axes_or_wr,
+    deadzone: float = STICK_DEADZONE_DEFAULT,
+    vx_pos: float = 1.40,
+    vx_neg: float = 0.80,
+    vy_max: float = 0.60,
+    wz_max: float = 1.60,
+) -> np.ndarray:
+    """Map Unitree remote sticks ``(ly -> +vx, -lx -> +vy, -rx -> +wz)`` with deadzone and ``Pi_F`` projection."""
+    ax = axes_or_wr if isinstance(axes_or_wr, dict) else remote_axes(axes_or_wr)
+    uy = _apply_deadzone(ax["ly"], deadzone)
+    ux = _apply_deadzone(-ax["lx"], deadzone)
+    uw = _apply_deadzone(-ax["rx"], deadzone)
+    vx = uy * (vx_pos if uy >= 0.0 else vx_neg)
+    vy = ux * vy_max
+    wz = uw * wz_max
+    return project_feasible_vel_np(np.array([vx, vy, wz], dtype=np.float64))
 
 
 def pressed(keys: int) -> list[str]:
@@ -116,8 +189,7 @@ def keys_from_names(names) -> tuple[int, int]:
 
 
 class ComboEdge:
-    """Edge-triggered combo detector: fires once when all buttons of the combo become pressed together.
-    (Kept for reference; the runner uses ComboDebounce.)"""
+    """Edge-triggered combo detector: fires once when all buttons of the combo become pressed together."""
 
     def __init__(self, combos: dict[str, int]):
         self.combos = combos
@@ -130,15 +202,7 @@ class ComboEdge:
 
 
 class ComboDebounce:
-    """Debounced combo detector for the runner.
-
-    * the key word must be identical for >= `stable_n` consecutive messages before it counts;
-    * a combo fires once when it becomes (stably) held, and only if it was ARMED: armed means the combo was
-      seen (stably) released for >= `release_s`. Nothing is armed at construction, so a combo that is held
-      when the program starts never fires until it has been released and pressed again;
-    * combos listed in `no_arm` (DAMP) fire whenever they are stably held (idempotent, safe direction),
-      at most once per `release_s` while held.
-    """
+    """Debounced combo detector for the runner."""
 
     def __init__(self, combos: dict[str, int], stable_n: int = 3, release_s: float = 0.1, no_arm=("damp",)):
         self.combos, self.stable_n, self.release_s, self.no_arm = combos, stable_n, release_s, set(no_arm)
@@ -179,8 +243,6 @@ class G1State:
     q: np.ndarray
     dq: np.ndarray
     tau: np.ndarray
-    # (29, 2) int16 MotorState_.temperature as reported. UNVERIFIED which of the two values is the winding
-    # and which the housing/driver temperature, and the unit (assumed deg C); the runner uses the max of both.
     temp: np.ndarray
     gyro: np.ndarray
     quat: np.ndarray  # w, x, y, z
@@ -190,7 +252,8 @@ class G1State:
     mode_machine: int
     mode_pr: int
     keys: int
-    motorstate: np.ndarray  # (29,) MotorState_.motorstate word; bit meanings UNVERIFIED (0 assumed = healthy)
+    motorstate: np.ndarray
+    axes: dict[str, float] = field(default_factory=lambda: {"lx": 0.0, "rx": 0.0, "ry": 0.0, "l2": 0.0, "ly": 0.0})
 
 
 def extract_state(msg) -> G1State:
@@ -207,18 +270,12 @@ def extract_state(msg) -> G1State:
         acc=np.asarray(imu.accelerometer, float), rpy=np.asarray(imu.rpy, float),
         tick=int(msg.tick), mode_machine=int(msg.mode_machine), mode_pr=int(msg.mode_pr),
         keys=remote_keys(msg.wireless_remote), motorstate=mstat,
+        axes=remote_axes(msg.wireless_remote),
     )
 
 
 def check_motion_mode(timeout: float = 2.0):
-    """READ-ONLY query of Unitree's motion switcher service (MotionSwitcherClient.CheckMode, api 1001).
-
-    Returns (code, name, raw): code 0 = answered; name = active motion mode ('' / None = no mode active, i.e.
-    the built-in locomotion controller is released). Never calls SelectMode/ReleaseMode. Requires DDS to be
-    initialised. Whether the service is reachable from an external PC on 192.168.123.x is UNVERIFIED.
-    API checked in unitree_sdk2_python/unitree_sdk2py/comm/motion_switcher/motion_switcher_client.py and
-    example/g1/low_level/g1_low_level_example.py (which, unlike us, calls ReleaseMode in a loop).
-    """
+    """READ-ONLY query of Unitree's motion switcher service (MotionSwitcherClient.CheckMode, api 1001)."""
     from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import MotionSwitcherClient
 
     c = MotionSwitcherClient()
@@ -237,8 +294,7 @@ def init_dds(domain: int, iface: str | None):
 
 # ---------------------------------------------------------------------------------------------- sign hints
 def sign_hints(cfg, mjcf: Path = DEFAULT_MJCF) -> dict[str, str]:
-    """Human-readable 'what does +q do' per joint, from the training MJCF at the q0 pose (pelvis frame:
-    +x forward, +y robot-left, +z up). Uses mujoco if available; otherwise returns {}."""
+    """Human-readable 'what does +q do' per joint, from the training MJCF at the q0 pose."""
     try:
         import mujoco
     except Exception:  # noqa: BLE001
@@ -264,7 +320,6 @@ def sign_hints(cfg, mjcf: Path = DEFAULT_MJCF) -> dict[str, str]:
         j = names[jn]
         axis, anchor = d.xaxis[j].copy(), d.xanchor[j].copy()
         b = m.jnt_bodyid[j]
-        # farthest geom (of the moving subtree) from the joint axis = the point that visibly moves
         geoms = [g for g in range(m.ngeom) if _is_desc(m, m.geom_bodyid[g], b)]
         lever = lambda g: np.linalg.norm(np.cross(axis, d.geom_xpos[g] - anchor))  # noqa: E731
         tip = max(geoms, key=lever)
@@ -276,11 +331,11 @@ def sign_hints(cfg, mjcf: Path = DEFAULT_MJCF) -> dict[str, str]:
         ax = " ".join(f"{a:+.2f}" for a in axis)
         sgn = lambda k: 1 if axis[k] > 0 else -1  # noqa: E731
         rot = ""
-        if abs(axis[2]) > 0.8:  # yaw
+        if abs(axis[2]) > 0.8:
             rot = " (yaw: CCW seen from above, link turns to robot-left)" if sgn(2) > 0 else " (yaw: CW seen from above)"
-        elif abs(axis[1]) > 0.8:  # pitch about the left axis: front goes down
+        elif abs(axis[1]) > 0.8:
             rot = " (pitch: link's front edge goes DOWN, back edge up)" if sgn(1) > 0 else " (pitch: front edge goes UP)"
-        elif abs(axis[0]) > 0.8:  # roll about the forward axis: left side goes up
+        elif abs(axis[0]) > 0.8:
             rot = " (roll: link's LEFT side goes UP, right side down)" if sgn(0) > 0 else " (roll: left side goes DOWN)"
         out[jn] = f"axis(pelvis)=[{ax}]{rot}; +q moves {tip_name} {' & '.join(parts)}"
     return out
@@ -296,3 +351,162 @@ def _is_desc(m, k: int, b: int) -> bool:
 
 def now() -> float:
     return time.monotonic()
+
+
+# ---------------------------------------------------------------------------------------------- MuJoCo sim2sim roughness & tribology helpers
+ROUGHNESS_PROFILES = ("flat", "uniform_4mm", "uniform_8mm", "seams_6mm")
+FRICTION_PATCH_MODES = ("none", "checker", "split_025_120")
+
+
+def parse_cmd_vel_schedule(txt: str) -> list[tuple[float, float, float, float]]:
+    """Parse ``--cmd-vel-file`` text: lines of ``vx vy wz`` (at t=0) or ``t vx vy wz``."""
+    rows: list[tuple[float, float, float, float]] = []
+    for ln in txt.splitlines():
+        parts = ln.split("#")[0].strip().split()
+        if len(parts) == 3:
+            rows.append((0.0, float(parts[0]), float(parts[1]), float(parts[2])))
+        elif len(parts) >= 4:
+            rows.append((float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])))
+    rows.sort(key=lambda r: r[0])
+    return rows
+
+
+def eval_cmd_vel_schedule(rows: list[tuple[float, float, float, float]], t: float) -> tuple[float, float, float]:
+    """Piecewise-constant lookup of ``(vx, vy, wz)`` at sim time ``t``."""
+    if not rows:
+        return 0.0, 0.0, 0.0
+    cur = rows[0][1:]
+    for rt, vx, vy, wz in rows:
+        if t >= rt:
+            cur = (vx, vy, wz)
+        else:
+            break
+    return cur
+
+
+def apply_mjcf_roughness_and_condim6(
+    spec,
+    roughness: str = "flat",
+    enable_condim6: bool = False,
+    seed: int = 0,
+):
+    """Add millimeter-scale surface roughness heightfield / tile seams and/or 6D elliptic foot contacts to an ``MjSpec``."""
+    import mujoco
+
+    if enable_condim6:
+        spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+        spec.option.impratio = 5.0
+        for g in spec.geoms:
+            bname = (getattr(g.parent, "name", "") or "").split("/")[-1]
+            gname = (g.name or "").split("/")[-1]
+            if ("foot" in gname or "ankle_roll" in bname) and (g.contype or g.conaffinity):
+                g.condim = 6
+
+    if roughness == "flat":
+        return spec
+    if roughness not in ROUGHNESS_PROFILES:
+        raise ValueError(f"unknown roughness profile {roughness!r}; expected {ROUGHNESS_PROFILES}")
+
+    rng = np.random.default_rng(seed)
+    nrow, ncol = 160, 160
+    half_xy = 4.0  # 8 m x 8 m arena around origin
+    if roughness in ("uniform_4mm", "uniform_8mm"):
+        amp = 0.004 if roughness == "uniform_4mm" else 0.008
+        raw = rng.uniform(-amp, amp, size=(nrow, ncol)).astype(np.float32)
+        elev = (raw - raw.min()) / max(float(raw.max() - raw.min()), 1e-6)
+        max_h = max(float(raw.max() - raw.min()), 0.001)
+        z_off = float(raw.min())
+    else:  # seams_6mm: crisp 6 mm raised/recessed tile grid with 2 cm grout seams every 0.50 m
+        xs = np.linspace(-half_xy, half_xy, ncol)
+        ys = np.linspace(-half_xy, half_xy, nrow)
+        xx, yy = np.meshgrid(xs, ys)
+        seam = (np.abs((xx % 0.50) - 0.25) < 0.02) | (np.abs((yy % 0.50) - 0.25) < 0.02)
+        tile_ix = np.floor((xx + half_xy) / 0.50).astype(int)
+        tile_iy = np.floor((yy + half_xy) / 0.50).astype(int)
+        alt = ((tile_ix + tile_iy) % 2) * 0.004 - 0.002
+        raw = np.where(seam, -0.004, alt + 0.002).astype(np.float32)
+        elev = (raw - raw.min()) / max(float(raw.max() - raw.min()), 1e-6)
+        max_h = max(float(raw.max() - raw.min()), 0.001)
+        z_off = float(raw.min())
+
+    hf = spec.add_hfield(
+        name=f"sm_rough_{roughness}",
+        size=[half_xy, half_xy, max_h, 0.05],
+        nrow=nrow,
+        ncol=ncol,
+        userdata=elev.flatten().tolist(),
+    )
+    spec.worldbody.add_geom(
+        name=f"sm_rough_geom_{roughness}",
+        type=mujoco.mjtGeom.mjGEOM_HFIELD,
+        hfieldname=hf.name,
+        pos=[0.0, 0.0, z_off],
+        contype=1,
+        conaffinity=1,
+    )
+    return spec
+
+
+class StepFrictionPatcher:
+    """Per-step spatial friction updater for CPU MuJoCo (``sim_g1_mujoco.py`` & ``sim2sim.py``)."""
+
+    def __init__(self, model, mode: str = "none", r_eff: float = 0.025):
+        import mujoco
+
+        self.m = model
+        self.mode = mode
+        self.r_eff = float(r_eff)
+        self.left_geoms: list[int] = []
+        self.right_geoms: list[int] = []
+        self.floor_geoms: list[int] = []
+        self.left_body = -1
+        self.right_body = -1
+        for b in range(model.nbody):
+            bn = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b) or "").split("/")[-1]
+            if bn == "left_ankle_roll_link":
+                self.left_body = b
+            elif bn == "right_ankle_roll_link":
+                self.right_body = b
+        for g in range(model.ngeom):
+            if not (model.geom_contype[g] or model.geom_conaffinity[g]):
+                continue
+            bid = int(model.geom_bodyid[g])
+            bn = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, bid) or "").split("/")[-1]
+            gn = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or "").split("/")[-1]
+            if "left_foot" in gn or bn == "left_ankle_roll_link":
+                self.left_geoms.append(g)
+            elif "right_foot" in gn or bn == "right_ankle_roll_link":
+                self.right_geoms.append(g)
+            elif bid == 0:
+                self.floor_geoms.append(g)
+        if self.mode != "none":
+            # Ensure floor geoms do not dominate MuJoCo's max-friction rule when priority==0 on both.
+            for g in self.floor_geoms:
+                model.geom_friction[g, 0] = 0.01
+                model.geom_friction[g, 1] = 0.0001
+
+    def mu_at(self, x: float, y: float) -> float:
+        if self.mode == "checker":
+            ix, iy = int(math.floor(x / 0.80)), int(math.floor(y / 0.80))
+            return 0.30 if ((ix + iy) % 2) else 1.15
+        if self.mode == "split_025_120":
+            # Lateral split near origin (y < 0 -> 0.25, y >= 0 -> 1.20) transitioning to slick forward slab at x >= 0.40 m
+            if x >= 0.40 or y < 0.0:
+                return 0.25
+            return 1.20
+        return 0.80
+
+    def step(self, data) -> tuple[float, float]:
+        if self.mode == "none" or self.left_body < 0 or self.right_body < 0:
+            return 0.0, 0.0
+        xl, yl = float(data.xpos[self.left_body, 0]), float(data.xpos[self.left_body, 1])
+        xr, yr = float(data.xpos[self.right_body, 0]), float(data.xpos[self.right_body, 1])
+        mu_l, mu_r = self.mu_at(xl, yl), self.mu_at(xr, yr)
+        for g in self.left_geoms:
+            self.m.geom_friction[g, 0] = mu_l
+            self.m.geom_friction[g, 1] = self.r_eff * mu_l
+        for g in self.right_geoms:
+            self.m.geom_friction[g, 0] = mu_r
+            self.m.geom_friction[g, 1] = self.r_eff * mu_r
+        return mu_l, mu_r
+

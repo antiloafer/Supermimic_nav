@@ -67,15 +67,20 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
-from supermimic.deploy.core import Clip, DeployConfig, DeployCore, OnnxPolicy, SafetyCfg, interpolate_pose, projected_gravity  # noqa: E402
+import g1_common as gc  # noqa: E402
+from supermimic.deploy.core import Clip, DeployConfig, DeployCore, OmniVelGoalSource, OnnxPolicy, SafetyCfg, interpolate_pose, projected_gravity  # noqa: E402
 from supermimic.deploy.imu_model import ENV_VAR as IMU_MODEL_ENV, ImuModel, imu_model_from_env  # noqa: E402
 from supermimic.deploy.waist_coupling import ENV_VAR as WAIST_COUPLING_ENV, WAIST_COUPLING_C, WAIST_COUPLING_K, add_waist_coupling, coupling_from_env  # noqa: E402
 from supermimic.deploy.waist_roll import ENV_VAR as WAIST_ROLL_ENV, apply_actuator_model, set_waist_roll_range, waist_roll_from_env  # noqa: E402
 from supermimic.deploy.waist_roll import env_string as waist_roll_env_string  # noqa: E402
+
+ROUGHNESS_ENV = "SM_ROUGHNESS"
+FRICTION_PATCHES_ENV = "SM_FRICTION_PATCHES"
 
 ART = REPO / "deploy_artifacts"
 REPORTS = ART / "reports"
@@ -123,23 +128,28 @@ def load_model(xml: Path, lock: bool = False, actuator_model: bool = False) -> m
     G2/G3/standby Unitree MJCF) goes through here. actuator_model=True (the Unitree gate models) also applies the
     SM_WAIST_ROLL damping / friction."""
     wc, wr = coupling_from_env(), waist_roll_from_env()
+    rough = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    fpatch = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+    need_rough = rough != "flat" or fpatch != "none"
     rng = None if wr is None else wr["range"]
     act = actuator_model and wr is not None and (wr["damping"] or wr["friction"] is not None)
     if lock and (wr is not None):
         raise SystemExit("--waist-roll-* / SM_WAIST_ROLL cannot be combined with --lock-waist")
-    if not lock and wc is None and rng is None:
+    if not lock and wc is None and rng is None and not need_rough:
         m = mujoco.MjModel.from_xml_path(str(xml))
         return apply_actuator_model(m, wr["damping"], wr["friction"]) if act else m
     spec = mujoco.MjSpec.from_file(str(xml))
-    if wc is not None or rng is not None:
-        if lock:
-            raise SystemExit("--waist-coupling / SM_WAIST_COUPLING cannot be combined with --lock-waist")
+    if not lock:
         if wc is not None:
             add_waist_coupling(spec, *wc)
         if rng is not None:
             set_waist_roll_range(spec, rng)
+        if need_rough:
+            gc.apply_mjcf_roughness_and_condim6(spec, roughness=rough, enable_condim6=True)
         m = spec.compile()
         return apply_actuator_model(m, wr["damping"], wr["friction"]) if act else m
+    if wc is not None:
+        raise SystemExit("--waist-coupling / SM_WAIST_COUPLING cannot be combined with --lock-waist")
     for a in list(spec.actuators):
         if short(a.target) in LOCKED_WAIST:
             spec.delete(a)
@@ -151,6 +161,8 @@ def load_model(xml: Path, lock: bool = False, actuator_model: bool = False) -> m
     for j in list(spec.joints):
         if short(j.name) in LOCKED_WAIST:
             spec.delete(j)
+    if need_rough:
+        gc.apply_mjcf_roughness_and_condim6(spec, roughness=rough, enable_condim6=True)
     m = spec.compile()
     left = [short(m.joint(i).name) for i in range(m.njnt)]
     assert not set(LOCKED_WAIST) & set(left) and m.nu == 27, (left, m.nu)
@@ -648,6 +660,8 @@ class PDSim:
         self.frame = -1  # reference frame tag of the 1 kHz peaks; the caller sets it every policy step
         self.peaks = PeakTracker(cfg.joint_names)
         self.imu: ImuModel | None = None  # --imu-model: integrated with the body-frame pelvis rate before every physics step
+        fpatch = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+        self.patcher = gc.StepFrictionPatcher(rob.m, mode=fpatch) if fpatch != "none" else None
 
     def command(self, q_t, latency_ms: int, kp=None, kd=None):
         self.pending.append((self.ms + latency_ms, np.asarray(q_t, float).copy(), None if kp is None else np.asarray(kp, float).copy(), None if kd is None else np.asarray(kd, float).copy()))
@@ -670,6 +684,8 @@ class PDSim:
             self.vmax = max(self.vmax, float((np.abs(dq) / self.cfg.velocity_limit).max()))
             self.peaks.add(dq, self.frame, self.ms)
         self.tau_prev = tau
+        if self.patcher is not None:
+            self.patcher.step(d)
         if self.imu is not None:
             self.imu.integrate(d.qvel[self.rob.fv + 3 : self.rob.fv + 6], self.rob.m.opt.timestep)
         mujoco.mj_step(self.rob.m, d)
@@ -2120,7 +2136,17 @@ def main() -> None:
                          "the sampling phase); default: DeployCore's check on the one sample per 50 Hz policy step, as the real runner "
                          f"(g1_runner.py calls core.step in its 50 Hz loop). Same as exporting {VEL_CHECK_1KHZ_ENV}=1. The 1 kHz peaks "
                          "(knee_peak_1khz, peak_joint_1khz, dq_peak_1khz, vel_over_1khz_ms) are recorded either way")
+    ap.add_argument("--roughness", choices=gc.ROUGHNESS_PROFILES, default=None,
+                    help=f"flat-ground surface roughness heightfield / tile-seam profile (same as {ROUGHNESS_ENV})")
+    ap.add_argument("--friction-patches", choices=gc.FRICTION_PATCH_MODES, default=None,
+                    help=f"spatial contact tribology profile (same as {FRICTION_PATCHES_ENV})")
+    ap.add_argument("--cmd-vel-file", type=Path, default=None,
+                    help="optional velocity schedule file ('t vx vy wz') for omnidirectional sim2sim gates")
     a = ap.parse_args()
+    if a.roughness:
+        os.environ[ROUGHNESS_ENV] = a.roughness
+    if a.friction_patches:
+        os.environ[FRICTION_PATCHES_ENV] = a.friction_patches
     if a.vel_check_1khz:
         os.environ[VEL_CHECK_1KHZ_ENV] = "1"
     if a.waist_coupling:

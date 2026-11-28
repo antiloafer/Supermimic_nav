@@ -89,7 +89,15 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import g1_common as gc  # noqa: E402
 from supermimic.deploy.core import (  # noqa: E402
-    Clip, DeployConfig, DeployCore, OnnxPolicy, SafetyCfg, interpolate_pose, projected_gravity, static_clip,
+    Clip,
+    DeployConfig,
+    DeployCore,
+    OmniVelGoalSource,
+    OnnxPolicy,
+    SafetyCfg,
+    interpolate_pose,
+    projected_gravity,
+    static_clip,
 )
 
 N = gc.NUM_JOINTS
@@ -106,8 +114,8 @@ LEG_KP, LEG_KD = [100, 100, 100, 150, 40, 40], [2, 2, 2, 4, 2, 2]
 STAND_KP = np.array(LEG_KP * 2 + [200] * 3 + [40] * 14, float)
 STAND_KD = np.array(LEG_KD * 2 + [5] * 3 + [10] * 14, float)
 COMBOS = {"interp": gc.combo_mask("L2", "up"), "policy": gc.combo_mask("R1", "A"), "start": gc.combo_mask("R1", "X"),
-          "damp": gc.combo_mask("L2", "B")}
-COMBO_LABEL = {"interp": "L2+up", "policy": "R1+A", "start": "R1+X"}
+          "stop_stand": gc.combo_mask("R1", "Y"), "damp": gc.combo_mask("L2", "B")}
+COMBO_LABEL = {"interp": "L2+up", "policy": "R1+A", "start": "R1+X", "stop_stand": "R1+Y"}
 _CORE = SafetyCfg()
 # --stage profiles: SafetyCfg overrides + tilt guard (rad) in INTERP/HOLD/END_HOLD. clamp_soft_limits stays at
 # the core default (False, sim2sim: clamping is out of distribution).
@@ -297,38 +305,50 @@ class Runner:
         if self.lock_waist:
             self.locked[list(gc.LOCKED_WAIST_IDX)] = True
         self.live = ~self.locked
-        self.clip_notes = gc.lock_waist_clip_check(args.clip, args.clip_allow_file, args.i_know_clip or ()) if self.lock_waist else []
-        self.clips = [Clip.load(p) for p in args.clip]
-        # --sync-udp: fire-and-forget (state, clip, frame) datagram every tick for the background-video player
-        # (scripts/deploy/bg_sync_server.py); non-blocking, errors ignored, never affects control
+        self.vel_mode = getattr(args, "mode", "clip") == "vel"
+        self.vel_source: OmniVelGoalSource | None = None
+        if self.vel_mode:
+            vtab = args.vel_table or (args.artifacts / "loco_v1_deploy_table.npz")
+            if not Path(vtab).exists() and gc.DEFAULT_VEL_TABLE.exists():
+                vtab = gc.DEFAULT_VEL_TABLE
+            self.vel_source = OmniVelGoalSource.load(vtab, c) if Path(vtab).exists() else OmniVelGoalSource.from_stand_pose(c)
+            self.clip_notes = []
+            self.clips = [self.vel_source]
+            f_stand = np.clip(self.vel_source.stand_joint_pos, c.soft_lower, c.soft_upper)
+            f_stand[self.locked] = 0.0
+            self.f0s = [f_stand]
+            self.fends = [f_stand.copy()]
+            self.static_pre = [self.vel_source]
+            self.static_post = [self.vel_source]
+            self.standby_ok = [not self.lock_waist]
+            self.ref_speed = [(0.0, c.joint_names[0], 0, 0.0)]
+        else:
+            self.clip_notes = gc.lock_waist_clip_check(args.clip, args.clip_allow_file, args.i_know_clip or ()) if self.lock_waist else []
+            self.clips = [Clip.load(p) for p in args.clip]
+            self.f0s = [np.clip(cl.joint_pos[0], c.soft_lower, c.soft_upper) for cl in self.clips]
+            self.fends = [np.clip(cl.joint_pos[-1], c.soft_lower, c.soft_upper) for cl in self.clips]
+            for f in self.f0s + self.fends:
+                f[self.locked] = 0.0
+            self.static_pre = [static_clip(cl, 0) for cl in self.clips]
+            self.static_post = [static_clip(cl, cl.num_frames - 1) for cl in self.clips]
+            lw_sb = set(gc.LOCK_WAIST_STANDBY_ALLOWED_CLIPS) | set(args.lock_waist_standby_allow or ())
+            self.standby_ok = [(not self.lock_waist) or cl.name in lw_sb for cl in self.clips]
+            self.ref_speed = []
+            for cl in self.clips:
+                dq = np.abs(cl.goal[1:26, 29:58]).astype(float)
+                dq[:, self.locked] = 0.0
+                k, j = np.unravel_index(int(np.argmax(dq)), dq.shape) if dq.size else (0, 0)
+                self.ref_speed.append((float(dq.max()) if dq.size else 0.0, c.joint_names[j], int(k) + 1,
+                                       float(np.abs(cl.goal[0, 29:58]).max())))
         self.sync_addr, self.sync_sock = None, None
         if args.sync_udp:
             host, port = args.sync_udp.rsplit(":", 1)
             self.sync_addr = (host, int(port))
             self.sync_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             self.sync_sock.setblocking(False)
-        # training reset clips the reference pose to the soft limits (src/supermimic/envs/mdp/commands.py:277-278)
-        self.f0s = [np.clip(cl.joint_pos[0], c.soft_lower, c.soft_upper) for cl in self.clips]
-        self.fends = [np.clip(cl.joint_pos[-1], c.soft_lower, c.soft_upper) for cl in self.clips]
-        for f in self.f0s + self.fends:
-            f[self.locked] = 0.0  # locked joints sit at 0 (Unitree lock-waist model); never commanded anyway
-        # policy standby references: frame-0 pose before the motion, last-frame pose after it (all rates zero)
-        self.static_pre = [static_clip(cl, 0) for cl in self.clips]
-        self.static_post = [static_clip(cl, cl.num_frames - 1) for cl in self.clips]
         self.sb_win: collections.deque = collections.deque()  # STANDBY_PRE (t, tilt err [rad], max|dq| live) for the R1+X check
-        # --lock-waist: policy standby only for clips on the lock-waist STANDBY allow list (empty by default)
-        lw_sb = set(gc.LOCK_WAIST_STANDBY_ALLOWED_CLIPS) | set(args.lock_waist_standby_allow or ())
-        self.standby_ok = [(not self.lock_waist) or cl.name in lw_sb for cl in self.clips]
         self.confirm: dict | None = None  # double-press confirmation: {kind, t, state_t}
         self.sbs: dict | None = None  # STANDBY_* status tracking (reset on every state entry)
-        # max reference joint speed the policy sees in the first 0.5 s of each motion (goal dq, frames 1..25): info only
-        self.ref_speed = []
-        for cl in self.clips:
-            dq = np.abs(cl.goal[1:26, 29:58]).astype(float)
-            dq[:, self.locked] = 0.0
-            k, j = np.unravel_index(int(np.argmax(dq)), dq.shape) if dq.size else (0, 0)
-            self.ref_speed.append((float(dq.max()) if dq.size else 0.0, c.joint_names[j], int(k) + 1,
-                                   float(np.abs(cl.goal[0, 29:58]).max())))
         self.policy_fn = OnnxPolicy(args.artifacts / "policy.onnx", threads=args.ort_threads)
         self.n_policy_calls = 0
 
@@ -413,7 +433,7 @@ class Runner:
         self.rec_warned = False
         self.rec: dict[str, list] = {k: [] for k in (
             "t", "deadline", "compute_ms", "state", "clip", "frame", "q", "dq", "gyro", "quat", "tick", "state_age_ms",
-            "action", "q_target", "n_clamped", "obs_hist", "cmd_kp_mean", "locked_temp", "locked_mstat", "tilt_err")}
+            "action", "q_target", "n_clamped", "obs_hist", "cmd_kp_mean", "locked_temp", "locked_mstat", "tilt_err", "cmd_vel")}
 
     def event(self, kind: str, msg: str):
         """Thread-safe and non-blocking (only enqueues): callable from any thread."""
@@ -731,7 +751,7 @@ class Runner:
             raise SystemExit(f"motor temperature {tmax:.0f} C > --max-temp {a.max_temp}")
         # ORT warm-up (first inference allocates; keep it out of the 50 Hz loop)
         for _ in range(3):
-            self.policy_fn(np.zeros(930), np.zeros(680))
+            self.policy_fn(np.zeros(self.cfg.obs_history * 93), np.zeros(self.cfg.goal_dim))
         gov = _governor()
         g = projected_gravity(s.quat / max(np.linalg.norm(s.quat), 1e-9))
         f0 = self.f0s[0]
@@ -991,6 +1011,17 @@ class Runner:
                                                   f"then R1+X (>= {a.standby_min_s:.0f} s, steady {a.standby_window_s:.0f} s)")
                     state, t_in = "STANDBY_PRE", 0.0
                 elif ev == "start":
+                    if state == "STANDBY_POST" and self.vel_mode:
+                        neutral, mdef = gc.sticks_neutral(st.axes, a.stick_deadzone)
+                        if not neutral:
+                            self.event("REFUSED", f"R1+X (vel resume): joystick sticks not neutral (max {mdef:.2f} >= {a.stick_deadzone:.2f})")
+                            continue
+                        assert self.vel_source is not None
+                        self.vel_source.reset()
+                        self.core.switch_clip(self.vel_source, 0)
+                        self.set_state("POLICY", "locomotion resumed from STANDBY_POST (sticks neutral)")
+                        state, t_in = "POLICY", 0.0
+                        continue
                     if state != "STANDBY_PRE":
                         hint = " (press R1+A first: policy standby)" if state == "HOLD" else ""
                         self.event("INFO", f"R1+X ignored in {state}{hint}")
@@ -999,9 +1030,17 @@ class Runner:
                     if not ok:
                         self.event("REFUSED", f"R1+X (motion start): {why}")
                         continue
+                    if self.vel_mode and self.vel_source is not None:
+                        self.vel_source.reset()
                     self.core.switch_clip(clip, 0)  # keeps observation history and last action
                     self.set_state("POLICY", f"motion {clip.name} from frame 0; {why}")
                     state, t_in = "POLICY", 0.0
+                elif ev == "stop_stand":
+                    if state == "POLICY" and self.vel_mode and self.vel_source is not None:
+                        self.vel_source.request_stop_ramp(a.stop_ramp_s)
+                        self.event("INFO", f"R1+Y: ramping velocity command to [0,0,0] stand over {a.stop_ramp_s:.2f} s")
+                    else:
+                        self.event("INFO", f"R1+Y ignored in {state}")
 
             # --- per-state targets
             t_c0 = time.monotonic()
@@ -1024,8 +1063,10 @@ class Runner:
                 if state == "STANDBY_PRE" and a.sim_band_file and self.band_off_t is None and 0 <= a.sim_band_release_standby_s <= t_in:
                     self.release_band(f"{a.sim_band_release_standby_s:.1f} s into STANDBY_PRE")
                 # the quantity DeployCore's tilt abort compares with max_tilt_err (pelvis gravity vs reference), for the log
-                tilt_err = _tilt_vs(st.quat, core.clip.proj_grav[min(core.frame, core.clip.num_frames - 1)])
-                r = core.step(st.q, st.dq, st.gyro, st.quat, advance=(state == "POLICY"))
+                pg_ref = core.clip.proj_grav
+                tilt_err = _tilt_vs(st.quat, pg_ref[min(core.frame, len(pg_ref) - 1)])
+                raw_cmd = gc.raw_vel_from_sticks(st.axes, deadzone=a.stick_deadzone) if (self.vel_mode and state == "POLICY") else None
+                r = core.step(st.q, st.dq, st.gyro, st.quat, advance=(state == "POLICY"), cmd_vel=raw_cmd)
                 action, q_t, n_cl, frame = r.action, r.q_target, r.n_clamped, r.frame
                 if state == "STANDBY_PRE":
                     self.sb_win.append((t_start, tilt_err, float(np.abs(st.dq)[self.live].max())))
@@ -1039,7 +1080,9 @@ class Runner:
                     self.damp(f"DeployCore abort in {state} at frame {r.frame}: {r.abort}")
                 elif self.set_cmd(q_t, c.kp, c.kd, state):
                     self.send()
-                    if state == "POLICY" and r.done:
+                    if state == "POLICY" and r.done and self.vel_mode:
+                        self.set_state("STANDBY_POST", "velocity mode R1+Y stop ramp done: policy holds quiet stand")
+                    elif state == "POLICY" and r.done:
                         if a.end_hold_legacy:
                             self.end = dict(q0=q_t.copy(), f_end=self.fends[self.clip_idx], then_interp=False)
                             self.set_state("END_HOLD", f"clip {clip.name} done at frame {r.frame}; blending gains over {a.end_blend_s} s "
@@ -1088,6 +1131,8 @@ class Runner:
             R["action"].append(action); R["q_target"].append(q_t); R["n_clamped"].append(n_cl)
             R["cmd_kp_mean"].append(float(np.mean(self.cmd[1])))
             R["tilt_err"].append(tilt_err)
+            if self.vel_mode:
+                R["cmd_vel"].append(r.cmd_vel if (state in POLICY_STATES and r.cmd_vel is not None) else np.zeros(3))
             if self.sync_sock is not None:
                 try:
                     self.sync_sock.sendto(f"{self.state} {self.clip_idx} {frame} {t_start - self.t0:.3f}".encode(), self.sync_addr)
@@ -1097,7 +1142,7 @@ class Runner:
                 R["locked_temp"].append(st.temp[self.locked].copy()); R["locked_mstat"].append(st.motorstate[self.locked].copy())
             if a.log_obs:
                 if len(R["t"]) <= self.rec_cap:
-                    R["obs_hist"].append(obs.reshape(-1).astype(np.float32) if obs is not None else np.zeros(930, np.float32))
+                    R["obs_hist"].append(obs.reshape(-1).astype(np.float32) if obs is not None else np.zeros(c.obs_history * 93, np.float32))
                 elif not self.rec_warned:
                     self.rec_warned = True
                     self.event("WARN", f"--rec-max-s {a.rec_max_s} reached: obs_hist logging stopped (other logs continue)")
@@ -1145,6 +1190,10 @@ class Runner:
         tm = float(st.temp[self.live].max())
         if tm > a.warn_temp:
             return False, f"max motor temperature {tm:.0f} C > --warn-temp {a.warn_temp} (UNVERIFIED field semantics)"
+        if self.vel_mode:
+            neutral, mdef = gc.sticks_neutral(st.axes, a.stick_deadzone)
+            if not neutral:
+                return False, f"joystick sticks not neutral (max deflection {mdef:.2f} >= {a.stick_deadzone:.2f})"
         if a.sim_band_file:
             if self.band_off_t is None:
                 return False, "sim elastic band still on"
@@ -1460,7 +1509,13 @@ def main():
                     help="safety profile: air/feet (vel 0.3, |a|<10, torque 0.5x effort, hold tilt 20 deg), "
                          "slack (0.5, 15, 1.0x, 29 deg), ground (core defaults 0.8, 50, 1.5x, 46 deg)")
     ap.add_argument("--artifacts", type=Path, default=gc.DEFAULT_ARTIFACTS, help="dir with policy.onnx + deploy_config.json")
-    ap.add_argument("--clip", type=Path, nargs="+", required=True, help="clip npz(s), played one after another (L2+up between)")
+    ap.add_argument("--mode", choices=("clip", "vel"), default="clip",
+                    help="clip (default): play pre-exported reference clip(s); vel: continuous omnidirectional joystick walking")
+    ap.add_argument("--clip", type=Path, nargs="+", default=None, help="clip npz(s), played one after another (required in --mode clip)")
+    ap.add_argument("--vel-table", type=Path, default=None, help="--mode vel: loco_v1_deploy_table.npz path (default: <artifacts>/loco_v1_deploy_table.npz)")
+    ap.add_argument("--stick-deadzone", type=float, default=gc.STICK_DEADZONE_DEFAULT, help="--mode vel: neutral-stick deadzone & R1+X gate")
+    ap.add_argument("--stop-ramp-s", type=float, default=0.8, help="--mode vel: R1+Y smooth velocity ramp-to-stand duration [s]")
+    ap.add_argument("--forecast-horizon-s", type=float, default=60.0, help="--mode vel: heating-forecast horizon [s]")
     ap.add_argument("--log-dir", type=Path, default=gc.REPO / "deploy_logs")
     ap.add_argument("--sim", action="store_true", help="simulation run (skips 'yes' prompt; allows --auto-sequence and sim-only test hooks)")
     ap.add_argument("--auto-sequence", action="store_true", help="SIM ONLY: PASSIVE -> INTERP -> HOLD -> STANDBY_PRE -> POLICY -> STANDBY_POST (-> blend -> INTERP next clip ...) "
@@ -1558,6 +1613,8 @@ def main():
     ap.add_argument("--auto-end-hold-s", type=float, default=3.0)
     ap.add_argument("--auto-hold-timeout-s", type=float, default=10.0)
     a = ap.parse_args()
+    if a.mode == "clip" and not a.clip:
+        ap.error("--clip is required when --mode clip")
 
     sim_only = [a.auto_sequence, a.sim_band_file, a.sim_band_release_standby_s >= 0, a.sim_exit_after_damp is not None, a.sim_inject_nan_step is not None,
                 a.sim_stall_at_s is not None, a.sim_ask_yes, a.sim_try_check_mode]
