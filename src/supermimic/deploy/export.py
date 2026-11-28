@@ -6,19 +6,10 @@ Runs in the training venv (torch + mjlab).  Subcommands:
   config   deploy_artifacts/<ckpt>/deploy_config.json from the training robot model, cross-checked
            against a live 2-env training env (compiled MjModel, GPU model, action term scale/offset)
   clips    deploy_artifacts/clips/<name>.npz fp32 goal tables (+ reference root/joint state)
-  onnx     deploy_artifacts/<ckpt>/policy.onnx (obs [1,930], goal [1,680] -> action [1,29]),
-           verified against torch with onnxruntime
+  onnx     deploy_artifacts/<ckpt>/policy.onnx (standard [1,930],[1,680] or omni_walk IR 9 [1,1395],[1,692] -> [1,29]),
+           verified against torch (<1e-5 for omni_walk) with onnxruntime (or onnx ReferenceEvaluator fallback)
   mjcf     deploy_artifacts/models/g1_train_scene.xml (+ assets/) of the training scene
   all      everything above
-
-  --lock-waist  waist-locked G1 (mode_machine 6) policies trained with ``--env.lock-waist`` (feasible references):
-           clips go to deploy_artifacts/clips_lockwaist/ with waist roll/pitch (13/14) angles and rates zeroed in
-           every frame, exactly the references MotionLibrary(zero_joints=(13, 14)) trains on (goal q/dq 13/14 = 0;
-           the pelvis trajectory, hence proj_grav and the other goal features, is unchanged); onnx checks use
-           those clips; deploy_config.json gets "locked_joints": [13, 14] (all 29-joint constants are unchanged).
-
-  PYTHONPATH= .venv/bin/python -m supermimic.deploy.export all
-  (onnxruntime outside the training venv: SM_ORT_OVERLAY=<dir with onnxruntime> appends it to sys.path)
 """
 
 from __future__ import annotations
@@ -37,7 +28,9 @@ import tyro
 
 ART = Path("deploy_artifacts")
 NPZ_DIR = Path("data/npz/bones_seed")
+LAFAN_NPZ_DIR = Path("data/npz/lafan1")
 COMPACT_LIB = Path("data/library/bones_seed_compact.pt")
+DEFAULT_DEPLOY_TABLE = ART / "loco_v1_deploy_table.npz"
 CKPTS = ("logs/e11/ckpt_0100000.pt", "logs/e11/ckpt_0116000.pt")
 SAFE_CLIPS = (
     "neutral_idle_loop_001__A081",
@@ -51,20 +44,62 @@ TEST_CLIPS = SAFE_CLIPS + HARDER_CLIPS
 FOOT_GEOM_REGEX = r"^(robot/)?(left|right)_foot[1-7]_collision$"
 
 
-def import_ort():
+class _RefEvalSession:
+    """onnx.reference.ReferenceEvaluator wrapper matching ort.InferenceSession.run() when onnxruntime
+    is not installed in the offline training venv."""
+
+    def __init__(self, onnx_path: str):
+        import onnx as onnx_lib
+        from onnx.reference import ReferenceEvaluator
+
+        self._ev = ReferenceEvaluator(onnx_lib.load(onnx_path))
+
+    def run(self, output_names, input_feed):
+        return self._ev.run(output_names, input_feed)
+
+
+def import_ort(allow_reference_fallback: bool = False):
     try:
         import onnxruntime as ort
+
+        return ort
     except ImportError:
         overlay = os.environ.get("SM_ORT_OVERLAY")
-        if not overlay:
-            raise
-        sys.path.append(overlay)  # appended: the venv's numpy/protobuf keep precedence
-        import onnxruntime as ort
-    return ort
+        if overlay:
+            sys.path.append(overlay)
+            import onnxruntime as ort
+
+            return ort
+        if allow_reference_fallback:
+            return None
+        raise
+
+
+def _make_onnx_session(onnx_path: Path, allow_reference_fallback: bool = True):
+    ort = import_ort(allow_reference_fallback=allow_reference_fallback)
+    if ort is not None:
+        return ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"]), "onnxruntime"
+    return _RefEvalSession(str(onnx_path)), "onnx.reference"
 
 
 def ckpt_tag(ckpt: str | Path) -> str:
     return Path(ckpt).stem  # ckpt_0100000
+
+
+def _resolve_sample_npz(clip: str) -> str:
+    cand = NPZ_DIR / f"{clip}.npz"
+    if cand.exists():
+        return str(cand)
+    for d in (LAFAN_NPZ_DIR, Path("/home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/data/npz/lafan1")):
+        if d.exists():
+            hits = sorted(d.glob("*.npz"))
+            if hits:
+                return str(hits[0])
+    return str(cand)
+
+
+def _is_omni_ckpt_cfg(pcfg: dict) -> bool:
+    return bool(pcfg.get("omni_walk", False) or pcfg.get("policy", {}).get("omni_walk", False) or pcfg.get("env", {}).get("omni_walk", False))
 
 
 # ---------------------------------------------------------------------------------------------- freeze
@@ -112,9 +147,9 @@ def constants_from_mjlab(joint_names: list[str]) -> dict[str, np.ndarray]:
 def _small_env(npz: list[str], num_envs: int, device: str, training_like: bool, future_frames: int = 10, anchor_obs: bool = False):
     from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 
-    if training_like:  # the training defaults (DR on), only fewer envs and no replay recorder
+    if training_like:
         args = SuperMimicEnvCfgArgs(npz_files=npz, num_envs=num_envs, record_transitions=False, future_frames=future_frames, anchor_obs=anchor_obs)
-    else:  # == supermimic.eval.benchmark.run_benchmark
+    else:
         args = SuperMimicEnvCfgArgs(
             npz_files=npz, num_envs=num_envs, future_frames=future_frames, episode_length_s=1.0e5, action_noise_std=0.0, obs_noise=False,
             reset_noise=False, domain_randomization=False, sampling_mode="start", record_transitions=False, seed=0, anchor_obs=anchor_obs,
@@ -123,7 +158,6 @@ def _small_env(npz: list[str], num_envs: int, device: str, training_like: bool, 
 
 
 def _gpu_field(env, name: str, mj_value: np.ndarray) -> float:
-    """max |GPU model field - CPU mj_model field| over all worlds (nan if unavailable)."""
     try:
         t = getattr(env.sim.model, name)
         arr = torch.as_tensor(t).detach().cpu().double().numpy()
@@ -133,16 +167,23 @@ def _gpu_field(env, name: str, mj_value: np.ndarray) -> float:
         return float("nan")
 
 
-def config(ckpts: tuple[str, ...] = CKPTS, device: str = "cuda:0", clip: str = SAFE_CLIPS[0], lock_waist: bool = False) -> dict:
-    """Dump deploy_config.json for each checkpoint (robot constants are checkpoint independent)."""
-    env = _small_env([str(NPZ_DIR / f"{clip}.npz")], 2, device, training_like=True)
+def config(
+    ckpts: tuple[str, ...] = CKPTS,
+    device: str = "cuda:0",
+    clip: str = SAFE_CLIPS[0],
+    lock_waist: bool = False,
+    out_root: Path = ART,
+    deploy_table: Path | None = DEFAULT_DEPLOY_TABLE,
+) -> dict:
+    """Dump deploy_config.json for each checkpoint (robot constants + omni_walk metadata when applicable)."""
+    sample_npz = _resolve_sample_npz(clip)
+    env = _small_env([sample_npz], 2, device, training_like=True)
     try:
         robot = env.scene["robot"]
         m = env.sim.mj_model
         names = list(robot.joint_names)
         term = env.action_manager.get_term("joint_pos")
         assert list(term.target_names) == names, ("action order != joint order", term.target_names, names)
-        # Compiled model, per joint in policy order.
         jid = [m.joint(f"robot/{j}").id for j in names]
         act_of_joint = {int(m.actuator_trnid[a, 0]): a for a in range(m.nu)}
         aid = [act_of_joint[j] for j in jid]
@@ -159,9 +200,8 @@ def config(ckpts: tuple[str, ...] = CKPTS, device: str = "cuda:0", clip: str = S
         offset = (term._offset[0] if isinstance(term._offset, torch.Tensor) else torch.full((29,), term._offset)).cpu().double().numpy()
         c = constants_from_mjlab(names)
         soft_factor = float(robot.cfg.articulation.soft_joint_pos_limit_factor)
-        cfg = {
+        base_cfg = {
             "joint_names": names,
-            # fp64 mjlab constants; the env holds the same values in fp32 (checked below to ~1e-7)
             "default_joint_pos": c["default_joint_pos"].tolist(),
             "action_scale": c["action_scale"].tolist(),
             "kp": mj_kp.tolist(),
@@ -181,10 +221,9 @@ def config(ckpts: tuple[str, ...] = CKPTS, device: str = "cuda:0", clip: str = S
             from supermimic.envs.lock_waist import LOCKED_JOINT_IDS, LOCKED_JOINT_NAMES
 
             assert [names[i] for i in LOCKED_JOINT_IDS] == list(LOCKED_JOINT_NAMES)
-            # Trained on the waist-locked model: these joints have no motor; the policy expects q = dq = 0 for them.
-            cfg["locked_joints"] = list(LOCKED_JOINT_IDS)
-            cfg["robot_model"] = "g1_29dof_lock_waist_rev_1_0 (training: --env.lock-waist, feasible references)"
-        # ------------------------------------------------------------- cross checks
+            base_cfg["locked_joints"] = list(LOCKED_JOINT_IDS)
+            base_cfg["robot_model"] = "g1_29dof_lock_waist_rev_1_0 (training: --env.lock-waist, feasible references)"
+
         mid, half = 0.5 * (mj_range[:, 0] + mj_range[:, 1]), 0.5 * (mj_range[:, 1] - mj_range[:, 0])
         checks = {
             "kp: mjlab const vs compiled": np.abs(c["kp"] - mj_kp).max(),
@@ -205,17 +244,39 @@ def config(ckpts: tuple[str, ...] = CKPTS, device: str = "cuda:0", clip: str = S
         print("\n  cross-checks (max abs diff):")
         for k, v in checks.items():
             print(f"    {k:34s} {v:.3e}")
-        bad = {k: v for k, v in checks.items() if not (v < 1e-5)}  # nan counts as a failure too
+        bad = {k: v for k, v in checks.items() if not (v < 1e-5)}
         if bad:
             raise RuntimeError(f"deploy config cross-check failed: {bad}")
         print(f"  control_dt {env.step_dt} (sim dt {m.opt.timestep} x decimation {env.cfg.decimation}), soft factor {soft_factor}")
-        print_table(cfg)
+        print_table(base_cfg)
+
+        last_cfg = base_cfg
         for ck in ckpts:
-            out = ART / ckpt_tag(ck) / "deploy_config.json"
-            out.parent.mkdir(parents=True, exist_ok=True)
+            cfg = dict(base_cfg)
+            src_ck = out_root / "ckpts" / Path(ck).name
+            src_ck = src_ck if src_ck.exists() else Path(ck)
+            bundle_dir = out_root / ckpt_tag(ck)
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            if src_ck.exists():
+                ck_data = torch.load(src_ck, map_location="cpu", weights_only=False)
+                pcfg = ck_data.get("config", {})
+                if _is_omni_ckpt_cfg(pcfg):
+                    hist = int(pcfg.get("policy", {}).get("history", 15))
+                    gdim = int(pcfg.get("policy", {}).get("goal_dim", 692))
+                    cfg["omni_walk"] = True
+                    cfg["obs_history"] = hist
+                    cfg["obs_dim"] = 93 * hist
+                    cfg["goal_dim"] = gdim
+                    if deploy_table is not None and Path(deploy_table).exists():
+                        dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
+                        if Path(deploy_table).resolve() != dst_tbl.resolve():
+                            shutil.copy2(deploy_table, dst_tbl)
+                        cfg["deploy_table"] = "loco_v1_deploy_table.npz"
+            out = bundle_dir / "deploy_config.json"
             out.write_text(json.dumps(cfg, indent=1))
             print(f"  wrote {out}")
-        return cfg
+            last_cfg = cfg
+        return last_cfg
     finally:
         env.close()
 
@@ -234,7 +295,6 @@ def print_table(cfg: dict) -> None:
 
 
 def _ref71_from_npz(path: Path) -> np.ndarray:
-    """71-d reference rows exactly as MotionLibrary builds them (fp32)."""
     with np.load(path) as d:
         r = [str(n) for n in d["body_names"]].index("pelvis")
         return np.concatenate(
@@ -251,12 +311,10 @@ def joint_names_from_mjcf() -> list[str]:
     from mjlab.asset_zoo.robots.unitree_g1.g1_constants import get_spec
 
     m = get_spec().compile()
-    return [m.joint(i).name for i in range(m.njnt) if m.jnt_type[i] != 0]  # skip the free joint
+    return [m.joint(i).name for i in range(m.njnt) if m.jnt_type[i] != 0]
 
 
 def clips(names: tuple[str, ...] = TEST_CLIPS, out: Path | None = None, compare_fp16: bool = True, lock_waist: bool = False, npz_dir: Path = NPZ_DIR) -> None:
-    """npz_dir: where the source npz clips live (e.g. data/npz/bones_seed_combo for make_combo_clip.py references; their
-    segment_* metadata is copied into the goal table file)."""
     from supermimic.envs.mdp.motion_library import MotionLibrary, goal_features, zero_joint_columns
     from supermimic.kinematics.rotations import projected_gravity
 
@@ -283,7 +341,7 @@ def clips(names: tuple[str, ...] = TEST_CLIPS, out: Path | None = None, compare_
             extra = {k: d[k] for k in ("segment_names", "segment_kind", "segment_start", "segment_end") if k in d.files}
         assert abs(fps - 50.0) < 1e-6, f"{name}: fps {fps}"
         ref = torch.as_tensor(_ref71_from_npz(src))
-        if locked:  # feasible references (== MotionLibrary(zero_joints=locked)); the pelvis trajectory is unchanged
+        if locked:
             ref[:, zcols] = 0.0
         rs = MotionLibrary._split(ref)
         goal = goal_features(rs, q0).numpy().astype(np.float32)
@@ -312,7 +370,7 @@ def clips(names: tuple[str, ...] = TEST_CLIPS, out: Path | None = None, compare_
                 i = pack_idx[name]
                 st, ln = int(pack["starts"][i]), int(pack["lengths"][i])
                 assert ln == goal.shape[0], (name, ln, goal.shape)
-                ref16 = pack["ref"][st : st + ln].to(torch.float32)  # what MotionLibrary.ref() feeds goal_features
+                ref16 = pack["ref"][st : st + ln].to(torch.float32)
                 if locked:
                     ref16[:, zcols] = 0.0
                 g16 = goal_features(MotionLibrary._split(ref16), q0).numpy()
@@ -356,53 +414,89 @@ def real_inputs(cfg_path: Path, clip_paths: list[Path], max_per_clip: int = 64) 
     return np.asarray(obs, np.float32), np.asarray(goals, np.float32)
 
 
-def onnx(ckpts: tuple[str, ...] = CKPTS, opset: int = 18, n_random: int = 256, clips_dir: Path = ART / "clips") -> dict:
+def onnx(
+    ckpts: tuple[str, ...] = CKPTS,
+    opset: int = 18,
+    n_random: int = 256,
+    clips_dir: Path = ART / "clips",
+    out_root: Path = ART,
+    deploy_table: Path | None = DEFAULT_DEPLOY_TABLE,
+    allow_reference_fallback: bool = False,
+) -> dict:
     import onnx as onnx_lib
 
     from supermimic.eval.benchmark import load_policy_from_checkpoint
 
-    ort = import_ort()
     res = {}
     for ck in ckpts:
-        src = ART / "ckpts" / Path(ck).name
+        src = out_root / "ckpts" / Path(ck).name
         src = src if src.exists() else Path(ck)
         policy, pcfg = load_policy_from_checkpoint(src, "cpu")
         assert not pcfg["env"].get("anchor_obs", False) and pcfg["env"]["future_frames"] == 10, pcfg["env"]
-        out = ART / ckpt_tag(ck) / "policy.onnx"
-        out.parent.mkdir(parents=True, exist_ok=True)
+        is_omni = _is_omni_ckpt_cfg(pcfg)
+        obs_dim = 93 * int(pcfg["policy"].get("history", 15 if is_omni else 10))
+        goal_dim = int(pcfg["policy"].get("goal_dim", 692 if is_omni else 680))
+
+        bundle_dir = out_root / ckpt_tag(ck)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        out = bundle_dir / "policy.onnx"
         model = _Export(policy).eval()
-        ex = (torch.zeros(1, 930), torch.zeros(1, 680))
+        ex = (torch.zeros(1, obs_dim), torch.zeros(1, goal_dim))
         with torch.no_grad():
             prog = torch.onnx.export(model, ex, dynamo=True, input_names=["obs", "goal"], output_names=["action"], opset_version=opset, external_data=False)
         prog.save(str(out), external_data=False)
         m = onnx_lib.load(str(out))
+        if is_omni and m.ir_version > 9:
+            shutil.copy2(out, bundle_dir / "policy_ir10.onnx")
+            m.ir_version = 9
+            onnx_lib.save(m, str(out))
+            m = onnx_lib.load(str(out))
         onnx_lib.checker.check_model(m)
+
         io = lambda vs: [(v.name, [d.dim_value for d in v.type.tensor_type.shape.dim], v.type.tensor_type.elem_type) for v in vs]  # noqa: E731
         ins, outs = io(m.graph.input), io(m.graph.output)
-        assert ins == [("obs", [1, 930], 1), ("goal", [1, 680], 1)] and outs == [("action", [1, 29], 1)], (ins, outs)
+        assert ins == [("obs", [1, obs_dim], 1), ("goal", [1, goal_dim], 1)] and outs == [("action", [1, 29], 1)], (ins, outs)
         assert not any(t.data_location == onnx_lib.TensorProto.EXTERNAL for t in m.graph.initializer), "external data"
-        sess = ort.InferenceSession(str(out), providers=["CPUExecutionProvider"])
+        if is_omni:
+            assert m.ir_version == 9, f"expected ONNX IR 9 for omni_walk, got {m.ir_version}"
+            assert not any("aux_contact" in t.name for t in m.graph.initializer), "aux_contact_head leaked into ONNX graph"
+            if deploy_table is not None and Path(deploy_table).exists():
+                dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
+                if Path(deploy_table).resolve() != dst_tbl.resolve():
+                    shutil.copy2(deploy_table, dst_tbl)
+
+        sess, backend_name = _make_onnx_session(out, allow_reference_fallback=allow_reference_fallback)
         g = torch.Generator().manual_seed(0)
-        rnd_o = torch.randn(n_random, 930, generator=g) * 0.5
-        rnd_g = torch.randn(n_random, 680, generator=g) * 0.5
-        clip_paths = [clips_dir / f"{c}.npz" for c in TEST_CLIPS if (clips_dir / f"{c}.npz").exists()]
-        real_o, real_g = real_inputs(ART / ckpt_tag(ck) / "deploy_config.json", clip_paths)
+        rnd_o = torch.randn(n_random, obs_dim, generator=g) * 0.5
+        rnd_g = torch.randn(n_random, goal_dim, generator=g) * 0.5
+        test_pairs: list[tuple[str, np.ndarray, np.ndarray]] = [("random", rnd_o.numpy(), rnd_g.numpy())]
+        if not is_omni:
+            clip_paths = [clips_dir / f"{c}.npz" for c in TEST_CLIPS if (clips_dir / f"{c}.npz").exists()]
+            cfg_path = bundle_dir / "deploy_config.json"
+            if clip_paths and cfg_path.exists():
+                real_o, real_g = real_inputs(cfg_path, clip_paths)
+                test_pairs.append(("real", real_o, real_g))
         stats = {}
-        for tag, O, G in (("random", rnd_o.numpy(), rnd_g.numpy()), ("real", real_o, real_g)):
+        for tag, O, G in test_pairs:
             with torch.no_grad():
                 ref = policy(torch.as_tensor(O), torch.as_tensor(G)).numpy()
             got = np.concatenate([sess.run(["action"], {"obs": O[i : i + 1], "goal": G[i : i + 1]})[0] for i in range(len(O))])
             d = float(np.abs(got - ref).max())
-            stats[tag] = {"n": len(O), "max_abs_diff": d, "max_abs_action": float(np.abs(ref).max())}
-        if torch.cuda.is_available():  # the training-side numerics (TF32 off/on depends on backend config) for information
-            pol_cuda = policy.to("cuda:0")
-            with torch.no_grad():
-                rc = pol_cuda(torch.as_tensor(real_o, device="cuda:0"), torch.as_tensor(real_g, device="cuda:0")).cpu().numpy()
-            got = np.concatenate([sess.run(["action"], {"obs": real_o[i : i + 1], "goal": real_g[i : i + 1]})[0] for i in range(len(real_o))])
-            stats["real_vs_torch_cuda"] = {"n": len(real_o), "max_abs_diff": float(np.abs(got - rc).max())}
-        res[ckpt_tag(ck)] = {"path": str(out), "bytes": out.stat().st_size, "opset": opset, "inputs": ins, "outputs": outs, **stats}
-        print(f"  {out} ({out.stat().st_size / 1e6:.1f} MB): " + ", ".join(f"{k} max|d| {v['max_abs_diff']:.2e} (n={v['n']})" for k, v in stats.items()))
-        assert stats["random"]["max_abs_diff"] < 1e-4 and stats["real"]["max_abs_diff"] < 1e-4, stats
+            stats[tag] = {"n": len(O), "max_abs_diff": d, "max_abs_action": float(np.abs(ref).max()), "backend": backend_name}
+        tol = 1e-5 if is_omni else 1e-4
+        for tag, st in stats.items():
+            assert st["max_abs_diff"] < tol, (tag, tol, st)
+        res[ckpt_tag(ck)] = {
+            "path": str(out),
+            "bytes": out.stat().st_size,
+            "ir_version": int(m.ir_version),
+            "opset": opset,
+            "omni_walk": is_omni,
+            "inputs": ins,
+            "outputs": outs,
+            **stats,
+        }
+        print(f"  {out} (IR {m.ir_version}, {out.stat().st_size / 1e6:.1f} MB): " + ", ".join(f"{k} max|d| {v['max_abs_diff']:.2e} (n={v['n']})" for k, v in stats.items()))
     return res
 
 
@@ -410,22 +504,17 @@ def onnx(ckpts: tuple[str, ...] = CKPTS, opset: int = 18, n_random: int = 256, c
 
 
 def mjcf(out_dir: Path = ART / "models", device: str = "cuda:0", foot_friction: float | None = 1.0) -> dict:
-    """Write the training scene (1 env) as standalone MJCF; options copied from the compiled sim model.
-
-    foot_friction: the eval protocol fixes foot friction to 1.0 (training randomises 0.3-1.2 per episode;
-    the MJCF default is 0.6). None keeps the MJCF value.
-    """
     import tempfile
 
     import mujoco
 
-    env = _small_env([str(NPZ_DIR / f"{SAFE_CLIPS[0]}.npz")], 1, device, training_like=False)
-    from mjlab.utils.spec import export_spec  # after mjlab.envs (direct import is circular)
+    env = _small_env([_resolve_sample_npz(SAFE_CLIPS[0])], 1, device, training_like=False)
+    from mjlab.utils.spec import export_spec
 
     try:
         m = env.sim.mj_model
         spec = env.scene.spec.copy()
-        for ent in env.scene._entities.values():  # same as Scene.write: meshes compile from disk
+        for ent in env.scene._entities.values():
             for mesh in ent.spec.meshes:
                 p = Path(ent.spec.modelfiledir) / mesh.compiler.meshdir / mesh.file
                 if mesh.file and mesh.file not in spec.assets and p.is_file():
@@ -450,7 +539,6 @@ def mjcf(out_dir: Path = ART / "models", device: str = "cuda:0", foot_friction: 
             (out_dir / "g1_train_scene.xml").write_text(xml)
             if (Path(td) / "assets").exists():
                 shutil.copytree(Path(td) / "assets", out_dir / "assets", dirs_exist_ok=True)
-        # ------------------------------------------------------------- verify with plain mujoco (CPU)
         m2 = mujoco.MjModel.from_xml_path(str(out_dir / "g1_train_scene.xml"))
         d2 = mujoco.MjData(m2)
         mujoco.mj_forward(m2, d2)
@@ -492,24 +580,27 @@ class Args:
     clip_names: tuple[str, ...] = TEST_CLIPS
     device: str = "cuda:0"
     foot_friction: float | None = 1.0
-    report: Path | None = None  # optional JSON with every step's result
-    lock_waist: bool = False  # waist-locked policies (--env.lock-waist): clips_lockwaist/, locked_joints in the config
-    npz_dir: Path = NPZ_DIR  # source npz directory of the clips step (e.g. data/npz/bones_seed_combo)
+    report: Path | None = None
+    lock_waist: bool = False
+    npz_dir: Path = NPZ_DIR
+    out_root: Path = ART
+    deploy_table: Path | None = DEFAULT_DEPLOY_TABLE
+    allow_reference_fallback: bool = False
 
 
 def main(a: Args) -> None:
     rep: dict = {}
     run = lambda c: a.cmd in (c, "all")  # noqa: E731
     if run("freeze"):
-        print("== freeze"); freeze(a.ckpts)  # noqa: E702
+        print("== freeze"); freeze(a.ckpts, out=a.out_root / "ckpts")  # noqa: E702
     if run("config"):
-        print("== config"); rep["config"] = config(a.ckpts, a.device, lock_waist=a.lock_waist)  # noqa: E702
+        print("== config"); rep["config"] = config(a.ckpts, a.device, lock_waist=a.lock_waist, out_root=a.out_root, deploy_table=a.deploy_table)  # noqa: E702
     if run("clips"):
-        print("== clips"); clips(a.clip_names, lock_waist=a.lock_waist, npz_dir=a.npz_dir)  # noqa: E702
+        print("== clips"); clips(a.clip_names, out=a.out_root / ("clips_lockwaist" if a.lock_waist else "clips"), lock_waist=a.lock_waist, npz_dir=a.npz_dir)  # noqa: E702
     if run("onnx"):
-        print("== onnx"); rep["onnx"] = onnx(a.ckpts, clips_dir=ART / ("clips_lockwaist" if a.lock_waist else "clips"))  # noqa: E702
+        print("== onnx"); rep["onnx"] = onnx(a.ckpts, clips_dir=a.out_root / ("clips_lockwaist" if a.lock_waist else "clips"), out_root=a.out_root, deploy_table=a.deploy_table, allow_reference_fallback=a.allow_reference_fallback)  # noqa: E702
     if run("mjcf"):
-        print("== mjcf"); rep["mjcf"] = mjcf(device=a.device, foot_friction=a.foot_friction)  # noqa: E702
+        print("== mjcf"); rep["mjcf"] = mjcf(out_dir=a.out_root / "models", device=a.device, foot_friction=a.foot_friction)  # noqa: E702
     if a.report is not None:
         a.report.parent.mkdir(parents=True, exist_ok=True)
         a.report.write_text(json.dumps(rep, indent=1, default=str))

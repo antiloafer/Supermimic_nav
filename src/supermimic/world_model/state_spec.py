@@ -1,4 +1,4 @@
-"""State representation for the world model (plan D1–D3).
+"""State representation for the world model (plan D1–D3 + V1 omni-walk 41-D context).
 
 Simulator state  s = [root_pos(3), root_quat wxyz(4), joint_pos(29), root_lin_vel_w(3),
                       root_ang_vel_b(3), joint_vel(29)]            (71, MuJoCo layout, origin-free)
@@ -45,6 +45,14 @@ FEAT_DIM = 71
 DELTA_DIM = 70
 NJ = 29
 
+XI_DIM = 33
+OMNI_XI_DIM = 41
+OMNI_ENC_BIAS_SLICE = slice(8, 37)
+# [mu_slide_L, mu_slide_R, mu_torsion_L, mu_torsion_R, solref_tc, roughness_amp, kp_scale, delay_norm,
+#  encoder_bias(29), torso_com(3), torso_mass_add(1)]
+OMNI_XI_OFFSET: tuple[float, ...] = (0.75, 0.75, 0.02, 0.02, 0.022, 0.004, 1.0, 0.5) + (0.0,) * 29 + (0.0, 0.0, 0.0, 0.0)
+OMNI_XI_SCALE: tuple[float, ...] = (0.50, 0.50, 0.015, 0.015, 0.010, 0.004, 0.15, 0.5) + (0.01,) * 29 + (0.05, 0.05, 0.05, 1.8)
+
 
 @dataclass
 class StateSpecCfg:
@@ -56,10 +64,16 @@ class StateSpecCfg:
     # Input feature scales for [root_z, rot6d, lin_vel_h, ang_vel_b, joint_pos, joint_vel] (divide by these).
     in_scale: tuple[float, ...] = (1.0, 1.0, 1.0, 2.0, 1.0, 5.0)
     explicit_integration: bool = True
-    # xi normalisation: (offset, scale) for friction, encoder bias, com offset.
+    # xi normalisation: (offset, scale) for friction, encoder bias, com offset (33-d default; 41-d when omni_walk=True).
     xi_offset: tuple[float, ...] = field(default_factory=lambda: (0.75,) + (0.0,) * 29 + (0.0,) * 3)
     xi_scale: tuple[float, ...] = field(default_factory=lambda: (0.45,) + (0.01,) * 29 + (0.05,) * 3)
     locked_joints: tuple[int, ...] = ()
+    omni_walk: bool = False
+
+    def __post_init__(self) -> None:
+        if self.omni_walk and len(self.xi_offset) == XI_DIM:
+            self.xi_offset = OMNI_XI_OFFSET
+            self.xi_scale = OMNI_XI_SCALE
 
 
 class StateSpec:
@@ -72,6 +86,8 @@ class StateSpec:
         self.in_scale = rep(cfg.in_scale, (1, 6, 3, 3, NJ, NJ)).to(device=device, dtype=dtype)
         self.xi_offset = torch.tensor(cfg.xi_offset, device=device, dtype=dtype)
         self.xi_scale = torch.tensor(cfg.xi_scale, device=device, dtype=dtype)
+        self.xi_dim = int(self.xi_offset.numel())
+        self.enc_bias_slice = OMNI_ENC_BIAS_SLICE if self.xi_dim == OMNI_XI_DIM else slice(1, 30)
         self.locked_joints = tuple(int(j) for j in cfg.locked_joints)
         if self.locked_joints:
             m = torch.ones(NJ, device=device, dtype=dtype)

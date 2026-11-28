@@ -8,8 +8,8 @@ import torch
 
 from supermimic.data.replay_buffer import ReplayBuffer, WindowBatch
 from supermimic.envs.mdp.motion_library import MotionLibrary
-from supermimic.world_model.heads import ReferenceFrame
 from supermimic.training.distributed import allreduce_grads
+from supermimic.world_model.heads import ReferenceFrame
 from supermimic.world_model.world_model import WorldModel
 
 
@@ -31,7 +31,7 @@ def reference_at(lib: MotionLibrary, frame: torch.Tensor) -> ReferenceFrame:
 
 
 class WorldModelTrainer:
-    def __init__(self, wm: WorldModel, lib: MotionLibrary, cfg: WMTrainerCfg):
+    def __init__(self, wm: WorldModel, lib: MotionLibrary | None, cfg: WMTrainerCfg):
         self.wm = wm
         self.lib = lib
         self.cfg = cfg
@@ -44,10 +44,14 @@ class WorldModelTrainer:
 
     def loss_on(self, w: WindowBatch):
         k, n = w.frame.shape
-        # Only the root pose of the references is needed for the termination features.
-        r = self.lib.ref(w.frame.reshape(-1))
-        refs = [ReferenceFrame(None, None, None, None, r.root_pos_w[j * n : (j + 1) * n], r.root_quat_w[j * n : (j + 1) * n]) for j in range(k)]
-        return self.wm.window_loss(w.states, w.a_exec, w.xi, w.done, refs)
+        if w.ref_root_pos is not None and w.ref_root_quat is not None:
+            refs = [ReferenceFrame(None, None, None, None, w.ref_root_pos[j], w.ref_root_quat[j]) for j in range(k)]
+        else:
+            assert self.lib is not None, "MotionLibrary required when WindowBatch lacks ref_root_pos/quat"
+            r = self.lib.ref(w.frame.reshape(-1))
+            refs = [ReferenceFrame(None, None, None, None, r.root_pos_w[j * n : (j + 1) * n], r.root_quat_w[j * n : (j + 1) * n]) for j in range(k)]
+        xi_in = w.xi_seq if w.xi_seq is not None else w.xi
+        return self.wm.window_loss(w.states, w.a_exec, xi_in, w.done, refs, a_exec_prev=w.a_exec_prev)
 
     def update(self, buffer: ReplayBuffer) -> dict[str, float]:
         agg: dict[str, torch.Tensor] = {}
@@ -70,4 +74,5 @@ class WorldModelTrainer:
     def online_error(self, buffer: ReplayBuffer, n: int = 1024, k: int = 8) -> torch.Tensor:
         """k-step open-loop error on (recent) replay windows; (k,) tensor."""
         w = buffer.sample_windows(n, k)
-        return self.wm.rollout_error(w.states, w.a_exec, w.xi)
+        xi_in = w.xi_seq if w.xi_seq is not None else w.xi
+        return self.wm.rollout_error(w.states, w.a_exec, xi_in, a_exec_prev=w.a_exec_prev)

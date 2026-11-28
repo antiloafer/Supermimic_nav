@@ -1,11 +1,13 @@
-"""Train SuperMimic.  Example:
+"""Train SuperMimic (standard clip-mimic or V1 omnidirectional walking with --omni-walk).  Examples:
 
   uv run sm-train --run-name e1_walk --data.clips walk1_subject1 --env.num-envs 1024
+  uv run sm-train --omni-walk --warmstart-ckpt logs/lafan1_paper_2gpu/ckpt_latest.pt --data.library data/library/loco_v1_compact.pt
 """
 
 from __future__ import annotations
 
 import os
+
 
 # Under torchrun, pin each rank to its own GPU *before* CUDA/warp initialise: MuJoCo Warp and
 # mjlab's simulation always run on the first visible device, so cfg.device alone is not enough.
@@ -23,11 +25,9 @@ _avail = _preset if _preset else [str(i) for i in range(_n_gpus())]
 if "LOCAL_RANK" in os.environ and int(os.environ.get("LOCAL_WORLD_SIZE", "1")) <= len(_avail) and (not _preset or len(_preset) > 1):
     os.environ["CUDA_VISIBLE_DEVICES"] = _avail[int(os.environ["LOCAL_RANK"])]
     os.environ["SM_GPU_PINNED"] = "1"
-    # Give each rank its own slice of cores (the training loop is single-thread CPU bound;
-    # sharing cores between ranks adds jitter that lockstep all-reduces turn into waiting).
     try:
         cores = sorted(os.sched_getaffinity(0))
-        n_local = int(os.environ["LOCAL_WORLD_SIZE"])
+        n_local = int(os.environ.get("LOCAL_WORLD_SIZE"))
         per = len(cores) // n_local
         if per >= 2:
             r = int(os.environ["LOCAL_RANK"])
