@@ -541,13 +541,21 @@ class StepResult:
 
 class OnnxPolicy:
     def __init__(self, path: str | Path, threads: int = 1):
-        import onnxruntime as ort
+        try:
+            import onnxruntime as ort
 
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = threads
-        so.inter_op_num_threads = 1
-        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self.sess = ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = threads
+            so.inter_op_num_threads = 1
+            so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            self.sess = ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
+            self.backend = "onnxruntime"
+        except ImportError:
+            import onnx as onnx_lib
+            from onnx.reference import ReferenceEvaluator
+
+            self.sess = ReferenceEvaluator(onnx_lib.load(str(path)))
+            self.backend = "onnx.reference"
 
     def __call__(self, obs: np.ndarray, goal: np.ndarray) -> np.ndarray:
         out = self.sess.run(["action"], {"obs": obs[None].astype(np.float32), "goal": goal[None].astype(np.float32)})

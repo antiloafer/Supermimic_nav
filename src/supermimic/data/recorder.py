@@ -97,7 +97,7 @@ class ReplayRecorder(RecorderTerm):
             rp = getattr(cmd, "root_pos_w", None)
             rq = getattr(cmd, "root_quat_w", None)
             if rp is not None and rq is not None:
-                self.prev_ref_root_pos[ids] = rp[ids]
+                self.prev_ref_root_pos[ids] = rp[ids] - self.state_io.origins[ids]
                 self.prev_ref_root_quat[ids] = rq[ids]
             state_fn = getattr(cmd, "imagination_state", getattr(cmd, "get_imagination_state", None))
             if callable(state_fn):
@@ -157,7 +157,7 @@ class ReplayRecorder(RecorderTerm):
             rp = getattr(cmd, "root_pos_w", None)
             rq = getattr(cmd, "root_quat_w", None)
             if rp is not None and rq is not None:
-                omni_term_kw["ref_root_pos"] = rp[env_ids]
+                omni_term_kw["ref_root_pos"] = rp[env_ids] - self.state_io.origins[env_ids]
                 omni_term_kw["ref_root_quat"] = rq[env_ids]
         self.buffer.add(
             env_ids,

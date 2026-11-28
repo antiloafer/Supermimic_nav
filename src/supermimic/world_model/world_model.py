@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -98,6 +100,9 @@ class WorldModel(nn.Module):
         return s_next, e * e, bce, logits
 
     def enable_compile(self, mode: str | None = "default") -> None:
+        if mode and not os.access(Path.home(), os.W_OK):
+            os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/triton_cache")
+            os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/inductor_cache")
         base = self._loss_step_omni if self.cfg.omni_walk else self._loss_step
         self._loss_step_fn = torch.compile(base, mode=None if mode == "default" else mode, dynamic=False) if mode else base
 

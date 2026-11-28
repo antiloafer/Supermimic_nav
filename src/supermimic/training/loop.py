@@ -13,7 +13,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from supermimic.config import TrainConfig
 from supermimic.data.motion_convert import load_g1_model
-from supermimic.envs import SuperMimicEnvCfgArgs, make_env
+from supermimic.envs import SuperMimicEnvCfgArgs, make_default_omni_reward_cfg, make_env
 from supermimic.envs.lock_waist import full_joint_constants
 from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.envs.mdp.rewards import TrackingRewardCfg, joint_torque_constants
@@ -90,77 +90,87 @@ class Trainer:
             env_extra["rough_flat"] = cfg.env.rough_flat
         if "max_roughness_m" in _ENV_CFG_FIELDS:
             env_extra["max_roughness_m"] = cfg.env.max_roughness_m
+        if "joint_torque_weight" in _ENV_CFG_FIELDS:
+            env_extra["joint_torque_weight"] = cfg.env.joint_torque_weight
+        if "joint_vel_hinge_weight" in _ENV_CFG_FIELDS:
+            env_extra["joint_vel_hinge_weight"] = cfg.env.joint_vel_hinge_weight
+        if "joint_vel_hinge_thr" in _ENV_CFG_FIELDS:
+            env_extra["joint_vel_hinge_thr"] = cfg.env.joint_vel_hinge_thr
+        if "unitree_hip_roll_effort" in _ENV_CFG_FIELDS:
+            env_extra["unitree_hip_roll_effort"] = cfg.omni_walk
 
-        self.env = make_env(
-            SuperMimicEnvCfgArgs(
-                npz_files=[str(f) for f in files],
-                num_envs=cfg.env.num_envs,
-                future_frames=cfg.env.future_frames,
-                episode_length_s=cfg.env.episode_length_s,
-                action_noise_std=cfg.env.action_noise_std,
-                obs_noise=cfg.env.obs_noise,
-                reset_noise=cfg.env.reset_noise,
-                domain_randomization=cfg.env.domain_randomization,
-                sampling_mode=cfg.env.sampling_mode,
-                replay_capacity=cfg.env.replay_capacity,
-                compact_library=cfg.env.compact_library,
-                anchor_obs=cfg.env.anchor_obs,
-                lock_waist=cfg.env.lock_waist,
-                lock_waist_refs=cfg.env.lock_waist_refs,
-                locked_action_weight=cfg.env.locked_action_weight,
-                tilt_hinge_weight=cfg.env.tilt_hinge_weight,
-                tilt_hinge_knee=cfg.env.tilt_hinge_knee,
-                yaw_rate_hinge_weight=cfg.env.yaw_rate_hinge_weight,
-                yaw_rate_hinge_thr=cfg.env.yaw_rate_hinge_thr,
-                imu_sat_prob=cfg.env.imu_sat_prob,
-                imu_gyro_limit=cfg.env.imu_gyro_limit,
-                imu_accel_k_max=cfg.env.imu_accel_k_max,
-                dr_kp_range=cfg.env.dr_kp_range,
-                dr_torso_mass_add=cfg.env.dr_torso_mass_add,
-                dr_action_delay_substeps=cfg.env.dr_action_delay_substeps,
-                dr_knee_effort_scale=cfg.env.dr_knee_effort_scale,
-                dr_push_prob=cfg.env.dr_push_prob,
-                dr_push_frames=cfg.env.dr_push_frames,
-                dr_push_steps=cfg.env.dr_push_steps,
-                dr_push_force=cfg.env.dr_push_force,
-                dr_push_torque=cfg.env.dr_push_torque,
-                dr_push_clips=cfg.env.dr_push_clips,
-                waist_coupling=cfg.env.waist_coupling,
-                waist_coupling_k=cfg.env.waist_coupling_k,
-                waist_coupling_c=cfg.env.waist_coupling_c,
-                waist_roll_range=cfg.env.waist_roll_range,
-                waist_roll_model_soft_limits=cfg.env.waist_roll_model_soft_limits,
-                dr_waist_roll_damping=cfg.env.dr_waist_roll_damping,
-                dr_waist_roll_friction=cfg.env.dr_waist_roll_friction,
-                seed=cfg.seed + 1000 * self.rank,
-                **env_extra,
-                extra_command_kwargs=dict(
-                    gmax_mode=cfg.env.sampler_gmax_mode,
-                    softmax_temp=cfg.env.sampler_softmax_temp,
-                    ema_alpha=cfg.env.sampler_ema_alpha,
-                    count_warmstart=cfg.env.sampler_count_warmstart,
-                    hard_clip_cap=cfg.env.sampler_hard_clip_cap,
-                    fail_reset_frac=cfg.env.fail_reset_frac,
-                    fail_reset_list=None if cfg.env.fail_reset_list is None else str(cfg.env.fail_reset_list),
-                    fail_reset_window_s=cfg.env.fail_reset_window_s,
-                    **(
-                        dict(
-                            real_reset_prob=cfg.env.real_reset_prob,
-                            real_reset_file=str(cfg.env.real_reset_file),
-                            real_reset_vel=cfg.env.real_reset_vel,
-                            real_reset_dz=tuple(cfg.env.real_reset_dz),
-                            real_reset_dvz=cfg.env.real_reset_dvz,
-                            real_reset_tilt_deg=cfg.env.real_reset_tilt_deg,
-                            real_reset_joint_pos_noise=cfg.env.real_reset_joint_pos_noise,
-                            real_reset_joint_vel_noise=cfg.env.real_reset_joint_vel_noise,
-                        )
-                        if cfg.env.real_reset_file is not None
-                        else {}
-                    ),
+        env_cfg_args = SuperMimicEnvCfgArgs(
+            npz_files=[str(f) for f in files],
+            num_envs=cfg.env.num_envs,
+            future_frames=cfg.env.future_frames,
+            episode_length_s=cfg.env.episode_length_s,
+            action_noise_std=cfg.env.action_noise_std,
+            obs_noise=cfg.env.obs_noise,
+            reset_noise=cfg.env.reset_noise,
+            domain_randomization=cfg.env.domain_randomization,
+            sampling_mode=cfg.env.sampling_mode,
+            replay_capacity=cfg.env.replay_capacity,
+            compact_library=cfg.env.compact_library,
+            anchor_obs=cfg.env.anchor_obs,
+            lock_waist=cfg.env.lock_waist,
+            lock_waist_refs=cfg.env.lock_waist_refs,
+            locked_action_weight=cfg.env.locked_action_weight,
+            tilt_hinge_weight=cfg.env.tilt_hinge_weight,
+            tilt_hinge_knee=cfg.env.tilt_hinge_knee,
+            yaw_rate_hinge_weight=cfg.env.yaw_rate_hinge_weight,
+            yaw_rate_hinge_thr=cfg.env.yaw_rate_hinge_thr,
+            imu_sat_prob=cfg.env.imu_sat_prob,
+            imu_gyro_limit=cfg.env.imu_gyro_limit,
+            imu_accel_k_max=cfg.env.imu_accel_k_max,
+            dr_kp_range=cfg.env.dr_kp_range,
+            dr_torso_mass_add=cfg.env.dr_torso_mass_add,
+            dr_action_delay_substeps=cfg.env.dr_action_delay_substeps,
+            dr_knee_effort_scale=cfg.env.dr_knee_effort_scale,
+            dr_push_prob=cfg.env.dr_push_prob,
+            dr_push_frames=cfg.env.dr_push_frames,
+            dr_push_steps=cfg.env.dr_push_steps,
+            dr_push_force=cfg.env.dr_push_force,
+            dr_push_torque=cfg.env.dr_push_torque,
+            dr_push_clips=cfg.env.dr_push_clips,
+            waist_coupling=cfg.env.waist_coupling,
+            waist_coupling_k=cfg.env.waist_coupling_k,
+            waist_coupling_c=cfg.env.waist_coupling_c,
+            waist_roll_range=cfg.env.waist_roll_range,
+            waist_roll_model_soft_limits=cfg.env.waist_roll_model_soft_limits,
+            dr_waist_roll_damping=cfg.env.dr_waist_roll_damping,
+            dr_waist_roll_friction=cfg.env.dr_waist_roll_friction,
+            seed=cfg.seed + 1000 * self.rank,
+            **env_extra,
+            extra_command_kwargs=dict(
+                gmax_mode=cfg.env.sampler_gmax_mode,
+                softmax_temp=cfg.env.sampler_softmax_temp,
+                ema_alpha=cfg.env.sampler_ema_alpha,
+                count_warmstart=cfg.env.sampler_count_warmstart,
+                hard_clip_cap=cfg.env.sampler_hard_clip_cap,
+                fail_reset_frac=cfg.env.fail_reset_frac,
+                fail_reset_list=None if cfg.env.fail_reset_list is None else str(cfg.env.fail_reset_list),
+                fail_reset_window_s=cfg.env.fail_reset_window_s,
+                **(
+                    dict(
+                        real_reset_prob=cfg.env.real_reset_prob,
+                        real_reset_file=str(cfg.env.real_reset_file),
+                        real_reset_vel=cfg.env.real_reset_vel,
+                        real_reset_dz=tuple(cfg.env.real_reset_dz),
+                        real_reset_dvz=cfg.env.real_reset_dvz,
+                        real_reset_tilt_deg=cfg.env.real_reset_tilt_deg,
+                        real_reset_joint_pos_noise=cfg.env.real_reset_joint_pos_noise,
+                        real_reset_joint_vel_noise=cfg.env.real_reset_joint_vel_noise,
+                    )
+                    if cfg.env.real_reset_file is not None
+                    else {}
                 ),
             ),
-            device=self.device,
         )
+        if cfg.omni_walk:
+            locked_ids = tuple(cfg.world_model.state_spec.locked_joints) if cfg.env.lock_waist else ()
+            env_cfg_args.omni_reward_cfg = make_default_omni_reward_cfg(env_cfg_args, locked_ids)
+
+        self.env = make_env(env_cfg_args, device=self.device)
         env = self.env
         self.command = env.command_manager.get_term("motion")
         self.lib = getattr(self.command, "library", None)
@@ -170,33 +180,36 @@ class Trainer:
 
         fk = G1Kinematics(load_g1_model(), device=self.device)
         q0_full, soft_full = full_joint_constants(robot)
-        rew_kw = dict(
-            w_tilt_hinge=cfg.env.tilt_hinge_weight,
-            tilt_hinge_knee=cfg.env.tilt_hinge_knee,
-            w_joint_torque=cfg.env.joint_torque_weight,
-        )
-        if cfg.omni_walk and "omni_walk" in _REW_CFG_FIELDS:
-            rew_kw["omni_walk"] = True
-        reward_cfg = TrackingRewardCfg(**rew_kw)
-        if cfg.env.joint_vel_hinge_weight != 0.0:
-            from supermimic.data.motion_convert import G1_JOINT_NAMES
+        if cfg.omni_walk and env_cfg_args.omni_reward_cfg is not None:
+            reward_cfg = env_cfg_args.omni_reward_cfg
+        else:
+            rew_kw = dict(
+                w_tilt_hinge=cfg.env.tilt_hinge_weight,
+                tilt_hinge_knee=cfg.env.tilt_hinge_knee,
+                w_joint_torque=cfg.env.joint_torque_weight,
+            )
+            if cfg.omni_walk and "omni_walk" in _REW_CFG_FIELDS:
+                rew_kw["omni_walk"] = True
+            reward_cfg = TrackingRewardCfg(**rew_kw)
+            if cfg.env.joint_vel_hinge_weight != 0.0:
+                from supermimic.data.motion_convert import G1_JOINT_NAMES
 
-            assert list(robot.joint_names) == list(G1_JOINT_NAMES) or cfg.env.lock_waist, "state joint order != G1_JOINT_NAMES"
-            reward_cfg.w_joint_vel_hinge = cfg.env.joint_vel_hinge_weight
-            reward_cfg.joint_vel_hinge_ids = tuple(G1_JOINT_NAMES.index(n) for n in cfg.env.joint_vel_hinge_joints)
-            reward_cfg.joint_vel_hinge_thr = cfg.env.joint_vel_hinge_thr
-        reward_cfg.w_yaw_rate_hinge = cfg.env.yaw_rate_hinge_weight
-        reward_cfg.yaw_rate_hinge_thr = cfg.env.yaw_rate_hinge_thr
+                assert list(robot.joint_names) == list(G1_JOINT_NAMES) or cfg.env.lock_waist, "state joint order != G1_JOINT_NAMES"
+                reward_cfg.w_joint_vel_hinge = cfg.env.joint_vel_hinge_weight
+                reward_cfg.joint_vel_hinge_ids = tuple(G1_JOINT_NAMES.index(n) for n in cfg.env.joint_vel_hinge_joints)
+                reward_cfg.joint_vel_hinge_thr = cfg.env.joint_vel_hinge_thr
+            reward_cfg.w_yaw_rate_hinge = cfg.env.yaw_rate_hinge_weight
+            reward_cfg.yaw_rate_hinge_thr = cfg.env.yaw_rate_hinge_thr
+            if cfg.env.lock_waist:
+                reward_cfg.locked_action_ids = cfg.world_model.state_spec.locked_joints
+                reward_cfg.w_locked_action = cfg.env.locked_action_weight
         pd = None
-        if cfg.env.joint_torque_weight != 0.0:
+        if reward_cfg.w_joint_torque != 0.0:
             jt_kw = {"unitree_hip_roll_effort": True} if (cfg.omni_walk and "unitree_hip_roll_effort" in _JT_CONST_PARAMS) else {}
             pd = joint_torque_constants(cfg.env.joint_torque_jw, cfg.env.joint_torque_jw_default, self.device, **jt_kw)
             assert torch.allclose(pd["q0"], q0_full.to(pd["q0"]), atol=1e-6), "mjlab default pose != robot default pose"
             if self.lib is not None and hasattr(self.lib, "default_joint_pos"):
                 assert torch.allclose(pd["q0"], self.lib.default_joint_pos.to(pd["q0"]), atol=1e-6), "mjlab default pose != library q0"
-        if cfg.env.lock_waist:
-            reward_cfg.locked_action_ids = cfg.world_model.state_spec.locked_joints
-            reward_cfg.w_locked_action = cfg.env.locked_action_weight
         heads = AnalyticHeads(fk, TRACKED_BODIES, ANCHOR_BODY, ROOT_BODY, soft_full, q0_full, reward_cfg, pd=pd)
         self.wm = WorldModel(cfg.world_model, heads, self.device)
         self.policy = Policy(cfg.policy).to(self.device)
@@ -286,6 +299,9 @@ class Trainer:
                     obj.maybe_advance_stage(iteration)
                 except TypeError:
                     pass
+        trib = getattr(self.env, "_sm_tribology", None)
+        if trib is not None and hasattr(trib, "set_curriculum_stage") and callable(trib.set_curriculum_stage):
+            trib.set_curriculum_stage(stage)
         ev_mgr = getattr(self.env, "event_manager", None)
         if ev_mgr is not None:
             for term in getattr(ev_mgr, "_terms", {}).values() if isinstance(getattr(ev_mgr, "_terms", None), dict) else ():
@@ -475,6 +491,13 @@ class Trainer:
                         self.writer.add_scalar("sampler/bin_return_mean", float(self.command.bin_return.mean()), it)
                     if hasattr(self.command, "bin_visits"):
                         self.writer.add_scalar("sampler/visited_frac", float((self.command.bin_visits > 0).float().mean()), it)
+                    elif hasattr(self.command, "sampler") and hasattr(self.command.sampler, "visits"):
+                        self.writer.add_scalar("sampler/visited_frac", float((self.command.sampler.visits > 0).float().mean()), it)
+                    if hasattr(self.command, "metrics"):
+                        if "error_lin_vel_xy" in self.command.metrics:
+                            self.writer.add_scalar("omni/error_lin_vel_xy", float(self.command.metrics["error_lin_vel_xy"].mean()), it)
+                        if "error_ang_vel_z" in self.command.metrics:
+                            self.writer.add_scalar("omni/error_ang_vel_z", float(self.command.metrics["error_ang_vel_z"].mean()), it)
                     if getattr(self.command.cfg, "sampling_mode", None) == "return" and hasattr(self.command, "hard_distribution") and self.tail_bins is not None:
                         hard = self.command.hard_distribution()
                         self.writer.add_scalar("sampler/hard_share_last_bin", float(hard[self.tail_bins].sum()), it)

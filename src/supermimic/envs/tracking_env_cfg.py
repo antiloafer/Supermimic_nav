@@ -204,6 +204,9 @@ def _build_omni_command_cfg(
 
     valid_names = {f.name for f in dataclasses.fields(OmniVelocityMotionCommandCfg)}
     filtered = {k: v for k, v in common_kwargs.items() if k in valid_names}
+    if "max_step_reward" in valid_names and "max_step_reward" not in a.extra_command_kwargs:
+        rcfg = a.omni_reward_cfg or make_default_omni_reward_cfg(a, locked_ids)
+        filtered["max_step_reward"] = rcfg.max_step_reward
     for k, v in a.extra_command_kwargs.items():
         if k in valid_names:
             filtered[k] = v
@@ -535,8 +538,8 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     )
     if use_omni_trib:
         sim_cfg = QuietSimulationCfg(
-            nconmax=64,
-            njmax=512,
+            nconmax=256,
+            njmax=1536,
             mujoco=MujocoCfg(
                 timestep=0.005,
                 iterations=10,

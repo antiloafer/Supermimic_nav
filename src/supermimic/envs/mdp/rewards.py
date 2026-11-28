@@ -581,6 +581,11 @@ class OmniEnvRewardTracker:
         self.robot = env.scene["robot"]
         bnames = [nm.split("/")[-1] for nm in self.robot.body_names]
         self.tracked_body_ids = torch.tensor([bnames.index(nm) for nm in tracked_bodies], dtype=torch.long, device=env.device)
+        self.anchor_index = (
+            tracked_bodies.index("torso_link")
+            if "torso_link" in tracked_bodies
+            else (self.reward_cfg.ankle_body_indices[1] + 1 if len(tracked_bodies) == 14 else 0)
+        )
 
         n, dev = env.num_envs, env.device
         self.prev_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
@@ -605,9 +610,9 @@ class OmniEnvRewardTracker:
         self.ema_vel_err[ids] = 0.0
         self._cached_step = -1
 
-    def evaluate(self) -> dict[str, torch.Tensor]:
+    def evaluate(self, update_state: bool = True) -> dict[str, torch.Tensor]:
         step_now = int(getattr(self.env, "common_step_counter", -1))
-        if self._cached_terms is not None and step_now == self._cached_step and step_now >= 0:
+        if update_state and self._cached_terms is not None and step_now == self._cached_step and step_now >= 0:
             return self._cached_terms
 
         env = self.env
@@ -642,13 +647,16 @@ class OmniEnvRewardTracker:
             slots = torch.tensor(joint_slots(robot.joint_names), dtype=torch.long, device=env.device)
             q_j = expand_joints(robot.data.joint_pos, slots, 0.0)
             qd_j = expand_joints(robot.data.joint_vel, slots, 0.0)
-            soft_lim, _ = full_joint_constants(env)
+            _, soft_lim = full_joint_constants(robot)
 
         action = env.action_manager.action
         prev_action = env.action_manager.prev_action
-        prev_prev = self.last_seen_prev_action.clone()
-        self.prev_prev_action.copy_(prev_prev)
-        self.last_seen_prev_action.copy_(prev_action)
+        if update_state:
+            prev_prev = self.last_seen_prev_action.clone()
+            self.prev_prev_action.copy_(prev_prev)
+            self.last_seen_prev_action.copy_(prev_action)
+        else:
+            prev_prev = self.prev_prev_action
 
         cmd_vel = getattr(cmd, "cmd_vel", None)
         walk_mask = getattr(cmd, "walk_mask", None)
@@ -658,10 +666,18 @@ class OmniEnvRewardTracker:
 
         cmd_ema = getattr(cmd, "ema_vel_err", None)
         if cmd_ema is not None:
-            ema_err = cmd_ema
+            if update_state:
+                # Inside env.step(), reward_manager runs BEFORE command_manager updates cmd.ema_vel_err;
+                # roll one causal EMA step on s_{t+1} to match ImagStep._step_omni identically.
+                alpha = float(getattr(getattr(cmd, "cfg", None), "ema_vel_alpha", 0.08))
+                ev = compute_omni_vel_error_vec(rob_root_q, rob_root_v_w, rob_root_w_b, cmd_vel)
+                ema_err = update_ema_vel_err(cmd_ema, ev, alpha=alpha)
+            else:
+                ema_err = cmd_ema
         else:
-            ev = compute_omni_vel_error_vec(rob_root_q, rob_root_v_w, rob_root_w_b, cmd_vel)
-            self.ema_vel_err = update_ema_vel_err(self.ema_vel_err, ev)
+            if update_state:
+                ev = compute_omni_vel_error_vec(rob_root_q, rob_root_v_w, rob_root_w_b, cmd_vel)
+                self.ema_vel_err = update_ema_vel_err(self.ema_vel_err, ev)
             ema_err = self.ema_vel_err
 
         trib = getattr(env, "_sm_tribology", None)
@@ -676,7 +692,7 @@ class OmniEnvRewardTracker:
             ref_body_quat_w=ref_quat_w,
             ref_body_lin_vel_w=ref_lin_w,
             ref_body_ang_vel_w=ref_ang_w,
-            anchor_index=self.reward_cfg.ankle_body_indices[1] + 1 if len(self.tracked_body_ids) == 14 else 0,
+            anchor_index=self.anchor_index,
             action=action,
             prev_action=prev_action,
             joint_pos=q_j,
@@ -694,8 +710,9 @@ class OmniEnvRewardTracker:
             roughness_amp=rough_amp,
             root_lin_vel_w=rob_root_v_w,
         )
-        self._cached_step = step_now
-        self._cached_terms = terms
+        if update_state:
+            self._cached_step = step_now
+            self._cached_terms = terms
         return terms
 
 

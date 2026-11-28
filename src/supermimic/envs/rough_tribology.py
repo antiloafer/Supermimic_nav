@@ -171,6 +171,15 @@ class SpatialFootTribology:
         """Curriculum hook to widen/narrow sliding friction bounds online."""
         self.mu_range = (float(lo), float(hi))
 
+    def set_curriculum_stage(self, stage: int) -> None:
+        """Align sliding friction curriculum with V1 4-stage locomotion progression."""
+        if stage <= 1:
+            self.set_mu_range(0.35, 1.25)
+        elif stage == 2:
+            self.set_mu_range(0.25, 1.35)
+        else:
+            self.set_mu_range(0.20, 1.35)
+
     def evaluate_mu_at_local_xy(self, xy_local: torch.Tensor, ids: torch.Tensor | slice = slice(None)) -> torch.Tensor:
         """Evaluate procedural sliding friction ``mu_slide`` at env-local ``(m, 2)`` XY coordinates."""
         mode = self.mode[ids]

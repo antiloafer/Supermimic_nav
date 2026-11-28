@@ -58,6 +58,7 @@ import argparse
 import copy
 import dataclasses
 import json
+import math
 import os
 import sys
 import time
@@ -2086,9 +2087,84 @@ def strip(o):
     return o
 
 
+def vel_gate(ckpt: str, cmd_vel_file: Path | None = None, duration_s: float = 8.0, lock: bool = False) -> dict:
+    """V1 omnidirectional velocity-mode Sim2Sim gate on 1 kHz torque-PD Unitree G1 MJCF."""
+    cfg = load_cfg(ckpt)
+    tbl = ART / ckpt / "loco_v1_deploy_table.npz"
+    if not tbl.exists():
+        tbl = ART / "loco_v1_deploy_table.npz"
+    src = OmniVelGoalSource.load(tbl, cfg) if tbl.exists() else OmniVelGoalSource.from_stand_pose(cfg)
+    policy = load_policy(ckpt)
+
+    if cmd_vel_file is not None and cmd_vel_file.exists():
+        schedules = {"custom": gc.parse_cmd_vel_schedule(cmd_vel_file.read_text())}
+    else:
+        schedules = {
+            "standby": [(0.0, 0.0, 0.0, 0.0)],
+            "fwd": [(0.0, 0.80, 0.0, 0.0)],
+            "bwd": [(0.0, -0.50, 0.0, 0.0)],
+            "side_L": [(0.0, 0.0, 0.40, 0.0)],
+            "turn_L": [(0.0, 0.0, 0.0, 1.00)],
+            "compound": [(0.0, 0.70, 0.25, -0.60), (duration_s * 0.6, 0.0, 0.0, 0.0)],
+        }
+
+    m = unitree_model(0.0, 0.8, lock)
+    rows = []
+    n_steps = max(1, int(round(duration_s / cfg.control_dt)))
+    for name, sched in schedules.items():
+        rob = Robot(m, cfg.joint_names)
+        pose0 = np.clip(src.stand_joint_pos, cfg.soft_lower, cfg.soft_upper)
+        rob.set_state(np.array([0.0, 0.0, src.stand_height]), np.array([1.0, 0.0, 0.0, 0.0]), pose0)
+        rob.place_on_ground()
+        sim = PDSim(rob, cfg, cfg.effort_limit)
+        imu = sim.imu = make_imu(rob, {})
+        sim.command(pose0, 0, cfg.kp.copy(), cfg.kd.copy())
+        core = DeployCore(cfg, policy, src)
+        core.reset(0)
+
+        lin_errs, yaw_errs, aborts = [], [], []
+        fall_step = -1
+        for st in range(n_steps):
+            t_s = st * cfg.control_dt
+            c_raw = gc.eval_cmd_vel_schedule(sched, t_s)
+            q, dq, gyro, quat = rob.state()
+            if imu is not None:
+                gyro, quat = imu.observe(gyro, quat, core.frame)
+            r = core.step(q, dq, gyro, quat, advance=(name != "standby"), cmd_vel=c_raw)
+            sim.command(r.q_target, 5)
+            if r.abort:
+                aborts.append((st, r.abort))
+            for _ in range(20):
+                sim.step_ms()
+            if fell(rob):
+                fall_step = st
+                break
+            if st >= 25 and r.cmd_vel is not None:
+                quat_now = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
+                vw = rob.d.qvel[rob.fv : rob.fv + 3]
+                yaw = math.atan2(2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]), 1.0 - 2.0 * (quat_now[2] ** 2 + quat_now[3] ** 2))
+                vx_h = math.cos(yaw) * vw[0] + math.sin(yaw) * vw[1]
+                vy_h = -math.sin(yaw) * vw[0] + math.cos(yaw) * vw[1]
+                wz_w = float(quat_to_mat(quat_now)[2] @ rob.d.qvel[rob.fv + 3 : rob.fv + 6])
+                lin_errs.append(math.hypot(vx_h - r.cmd_vel[0], vy_h - r.cmd_vel[1]))
+                yaw_errs.append(abs(wz_w - r.cmd_vel[2]))
+        row = {
+            "profile": name,
+            "steps": st + 1,
+            "fall": fall_step >= 0,
+            "fall_step": fall_step,
+            "n_aborts": len(aborts),
+            "lin_vel_rmse": float(np.sqrt(np.mean(np.square(lin_errs)))) if lin_errs else 0.0,
+            "yaw_vel_rmse": float(np.sqrt(np.mean(np.square(yaw_errs)))) if yaw_errs else 0.0,
+        }
+        rows.append(row)
+        print(f"  VEL {ckpt} {name:10s} steps={row['steps']:4d} fall={row['fall']} aborts={row['n_aborts']} lin_rmse={row['lin_vel_rmse']:.3f} yaw_rmse={row['yaw_vel_rmse']:.3f}", flush=True)
+    return {"ckpt": ckpt, "rows": rows, "survived_all": all(not r["fall"] for r in rows)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cmd", default="all", help="g1 | g2 | g3 | g5 | margins | compare | report | all (comma-separated) | standby (alone)")
+    ap.add_argument("--cmd", default="all", help="g1 | g2 | g3 | g5 | vel | margins | compare | report | all (comma-separated) | standby (alone)")
     ap.add_argument("--ckpt", nargs="+", default=list(CKPTS))
     ap.add_argument("--g2", nargs="+", default=list(G2_VARIANTS), help="G2 variant keys")
     ap.add_argument("--g1", nargs="+", default=None, help="G1 variant keys (default: all for the recommended ckpt, g1/g1_noclamp otherwise)")
@@ -2204,6 +2280,15 @@ def main() -> None:
         md = a.standby_json.with_name(a.standby_json.name.replace("sim2sim_", "SIM2SIM_")).with_suffix(".md")
         md.write_text(write_standby_md(res))
         print(md.read_text())
+        return
+    if "vel" in cmds:
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        for c in a.ckpt:
+            res = vel_gate(c, cmd_vel_file=a.cmd_vel_file, lock=a.lock_waist)
+            mark(res)
+            f = REPORTS / f"sim2sim_vel_{a.tag}{wcs}_{c}.json"
+            f.write_text(json.dumps(strip(res), indent=1))
+            print(f"  wrote {f}")
         return
     if "standby" in cmds:
         REPORTS.mkdir(parents=True, exist_ok=True)

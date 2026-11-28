@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -38,10 +38,13 @@ from supermimic.data.vel_command_filter import (
     VY_MAX,
     WZ_MAX,
     VelCommandFilterTorch,
+    VelFilterStateTorch,
     project_feasible_vel_torch,
 )
 from supermimic.data.vel_synthesizer import (
     FUTURE_FRAMES_DEFAULT,
+    HorizonSynthRollout,
+    SynthStateTorch,
     VelocityMotionSynthesizerTorch,
     build_omni_index,
 )
@@ -518,7 +521,9 @@ class OmniVelocityMotionCommand(CommandTerm):
         self.forced_cmd_raw: torch.Tensor | None = None
         self.forced_frame = torch.full((n,), -1, dtype=torch.long, device=self.device)
 
-        # Initial step to populate cached goal / ref / bodies
+        # Initial step to populate cached goal / ref / bodies (caching pre-step state for imagination rollouts)
+        self._pre_filter_state = self.cmd_filter.get_state()
+        self._pre_synth_state = self.synth.get_state()
         self._c_cmd = self.cmd_filter.step(self.cmd_raw, step_phase=False)
         self._ref_71, self._g_kin, self._goal = self.synth.step(self._c_cmd, deterministic=True)
         self._bodies = self.synth.ref71_to_bodies(self._ref_71)
@@ -549,6 +554,10 @@ class OmniVelocityMotionCommand(CommandTerm):
             self.metrics[k] = torch.zeros(n, device=self.device)
 
     # ------------------------------------------------------------------ Omni & legacy command properties
+
+    @property
+    def synthesizer(self) -> VelocityMotionSynthesizerTorch:
+        return self.synth
 
     @property
     def frame(self) -> torch.Tensor:
@@ -700,6 +709,107 @@ class OmniVelocityMotionCommand(CommandTerm):
             return f"omni sampler state loaded (stage={self.sampler.stage})"
         return "no omni_sampler in checkpoint; keeping fresh omni sampler"
 
+    def _save_pre_state_sub(self, env_ids: torch.Tensor, st_f: VelFilterStateTorch, st_s: SynthStateTorch) -> None:
+        pf = self._pre_filter_state
+        pf.v[env_ids] = st_f.v
+        pf.dv[env_ids] = st_f.dv
+        pf.phi[env_ids] = st_f.phi
+        pf.hold_count[env_ids] = st_f.hold_count
+        pf.stand_locked[env_ids] = st_f.stand_locked
+        ps = self._pre_synth_state
+        ps.frame[env_ids] = st_s.frame
+        ps.prev_frame[env_ids] = st_s.prev_frame
+        ps.blend_rem[env_ids] = st_s.blend_rem
+        ps.steps_on_clip[env_ids] = st_s.steps_on_clip
+        ps.stand_alpha[env_ids] = st_s.stand_alpha
+        ps.was_standing[env_ids] = st_s.was_standing
+        ps.anchor_xy[env_ids] = st_s.anchor_xy
+        ps.anchor_yaw[env_ids] = st_s.anchor_yaw
+
+    def imagination_state(self) -> dict[str, torch.Tensor]:
+        """Flat per-env dictionary of pre-step filter & synthesizer tensors for ``ReplayRecorder``."""
+        pf = self._pre_filter_state
+        ps = self._pre_synth_state
+        return {
+            "flt_v": pf.v,
+            "flt_dv": pf.dv,
+            "flt_phi": pf.phi,
+            "flt_hold_count": pf.hold_count,
+            "flt_stand_locked": pf.stand_locked,
+            "syn_frame": ps.frame,
+            "syn_prev_frame": ps.prev_frame,
+            "syn_blend_rem": ps.blend_rem,
+            "syn_steps_on_clip": ps.steps_on_clip,
+            "syn_stand_alpha": ps.stand_alpha,
+            "syn_was_standing": ps.was_standing,
+            "syn_anchor_xy": ps.anchor_xy,
+            "syn_anchor_yaw": ps.anchor_yaw,
+        }
+
+    @torch.no_grad()
+    def imagination_rollout(
+        self,
+        start,
+        horizon: int = 32,
+        future_frames: int | None = None,
+    ) -> HorizonSynthRollout:
+        """Roll filter + ``VelocityMotionSynthesizerTorch`` ``horizon + 1`` steps ahead from ``StartBatch``."""
+        dev = start.state.device
+        n = start.state.shape[0]
+        K = int(future_frames) if future_frames is not None else self.cfg.future_frames
+        c_raw = start.cmd_raw if start.cmd_raw is not None else (
+            start.c_cmd[:, 0:3] if start.c_cmd is not None else torch.zeros(n, 3, device=dev, dtype=start.state.dtype)
+        )
+        sd = start.synth_state
+        if sd is not None and "flt_v" in sd and "syn_frame" in sd:
+            st_f = VelFilterStateTorch(
+                v=sd["flt_v"],
+                dv=sd["flt_dv"],
+                phi=sd["flt_phi"],
+                hold_count=sd["flt_hold_count"],
+                stand_locked=sd["flt_stand_locked"],
+            )
+            st_s = SynthStateTorch(
+                frame=sd["syn_frame"],
+                prev_frame=sd["syn_prev_frame"],
+                blend_rem=sd["syn_blend_rem"],
+                steps_on_clip=sd["syn_steps_on_clip"],
+                stand_alpha=sd["syn_stand_alpha"],
+                was_standing=sd["syn_was_standing"],
+                anchor_xy=sd["syn_anchor_xy"],
+                anchor_yaw=sd["syn_anchor_yaw"],
+            )
+        else:
+            # Reconstruct filter & synth start state from start.c_cmd & start.frame when extra_state wasn't logged.
+            cc = start.c_cmd if start.c_cmd is not None else torch.zeros(n, 12, device=dev, dtype=start.state.dtype)
+            v0 = cc[:, 0:3]
+            dv0 = cc[:, 6:9]
+            phi0 = torch.remainder(torch.atan2(cc[:, 9], cc[:, 10]), 2.0 * math.pi)
+            m_walk0 = cc[:, 11]
+            locked0 = m_walk0 < 0.5
+            hold0 = torch.where(locked0, torch.full((n,), 10, dtype=torch.int32, device=dev), torch.zeros(n, dtype=torch.int32, device=dev))
+            st_f = VelFilterStateTorch(v=v0, dv=dv0, phi=phi0, hold_count=hold0, stand_locked=locked0)
+            f0 = start.frame.clamp(0, self.library.num_frames - 1)
+            st_s = SynthStateTorch(
+                frame=f0,
+                prev_frame=f0.clone(),
+                blend_rem=torch.zeros(n, dtype=torch.long, device=dev),
+                steps_on_clip=torch.full((n,), 25, dtype=torch.long, device=dev),
+                stand_alpha=torch.where(locked0, torch.ones_like(m_walk0), torch.zeros_like(m_walk0)),
+                was_standing=locked0.clone(),
+                anchor_xy=start.state[:, 0:2].clone(),
+                anchor_yaw=torch.zeros(n, device=dev, dtype=start.state.dtype),
+            )
+        return self.synth.rollout_horizon(
+            st_s,
+            st_f,
+            c_raw,
+            cmd_filter=self.cmd_filter,
+            H=horizon,
+            K=K,
+            deterministic=True,
+        )
+
     # ------------------------------------------------------------------ Step & reset lifecycle
 
     def _compute_vel_residual(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -810,6 +920,7 @@ class OmniVelocityMotionCommand(CommandTerm):
 
         # Evaluate k=0 reference state for simulator spawn without advancing global envs.
         st_s = self.synth.get_state(env_ids)
+        self._save_pre_state_sub(env_ids, st_f, st_s)
         _, r71_init, gk_init, gl_init = self.synth.step_functional(st_s, cc_init, deterministic=False)
         self._c_cmd[env_ids] = cc_init
         self._ref_71[env_ids] = r71_init
@@ -879,15 +990,18 @@ class OmniVelocityMotionCommand(CommandTerm):
                 self.active_bin[due_ids] = b_new
                 self.steps_until_resample[due_ids] = hold_new
 
-            # 3. Advance command filter & velocity motion synthesizer across all envs.
+            # 3. Advance command filter & velocity motion synthesizer across all envs (saving pre-step state for imagination).
+            self._pre_filter_state = self.cmd_filter.get_state()
+            self._pre_synth_state = self.synth.get_state()
             self._c_cmd = self.cmd_filter.step(self.cmd_raw, step_phase=True)
             self._ref_71, self._g_kin, self._goal = self.synth.step(self._c_cmd, deterministic=False)
             self._bodies = self.synth.ref71_to_bodies(self._ref_71)
         else:
             st_f = self.cmd_filter.get_state(env_ids)
+            st_s = self.synth.get_state(env_ids)
+            self._save_pre_state_sub(env_ids, st_f, st_s)
             nxt_f, cc = self.cmd_filter.step_functional(st_f, self.cmd_raw[env_ids], step_phase=True)
             self.cmd_filter.set_state(nxt_f, env_ids)
-            st_s = self.synth.get_state(env_ids)
             nxt_s, r71, gk, gl = self.synth.step_functional(st_s, cc, deterministic=False)
             self.synth.set_state(nxt_s, env_ids)
             self._c_cmd[env_ids] = cc

@@ -13,16 +13,19 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 
-SRC=${1:?usage: gate_omni_walk_v1.sh <ckpt.pt | deploy_name> [name]}
+SRC=${1:?usage: gate_omni_walk_v1.sh <ckpt.pt | deploy_name> [name] [extra sim2sim flags...]}
+shift
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  NAME=$1
+  shift
+elif [[ "$SRC" == *.pt ]]; then
+  NAME=$(basename "$SRC" .pt)
+else
+  NAME=$SRC
+fi
 DEPLOY_TABLE=${DEPLOY_TABLE:-deploy_artifacts/loco_v1_deploy_table.npz}
 WORKERS=${WORKERS:-16}
 G1_DEPLOY_HOME=${G1_DEPLOY_HOME:-~/workspace/g1_deploy}
-
-if [[ "$SRC" == *.pt ]]; then
-  NAME=${2:-$(basename "$SRC" .pt)}
-else
-  NAME=${2:-$SRC}
-fi
 ART=deploy_artifacts/$NAME
 
 # ---- 1. Export ONNX IR 9 + deploy_config.json + loco_v1_deploy_table.npz --------------------------------------------
@@ -50,10 +53,5 @@ fi
 REAL_G1=(--imu-model --waist-coupling --waist-roll-range 0.72 --waist-roll-damping 1.8)
 mkdir -p deploy_artifacts/reports
 
-if $PY scripts/deploy/sim2sim.py --help 2>&1 | grep -q "vel"; then
-  $PY scripts/deploy/sim2sim.py --cmd vel --ckpt "$NAME" --tag omni_v1 \
-    "${REAL_G1[@]}" --workers "$WORKERS" "$@"
-else
-  echo "[gate_omni_walk_v1] Running standalone sim_g1_mujoco.py velocity smoke check on $ART"
-  $PY scripts/deploy/sim_g1_mujoco.py --artifacts "$ART" --mode vel --steps 250 "$@"
-fi
+$PY scripts/deploy/sim2sim.py --cmd vel --ckpt "$NAME" --tag omni_v1 \
+  "${REAL_G1[@]}" --workers "$WORKERS" "$@"

@@ -8,6 +8,9 @@ small kernels of the per-body FK loop. Reference quantities are passed as plain 
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import torch
 
 from supermimic.world_model.heads import ReferenceFrame, analytic_observation, compute_vel_step_error
@@ -60,6 +63,9 @@ class ImagStep:
         base = self._step_omni if self.omni_walk else self._step
         self._fn = base
         if compile_mode:
+            if not os.access(Path.home(), os.W_OK):
+                os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/triton_cache")
+                os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/inductor_cache")
             mode = None if compile_mode == "default" else compile_mode
             self._fn = torch.compile(base, mode=mode, dynamic=False)
 
