@@ -157,7 +157,7 @@ def _build_313_feasible_grid() -> dict[str, np.ndarray]:
 class AdaptiveOmniCommandSampler:
     """4-stage curriculum & symmetry-locked failure-aware sampler over 313 feasible command bins."""
 
-    STAGE_MILESTONES: tuple[int, int, int] = (50_000, 130_000, 230_000)
+    STAGE_MILESTONES: tuple[int, int, int] = (20_000, 30_000, 40_000)
 
     def __init__(
         self,

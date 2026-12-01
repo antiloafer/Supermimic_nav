@@ -38,7 +38,7 @@ class EnvCfg:
     obs_history: int = 10
     rough_flat: bool = False
     max_roughness_m: float = 0.008
-    curriculum_stages: tuple[int, int, int] = (50_000, 130_000, 230_000)
+    curriculum_stages: tuple[int, int, int] = (20_000, 30_000, 40_000)
     # Waist-locked G1 (real robot mode_machine 6, "g1_29dof_lock_waist_rev_1_0"): waist roll/pitch removed from the
     # simulated model, 29-d action/observation interface unchanged (actions 13/14 ignored, q/dq 13/14 read 0).
     lock_waist: bool = False
@@ -204,6 +204,9 @@ class TrainConfig:
         if self.policy_trainer.batch_size == 4096:
             self.policy_trainer.batch_size = 2048
         self.policy_trainer.__post_init__()
+
+        if self.schedule.total_iterations == 320_000:
+            self.schedule.total_iterations = 55_000
 
     def __post_init__(self) -> None:
         if self.omni_walk or self.env.omni_walk or self.policy.omni_walk:

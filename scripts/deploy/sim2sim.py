@@ -62,6 +62,7 @@ import math
 import os
 import sys
 import time
+from contextlib import nullcontext
 from functools import lru_cache
 from multiprocessing import Pool
 from pathlib import Path
@@ -69,6 +70,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+if any(arg == "--record-dir" or arg.startswith("--record-dir=") for arg in sys.argv[1:]) or not os.environ.get("DISPLAY"):
+    os.environ.setdefault("MUJOCO_GL", "egl")
 
 import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
@@ -86,8 +90,16 @@ FRICTION_PATCHES_ENV = "SM_FRICTION_PATCHES"
 ART = REPO / "deploy_artifacts"
 REPORTS = ART / "reports"
 TRAIN_XML = ART / "models" / "g1_train_scene.xml"
-UNITREE_XML = Path(os.environ.get("G1_UNITREE_XML", Path(os.environ.get("G1_DEPLOY_HOME", Path.home() / "workspace/g1_deploy")).expanduser()
-                                   / "unitree_mujoco/unitree_robots/g1/scene_29dof.xml"))
+_DEFAULT_UNITREE_XML = (
+    Path(os.environ.get("G1_DEPLOY_HOME", Path.home() / "workspace/g1_deploy")).expanduser()
+    / "unitree_mujoco/unitree_robots/g1/scene_29dof.xml"
+)
+_LOCAL_UNITREE_XML = ART / "unitree_mujoco/unitree_robots/g1/scene_29dof.xml"
+UNITREE_XML = Path(
+    os.environ["G1_UNITREE_XML"]
+    if "G1_UNITREE_XML" in os.environ
+    else (_LOCAL_UNITREE_XML if (not _DEFAULT_UNITREE_XML.exists() and _LOCAL_UNITREE_XML.exists()) else _DEFAULT_UNITREE_XML)
+)
 CKPTS = ("ckpt_0100000", "ckpt_0116000")
 SAFE = ("neutral_idle_loop_001__A081", "idle_loop_002__A060", "shoulder_clap_004__A041_M", "itching_left_arm_R_003__A121", "walk_sideway_090_stop_003__A037")
 HARDER = ("wave_R_001__A431", "jog_sideway_045_loop_002__A025", "dance_hiphop_alt_stump_R_fast_001__A318_M")
@@ -2087,7 +2099,17 @@ def strip(o):
     return o
 
 
-def vel_gate(ckpt: str, cmd_vel_file: Path | None = None, duration_s: float = 8.0, lock: bool = False) -> dict:
+def vel_gate(
+    ckpt: str,
+    cmd_vel_file: Path | None = None,
+    duration_s: float = 8.0,
+    lock: bool = False,
+    record_dir: Path | str | None = None,
+    record_tag: str = "vel",
+    record_fps: int = 25,
+    record_width: int = 800,
+    record_height: int = 450,
+) -> dict:
     """V1 omnidirectional velocity-mode Sim2Sim gate on 1 kHz torque-PD Unitree G1 MJCF."""
     cfg = load_cfg(ckpt)
     tbl = ART / ckpt / "loco_v1_deploy_table.npz"
@@ -2109,57 +2131,199 @@ def vel_gate(ckpt: str, cmd_vel_file: Path | None = None, duration_s: float = 8.
         }
 
     m = unitree_model(0.0, 0.8, lock)
+    rec_dir = Path(record_dir) if record_dir is not None else None
+    roughness = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    friction_patches = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+    imageio = None
+    renderer = None
+    d_vis = None
+    stride = 1
+    actual_fps = float(record_fps)
+    if rec_dir is not None:
+        if record_fps <= 0 or record_width <= 0 or record_height <= 0:
+            raise ValueError(f"record_fps/width/height must be positive, got {record_fps}/{record_width}x{record_height}")
+        import imageio.v2 as imageio  # noqa: PLC0415
+
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), int(record_width))
+        m.vis.global_.offheight = max(int(m.vis.global_.offheight), int(record_height))
+        stride = max(int(round(1.0 / (cfg.control_dt * record_fps))), 1)
+        actual_fps = 1.0 / (cfg.control_dt * stride)
+        renderer = mujoco.Renderer(m, height=int(record_height), width=int(record_width))
+        d_vis = mujoco.MjData(m)
+
     rows = []
     n_steps = max(1, int(round(duration_s / cfg.control_dt)))
-    for name, sched in schedules.items():
-        rob = Robot(m, cfg.joint_names)
-        pose0 = np.clip(src.stand_joint_pos, cfg.soft_lower, cfg.soft_upper)
-        rob.set_state(np.array([0.0, 0.0, src.stand_height]), np.array([1.0, 0.0, 0.0, 0.0]), pose0)
-        rob.place_on_ground()
-        sim = PDSim(rob, cfg, cfg.effort_limit)
-        imu = sim.imu = make_imu(rob, {})
-        sim.command(pose0, 0, cfg.kp.copy(), cfg.kd.copy())
-        core = DeployCore(cfg, policy, src)
-        core.reset(0)
+    try:
+        for name, sched in schedules.items():
+            rob = Robot(m, cfg.joint_names)
+            pose0 = np.clip(src.stand_joint_pos, cfg.soft_lower, cfg.soft_upper)
+            rob.set_state(np.array([0.0, 0.0, src.stand_height]), np.array([1.0, 0.0, 0.0, 0.0]), pose0)
+            rob.place_on_ground()
+            sim = PDSim(rob, cfg, cfg.effort_limit)
+            imu = sim.imu = make_imu(rob, {})
+            sim.command(pose0, 0, cfg.kp.copy(), cfg.kd.copy())
+            core = DeployCore(cfg, policy, src)
+            core.reset(0)
 
-        lin_errs, yaw_errs, aborts = [], [], []
-        fall_step = -1
-        for st in range(n_steps):
-            t_s = st * cfg.control_dt
-            c_raw = gc.eval_cmd_vel_schedule(sched, t_s)
-            q, dq, gyro, quat = rob.state()
-            if imu is not None:
-                gyro, quat = imu.observe(gyro, quat, core.frame)
-            r = core.step(q, dq, gyro, quat, advance=(name != "standby"), cmd_vel=c_raw)
-            sim.command(r.q_target, 5)
-            if r.abort:
-                aborts.append((st, r.abort))
-            for _ in range(20):
-                sim.step_ms()
-            if fell(rob):
-                fall_step = st
-                break
-            if st >= 25 and r.cmd_vel is not None:
-                quat_now = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
-                vw = rob.d.qvel[rob.fv : rob.fv + 3]
-                yaw = math.atan2(2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]), 1.0 - 2.0 * (quat_now[2] ** 2 + quat_now[3] ** 2))
-                vx_h = math.cos(yaw) * vw[0] + math.sin(yaw) * vw[1]
-                vy_h = -math.sin(yaw) * vw[0] + math.cos(yaw) * vw[1]
-                wz_w = float(quat_to_mat(quat_now)[2] @ rob.d.qvel[rob.fv + 3 : rob.fv + 6])
-                lin_errs.append(math.hypot(vx_h - r.cmd_vel[0], vy_h - r.cmd_vel[1]))
-                yaw_errs.append(abs(wz_w - r.cmd_vel[2]))
-        row = {
-            "profile": name,
-            "steps": st + 1,
-            "fall": fall_step >= 0,
-            "fall_step": fall_step,
-            "n_aborts": len(aborts),
-            "lin_vel_rmse": float(np.sqrt(np.mean(np.square(lin_errs)))) if lin_errs else 0.0,
-            "yaw_vel_rmse": float(np.sqrt(np.mean(np.square(yaw_errs)))) if yaw_errs else 0.0,
-        }
-        rows.append(row)
-        print(f"  VEL {ckpt} {name:10s} steps={row['steps']:4d} fall={row['fall']} aborts={row['n_aborts']} lin_rmse={row['lin_vel_rmse']:.3f} yaw_rmse={row['yaw_vel_rmse']:.3f}", flush=True)
-    return {"ckpt": ckpt, "rows": rows, "survived_all": all(not r["fall"] for r in rows)}
+            lin_errs, yaw_errs, aborts = [], [], []
+            actual_vx, actual_vy, actual_wz = [], [], []
+            cmd_vx, cmd_vy, cmd_wz = [], [], []
+            max_tilt_deg = float(np.degrees(tilt_of(rob.d.qpos[rob.fq + 3 : rob.fq + 7])))
+            min_pelvis_z = float(rob.d.qpos[rob.fq + 2])
+            fall_step = -1
+
+            mp4_path = rec_dir / f"{record_tag}__{ckpt}__{name}.mp4" if rec_dir is not None else None
+            json_path = rec_dir / f"{record_tag}__{ckpt}__{name}.json" if rec_dir is not None else None
+            traj_t: list[float] = []
+            traj_cmd_vel: list[list[float]] = []
+            traj_actual_vel: list[list[float]] = []
+            traj_pelvis_z: list[float] = []
+            traj_tilt_deg: list[float] = []
+            cam = None
+            opt = None
+            look = None
+            if renderer is not None:
+                cam = mujoco.MjvCamera()
+                cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+                cam.azimuth = 135.0
+                cam.elevation = -15.0
+                cam.distance = 3.0
+                opt = mujoco.MjvOption()
+
+            writer_ctx = (
+                imageio.get_writer(
+                    mp4_path,
+                    fps=actual_fps,
+                    codec="libx264",
+                    quality=7,
+                    macro_block_size=8,
+                    ffmpeg_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
+                )
+                if mp4_path is not None
+                else nullcontext(None)
+            )
+            with writer_ctx as writer:
+                for st in range(n_steps):
+                    t_s = st * cfg.control_dt
+                    c_raw = gc.eval_cmd_vel_schedule(sched, t_s)
+                    q, dq, gyro, quat = rob.state()
+                    if imu is not None:
+                        gyro, quat = imu.observe(gyro, quat, core.frame)
+                    r = core.step(q, dq, gyro, quat, advance=(name != "standby"), cmd_vel=c_raw)
+                    sim.frame = st
+                    sim.command(r.q_target, 5)
+                    if r.abort:
+                        aborts.append((st, r.abort))
+                    for _ in range(20):
+                        sim.step_ms()
+                    quat_now = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
+                    pelvis_z = float(rob.d.qpos[rob.fq + 2])
+                    tilt_deg = float(np.degrees(tilt_of(quat_now)))
+                    max_tilt_deg = max(max_tilt_deg, tilt_deg)
+                    min_pelvis_z = min(min_pelvis_z, pelvis_z)
+                    vw = rob.d.qvel[rob.fv : rob.fv + 3]
+                    yaw = math.atan2(
+                        2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]),
+                        1.0 - 2.0 * (quat_now[2] ** 2 + quat_now[3] ** 2),
+                    )
+                    vx_h = float(math.cos(yaw) * vw[0] + math.sin(yaw) * vw[1])
+                    vy_h = float(-math.sin(yaw) * vw[0] + math.cos(yaw) * vw[1])
+                    wz_w = float(quat_to_mat(quat_now)[2] @ rob.d.qvel[rob.fv + 3 : rob.fv + 6])
+                    did_fall = fell(rob)
+                    if writer is not None and (st % stride == 0 or did_fall):
+                        d_vis.qpos[:] = rob.d.qpos
+                        d_vis.time = rob.d.time
+                        mujoco.mj_kinematics(m, d_vis)
+                        mujoco.mj_camlight(m, d_vis)
+                        target = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1]), 0.8], dtype=np.float64)
+                        look = target if look is None else 0.75 * look + 0.25 * target
+                        cam.lookat[:] = look
+                        renderer.update_scene(d_vis, camera=cam, scene_option=opt)
+                        writer.append_data(renderer.render())
+                        cmd_v = [0.0, 0.0, 0.0] if r.cmd_vel is None else [float(r.cmd_vel[0]), float(r.cmd_vel[1]), float(r.cmd_vel[2])]
+                        traj_t.append(round((st + 1) * cfg.control_dt, 4))
+                        traj_cmd_vel.append([round(x, 4) for x in cmd_v])
+                        traj_actual_vel.append([round(vx_h, 4), round(vy_h, 4), round(wz_w, 4)])
+                        traj_pelvis_z.append(round(pelvis_z, 4))
+                        traj_tilt_deg.append(round(tilt_deg, 2))
+                    if did_fall:
+                        fall_step = st
+                        break
+                    if st >= 25 and r.cmd_vel is not None:
+                        lin_errs.append(math.hypot(vx_h - r.cmd_vel[0], vy_h - r.cmd_vel[1]))
+                        yaw_errs.append(abs(wz_w - r.cmd_vel[2]))
+                        actual_vx.append(vx_h)
+                        actual_vy.append(vy_h)
+                        actual_wz.append(wz_w)
+                        cmd_vx.append(float(r.cmd_vel[0]))
+                        cmd_vy.append(float(r.cmd_vel[1]))
+                        cmd_wz.append(float(r.cmd_vel[2]))
+            row = {
+                "profile": name,
+                "steps": st + 1,
+                "fall": fall_step >= 0,
+                "fall_step": fall_step,
+                "n_aborts": len(aborts),
+                "first_abort": list(aborts[0]) if aborts else None,
+                "lin_vel_rmse": float(np.sqrt(np.mean(np.square(lin_errs)))) if lin_errs else 0.0,
+                "yaw_vel_rmse": float(np.sqrt(np.mean(np.square(yaw_errs)))) if yaw_errs else 0.0,
+                "max_tilt_deg": max_tilt_deg,
+                "min_pelvis_z": min_pelvis_z,
+                "mean_actual_vx": float(np.mean(actual_vx)) if actual_vx else 0.0,
+                "mean_actual_vy": float(np.mean(actual_vy)) if actual_vy else 0.0,
+                "mean_actual_wz": float(np.mean(actual_wz)) if actual_wz else 0.0,
+                "mean_cmd_vx": float(np.mean(cmd_vx)) if cmd_vx else 0.0,
+                "mean_cmd_vy": float(np.mean(cmd_vy)) if cmd_vy else 0.0,
+                "mean_cmd_wz": float(np.mean(cmd_wz)) if cmd_wz else 0.0,
+                "max_vfrac": float(sim.vmax),
+                "final_xy": [float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1])],
+            }
+            if mp4_path is not None and json_path is not None:
+                row["video"] = str(mp4_path)
+                row["sidecar"] = str(json_path)
+                sidecar = {
+                    "tag": record_tag,
+                    "ckpt": ckpt,
+                    "roughness": roughness,
+                    "friction_patches": friction_patches,
+                    "fps": actual_fps,
+                    "width": int(record_width),
+                    "height": int(record_height),
+                    "num_frames": len(traj_t),
+                    "actual_vel_cols": ["vx_h", "vy_h", "wz_w"],
+                    **row,
+                    "t": traj_t,
+                    "cmd_vel": traj_cmd_vel,
+                    "actual_vel": traj_actual_vel,
+                    "pelvis_z": traj_pelvis_z,
+                    "tilt_deg": traj_tilt_deg,
+                }
+                json_path.write_text(json.dumps(strip(sidecar), indent=1))
+            rows.append(row)
+            print(
+                f"  VEL {ckpt} {name:10s} steps={row['steps']:4d} fall={row['fall']} aborts={row['n_aborts']} "
+                f"lin_rmse={row['lin_vel_rmse']:.3f} yaw_rmse={row['yaw_vel_rmse']:.3f} "
+                f"v=({row['mean_actual_vx']:+.2f},{row['mean_actual_vy']:+.2f},{row['mean_actual_wz']:+.2f}) "
+                f"tilt={row['max_tilt_deg']:.1f}deg vfrac={row['max_vfrac']:.2f}",
+                flush=True,
+            )
+            if mp4_path is not None:
+                print(f"    video -> {mp4_path} ({len(traj_t)} frames @ {actual_fps:.1f} fps)", flush=True)
+    finally:
+        if renderer is not None:
+            renderer.close()
+    res = {
+        "ckpt": ckpt,
+        "duration_s": float(duration_s),
+        "roughness": roughness,
+        "friction_patches": friction_patches,
+        "rows": rows,
+        "survived_all": all(not r["fall"] for r in rows),
+    }
+    if rec_dir is not None:
+        res["record_dir"] = str(rec_dir)
+    return res
 
 
 def main() -> None:
@@ -2218,6 +2382,16 @@ def main() -> None:
                     help=f"spatial contact tribology profile (same as {FRICTION_PATCHES_ENV})")
     ap.add_argument("--cmd-vel-file", type=Path, default=None,
                     help="optional velocity schedule file ('t vx vy wz') for omnidirectional sim2sim gates")
+    ap.add_argument("--vel-duration", type=float, default=8.0,
+                    help="--cmd vel: duration in seconds per velocity profile (default: 8.0)")
+    ap.add_argument("--record-dir", type=Path, default=None,
+                    help="--cmd vel: directory to save headless EGL .mp4 videos and per-profile .json trajectory summaries")
+    ap.add_argument("--record-fps", type=int, default=25,
+                    help="--cmd vel --record-dir: target video frame rate (default: 25)")
+    ap.add_argument("--record-width", type=int, default=800,
+                    help="--cmd vel --record-dir: video frame width in pixels (default: 800)")
+    ap.add_argument("--record-height", type=int, default=450,
+                    help="--cmd vel --record-dir: video frame height in pixels (default: 450)")
     a = ap.parse_args()
     if a.roughness:
         os.environ[ROUGHNESS_ENV] = a.roughness
@@ -2283,8 +2457,19 @@ def main() -> None:
         return
     if "vel" in cmds:
         REPORTS.mkdir(parents=True, exist_ok=True)
+        rec_tag = "vel" if a.tag == "clips" else a.tag
         for c in a.ckpt:
-            res = vel_gate(c, cmd_vel_file=a.cmd_vel_file, lock=a.lock_waist)
+            res = vel_gate(
+                c,
+                cmd_vel_file=a.cmd_vel_file,
+                duration_s=a.vel_duration,
+                lock=a.lock_waist,
+                record_dir=a.record_dir,
+                record_tag=rec_tag,
+                record_fps=a.record_fps,
+                record_width=a.record_width,
+                record_height=a.record_height,
+            )
             mark(res)
             f = REPORTS / f"sim2sim_vel_{a.tag}{wcs}_{c}.json"
             f.write_text(json.dumps(strip(res), indent=1))

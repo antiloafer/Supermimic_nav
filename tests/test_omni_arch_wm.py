@@ -63,7 +63,7 @@ def test_backward_compatible_defaults():
     assert not cc.omni_walk and cc.hidden == (256, 128) and cc.err_dim == 4 and cc.xi_dim == 33
     assert not wmc.omni_walk and not ssc.omni_walk and len(ssc.xi_offset) == 33
     assert not ptc.omni_walk and ptc.history == 10
-    assert not tc.omni_walk and tc.warmstart_ckpt is None
+    assert not tc.omni_walk and tc.warmstart_ckpt is None and tc.schedule.total_iterations == 320_000
     # Legacy Policy has no omni modules attached.
     p_leg = Policy(pc)
     assert not hasattr(p_leg, "history_adapter") and not hasattr(p_leg, "aux_contact_head")
@@ -357,14 +357,22 @@ def test_train_config_omni_preset_and_curriculum_schedule():
     assert cfg.policy.history == 15 and cfg.policy.goal_dim == 692
     assert cfg.world_model.state_spec.omni_walk and len(cfg.world_model.state_spec.xi_offset) == 41
     assert tuple(cfg.world_model.state_spec.xi_scale) == OMNI_XI_SCALE
+    assert cfg.env.curriculum_stages == (20_000, 30_000, 40_000)
+    assert cfg.schedule.total_iterations == 55_000
     assert cfg.schedule.max_hours is None
 
+    from supermimic.config import ScheduleCfg
     from supermimic.training.loop import Trainer
+
+    cfg_ovr = TrainConfig(omni_walk=True, schedule=ScheduleCfg(total_iterations=93_000))
+    assert cfg_ovr.schedule.total_iterations == 93_000
 
     dummy = object.__new__(Trainer)
     dummy.cfg = cfg
     assert dummy.curriculum_stage_at(0) == 1
-    assert dummy.curriculum_stage_at(49_999) == 1
-    assert dummy.curriculum_stage_at(50_000) == 2
-    assert dummy.curriculum_stage_at(130_000) == 3
-    assert dummy.curriculum_stage_at(230_000) == 4
+    assert dummy.curriculum_stage_at(19_999) == 1
+    assert dummy.curriculum_stage_at(20_000) == 2
+    assert dummy.curriculum_stage_at(29_999) == 2
+    assert dummy.curriculum_stage_at(30_000) == 3
+    assert dummy.curriculum_stage_at(39_999) == 3
+    assert dummy.curriculum_stage_at(40_000) == 4

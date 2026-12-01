@@ -8,7 +8,7 @@ Omnidirectional walking mode (``omni_walk=True``):
   * Foot collision capsules upgraded to ``condim=6`` with elliptic friction cones (``impratio=5.0``),
     paired with ``SpatialFootTribology`` (uniform + tile grid + split-mu), ``foot_contact_impedance``,
     ``foot_micro_geometry_dr``, and optional ``build_flat_roughness_terrain_cfg`` (``+-8 mm`` heightfields
-    & tile seams with ``+9 mm`` reset Z-clearance, ``nconmax=64, njmax=512``);
+    & tile seams with ``+9 mm`` reset Z-clearance, ``nconmax=80, njmax=384, ccd_iterations=50``);
   * Reconciled differentiable velocity/drift/slip/clearance/safety reward suite matching ``AnalyticHeads``;
   * Clean command-term hook automatically wiring ``OmniVelocityMotionCommandCfg`` when ``vel_commands.py``
     is present, with graceful fallback to ``MultiClipMotionCommandCfg`` for standalone env tests.
@@ -538,13 +538,13 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     )
     if use_omni_trib:
         sim_cfg = QuietSimulationCfg(
-            nconmax=256,
-            njmax=1536,
+            nconmax=80,
+            njmax=384,
             mujoco=MujocoCfg(
                 timestep=0.005,
                 iterations=10,
                 ls_iterations=20,
-                ccd_iterations=100,
+                ccd_iterations=50,
                 cone="elliptic",
                 impratio=5.0,
             ),
@@ -566,6 +566,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                     (a.waist_coupling_k, a.waist_coupling_c) if a.waist_coupling else None,
                     a.waist_roll_range,
                     elliptic_condim6=use_omni_trib,
+                    template_z_clearance=(max(0.002, float(a.max_roughness_m)) * 2.0 + 0.010) if a.rough_flat else 0.0,
                 )
             },
         ),
@@ -585,11 +586,21 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     return cfg
 
 
+def _apply_template_z_clearance(spec, dz: float):
+    """Raise template root body Z on MjSpec so Simulation.__init__'s pre-reset mj_forward clears rough heightfields."""
+    for b in spec.bodies:
+        if (b.name or "").split("/")[-1] == ROOT_BODY:
+            b.pos = [float(b.pos[0]), float(b.pos[1]), float(b.pos[2]) + float(dz)]
+            return spec
+    raise ValueError(f"_apply_template_z_clearance: body {ROOT_BODY!r} not found in MjSpec")
+
+
 def robot_cfg(
     lock_waist: bool = False,
     waist_coupling: tuple[float, float] | None = None,
     waist_roll_range: float | None = None,
     elliptic_condim6: bool = False,
+    template_z_clearance: float = 0.0,
 ):
     """G1 entity cfg with opt-in waist coupling, widened waist-roll range, and 6D elliptic foot contacts."""
     if lock_waist:
@@ -615,6 +626,9 @@ def robot_cfg(
     if elliptic_condim6:
         spec_fn_c6 = cfg.spec_fn
         cfg.spec_fn = lambda: apply_foot_elliptic_condim6(spec_fn_c6(), FOOT_GEOM_REGEX, set_option=False)
+    if template_z_clearance > 0.0:
+        spec_fn_zc, dz = cfg.spec_fn, float(template_z_clearance)
+        cfg.spec_fn = lambda: _apply_template_z_clearance(spec_fn_zc(), dz)
     return cfg
 
 

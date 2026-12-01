@@ -333,15 +333,19 @@ def test_adaptive_omni_command_sampler_symmetry_and_curriculum():
     assert int(nonzero_axes.max()) <= 1
     assert int((b1 == STAND_BIN_INDEX).sum()) > 250  # ~20% stand
 
-    # Stage advancement gates
-    assert sampler.maybe_advance_stage(60_000, survival_rate=0.80, lin_rmse=0.05, yaw_rmse=0.05) == 1  # blocked by survival
-    assert sampler.maybe_advance_stage(60_000, survival_rate=0.98, lin_rmse=0.06, yaw_rmse=0.09) == 2
+    # Stage advancement gates (milestones: 20k, 30k, 40k)
+    assert sampler.STAGE_MILESTONES == (20_000, 30_000, 40_000)
+    assert sampler.maybe_advance_stage(19_999, survival_rate=0.98, lin_rmse=0.06, yaw_rmse=0.09) == 1  # before m1
+    assert sampler.maybe_advance_stage(20_000, survival_rate=0.80, lin_rmse=0.05, yaw_rmse=0.05) == 1  # blocked by survival
+    assert sampler.maybe_advance_stage(20_000, survival_rate=0.98, lin_rmse=0.06, yaw_rmse=0.09) == 2
     c2, _, _ = sampler.sample(2048)
     assert int(((c2.abs() > 1.0e-6).sum(dim=-1) == 2).sum()) > 500  # 2-axis couplings unlocked, zero 3-axis!
     assert int(((c2.abs() > 1.0e-6).sum(dim=-1) == 3).sum()) == 0
 
-    assert sampler.maybe_advance_stage(150_000, survival_rate=0.97, lin_rmse=0.07) == 3
-    assert sampler.maybe_advance_stage(250_000, survival_rate=0.97, lin_rmse=0.07) == 4
+    assert sampler.maybe_advance_stage(29_999, survival_rate=0.97, lin_rmse=0.07) == 2  # before m2
+    assert sampler.maybe_advance_stage(30_000, survival_rate=0.97, lin_rmse=0.07) == 3
+    assert sampler.maybe_advance_stage(39_999, survival_rate=0.97, lin_rmse=0.07) == 3  # before m3
+    assert sampler.maybe_advance_stage(40_000, survival_rate=0.97, lin_rmse=0.07) == 4
     c4_prev, _, _ = sampler.sample(1024)
     c4_next, _, h4 = sampler.sample(1024, prev_cmd_raw=c4_prev)
     assert c4_next.shape == (1024, 3) and int(h4.min()) >= 75

@@ -2,7 +2,7 @@
 # V1 Omnidirectional Agile Walking 2-GPU Training Launcher (3-DoF unlocked waist mode_machine=5 + waist_coupling).
 #
 # Warm-starts HybridPolicy (1395-D obs, 692-D goal) + 170-D WorldModel via exact Layer-0 surgery from
-# logs/lafan1_paper_2gpu/ckpt_latest.pt and runs the full 320,000-iteration 4-stage curriculum with NO max-hours cap.
+# logs/lafan1_paper_2gpu/ckpt_latest.pt and runs the full 55,000-iteration 4-stage curriculum with NO max-hours cap.
 #
 # Usage (from repository root):
 #   bash scripts/train/train_omni_walk_v1.sh [extra sm-train flags...]
@@ -16,7 +16,7 @@ RUN_NAME=${RUN_NAME:-omni_walk_v1_2gpu}
 WARMSTART_CKPT=${WARMSTART_CKPT:-logs/lafan1_paper_2gpu/ckpt_latest.pt}
 LIBRARY=${LIBRARY:-data/library/loco_v1_compact.pt}
 DEPLOY_TABLE=${DEPLOY_TABLE:-deploy_artifacts/loco_v1_deploy_table.npz}
-TOTAL_ITERS=${TOTAL_ITERS:-320000}
+TOTAL_ITERS=${TOTAL_ITERS:-55000}
 
 if [ ! -f "$LIBRARY" ]; then
   echo "[train_omni_walk_v1] Building omnidirectional locomotion library -> $LIBRARY"
@@ -47,10 +47,12 @@ else
   args+=(--warmstart-ckpt "$WARMSTART_CKPT")
 fi
 
-# Intentionally NO default --schedule.max-hours cap so the full 320k 4-stage curriculum completes uninterrupted.
+# Intentionally NO default --schedule.max-hours cap so the full 55k 4-stage curriculum completes uninterrupted.
 if [ -n "${MAX_HOURS:-}" ]; then
   args+=(--schedule.max-hours "$MAX_HOURS")
 fi
+
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 mkdir -p logs
 if [ "$NPROC" -gt 1 ]; then

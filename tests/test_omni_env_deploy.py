@@ -134,10 +134,10 @@ def test_sim_context_constants_and_backward_compat_cfg():
     assert legacy.scene.terrain.terrain_type == "plane"
     assert "foot_friction" in legacy.events and "foot_tribology" not in legacy.events
 
-    # omni_walk=True + rough_flat=True configures 15-frame history, condim=6, SpatialFootTribology, nconmax>=64, njmax>=512:
+    # omni_walk=True + rough_flat=True configures 15-frame history, condim=6, SpatialFootTribology, nconmax=80, njmax=384, ccd_iterations=50:
     omni = make_env_cfg(SuperMimicEnvCfgArgs(npz_files=["dummy.npz"], omni_walk=True, rough_flat=True))
     assert omni.observations["policy"].history_length == 15
-    assert omni.sim.nconmax == 256 and omni.sim.njmax == 1536
+    assert omni.sim.nconmax == 80 and omni.sim.njmax == 384 and omni.sim.mujoco.ccd_iterations == 50
     assert omni.scene.terrain.terrain_type == "generator"
     assert "foot_tribology" in omni.events and "foot_impedance" in omni.events and "roughness_z_clearance" in omni.events
     assert "omni_lin_vel" in omni.rewards and "yaw_err_hinge" in omni.rewards and "gyro_sat_hinge" in omni.rewards

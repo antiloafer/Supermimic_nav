@@ -45,13 +45,13 @@ echo "[gate_omni_walk_v1] Exported bundle verified at $ART"
 if [ -f "$G1_DEPLOY_HOME/env.sh" ]; then
   # shellcheck disable=SC1091
   source "$G1_DEPLOY_HOME/env.sh"
-  PY=python
+  PY=(python)
 else
-  PY="uv run python"
+  PY=(uv run --with onnxruntime python)
 fi
 
 REAL_G1=(--imu-model --waist-coupling --waist-roll-range 0.72 --waist-roll-damping 1.8)
 mkdir -p deploy_artifacts/reports
 
-$PY scripts/deploy/sim2sim.py --cmd vel --ckpt "$NAME" --tag omni_v1 \
+"${PY[@]}" scripts/deploy/sim2sim.py --cmd vel --ckpt "$NAME" --tag omni_v1 \
   "${REAL_G1[@]}" --workers "$WORKERS" "$@"
