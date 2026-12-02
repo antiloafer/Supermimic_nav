@@ -55,10 +55,12 @@ class ReplayBuffer:
         xi_dim: int,
         device,
         omni_walk: bool = False,
+        free_walk: bool = False,
     ):
         self.E, self.T = num_envs, capacity
         self.device = torch.device(device)
-        self.omni_walk = bool(omni_walk or xi_dim == 41)
+        self.free_walk = bool(free_walk)
+        self.omni_walk = bool(omni_walk or free_walk or xi_dim == 41)
         E, T = num_envs, capacity
         f = lambda *shape: torch.zeros(E, T, *shape, device=self.device)  # noqa: E731
         self.s = f(state_dim)
@@ -73,6 +75,7 @@ class ReplayBuffer:
         self.terminal = torch.zeros(E, T, dtype=torch.bool, device=self.device)
         self.ep_start = torch.zeros(E, T, dtype=torch.bool, device=self.device)
         self.valid = torch.zeros(E, T, dtype=torch.bool, device=self.device)
+        self.pushed = torch.zeros(E, T, dtype=torch.bool, device=self.device)
         self.ptr = torch.zeros(E, dtype=torch.long, device=self.device)
         self.ep_counter = torch.zeros(E, dtype=torch.long, device=self.device)
         self.total_rows = 0
@@ -110,6 +113,7 @@ class ReplayBuffer:
         ref_root_pos: torch.Tensor | None = None,
         ref_root_quat: torch.Tensor | None = None,
         extra_state: dict[str, torch.Tensor] | None = None,
+        pushed: torch.Tensor | None = None,
     ) -> None:
         p = self.ptr[env_ids]
         self.s[env_ids, p] = s
@@ -124,6 +128,10 @@ class ReplayBuffer:
         self.terminal[env_ids, p] = terminal
         self.ep_start[env_ids, p] = ep_start
         self.valid[env_ids, p] = True
+        if pushed is not None:
+            self.pushed[env_ids, p] = pushed.to(device=self.device, dtype=torch.bool)
+        else:
+            self.pushed[env_ids, p] = False
         if self.omni_walk:
             if ema_vel_err is not None:
                 self.ema_vel_err[env_ids, p] = ema_vel_err
@@ -159,7 +167,7 @@ class ReplayBuffer:
 
     @torch.no_grad()
     def window_mask(self, k: int) -> torch.Tensor:
-        """(E,T) True where rows t..t+k are valid, same episode, and t..t+k-1 are non-terminal."""
+        """(E,T) True where rows t..t+k are valid, same episode, t..t+k-1 are non-terminal, and no transition was pushed."""
         ok = self.valid & ~self.terminal
         ep0 = self.ep_id
         for j in range(1, k + 1):
@@ -167,6 +175,8 @@ class ReplayBuffer:
             if j < k:
                 v &= ~self._rolled(self.terminal, j)
             ok &= v
+        for j in range(k):
+            ok &= ~self._rolled(self.pushed, j)
         t = torch.arange(self.T, device=self.device)[None, :]
         dist_to_ptr = (self.ptr[:, None] - t - 1) % self.T  # rows strictly before ptr: 0 = newest
         ok &= dist_to_ptr >= k

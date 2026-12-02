@@ -57,11 +57,14 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import hashlib
 import json
 import math
+import multiprocessing as mp
 import os
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import nullcontext
 from functools import lru_cache
 from multiprocessing import Pool
@@ -78,7 +81,7 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 import g1_common as gc  # noqa: E402
-from supermimic.deploy.core import Clip, DeployConfig, DeployCore, OmniVelGoalSource, OnnxPolicy, SafetyCfg, interpolate_pose, projected_gravity  # noqa: E402
+from supermimic.deploy.core import Clip, DeployConfig, DeployCore, FreeVelGoalSource, OmniVelGoalSource, OnnxPolicy, SafetyCfg, interpolate_pose, projected_gravity  # noqa: E402
 from supermimic.deploy.imu_model import ENV_VAR as IMU_MODEL_ENV, ImuModel, imu_model_from_env  # noqa: E402
 from supermimic.deploy.waist_coupling import ENV_VAR as WAIST_COUPLING_ENV, WAIST_COUPLING_C, WAIST_COUPLING_K, add_waist_coupling, coupling_from_env  # noqa: E402
 from supermimic.deploy.waist_roll import ENV_VAR as WAIST_ROLL_ENV, apply_actuator_model, set_waist_roll_range, waist_roll_from_env  # noqa: E402
@@ -132,7 +135,7 @@ VEL_CHECK_1KHZ_ENV = "SM_VEL_CHECK_1KHZ"  # "1": G2 also aborts on 1 kHz |dq| sa
 WRP = (13, 14)  # motor indices of the locked joints
 
 
-def load_model(xml: Path, lock: bool = False, actuator_model: bool = False) -> mujoco.MjModel:
+def load_model(xml: Path, lock: bool = False, actuator_model: bool = False, roughness_seed: int = 0) -> mujoco.MjModel:
     """MJCF -> MjModel; with lock=True, LOCKED_WAIST joints are deleted (child bodies welded at q = 0).
 
     With SM_WAIST_COUPLING set (--waist-coupling, default off) the real-robot waist roll/pitch coupling tendons
@@ -158,7 +161,7 @@ def load_model(xml: Path, lock: bool = False, actuator_model: bool = False) -> m
         if rng is not None:
             set_waist_roll_range(spec, rng)
         if need_rough:
-            gc.apply_mjcf_roughness_and_condim6(spec, roughness=rough, enable_condim6=True)
+            gc.apply_mjcf_roughness_and_condim6(spec, roughness=rough, enable_condim6=True, seed=int(roughness_seed))
         m = spec.compile()
         return apply_actuator_model(m, wr["damping"], wr["friction"]) if act else m
     if wc is not None:
@@ -175,7 +178,7 @@ def load_model(xml: Path, lock: bool = False, actuator_model: bool = False) -> m
         if short(j.name) in LOCKED_WAIST:
             spec.delete(j)
     if need_rough:
-        gc.apply_mjcf_roughness_and_condim6(spec, roughness=rough, enable_condim6=True)
+        gc.apply_mjcf_roughness_and_condim6(spec, roughness=rough, enable_condim6=True, seed=int(roughness_seed))
     m = spec.compile()
     left = [short(m.joint(i).name) for i in range(m.njnt)]
     assert not set(LOCKED_WAIST) & set(left) and m.nu == 27, (left, m.nu)
@@ -208,6 +211,17 @@ def load_clip_raw(name: str) -> dict:
 @lru_cache(maxsize=None)
 def load_policy(ckpt: str) -> OnnxPolicy:
     return OnnxPolicy(ART / ckpt / "policy.onnx", threads=1)
+
+
+@lru_cache(maxsize=None)
+def load_vel_source(ckpt: str) -> OmniVelGoalSource | FreeVelGoalSource:
+    cfg = load_cfg(ckpt)
+    if cfg.free_walk:
+        return FreeVelGoalSource(cfg)
+    tbl = ART / ckpt / "loco_v1_deploy_table.npz"
+    if not tbl.exists():
+        tbl = ART / "loco_v1_deploy_table.npz"
+    return OmniVelGoalSource.load(tbl, cfg) if tbl.exists() else OmniVelGoalSource.from_stand_pose(cfg)
 
 
 class Recorder:
@@ -588,15 +602,32 @@ def g1_gate(ckpt: str, o: dict, clips=CLIPS, safe=SAFE, ref_prefix: str = "") ->
 # ============================================================================================ G2 / G3 physics
 
 
-@lru_cache(maxsize=None)
-def unitree_base(lock: bool = False) -> mujoco.MjModel:
-    m = load_model(UNITREE_XML, lock, actuator_model=True)
+@lru_cache(maxsize=16)
+def _unitree_base_cached(
+    lock: bool,
+    rough: str,
+    fpatch: str,
+    wc: tuple[float, float] | None,
+    wr_key: tuple[float | None, float, float | None] | None,
+    roughness_seed: int,
+) -> mujoco.MjModel:
+    m = load_model(UNITREE_XML, lock, actuator_model=True, roughness_seed=roughness_seed)
     m.opt.timestep = 0.001
     return m
 
 
-def unitree_model(extra_mass: float, friction: float | None, lock: bool = False) -> mujoco.MjModel:
-    m = copy.deepcopy(unitree_base(lock))
+def unitree_base(lock: bool = False, roughness_seed: int = 0) -> mujoco.MjModel:
+    rough = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    fpatch = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+    wc = coupling_from_env()
+    wr = waist_roll_from_env()
+    wr_key = None if wr is None else (wr["range"], wr["damping"], wr["friction"])
+    eff_seed = int(roughness_seed) if rough != "flat" else 0
+    return _unitree_base_cached(bool(lock), rough, fpatch, wc, wr_key, eff_seed)
+
+
+def unitree_model(extra_mass: float, friction: float | None, lock: bool = False, roughness_seed: int = 0) -> mujoco.MjModel:
+    m = copy.deepcopy(unitree_base(lock, roughness_seed=roughness_seed))
     if extra_mass:
         b = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
         m0 = m.body_mass[b]
@@ -2099,6 +2130,836 @@ def strip(o):
     return o
 
 
+# ============================================================================================ V1 omnidirectional vel gate
+
+VEL_SEQUENCE_SEGMENTS: tuple[tuple[str, float, float, float, float, float], ...] = (
+    ("stand_start", 0.0, 2.0, 0.0, 0.0, 0.0),
+    ("fwd", 2.0, 6.0, 0.80, 0.0, 0.0),
+    ("bwd", 6.0, 10.0, -0.50, 0.0, 0.0),
+    ("side_L", 10.0, 13.5, 0.0, 0.40, 0.0),
+    ("side_R", 13.5, 17.0, 0.0, -0.40, 0.0),
+    ("turn_L", 17.0, 20.5, 0.0, 0.0, 1.00),
+    ("turn_R", 20.5, 24.0, 0.0, 0.0, -1.00),
+    ("stand_end", 24.0, 26.5, 0.0, 0.0, 0.0),
+)
+VEL_SEQUENCE_DEFAULT_DURATION_S: float = VEL_SEQUENCE_SEGMENTS[-1][2]  # 26.5 s
+VEL_SEGMENT_SETTLE_S: float = 0.5  # transition settle skipped inside each segment for steady-state RMSE
+VEL_DR_LATENCY_CHOICES: tuple[int, ...] = (0, 5, 10, 15, 20)
+
+
+def build_vel_sequence_segments(seq_duration_s: float | None = None) -> list[dict]:
+    """Build labeled choreographed sequence segments (default 26.5 s total; scales proportionally if overridden)."""
+    total = VEL_SEQUENCE_DEFAULT_DURATION_S if seq_duration_s is None else float(seq_duration_s)
+    if total <= 0.0:
+        raise ValueError(f"seq_duration_s must be positive, got {total}")
+    scale = total / VEL_SEQUENCE_DEFAULT_DURATION_S
+    segs: list[dict] = []
+    for name, t0, t1, vx, vy, wz in VEL_SEQUENCE_SEGMENTS:
+        s0 = round(t0 * scale, 6)
+        s1 = round(t1 * scale, 6)
+        seg_dur = max(s1 - s0, 0.0)
+        # Default segments are all >= 2.0 s -> settle_s = exact 0.5 s; shrinks gracefully for short test durations.
+        settle_s = round(min(VEL_SEGMENT_SETTLE_S, 0.25 * seg_dur), 6)
+        segs.append({
+            "name": name,
+            "t_start": s0,
+            "t_end": s1,
+            "settle_s": settle_s,
+            "steady_window": [round(s0 + settle_s, 6), s1],
+            "cmd_vel": [float(vx), float(vy), float(wz)],
+        })
+    return segs
+
+
+def build_vel_profiles(
+    duration_s: float = 8.0,
+    seq_duration_s: float | None = None,
+    cmd_vel_file: Path | None = None,
+) -> tuple[dict[str, dict], str]:
+    """Build evaluation profile definitions and the single profile name eligible for video recording."""
+    if cmd_vel_file is not None and Path(cmd_vel_file).exists():
+        sched = gc.parse_cmd_vel_schedule(Path(cmd_vel_file).read_text())
+        return {
+            "custom": {
+                "duration_s": float(duration_s),
+                "schedule": sched,
+                "segments": None,
+            }
+        }, "custom"
+
+    dur = float(duration_s)
+    seq_segs = build_vel_sequence_segments(seq_duration_s)
+    seq_dur = float(seq_segs[-1]["t_end"])
+    profiles: dict[str, dict] = {
+        "standby": {"duration_s": dur, "schedule": [(0.0, 0.0, 0.0, 0.0)], "segments": None},
+        "fwd": {"duration_s": dur, "schedule": [(0.0, 0.80, 0.0, 0.0)], "segments": None},
+        "bwd": {"duration_s": dur, "schedule": [(0.0, -0.50, 0.0, 0.0)], "segments": None},
+        "side_L": {"duration_s": dur, "schedule": [(0.0, 0.0, 0.40, 0.0)], "segments": None},
+        "side_R": {"duration_s": dur, "schedule": [(0.0, 0.0, -0.40, 0.0)], "segments": None},
+        "turn_L": {"duration_s": dur, "schedule": [(0.0, 0.0, 0.0, 1.00)], "segments": None},
+        "turn_R": {"duration_s": dur, "schedule": [(0.0, 0.0, 0.0, -1.00)], "segments": None},
+        "compound": {
+            "duration_s": dur,
+            "schedule": [(0.0, 0.70, 0.25, -0.60), (dur * 0.6, 0.0, 0.0, 0.0)],
+            "segments": None,
+        },
+        "sequence": {
+            "duration_s": seq_dur,
+            "schedule": [(s["t_start"], s["cmd_vel"][0], s["cmd_vel"][1], s["cmd_vel"][2]) for s in seq_segs],
+            "segments": seq_segs,
+        },
+    }
+    return profiles, "sequence"
+
+
+def _euler_zyx_to_quat(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    """Convert ZYX intrinsic (yaw, pitch, roll) [rad] to unit quaternion ``(w, x, y, z)``."""
+    cr, sr = math.cos(0.5 * roll), math.sin(0.5 * roll)
+    cp, sp = math.cos(0.5 * pitch), math.sin(0.5 * pitch)
+    cy, sy = math.cos(0.5 * yaw), math.sin(0.5 * yaw)
+    q = np.array(
+        [
+            cy * cp * cr + sy * sp * sr,
+            cy * cp * sr - sy * sp * cr,
+            cy * sp * cr + sy * cp * sr,
+            sy * cp * cr - cy * sp * sr,
+        ],
+        dtype=np.float64,
+    )
+    return q / max(float(np.linalg.norm(q)), 1e-12)
+
+
+def _vel_trial_seed(base_seed: int, profile: str, trial: int) -> int:
+    """Deterministic 31-bit seed from ``(base_seed, profile, trial)`` (independent of PYTHONHASHSEED & worker order)."""
+    digest = hashlib.sha256(f"vel_dr:{int(base_seed)}:{profile}:{int(trial)}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "little") & 0x7FFFFFFF
+
+
+def sample_vel_dr(
+    base_seed: int,
+    profile: str,
+    trial: int,
+    nj: int,
+    roughness: str,
+    friction_patches: str,
+) -> dict:
+    """Sample deterministic per-(profile, trial) DR settings.
+
+    Trial 0 is ALWAYS exact nominal baseline:
+      latency_ms=5, kp_scale=1.0, extra_mass=0.0, friction=0.8 (or patcher-controlled), init_noise=0, cmd_scale=1.0, roughness_seed=0.
+    Trials 1..N-1 draw independent seeded perturbations across latency, kp, torso mass, uniform friction (when
+    ``friction_patches == 'none'``), initial pose (yaw/roll/pitch/joints), command magnitude scale (1.0 for standby),
+    and roughness heightfield seed (when ``roughness != 'flat'``).
+    """
+    trial_seed = _vel_trial_seed(base_seed, profile, trial)
+    if trial == 0:
+        q_noise = np.zeros(nj, dtype=np.float64)
+        return {
+            "nominal": True,
+            "trial_seed": trial_seed,
+            "latency_ms": 5,
+            "kp_scale": 1.0,
+            "extra_mass": 0.0,
+            "friction": 0.8 if friction_patches == "none" else None,
+            "model_friction": 0.8,
+            "init_yaw_rad": 0.0,
+            "init_roll_rad": 0.0,
+            "init_pitch_rad": 0.0,
+            "init_q_noise": q_noise,
+            "init_q_noise_max": 0.0,
+            "init_q_noise_rms": 0.0,
+            "cmd_scale": 1.0,
+            "roughness_seed": 0,
+        }
+
+    rng = np.random.default_rng(trial_seed)
+    latency_ms = int(VEL_DR_LATENCY_CHOICES[int(rng.integers(0, len(VEL_DR_LATENCY_CHOICES)))])
+    kp_scale = float(rng.uniform(0.85, 1.15))
+    extra_mass = float(rng.uniform(0.0, 1.8))
+    friction = float(rng.uniform(0.45, 1.20)) if friction_patches == "none" else None
+    model_friction = friction if friction is not None else 0.8
+    init_yaw_rad = float(rng.uniform(-0.20, 0.20))
+    init_roll_rad = float(rng.uniform(-0.03, 0.03))
+    init_pitch_rad = float(rng.uniform(-0.03, 0.03))
+    q_noise = rng.uniform(-0.03, 0.03, size=nj).astype(np.float64)
+    cmd_scale = 1.0 if profile == "standby" else float(rng.uniform(0.80, 1.15))
+    roughness_seed = int(rng.integers(1, 2**31 - 1)) if roughness != "flat" else 0
+    return {
+        "nominal": False,
+        "trial_seed": trial_seed,
+        "latency_ms": latency_ms,
+        "kp_scale": kp_scale,
+        "extra_mass": extra_mass,
+        "friction": friction,
+        "model_friction": model_friction,
+        "init_yaw_rad": init_yaw_rad,
+        "init_roll_rad": init_roll_rad,
+        "init_pitch_rad": init_pitch_rad,
+        "init_q_noise": q_noise,
+        "init_q_noise_max": float(np.abs(q_noise).max()) if q_noise.size else 0.0,
+        "init_q_noise_rms": rms(q_noise),
+        "cmd_scale": cmd_scale,
+        "roughness_seed": roughness_seed,
+    }
+
+
+def _vel_mp_context():
+    """Prefer ``spawn`` for ProcessPoolExecutor to avoid fork-after-threads/CUDA/ONNX/EGL deadlocks."""
+    if __name__ in ("sim2sim", "__main__"):
+        return mp.get_context("spawn")
+    return mp.get_context("fork")
+
+
+def _ensure_headless_gl() -> None:
+    """Use MuJoCo EGL on headless Linux even if another module imported mujoco before MUJOCO_GL=egl was set."""
+    if sys.platform != "linux":
+        return
+    if os.environ.get("MUJOCO_GL", "").lower().strip() != "egl" and os.environ.get("DISPLAY"):
+        return
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    try:
+        from mujoco.egl import GLContext as EglGLContext  # noqa: PLC0415
+        from mujoco.rendering.classic import gl_context as _mj_glc  # noqa: PLC0415
+
+        if getattr(_mj_glc, "GLContext", None) is not EglGLContext:
+            _mj_glc.GLContext = EglGLContext
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _vel_run_trial(job: dict) -> dict:
+    """Run one independent 1 kHz Sim2Sim vel-gate trial (optionally recording video for trial 0 of sequence/custom)."""
+    ckpt = str(job["ckpt"])
+    name = str(job["profile"])
+    trial = int(job["trial"])
+    base_seed = int(job["seed"])
+    duration_s = float(job["duration_s"])
+    sched = job["schedule"]
+    segments = job.get("segments")
+    lock = bool(job["lock"])
+    rec_cfg = job.get("record")
+
+    roughness = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    friction_patches = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+
+    cfg = load_cfg(ckpt)
+    src = load_vel_source(ckpt)
+    policy = load_policy(ckpt)
+    dr = sample_vel_dr(base_seed, name, trial, len(cfg.joint_names), roughness, friction_patches)
+    cmd_scale = float(dr["cmd_scale"])
+
+    m = unitree_model(dr["extra_mass"], dr["model_friction"], lock, roughness_seed=dr["roughness_seed"])
+    rob = Robot(m, cfg.joint_names)
+    pose0 = np.clip(src.stand_joint_pos + dr["init_q_noise"], cfg.soft_lower, cfg.soft_upper)
+    quat0 = _euler_zyx_to_quat(dr["init_roll_rad"], dr["init_pitch_rad"], dr["init_yaw_rad"])
+    rob.set_state(np.array([0.0, 0.0, src.stand_height], dtype=np.float64), quat0, pose0)
+    rob.place_on_ground()
+
+    sim = PDSim(rob, cfg, cfg.effort_limit)
+    imu = sim.imu = make_imu(rob, {})
+    sim.command(pose0, 0, cfg.kp * dr["kp_scale"], cfg.kd.copy())
+    core = DeployCore(cfg, policy, src)
+    core.reset(0)
+
+    n_steps = max(1, int(round(duration_s / cfg.control_dt)))
+    settle_steps = min(25, max(0, n_steps // 4))  # 0.50 s settle for any duration >= 2.0 s
+
+    lin_errs: list[float] = []
+    yaw_errs: list[float] = []
+    aborts: list[tuple[int, str]] = []
+    actual_vx: list[float] = []
+    actual_vy: list[float] = []
+    actual_wz: list[float] = []
+    cmd_vx: list[float] = []
+    cmd_vy: list[float] = []
+    cmd_wz: list[float] = []
+    max_tilt_deg = float(np.degrees(tilt_of(rob.d.qpos[rob.fq + 3 : rob.fq + 7])))
+    min_pelvis_z = float(rob.d.qpos[rob.fq + 2])
+    elbow_ids = [i for i, jn in enumerate(cfg.joint_names) if jn in ("left_elbow_joint", "right_elbow_joint")]
+    torso_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+    max_elbow_rad = float(np.max(rob.jq()[elbow_ids])) if elbow_ids else -math.inf
+    torso_wxy_sqs: list[float] = []
+    fall_step = -1
+    fall_seg_idx = -1
+
+    seg_acc: list[dict] | None = None
+    cur_seg_idx = 0
+    if segments:
+        seg_acc = [
+            {
+                "name": str(s["name"]),
+                "t_start": float(s["t_start"]),
+                "t_end": float(s["t_end"]),
+                "settle_s": float(s["settle_s"]),
+                "steady_window": list(s["steady_window"]),
+                "cmd_vel_nominal": [float(v) for v in s["cmd_vel"]],
+                "cmd_vel": [float(v * cmd_scale) for v in s["cmd_vel"]],
+                "steps": 0,
+                "steady_steps": 0,
+                "fell": False,
+                "lin_errs": [],
+                "yaw_errs": [],
+                "actual_vx": [],
+                "actual_vy": [],
+                "actual_wz": [],
+                "cmd_vx": [],
+                "cmd_vy": [],
+                "cmd_wz": [],
+                "max_tilt_deg": -math.inf,
+                "min_pelvis_z": math.inf,
+                "max_elbow_rad": -math.inf,
+                "torso_wxy_sqs": [],
+            }
+            for s in segments
+        ]
+
+    renderer = None
+    d_vis = None
+    cam = None
+    opt = None
+    look = None
+    stride = 1
+    actual_fps = 25.0
+    mp4_path: Path | None = None
+    json_path: Path | None = None
+    traj_t: list[float] = []
+    traj_segment: list[str] = []
+    traj_cmd_vel: list[list[float]] = []
+    traj_actual_vel: list[list[float]] = []
+    traj_pelvis_z: list[float] = []
+    traj_tilt_deg: list[float] = []
+
+    try:
+        if rec_cfg is not None:
+            import imageio.v2 as imageio  # noqa: PLC0415
+
+            _ensure_headless_gl()
+            rec_w, rec_h, rec_fps = int(rec_cfg["width"]), int(rec_cfg["height"]), int(rec_cfg["fps"])
+            mp4_path = Path(rec_cfg["mp4_path"])
+            json_path = Path(rec_cfg["json_path"])
+            mp4_path.parent.mkdir(parents=True, exist_ok=True)
+            m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), rec_w)
+            m.vis.global_.offheight = max(int(m.vis.global_.offheight), rec_h)
+            stride = max(int(round(1.0 / (cfg.control_dt * rec_fps))), 1)
+            actual_fps = 1.0 / (cfg.control_dt * stride)
+            renderer = mujoco.Renderer(m, height=rec_h, width=rec_w)
+            d_vis = mujoco.MjData(m)
+            cam = mujoco.MjvCamera()
+            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam.azimuth = 135.0
+            cam.elevation = -15.0
+            cam.distance = 3.0
+            opt = mujoco.MjvOption()
+            writer_ctx = imageio.get_writer(
+                mp4_path,
+                fps=actual_fps,
+                codec="libx264",
+                quality=7,
+                macro_block_size=8,
+                pixelformat="yuv420p",
+                ffmpeg_params=["-movflags", "+faststart"],
+            )
+        else:
+            writer_ctx = nullcontext(None)
+
+        st = 0
+        with writer_ctx as writer:
+            for st in range(n_steps):
+                t_s = round(st * cfg.control_dt, 9)
+                if seg_acc is not None:
+                    while cur_seg_idx + 1 < len(seg_acc) and t_s + 1e-9 >= seg_acc[cur_seg_idx + 1]["t_start"]:
+                        cur_seg_idx += 1
+                    cur_seg = seg_acc[cur_seg_idx]
+                    seg_name = cur_seg["name"]
+                    c_raw = tuple(cur_seg["cmd_vel"])
+                else:
+                    cur_seg = None
+                    seg_name = name
+                    c0 = gc.eval_cmd_vel_schedule(sched, t_s)
+                    c_raw = (c0[0] * cmd_scale, c0[1] * cmd_scale, c0[2] * cmd_scale)
+
+                q, dq, gyro, quat = rob.state()
+                if imu is not None:
+                    gyro, quat = imu.observe(gyro, quat, core.frame)
+                r = core.step(q, dq, gyro, quat, advance=(name != "standby"), cmd_vel=c_raw)
+                sim.frame = st
+                sim.command(r.q_target, dr["latency_ms"])
+                if r.abort:
+                    aborts.append((st, r.abort))
+                for _ in range(20):
+                    sim.step_ms()
+
+                quat_now = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
+                pelvis_z = float(rob.d.qpos[rob.fq + 2])
+                tilt_deg = float(np.degrees(tilt_of(quat_now)))
+                max_tilt_deg = max(max_tilt_deg, tilt_deg)
+                min_pelvis_z = min(min_pelvis_z, pelvis_z)
+                elbow_step = float(np.max(rob.jq()[elbow_ids])) if elbow_ids else float("nan")
+                if math.isfinite(elbow_step):
+                    max_elbow_rad = max(max_elbow_rad, elbow_step)
+                torso_wxy_sq = float("nan")
+                if torso_id >= 0:
+                    _v6 = np.zeros(6, dtype=np.float64)
+                    mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, torso_id, _v6, 1)
+                    torso_wxy_sq = float(_v6[0] * _v6[0] + _v6[1] * _v6[1])
+                    torso_wxy_sqs.append(torso_wxy_sq)
+                vw = rob.d.qvel[rob.fv : rob.fv + 3]
+                yaw = math.atan2(
+                    2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]),
+                    1.0 - 2.0 * (quat_now[2] ** 2 + quat_now[3] ** 2),
+                )
+                vx_h = float(math.cos(yaw) * vw[0] + math.sin(yaw) * vw[1])
+                vy_h = float(-math.sin(yaw) * vw[0] + math.cos(yaw) * vw[1])
+                wz_w = float(quat_to_mat(quat_now)[2] @ rob.d.qvel[rob.fv + 3 : rob.fv + 6])
+                did_fall = fell(rob)
+
+                if cur_seg is not None:
+                    cur_seg["steps"] += 1
+                    cur_seg["max_tilt_deg"] = max(cur_seg["max_tilt_deg"], tilt_deg)
+                    cur_seg["min_pelvis_z"] = min(cur_seg["min_pelvis_z"], pelvis_z)
+                    if math.isfinite(elbow_step):
+                        cur_seg["max_elbow_rad"] = max(cur_seg["max_elbow_rad"], elbow_step)
+                    if math.isfinite(torso_wxy_sq):
+                        cur_seg["torso_wxy_sqs"].append(torso_wxy_sq)
+                    if did_fall:
+                        cur_seg["fell"] = True
+
+                if writer is not None and (st % stride == 0 or did_fall):
+                    d_vis.qpos[:] = rob.d.qpos
+                    d_vis.time = rob.d.time
+                    mujoco.mj_kinematics(m, d_vis)
+                    mujoco.mj_camlight(m, d_vis)
+                    target = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1]), 0.8], dtype=np.float64)
+                    look = target if look is None else 0.75 * look + 0.25 * target
+                    cam.lookat[:] = look
+                    renderer.update_scene(d_vis, camera=cam, scene_option=opt)
+                    writer.append_data(renderer.render())
+                    cmd_v = [0.0, 0.0, 0.0] if r.cmd_vel is None else [float(r.cmd_vel[0]), float(r.cmd_vel[1]), float(r.cmd_vel[2])]
+                    traj_t.append(round((st + 1) * cfg.control_dt, 4))
+                    traj_segment.append(seg_name)
+                    traj_cmd_vel.append([round(x, 4) for x in cmd_v])
+                    traj_actual_vel.append([round(vx_h, 4), round(vy_h, 4), round(wz_w, 4)])
+                    traj_pelvis_z.append(round(pelvis_z, 4))
+                    traj_tilt_deg.append(round(tilt_deg, 2))
+
+                if did_fall:
+                    fall_step = st
+                    fall_seg_idx = cur_seg_idx if cur_seg is not None else -1
+                    break
+
+                if r.cmd_vel is not None:
+                    lin_err = math.hypot(vx_h - r.cmd_vel[0], vy_h - r.cmd_vel[1])
+                    yaw_err = abs(wz_w - r.cmd_vel[2])
+                    if st >= settle_steps:
+                        lin_errs.append(lin_err)
+                        yaw_errs.append(yaw_err)
+                        actual_vx.append(vx_h)
+                        actual_vy.append(vy_h)
+                        actual_wz.append(wz_w)
+                        cmd_vx.append(float(r.cmd_vel[0]))
+                        cmd_vy.append(float(r.cmd_vel[1]))
+                        cmd_wz.append(float(r.cmd_vel[2]))
+                    if cur_seg is not None and (t_s + 1e-9 >= cur_seg["t_start"] + cur_seg["settle_s"]):
+                        cur_seg["steady_steps"] += 1
+                        cur_seg["lin_errs"].append(lin_err)
+                        cur_seg["yaw_errs"].append(yaw_err)
+                        cur_seg["actual_vx"].append(vx_h)
+                        cur_seg["actual_vy"].append(vy_h)
+                        cur_seg["actual_wz"].append(wz_w)
+                        cur_seg["cmd_vx"].append(float(r.cmd_vel[0]))
+                        cur_seg["cmd_vy"].append(float(r.cmd_vel[1]))
+                        cur_seg["cmd_wz"].append(float(r.cmd_vel[2]))
+    finally:
+        if renderer is not None:
+            renderer.close()
+
+    dr_summary = {
+        "nominal": bool(dr["nominal"]),
+        "trial_seed": int(dr["trial_seed"]),
+        "latency_ms": int(dr["latency_ms"]),
+        "kp_scale": round(float(dr["kp_scale"]), 6),
+        "extra_mass": round(float(dr["extra_mass"]), 6),
+        "friction": round(float(dr["friction"]), 6) if dr["friction"] is not None else None,
+        "init_yaw_rad": round(float(dr["init_yaw_rad"]), 6),
+        "init_roll_rad": round(float(dr["init_roll_rad"]), 6),
+        "init_pitch_rad": round(float(dr["init_pitch_rad"]), 6),
+        "init_q_noise_max": round(float(dr["init_q_noise_max"]), 6),
+        "init_q_noise_rms": round(float(dr["init_q_noise_rms"]), 6),
+        "cmd_scale": round(float(dr["cmd_scale"]), 6),
+        "roughness_seed": int(dr["roughness_seed"]),
+    }
+
+    row: dict = {
+        "profile": name,
+        "trial": trial,
+        "duration_s": duration_s,
+        "dr": dr_summary,
+        "steps": st + 1,
+        "fall": fall_step >= 0,
+        "fall_step": fall_step,
+        "n_aborts": len(aborts),
+        "first_abort": list(aborts[0]) if aborts else None,
+        "lin_vel_rmse": float(np.sqrt(np.mean(np.square(lin_errs)))) if lin_errs else float("nan"),
+        "yaw_vel_rmse": float(np.sqrt(np.mean(np.square(yaw_errs)))) if yaw_errs else float("nan"),
+        "max_tilt_deg": max_tilt_deg,
+        "min_pelvis_z": min_pelvis_z,
+        "max_elbow_rad": max_elbow_rad if math.isfinite(max_elbow_rad) else float("nan"),
+        "elbow_hyperext": bool(math.isfinite(max_elbow_rad) and max_elbow_rad > 1.57),
+        "torso_ang_vel_xy_rms": float(np.sqrt(np.mean(torso_wxy_sqs))) if torso_wxy_sqs else float("nan"),
+        "mean_actual_vx": float(np.mean(actual_vx)) if actual_vx else float("nan"),
+        "mean_actual_vy": float(np.mean(actual_vy)) if actual_vy else float("nan"),
+        "mean_actual_wz": float(np.mean(actual_wz)) if actual_wz else float("nan"),
+        "mean_cmd_vx": float(np.mean(cmd_vx)) if cmd_vx else float("nan"),
+        "mean_cmd_vy": float(np.mean(cmd_vy)) if cmd_vy else float("nan"),
+        "mean_cmd_wz": float(np.mean(cmd_wz)) if cmd_wz else float("nan"),
+        "max_vfrac": float(sim.vmax),
+        "final_xy": [float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1])],
+    }
+
+    if seg_acc is not None:
+        seg_out: dict[str, dict] = {}
+        for idx, sa in enumerate(seg_acc):
+            reached = sa["steps"] > 0
+            survived = (fall_step < 0) or (idx < fall_seg_idx)
+            seg_out[sa["name"]] = {
+                "t_start": sa["t_start"],
+                "t_end": sa["t_end"],
+                "settle_s": sa["settle_s"],
+                "steady_window": sa["steady_window"],
+                "cmd_vel": sa["cmd_vel"],
+                "steps": int(sa["steps"]),
+                "steady_steps": int(sa["steady_steps"]),
+                "reached": bool(reached),
+                "survived": bool(survived),
+                "fell": bool(sa["fell"]),
+                "lin_vel_rmse": float(np.sqrt(np.mean(np.square(sa["lin_errs"])))) if sa["lin_errs"] else float("nan"),
+                "yaw_vel_rmse": float(np.sqrt(np.mean(np.square(sa["yaw_errs"])))) if sa["yaw_errs"] else float("nan"),
+                "max_tilt_deg": float(sa["max_tilt_deg"]) if reached else float("nan"),
+                "min_pelvis_z": float(sa["min_pelvis_z"]) if reached else float("nan"),
+                "max_elbow_rad": float(sa["max_elbow_rad"]) if reached and math.isfinite(sa["max_elbow_rad"]) else float("nan"),
+                "torso_ang_vel_xy_rms": float(np.sqrt(np.mean(sa["torso_wxy_sqs"]))) if sa["torso_wxy_sqs"] else float("nan"),
+                "mean_actual_vx": float(np.mean(sa["actual_vx"])) if sa["actual_vx"] else float("nan"),
+                "mean_actual_vy": float(np.mean(sa["actual_vy"])) if sa["actual_vy"] else float("nan"),
+                "mean_actual_wz": float(np.mean(sa["actual_wz"])) if sa["actual_wz"] else float("nan"),
+                "mean_cmd_vx": float(np.mean(sa["cmd_vx"])) if sa["cmd_vx"] else float("nan"),
+                "mean_cmd_vy": float(np.mean(sa["cmd_vy"])) if sa["cmd_vy"] else float("nan"),
+                "mean_cmd_wz": float(np.mean(sa["cmd_wz"])) if sa["cmd_wz"] else float("nan"),
+            }
+        row["segments"] = seg_out
+
+    if mp4_path is not None and json_path is not None:
+        row["video"] = str(mp4_path)
+        row["sidecar"] = str(json_path)
+        row["video_frames"] = len(traj_t)
+        row["video_fps"] = actual_fps
+        sidecar = {
+            "tag": str(rec_cfg["tag"]),
+            "ckpt": ckpt,
+            "roughness": roughness,
+            "friction_patches": friction_patches,
+            "fps": actual_fps,
+            "width": int(rec_cfg["width"]),
+            "height": int(rec_cfg["height"]),
+            "num_frames": len(traj_t),
+            "actual_vel_cols": ["vx_h", "vy_h", "wz_w"],
+            **({"segments_schedule": segments} if segments else {}),
+            **row,
+            "t": traj_t,
+            "segment": traj_segment,
+            "cmd_vel": traj_cmd_vel,
+            "actual_vel": traj_actual_vel,
+            "pelvis_z": traj_pelvis_z,
+            "tilt_deg": traj_tilt_deg,
+        }
+        json_path.write_text(json.dumps(strip(sidecar), indent=1))
+
+    return row
+
+
+def _stat_dist(vals, *, include_min: bool = False, include_p05: bool = False) -> dict[str, float | None]:
+    xs = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+    keys = ["mean", "std", "p50", "p95", "max"]
+    if include_p05:
+        keys.append("p05")
+    if include_min:
+        keys.append("min")
+    if not xs:
+        return {k: None for k in keys}
+    a = np.asarray(xs, dtype=np.float64)
+    out: dict[str, float | None] = {
+        "mean": float(np.mean(a)),
+        "std": float(np.std(a, ddof=0)),
+        "p50": float(np.percentile(a, 50)),
+        "p95": float(np.percentile(a, 95)),
+        "max": float(np.max(a)),
+    }
+    if include_p05:
+        out["p05"] = float(np.percentile(a, 5))
+    if include_min:
+        out["min"] = float(np.min(a))
+    return out
+
+
+def _finite_mean(vals) -> float | None:
+    xs = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+    return float(np.mean(xs)) if xs else None
+
+
+def _aggregate_vel_profile(name: str, prof_meta: dict, trs: list[dict]) -> dict:
+    trs = sorted(trs, key=lambda r: int(r["trial"]))
+    n_tr = len(trs)
+    n_surv = sum(not r["fall"] for r in trs)
+    n_ab_free = sum(int(r["n_aborts"]) == 0 for r in trs)
+    nom = trs[0]
+
+    lin_s = _stat_dist([r["lin_vel_rmse"] for r in trs])
+    yaw_s = _stat_dist([r["yaw_vel_rmse"] for r in trs])
+    tilt_s = _stat_dist([r["max_tilt_deg"] for r in trs])
+    z_s = _stat_dist([r["min_pelvis_z"] for r in trs], include_min=True, include_p05=True)
+    vf_s = _stat_dist([r["max_vfrac"] for r in trs])
+    elb_s = _stat_dist([r.get("max_elbow_rad") for r in trs])
+    tw_s = _stat_dist([r.get("torso_ang_vel_xy_rms") for r in trs])
+
+    row: dict = {
+        "profile": name,
+        "duration_s": float(prof_meta["duration_s"]),
+        "n_trials": int(n_tr),
+        "n_survived": int(n_surv),
+        "n_falls": int(n_tr - n_surv),
+        "survival_rate": float(n_surv / n_tr) if n_tr else 0.0,
+        "n_abort_free": int(n_ab_free),
+        "abort_free_rate": float(n_ab_free / n_tr) if n_tr else 0.0,
+        "n_aborts": int(sum(int(r["n_aborts"]) for r in trs)),
+        "fall": bool(n_surv < n_tr),
+        "fall_step": int(nom["fall_step"]),
+        "steps": int(nom["steps"]),
+        "lin_vel_rmse": lin_s["mean"],
+        "lin_vel_rmse_mean": lin_s["mean"],
+        "lin_vel_rmse_std": lin_s["std"],
+        "lin_vel_rmse_p50": lin_s["p50"],
+        "lin_vel_rmse_p95": lin_s["p95"],
+        "lin_vel_rmse_max": lin_s["max"],
+        "yaw_vel_rmse": yaw_s["mean"],
+        "yaw_vel_rmse_mean": yaw_s["mean"],
+        "yaw_vel_rmse_std": yaw_s["std"],
+        "yaw_vel_rmse_p50": yaw_s["p50"],
+        "yaw_vel_rmse_p95": yaw_s["p95"],
+        "yaw_vel_rmse_max": yaw_s["max"],
+        "max_tilt_deg": tilt_s["max"],
+        "max_tilt_deg_mean": tilt_s["mean"],
+        "max_tilt_deg_p95": tilt_s["p95"],
+        "max_tilt_deg_max": tilt_s["max"],
+        "min_pelvis_z": z_s["min"],
+        "min_pelvis_z_mean": z_s["mean"],
+        "min_pelvis_z_p05": z_s["p05"],
+        "min_pelvis_z_min": z_s["min"],
+        "max_vfrac": vf_s["max"],
+        "max_vfrac_mean": vf_s["mean"],
+        "max_vfrac_p95": vf_s["p95"],
+        "max_vfrac_max": vf_s["max"],
+        "max_elbow_rad": elb_s["max"],
+        "max_elbow_rad_mean": elb_s["mean"],
+        "max_elbow_rad_p95": elb_s["p95"],
+        "max_elbow_rad_max": elb_s["max"],
+        "elbow_hyperext": bool(elb_s["max"] is not None and elb_s["max"] > 1.57),
+        "torso_ang_vel_xy_rms": tw_s["mean"],
+        "torso_ang_vel_xy_rms_mean": tw_s["mean"],
+        "torso_ang_vel_xy_rms_p95": tw_s["p95"],
+        "torso_ang_vel_xy_rms_max": tw_s["max"],
+        "mean_actual_vx": _finite_mean([r["mean_actual_vx"] for r in trs]),
+        "mean_actual_vy": _finite_mean([r["mean_actual_vy"] for r in trs]),
+        "mean_actual_wz": _finite_mean([r["mean_actual_wz"] for r in trs]),
+        "mean_cmd_vx": _finite_mean([r["mean_cmd_vx"] for r in trs]),
+        "mean_cmd_vy": _finite_mean([r["mean_cmd_vy"] for r in trs]),
+        "mean_cmd_wz": _finite_mean([r["mean_cmd_wz"] for r in trs]),
+        "nominal_fall": bool(nom["fall"]),
+        "nominal_lin_vel_rmse": nom["lin_vel_rmse"],
+        "nominal_yaw_vel_rmse": nom["yaw_vel_rmse"],
+        "nominal_max_tilt_deg": nom["max_tilt_deg"],
+        "nominal_min_pelvis_z": nom["min_pelvis_z"],
+        "nominal_max_vfrac": nom["max_vfrac"],
+        "nominal_max_elbow_rad": nom.get("max_elbow_rad"),
+        "nominal_torso_ang_vel_xy_rms": nom.get("torso_ang_vel_xy_rms"),
+        "final_xy": nom["final_xy"],
+    }
+
+    if prof_meta.get("segments"):
+        agg_segs: dict[str, dict] = {}
+        for s_def in prof_meta["segments"]:
+            sn = str(s_def["name"])
+            seg_list = [r["segments"][sn] for r in trs if "segments" in r and sn in r["segments"]]
+            n_reached = sum(bool(s["reached"]) for s in seg_list)
+            n_seg_surv = sum(bool(s["survived"]) for s in seg_list)
+            slin = _stat_dist([s["lin_vel_rmse"] for s in seg_list])
+            syaw = _stat_dist([s["yaw_vel_rmse"] for s in seg_list])
+            stilt = _stat_dist([s["max_tilt_deg"] for s in seg_list])
+            sz = _stat_dist([s["min_pelvis_z"] for s in seg_list], include_min=True, include_p05=True)
+            selb = _stat_dist([s.get("max_elbow_rad") for s in seg_list])
+            stw = _stat_dist([s.get("torso_ang_vel_xy_rms") for s in seg_list])
+            agg_segs[sn] = {
+                "t_start": float(s_def["t_start"]),
+                "t_end": float(s_def["t_end"]),
+                "settle_s": float(s_def["settle_s"]),
+                "steady_window": list(s_def["steady_window"]),
+                "cmd_vel_nominal": list(s_def["cmd_vel"]),
+                "n_trials": int(n_tr),
+                "n_reached": int(n_reached),
+                "n_survived": int(n_seg_surv),
+                "survival_rate": float(n_seg_surv / n_tr) if n_tr else 0.0,
+                "lin_vel_rmse": slin["mean"],
+                "lin_vel_rmse_mean": slin["mean"],
+                "lin_vel_rmse_std": slin["std"],
+                "lin_vel_rmse_p50": slin["p50"],
+                "lin_vel_rmse_p95": slin["p95"],
+                "lin_vel_rmse_max": slin["max"],
+                "yaw_vel_rmse": syaw["mean"],
+                "yaw_vel_rmse_mean": syaw["mean"],
+                "yaw_vel_rmse_std": syaw["std"],
+                "yaw_vel_rmse_p50": syaw["p50"],
+                "yaw_vel_rmse_p95": syaw["p95"],
+                "yaw_vel_rmse_max": syaw["max"],
+                "max_tilt_deg": stilt["max"],
+                "max_tilt_deg_mean": stilt["mean"],
+                "max_tilt_deg_p95": stilt["p95"],
+                "max_tilt_deg_max": stilt["max"],
+                "min_pelvis_z": sz["min"],
+                "min_pelvis_z_mean": sz["mean"],
+                "min_pelvis_z_p05": sz["p05"],
+                "min_pelvis_z_min": sz["min"],
+                "max_elbow_rad": selb["max"],
+                "max_elbow_rad_max": selb["max"],
+                "torso_ang_vel_xy_rms": stw["mean"],
+                "torso_ang_vel_xy_rms_mean": stw["mean"],
+                "mean_actual_vx": _finite_mean([s["mean_actual_vx"] for s in seg_list]),
+                "mean_actual_vy": _finite_mean([s["mean_actual_vy"] for s in seg_list]),
+                "mean_actual_wz": _finite_mean([s["mean_actual_wz"] for s in seg_list]),
+                "mean_cmd_vx": _finite_mean([s["mean_cmd_vx"] for s in seg_list]),
+                "mean_cmd_vy": _finite_mean([s["mean_cmd_vy"] for s in seg_list]),
+                "mean_cmd_wz": _finite_mean([s["mean_cmd_wz"] for s in seg_list]),
+            }
+        row["segments"] = agg_segs
+
+    if "video" in nom:
+        row["video"] = nom["video"]
+        row["sidecar"] = nom["sidecar"]
+    return row
+
+
+def _aggregate_vel_summary(rows: list[dict], trial_rows: list[dict], trials_per_profile: int) -> dict:
+    total_trials = len(trial_rows)
+    total_survived = sum(not r["fall"] for r in trial_rows)
+    total_abort_free = sum(int(r["n_aborts"]) == 0 for r in trial_rows)
+    all_lin = _stat_dist([r["lin_vel_rmse"] for r in trial_rows])
+    all_yaw = _stat_dist([r["yaw_vel_rmse"] for r in trial_rows])
+    all_tilt = _stat_dist([r["max_tilt_deg"] for r in trial_rows])
+    all_z = _stat_dist([r["min_pelvis_z"] for r in trial_rows], include_min=True, include_p05=True)
+    all_vf = _stat_dist([r["max_vfrac"] for r in trial_rows])
+    all_elb = _stat_dist([r.get("max_elbow_rad") for r in trial_rows])
+    all_tw = _stat_dist([r.get("torso_ang_vel_xy_rms") for r in trial_rows])
+    seq_row = next((r for r in rows if r["profile"] == "sequence"), None)
+    return {
+        "n_profiles": len(rows),
+        "trials_per_profile": int(trials_per_profile),
+        "total_trials": int(total_trials),
+        "total_survived": int(total_survived),
+        "total_falls": int(total_trials - total_survived),
+        "overall_survival_rate": float(total_survived / total_trials) if total_trials else 0.0,
+        "overall_abort_free_rate": float(total_abort_free / total_trials) if total_trials else 0.0,
+        "overall_lin_vel_rmse_mean": all_lin["mean"],
+        "overall_lin_vel_rmse_std": all_lin["std"],
+        "overall_lin_vel_rmse_p50": all_lin["p50"],
+        "overall_lin_vel_rmse_p95": all_lin["p95"],
+        "overall_lin_vel_rmse_max": all_lin["max"],
+        "overall_yaw_vel_rmse_mean": all_yaw["mean"],
+        "overall_yaw_vel_rmse_std": all_yaw["std"],
+        "overall_yaw_vel_rmse_p50": all_yaw["p50"],
+        "overall_yaw_vel_rmse_p95": all_yaw["p95"],
+        "overall_yaw_vel_rmse_max": all_yaw["max"],
+        "overall_max_tilt_deg_mean": all_tilt["mean"],
+        "overall_max_tilt_deg_p95": all_tilt["p95"],
+        "overall_max_tilt_deg_max": all_tilt["max"],
+        "overall_min_pelvis_z_mean": all_z["mean"],
+        "overall_min_pelvis_z_p05": all_z["p05"],
+        "overall_min_pelvis_z_min": all_z["min"],
+        "overall_max_vfrac_mean": all_vf["mean"],
+        "overall_max_vfrac_p95": all_vf["p95"],
+        "overall_max_vfrac_max": all_vf["max"],
+        "overall_max_elbow_rad_mean": all_elb["mean"],
+        "overall_max_elbow_rad_p95": all_elb["p95"],
+        "overall_max_elbow_rad_max": all_elb["max"],
+        "overall_elbow_hyperext": bool(all_elb["max"] is not None and all_elb["max"] > 1.57),
+        "overall_torso_ang_vel_xy_rms_mean": all_tw["mean"],
+        "overall_torso_ang_vel_xy_rms_p95": all_tw["p95"],
+        "overall_torso_ang_vel_xy_rms_max": all_tw["max"],
+        "sequence_survival_rate": seq_row["survival_rate"] if seq_row is not None else None,
+        "survived_all": bool(total_survived == total_trials),
+    }
+
+
+def _print_vel_summary(res: dict, elapsed_s: float) -> None:
+    s = res["summary"]
+    print(
+        f"\n  VEL SUMMARY {res['ckpt']} | roughness={res['roughness']} friction_patches={res['friction_patches']} "
+        f"| trials={res['trials']}/profile ({s['total_trials']} total, seed={res['seed']}) | elapsed={elapsed_s:.1f}s",
+        flush=True,
+    )
+    print(
+        f"  {'profile':10s} | {'surv':>11s} | {'abFree':>6s} | {'lin_rmse mean+-std (p95)':>25s} | "
+        f"{'yaw_rmse mean+-std (p95)':>25s} | {'tilt m/p95/max':>16s} | {'min_z p05/min':>13s} | {'vfrac p95/max':>13s}",
+        flush=True,
+    )
+    print("  " + "-" * 136, flush=True)
+    for r in res["rows"]:
+        surv_str = f"{r['n_survived']:2d}/{r['n_trials']:<2d} ({100 * r['survival_rate']:5.1f}%)"
+        lin_str = f"{fmt(r['lin_vel_rmse_mean'], 3)}+-{fmt(r['lin_vel_rmse_std'], 3)} ({fmt(r['lin_vel_rmse_p95'], 3)})"
+        yaw_str = f"{fmt(r['yaw_vel_rmse_mean'], 3)}+-{fmt(r['yaw_vel_rmse_std'], 3)} ({fmt(r['yaw_vel_rmse_p95'], 3)})"
+        tilt_str = f"{fmt(r['max_tilt_deg_mean'], 1)}/{fmt(r['max_tilt_deg_p95'], 1)}/{fmt(r['max_tilt_deg_max'], 1)}"
+        z_str = f"{fmt(r['min_pelvis_z_p05'], 3)}/{fmt(r['min_pelvis_z_min'], 3)}"
+        vf_str = f"{fmt(r['max_vfrac_p95'], 2)}/{fmt(r['max_vfrac_max'], 2)}"
+        print(
+            f"  {r['profile']:10s} | {surv_str:>11s} | {100 * r['abort_free_rate']:5.1f}% | {lin_str:>25s} | "
+            f"{yaw_str:>25s} | {tilt_str:>16s} | {z_str:>13s} | {vf_str:>13s}",
+            flush=True,
+        )
+    seq_row = next((r for r in res["rows"] if r["profile"] == "sequence" and "segments" in r), None)
+    if seq_row is not None:
+        print(
+            f"\n  SEQUENCE SEGMENTS (duration={seq_row['duration_s']:.1f}s, steady-state skips initial transition settle):",
+            flush=True,
+        )
+        print(
+            f"  {'segment':11s} | {'window [s]':>13s} | {'cmd (vx,vy,wz)':>18s} | {'surv':>11s} | "
+            f"{'lin_rmse mean+-std (p95)':>25s} | {'yaw_rmse mean+-std (p95)':>25s} | {'tilt m/max':>11s} | {'min_z':>6s}",
+            flush=True,
+        )
+        print("  " + "-" * 136, flush=True)
+        for sn, seg in seq_row["segments"].items():
+            win = f"[{seg['t_start']:4.1f},{seg['t_end']:4.1f})"
+            cv = seg["cmd_vel_nominal"]
+            cmd_str = f"({cv[0]:+.2f},{cv[1]:+.2f},{cv[2]:+.2f})"
+            surv_str = f"{seg['n_survived']:2d}/{seg['n_trials']:<2d} ({100 * seg['survival_rate']:5.1f}%)"
+            lin_str = f"{fmt(seg['lin_vel_rmse_mean'], 3)}+-{fmt(seg['lin_vel_rmse_std'], 3)} ({fmt(seg['lin_vel_rmse_p95'], 3)})"
+            yaw_str = f"{fmt(seg['yaw_vel_rmse_mean'], 3)}+-{fmt(seg['yaw_vel_rmse_std'], 3)} ({fmt(seg['yaw_vel_rmse_p95'], 3)})"
+            tilt_str = f"{fmt(seg['max_tilt_deg_mean'], 1)}/{fmt(seg['max_tilt_deg_max'], 1)}"
+            print(
+                f"  {sn:11s} | {win:>13s} | {cmd_str:>18s} | {surv_str:>11s} | "
+                f"{lin_str:>25s} | {yaw_str:>25s} | {tilt_str:>11s} | {fmt(seg['min_pelvis_z_min'], 3):>6s}",
+                flush=True,
+            )
+    seq_surv_txt = f"{100 * s['sequence_survival_rate']:.1f}%" if s["sequence_survival_rate"] is not None else "n/a"
+    print(
+        f"  OVERALL: {s['total_survived']}/{s['total_trials']} survived ({100 * s['overall_survival_rate']:.1f}%), "
+        f"abort-free {100 * s['overall_abort_free_rate']:.1f}%, "
+        f"lin_rmse mean={fmt(s['overall_lin_vel_rmse_mean'], 3)} p95={fmt(s['overall_lin_vel_rmse_p95'], 3)}, "
+        f"yaw_rmse mean={fmt(s['overall_yaw_vel_rmse_mean'], 3)} p95={fmt(s['overall_yaw_vel_rmse_p95'], 3)}, "
+        f"tilt p95={fmt(s['overall_max_tilt_deg_p95'], 1)} max={fmt(s['overall_max_tilt_deg_max'], 1)}deg, "
+        f"torso_wxy mean={fmt(s.get('overall_torso_ang_vel_xy_rms_mean'), 3)}, "
+        f"elbow max={fmt(s.get('overall_max_elbow_rad_max'), 3)}rad, "
+        f"sequence_surv={seq_surv_txt}, survived_all={s['survived_all']}",
+        flush=True,
+    )
+
+
 def vel_gate(
     ckpt: str,
     cmd_vel_file: Path | None = None,
@@ -2109,220 +2970,143 @@ def vel_gate(
     record_fps: int = 25,
     record_width: int = 800,
     record_height: int = 450,
+    trials: int = 16,
+    workers: int = 8,
+    seed: int = 0,
+    seq_duration_s: float | None = None,
 ) -> dict:
-    """V1 omnidirectional velocity-mode Sim2Sim gate on 1 kHz torque-PD Unitree G1 MJCF."""
-    cfg = load_cfg(ckpt)
-    tbl = ART / ckpt / "loco_v1_deploy_table.npz"
-    if not tbl.exists():
-        tbl = ART / "loco_v1_deploy_table.npz"
-    src = OmniVelGoalSource.load(tbl, cfg) if tbl.exists() else OmniVelGoalSource.from_stand_pose(cfg)
-    policy = load_policy(ckpt)
+    """V1 omnidirectional velocity-mode Sim2Sim gate on 1 kHz torque-PD Unitree G1 MJCF.
 
-    if cmd_vel_file is not None and cmd_vel_file.exists():
-        schedules = {"custom": gc.parse_cmd_vel_schedule(cmd_vel_file.read_text())}
-    else:
-        schedules = {
-            "standby": [(0.0, 0.0, 0.0, 0.0)],
-            "fwd": [(0.0, 0.80, 0.0, 0.0)],
-            "bwd": [(0.0, -0.50, 0.0, 0.0)],
-            "side_L": [(0.0, 0.0, 0.40, 0.0)],
-            "turn_L": [(0.0, 0.0, 0.0, 1.00)],
-            "compound": [(0.0, 0.70, 0.25, -0.60), (duration_s * 0.6, 0.0, 0.0, 0.0)],
-        }
+    Evaluates symmetric individual velocity profiles (standby, fwd, bwd, side_L/R, turn_L/R, compound) plus a
+    choreographed multi-action ``sequence`` profile over ``trials`` independent rollouts each (trial 0 = exact nominal
+    baseline; trials 1..trials-1 = deterministic per-(profile, trial) seeded DR). When ``record_dir`` is provided,
+    records ONLY the single choreographed ``sequence`` video (or ``custom`` when ``cmd_vel_file`` is given) on nominal
+    trial 0 with an isolated ``d_vis`` for bit-exact physics parity vs ``record_dir=None``.
+    """
+    if trials < 1:
+        raise ValueError(f"trials must be >= 1, got {trials}")
+    if duration_s <= 0.0:
+        raise ValueError(f"duration_s must be positive, got {duration_s}")
+    if seq_duration_s is not None and seq_duration_s <= 0.0:
+        raise ValueError(f"seq_duration_s must be positive, got {seq_duration_s}")
 
-    m = unitree_model(0.0, 0.8, lock)
     rec_dir = Path(record_dir) if record_dir is not None else None
-    roughness = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
-    friction_patches = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
-    imageio = None
-    renderer = None
-    d_vis = None
-    stride = 1
-    actual_fps = float(record_fps)
     if rec_dir is not None:
         if record_fps <= 0 or record_width <= 0 or record_height <= 0:
             raise ValueError(f"record_fps/width/height must be positive, got {record_fps}/{record_width}x{record_height}")
-        import imageio.v2 as imageio  # noqa: PLC0415
-
         rec_dir.mkdir(parents=True, exist_ok=True)
-        m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), int(record_width))
-        m.vis.global_.offheight = max(int(m.vis.global_.offheight), int(record_height))
-        stride = max(int(round(1.0 / (cfg.control_dt * record_fps))), 1)
-        actual_fps = 1.0 / (cfg.control_dt * stride)
-        renderer = mujoco.Renderer(m, height=int(record_height), width=int(record_width))
-        d_vis = mujoco.MjData(m)
 
-    rows = []
-    n_steps = max(1, int(round(duration_s / cfg.control_dt)))
-    try:
-        for name, sched in schedules.items():
-            rob = Robot(m, cfg.joint_names)
-            pose0 = np.clip(src.stand_joint_pos, cfg.soft_lower, cfg.soft_upper)
-            rob.set_state(np.array([0.0, 0.0, src.stand_height]), np.array([1.0, 0.0, 0.0, 0.0]), pose0)
-            rob.place_on_ground()
-            sim = PDSim(rob, cfg, cfg.effort_limit)
-            imu = sim.imu = make_imu(rob, {})
-            sim.command(pose0, 0, cfg.kp.copy(), cfg.kd.copy())
-            core = DeployCore(cfg, policy, src)
-            core.reset(0)
+    roughness = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    friction_patches = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+    profiles, record_profile = build_vel_profiles(
+        duration_s=duration_s,
+        seq_duration_s=seq_duration_s,
+        cmd_vel_file=cmd_vel_file,
+    )
+    profile_order = list(profiles.keys())
 
-            lin_errs, yaw_errs, aborts = [], [], []
-            actual_vx, actual_vy, actual_wz = [], [], []
-            cmd_vx, cmd_vy, cmd_wz = [], [], []
-            max_tilt_deg = float(np.degrees(tilt_of(rob.d.qpos[rob.fq + 3 : rob.fq + 7])))
-            min_pelvis_z = float(rob.d.qpos[rob.fq + 2])
-            fall_step = -1
-
-            mp4_path = rec_dir / f"{record_tag}__{ckpt}__{name}.mp4" if rec_dir is not None else None
-            json_path = rec_dir / f"{record_tag}__{ckpt}__{name}.json" if rec_dir is not None else None
-            traj_t: list[float] = []
-            traj_cmd_vel: list[list[float]] = []
-            traj_actual_vel: list[list[float]] = []
-            traj_pelvis_z: list[float] = []
-            traj_tilt_deg: list[float] = []
-            cam = None
-            opt = None
-            look = None
-            if renderer is not None:
-                cam = mujoco.MjvCamera()
-                cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-                cam.azimuth = 135.0
-                cam.elevation = -15.0
-                cam.distance = 3.0
-                opt = mujoco.MjvOption()
-
-            writer_ctx = (
-                imageio.get_writer(
-                    mp4_path,
-                    fps=actual_fps,
-                    codec="libx264",
-                    quality=7,
-                    macro_block_size=8,
-                    ffmpeg_params=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
-                )
-                if mp4_path is not None
-                else nullcontext(None)
-            )
-            with writer_ctx as writer:
-                for st in range(n_steps):
-                    t_s = st * cfg.control_dt
-                    c_raw = gc.eval_cmd_vel_schedule(sched, t_s)
-                    q, dq, gyro, quat = rob.state()
-                    if imu is not None:
-                        gyro, quat = imu.observe(gyro, quat, core.frame)
-                    r = core.step(q, dq, gyro, quat, advance=(name != "standby"), cmd_vel=c_raw)
-                    sim.frame = st
-                    sim.command(r.q_target, 5)
-                    if r.abort:
-                        aborts.append((st, r.abort))
-                    for _ in range(20):
-                        sim.step_ms()
-                    quat_now = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
-                    pelvis_z = float(rob.d.qpos[rob.fq + 2])
-                    tilt_deg = float(np.degrees(tilt_of(quat_now)))
-                    max_tilt_deg = max(max_tilt_deg, tilt_deg)
-                    min_pelvis_z = min(min_pelvis_z, pelvis_z)
-                    vw = rob.d.qvel[rob.fv : rob.fv + 3]
-                    yaw = math.atan2(
-                        2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]),
-                        1.0 - 2.0 * (quat_now[2] ** 2 + quat_now[3] ** 2),
-                    )
-                    vx_h = float(math.cos(yaw) * vw[0] + math.sin(yaw) * vw[1])
-                    vy_h = float(-math.sin(yaw) * vw[0] + math.cos(yaw) * vw[1])
-                    wz_w = float(quat_to_mat(quat_now)[2] @ rob.d.qvel[rob.fv + 3 : rob.fv + 6])
-                    did_fall = fell(rob)
-                    if writer is not None and (st % stride == 0 or did_fall):
-                        d_vis.qpos[:] = rob.d.qpos
-                        d_vis.time = rob.d.time
-                        mujoco.mj_kinematics(m, d_vis)
-                        mujoco.mj_camlight(m, d_vis)
-                        target = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1]), 0.8], dtype=np.float64)
-                        look = target if look is None else 0.75 * look + 0.25 * target
-                        cam.lookat[:] = look
-                        renderer.update_scene(d_vis, camera=cam, scene_option=opt)
-                        writer.append_data(renderer.render())
-                        cmd_v = [0.0, 0.0, 0.0] if r.cmd_vel is None else [float(r.cmd_vel[0]), float(r.cmd_vel[1]), float(r.cmd_vel[2])]
-                        traj_t.append(round((st + 1) * cfg.control_dt, 4))
-                        traj_cmd_vel.append([round(x, 4) for x in cmd_v])
-                        traj_actual_vel.append([round(vx_h, 4), round(vy_h, 4), round(wz_w, 4)])
-                        traj_pelvis_z.append(round(pelvis_z, 4))
-                        traj_tilt_deg.append(round(tilt_deg, 2))
-                    if did_fall:
-                        fall_step = st
-                        break
-                    if st >= 25 and r.cmd_vel is not None:
-                        lin_errs.append(math.hypot(vx_h - r.cmd_vel[0], vy_h - r.cmd_vel[1]))
-                        yaw_errs.append(abs(wz_w - r.cmd_vel[2]))
-                        actual_vx.append(vx_h)
-                        actual_vy.append(vy_h)
-                        actual_wz.append(wz_w)
-                        cmd_vx.append(float(r.cmd_vel[0]))
-                        cmd_vy.append(float(r.cmd_vel[1]))
-                        cmd_wz.append(float(r.cmd_vel[2]))
-            row = {
-                "profile": name,
-                "steps": st + 1,
-                "fall": fall_step >= 0,
-                "fall_step": fall_step,
-                "n_aborts": len(aborts),
-                "first_abort": list(aborts[0]) if aborts else None,
-                "lin_vel_rmse": float(np.sqrt(np.mean(np.square(lin_errs)))) if lin_errs else 0.0,
-                "yaw_vel_rmse": float(np.sqrt(np.mean(np.square(yaw_errs)))) if yaw_errs else 0.0,
-                "max_tilt_deg": max_tilt_deg,
-                "min_pelvis_z": min_pelvis_z,
-                "mean_actual_vx": float(np.mean(actual_vx)) if actual_vx else 0.0,
-                "mean_actual_vy": float(np.mean(actual_vy)) if actual_vy else 0.0,
-                "mean_actual_wz": float(np.mean(actual_wz)) if actual_wz else 0.0,
-                "mean_cmd_vx": float(np.mean(cmd_vx)) if cmd_vx else 0.0,
-                "mean_cmd_vy": float(np.mean(cmd_vy)) if cmd_vy else 0.0,
-                "mean_cmd_wz": float(np.mean(cmd_wz)) if cmd_wz else 0.0,
-                "max_vfrac": float(sim.vmax),
-                "final_xy": [float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1])],
-            }
-            if mp4_path is not None and json_path is not None:
-                row["video"] = str(mp4_path)
-                row["sidecar"] = str(json_path)
-                sidecar = {
+    pool_jobs: list[dict] = []
+    rec_job: dict | None = None
+    for name in profile_order:
+        meta = profiles[name]
+        for trial in range(int(trials)):
+            rec_cfg = None
+            if rec_dir is not None and name == record_profile and trial == 0:
+                rec_cfg = {
+                    "mp4_path": str(rec_dir / f"{record_tag}__{ckpt}__{name}.mp4"),
+                    "json_path": str(rec_dir / f"{record_tag}__{ckpt}__{name}.json"),
                     "tag": record_tag,
-                    "ckpt": ckpt,
-                    "roughness": roughness,
-                    "friction_patches": friction_patches,
-                    "fps": actual_fps,
+                    "fps": int(record_fps),
                     "width": int(record_width),
                     "height": int(record_height),
-                    "num_frames": len(traj_t),
-                    "actual_vel_cols": ["vx_h", "vy_h", "wz_w"],
-                    **row,
-                    "t": traj_t,
-                    "cmd_vel": traj_cmd_vel,
-                    "actual_vel": traj_actual_vel,
-                    "pelvis_z": traj_pelvis_z,
-                    "tilt_deg": traj_tilt_deg,
                 }
-                json_path.write_text(json.dumps(strip(sidecar), indent=1))
-            rows.append(row)
-            print(
-                f"  VEL {ckpt} {name:10s} steps={row['steps']:4d} fall={row['fall']} aborts={row['n_aborts']} "
-                f"lin_rmse={row['lin_vel_rmse']:.3f} yaw_rmse={row['yaw_vel_rmse']:.3f} "
-                f"v=({row['mean_actual_vx']:+.2f},{row['mean_actual_vy']:+.2f},{row['mean_actual_wz']:+.2f}) "
-                f"tilt={row['max_tilt_deg']:.1f}deg vfrac={row['max_vfrac']:.2f}",
-                flush=True,
-            )
-            if mp4_path is not None:
-                print(f"    video -> {mp4_path} ({len(traj_t)} frames @ {actual_fps:.1f} fps)", flush=True)
-    finally:
-        if renderer is not None:
-            renderer.close()
-    res = {
+            job = {
+                "ckpt": ckpt,
+                "profile": name,
+                "trial": trial,
+                "seed": int(seed),
+                "duration_s": float(meta["duration_s"]),
+                "schedule": meta["schedule"],
+                "segments": meta["segments"],
+                "lock": bool(lock),
+                "record": rec_cfg,
+            }
+            if rec_cfg is not None:
+                rec_job = job
+            else:
+                pool_jobs.append(job)
+
+    total_jobs = len(pool_jobs) + (1 if rec_job is not None else 0)
+    t0 = time.time()
+    raw_results: list[dict] = []
+    use_pool = int(workers) > 1 and len(pool_jobs) > 1
+    progress_every = max(1, total_jobs // 6) if total_jobs >= 12 else total_jobs + 1
+
+    if use_pool:
+        n_workers = min(int(workers), len(pool_jobs))
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=_vel_mp_context()) as ex:
+            futures = [ex.submit(_vel_run_trial, job) for job in pool_jobs]
+            try:
+                if rec_job is not None:
+                    r_rec = _vel_run_trial(rec_job)
+                    raw_results.append(r_rec)
+                    print(
+                        f"  VEL video -> {r_rec['video']} ({r_rec.get('video_frames', '?')} frames @ {r_rec.get('video_fps', record_fps):.1f} fps)",
+                        flush=True,
+                    )
+                for fut in as_completed(futures):
+                    raw_results.append(fut.result())
+                    done = len(raw_results)
+                    if done % progress_every == 0 or done == total_jobs:
+                        print(f"  VEL [{time.time() - t0:.0f} s] {done}/{total_jobs} trials done", flush=True)
+            except Exception:
+                for fut in futures:
+                    fut.cancel()
+                raise
+    else:
+        all_jobs = ([rec_job] if rec_job is not None else []) + pool_jobs
+        for job in all_jobs:
+            r = _vel_run_trial(job)
+            raw_results.append(r)
+            if "video" in r:
+                print(
+                    f"  VEL video -> {r['video']} ({r.get('video_frames', '?')} frames @ {r.get('video_fps', record_fps):.1f} fps)",
+                    flush=True,
+                )
+
+    prof_idx = {name: i for i, name in enumerate(profile_order)}
+    trial_rows = sorted(raw_results, key=lambda r: (prof_idx[r["profile"]], int(r["trial"])))
+    by_prof: dict[str, list[dict]] = {name: [] for name in profile_order}
+    for r in trial_rows:
+        by_prof[r["profile"]].append(r)
+
+    rows = [_aggregate_vel_profile(name, profiles[name], by_prof[name]) for name in profile_order]
+    summary = _aggregate_vel_summary(rows, trial_rows, int(trials))
+
+    seq_dur_out = float(profiles["sequence"]["duration_s"]) if "sequence" in profiles else float(duration_s)
+    res: dict = {
         "ckpt": ckpt,
+        "free_walk": bool(load_cfg(ckpt).free_walk),
         "duration_s": float(duration_s),
+        "seq_duration_s": seq_dur_out,
+        "trials": int(trials),
+        "seed": int(seed),
         "roughness": roughness,
         "friction_patches": friction_patches,
+        "profiles": profile_order,
+        "summary": summary,
         "rows": rows,
-        "survived_all": all(not r["fall"] for r in rows),
+        "trial_rows": trial_rows,
+        "survived_all": summary["survived_all"],
     }
     if rec_dir is not None:
         res["record_dir"] = str(rec_dir)
+        rec_row = next((r for r in rows if "video" in r), None)
+        if rec_row is not None:
+            res["video"] = rec_row["video"]
+            res["sidecar"] = rec_row["sidecar"]
+
+    _print_vel_summary(res, time.time() - t0)
     return res
 
 
@@ -2383,9 +3167,17 @@ def main() -> None:
     ap.add_argument("--cmd-vel-file", type=Path, default=None,
                     help="optional velocity schedule file ('t vx vy wz') for omnidirectional sim2sim gates")
     ap.add_argument("--vel-duration", type=float, default=8.0,
-                    help="--cmd vel: duration in seconds per velocity profile (default: 8.0)")
+                    help="--cmd vel: duration in seconds per individual velocity profile (default: 8.0)")
+    ap.add_argument("--vel-seq-duration", type=float, default=None,
+                    help=f"--cmd vel: total duration in seconds for the choreographed 'sequence' profile "
+                         f"(default: {VEL_SEQUENCE_DEFAULT_DURATION_S:.1f}, independent of --vel-duration)")
+    ap.add_argument("--vel-trials", type=int, default=16,
+                    help="--cmd vel: independent trials per profile; trial 0 is nominal baseline, trials 1..N-1 use deterministic seeded DR (default: 16)")
+    ap.add_argument("--vel-seed", type=int, default=0,
+                    help="--cmd vel: base RNG seed for multi-trial domain randomization (default: 0)")
     ap.add_argument("--record-dir", type=Path, default=None,
-                    help="--cmd vel: directory to save headless EGL .mp4 videos and per-profile .json trajectory summaries")
+                    help="--cmd vel: directory to save headless EGL .mp4 video and .json sidecar for the choreographed 'sequence' profile "
+                         "(or 'custom' with --cmd-vel-file), nominal trial 0 only")
     ap.add_argument("--record-fps", type=int, default=25,
                     help="--cmd vel --record-dir: target video frame rate (default: 25)")
     ap.add_argument("--record-width", type=int, default=800,
@@ -2469,6 +3261,10 @@ def main() -> None:
                 record_fps=a.record_fps,
                 record_width=a.record_width,
                 record_height=a.record_height,
+                trials=a.vel_trials,
+                workers=a.workers,
+                seed=a.vel_seed,
+                seq_duration_s=a.vel_seq_duration,
             )
             mark(res)
             f = REPORTS / f"sim2sim_vel_{a.tag}{wcs}_{c}.json"

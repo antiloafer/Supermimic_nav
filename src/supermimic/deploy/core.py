@@ -2,12 +2,15 @@
 
 Depends only on numpy (+ onnxruntime for inference) so it runs in the robot-side venv without torch/mjlab.
 
-Supports both:
+Supports three modes:
   1. Legacy clip-tracking mode (``Clip``, ``obs_history=10`` -> 930-D, ``goal=680-D``);
   2. V1 Omnidirectional Agile Walking velocity mode (``OmniVelGoalSource``, ``obs_history=15`` -> 1395-D,
      ``goal=692-D`` = ``g_kin(680) + c_cmd(12)``, passive ``mu_min=0.25`` feasible command cone ``Pi_F``,
      causal 2nd-order slew/jerk filter + 5-step preview ``v*_{t+5}``, smooth ``0.8 s`` ramp-to-stand,
-     and world-vertical yaw-rate divergence safety guard).
+     and world-vertical yaw-rate divergence safety guard);
+  3. V2 Pure-3D Free-Walk velocity mode (``FreeVelGoalSource``, ``obs_history=15`` -> 1395-D,
+     ``goal=3-D`` = raw clipped ``[vx*, vy*, wz*]``, zero motion table / synthesizer, optional smooth
+     stop ramp, and world-vertical yaw-rate divergence safety guard).
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ NUM_JOINTS = 29
 GOAL_FEAT_DIM = 68
 CMD_VEL_DIM = 12
 OMNI_GOAL_DIM = FUTURE * GOAL_FEAT_DIM + CMD_VEL_DIM  # 692
+FREE_GOAL_DIM = 3
 # (name, dim) of the policy observation terms, in training order.
 OBS_TERMS = (("joint_pos", 29), ("joint_vel", 29), ("base_ang_vel", 3), ("projected_gravity", 3), ("actions", 29))
 
@@ -442,6 +446,109 @@ class OmniVelGoalSource:
         return np.concatenate([g_kin, c_cmd], axis=-1).astype(np.float32)
 
 
+class FreeVelGoalSource:
+    """Pure-NumPy online ``goal[3]`` generator for Omni-Walk V2 (``free_walk``) mode.
+
+    Zero torch/mjlab dependency and zero ``.npz`` motion table: clips raw joystick commands
+    to ``([vx_min, vx_max], [-vy_max, vy_max], [-wz_max, wz_max])``, applies a smooth cosine
+    stop ramp only when ``request_stop_ramp`` is active, and outputs zeros when ``advance=False``.
+    """
+
+    def __init__(
+        self,
+        cfg: "DeployConfig",
+        stand_joint_pos: np.ndarray | None = None,
+        max_vel: tuple[float, float, float, float] = (-0.80, 1.40, 0.60, 1.60),
+        name: str = "free_vel",
+        stand_height: float = 0.757,
+    ):
+        self.cfg = cfg
+        self.name = name
+        self.stand_joint_pos = (
+            cfg.default_joint_pos.copy()
+            if stand_joint_pos is None
+            else np.asarray(stand_joint_pos, dtype=np.float64).copy()
+        )
+        self.stand_height = float(stand_height)
+        self.vx_min, self.vx_max, self.vy_max, self.wz_max = (float(x) for x in max_vel)
+        self.max_vel = (self.vx_min, self.vx_max, self.vy_max, self.wz_max)
+        self.proj_grav_upright = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        self.reset()
+
+    @classmethod
+    def from_stand_pose(
+        cls,
+        cfg: "DeployConfig",
+        stand_joint_pos: np.ndarray | None = None,
+        height: float = 0.757,
+        max_vel: tuple[float, float, float, float] = (-0.80, 1.40, 0.60, 1.60),
+    ) -> "FreeVelGoalSource":
+        return cls(cfg=cfg, stand_joint_pos=stand_joint_pos, max_vel=max_vel, name="free_vel_stand", stand_height=height)
+
+    @property
+    def num_frames(self) -> int:
+        return 1_000_000_000  # continuous open-ended locomotion stream
+
+    @property
+    def joint_pos(self) -> np.ndarray:
+        return np.repeat(self.stand_joint_pos[None, :], 2, axis=0)
+
+    @property
+    def proj_grav(self) -> np.ndarray:
+        return np.repeat(self.proj_grav_upright[None, :], 2, axis=0)
+
+    def reset(self) -> None:
+        self.last_c_cmd = np.zeros(FREE_GOAL_DIM, dtype=np.float64)
+        self._stop_ramp_rem = -1
+        self._stop_ramp_total = 0
+        self._stop_ramp_v0 = np.zeros(FREE_GOAL_DIM, dtype=np.float64)
+
+    def request_stop_ramp(self, duration_s: float = 0.8) -> None:
+        """Start a smooth cosine velocity ramp to ``[0, 0, 0]`` over ``duration_s`` seconds."""
+        steps = max(1, int(round(duration_s / max(self.cfg.control_dt, 1e-6))))
+        self._stop_ramp_total = steps
+        self._stop_ramp_rem = steps
+        self._stop_ramp_v0 = self.last_c_cmd[:3].copy()
+
+    @property
+    def stopping(self) -> bool:
+        return self._stop_ramp_rem >= 0
+
+    @property
+    def stop_done(self) -> bool:
+        return self._stop_ramp_rem == 0 and float(np.linalg.norm(self.last_c_cmd[:3])) < 1e-3
+
+    def step_goal(self, c_raw: np.ndarray | None, advance: bool = True) -> np.ndarray:
+        """Clip raw 3-D velocity command (or apply stop ramp) and return ``goal (3,)`` fp32."""
+        if not advance:
+            target = np.zeros(FREE_GOAL_DIM, dtype=np.float64)
+        elif self._stop_ramp_rem >= 0:
+            if self._stop_ramp_rem > 0:
+                self._stop_ramp_rem -= 1
+                u = 1.0 - (self._stop_ramp_rem / max(self._stop_ramp_total, 1))
+                s = 0.5 + 0.5 * math.cos(math.pi * u)  # 1 -> 0 smoothly
+                target = s * self._stop_ramp_v0
+            else:
+                target = np.zeros(FREE_GOAL_DIM, dtype=np.float64)
+        elif c_raw is None:
+            target = np.zeros(FREE_GOAL_DIM, dtype=np.float64)
+        else:
+            raw = np.asarray(c_raw, dtype=np.float64).reshape(-1)
+            if raw.size < 3 or not np.all(np.isfinite(raw[:3])):
+                target = np.zeros(FREE_GOAL_DIM, dtype=np.float64)
+            else:
+                target = np.array(
+                    [
+                        float(np.clip(raw[0], self.vx_min, self.vx_max)),
+                        float(np.clip(raw[1], -self.vy_max, self.vy_max)),
+                        float(np.clip(raw[2], -self.wz_max, self.wz_max)),
+                    ],
+                    dtype=np.float64,
+                )
+        self.last_c_cmd = target.copy()
+        return target.astype(np.float32)
+
+
 @dataclass
 class DeployConfig:
     """Robot constants dumped from the training model by supermimic.deploy.export (deploy_config.json)."""
@@ -460,14 +567,37 @@ class DeployConfig:
     obs_history: int = HISTORY
     goal_dim: int = FUTURE * GOAL_FEAT_DIM
     omni_walk: bool = False
+    free_walk: bool = False
+    elbow_soft_upper: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.free_walk:
+            if self.obs_history == HISTORY:
+                self.obs_history = OMNI_HISTORY
+            if self.goal_dim == FUTURE * GOAL_FEAT_DIM:
+                self.goal_dim = FREE_GOAL_DIM
+        elif self.omni_walk:
+            if self.obs_history == HISTORY:
+                self.obs_history = OMNI_HISTORY
+            if self.goal_dim == FUTURE * GOAL_FEAT_DIM:
+                self.goal_dim = OMNI_GOAL_DIM
 
     @classmethod
     def load(cls, path: str | Path) -> "DeployConfig":
         d = json.loads(Path(path).read_text())
         arr = lambda k: np.asarray(d[k], dtype=np.float64)  # noqa: E731
-        omni = bool(d.get("omni_walk", False))
-        default_hist = OMNI_HISTORY if omni else HISTORY
-        default_goal = OMNI_GOAL_DIM if omni else FUTURE * GOAL_FEAT_DIM
+        free = bool(d.get("free_walk", False))
+        omni = (not free) and bool(d.get("omni_walk", False))
+        if free:
+            default_hist = OMNI_HISTORY
+            default_goal = FREE_GOAL_DIM
+        elif omni:
+            default_hist = OMNI_HISTORY
+            default_goal = OMNI_GOAL_DIM
+        else:
+            default_hist = HISTORY
+            default_goal = FUTURE * GOAL_FEAT_DIM
+        elbow_raw = d.get("elbow_soft_upper", None)
         return cls(
             joint_names=list(d["joint_names"]),
             default_joint_pos=arr("default_joint_pos"),
@@ -483,6 +613,8 @@ class DeployConfig:
             obs_history=int(d.get("obs_history", default_hist)),
             goal_dim=int(d.get("goal_dim", default_goal)),
             omni_walk=omni,
+            free_walk=free,
+            elbow_soft_upper=None if elbow_raw is None else float(elbow_raw),
         )
 
     @property
@@ -493,7 +625,14 @@ class DeployConfig:
     @property
     def soft_upper(self) -> np.ndarray:
         mid, half = 0.5 * (self.joint_lower + self.joint_upper), 0.5 * (self.joint_upper - self.joint_lower)
-        return mid + self.soft_limit_factor * half
+        up = mid + self.soft_limit_factor * half
+        if self.elbow_soft_upper is not None:
+            cap = float(self.elbow_soft_upper)
+            for jname in ("left_elbow_joint", "right_elbow_joint"):
+                if jname in self.joint_names:
+                    idx = self.joint_names.index(jname)
+                    up[idx] = min(up[idx], cap)
+        return up
 
 
 @dataclass
@@ -565,8 +704,8 @@ class OnnxPolicy:
 @dataclass
 class DeployCore:
     cfg: DeployConfig
-    policy: object  # callable (obs[930|1395], goal[680|692]) -> action[29]
-    clip: Clip | OmniVelGoalSource
+    policy: object  # callable (obs[930|1395], goal[680|692|3]) -> action[29]
+    clip: Clip | OmniVelGoalSource | FreeVelGoalSource
     safety: SafetyCfg = field(default_factory=SafetyCfg)
     history_len: int | None = None
 
@@ -577,7 +716,7 @@ class DeployCore:
 
     @property
     def is_vel_mode(self) -> bool:
-        return isinstance(self.clip, OmniVelGoalSource)
+        return isinstance(self.clip, (OmniVelGoalSource, FreeVelGoalSource))
 
     # ------------------------------------------------------------------ state
 
@@ -587,7 +726,7 @@ class DeployCore:
         self.last_action = np.zeros(NUM_JOINTS)
         self.hist: np.ndarray | None = None  # (history_len, 93), oldest first
         self._yaw_div_steps = 0
-        if isinstance(self.clip, OmniVelGoalSource):
+        if isinstance(self.clip, (OmniVelGoalSource, FreeVelGoalSource)):
             self.clip.reset()
 
     def obs_frame(self, q: np.ndarray, dq: np.ndarray, gyro: np.ndarray, quat_wxyz: np.ndarray) -> np.ndarray:
@@ -608,7 +747,7 @@ class DeployCore:
         return np.concatenate(parts)
 
     def goal(self, cmd_vel: np.ndarray | None = None, advance: bool = True) -> np.ndarray:
-        if isinstance(self.clip, OmniVelGoalSource):
+        if isinstance(self.clip, (OmniVelGoalSource, FreeVelGoalSource)):
             return self.clip.step_goal(cmd_vel, advance=advance)
         last = self.clip.num_frames - 1
         idx = np.minimum(self.frame + 1 + np.arange(FUTURE), last)
@@ -616,7 +755,7 @@ class DeployCore:
 
     # ------------------------------------------------------------------ step
 
-    def switch_clip(self, clip: Clip | OmniVelGoalSource, frame: int = 0) -> None:
+    def switch_clip(self, clip: Clip | OmniVelGoalSource | FreeVelGoalSource, frame: int = 0) -> None:
         """Continue with another reference without resetting the observation history or the last action."""
         self.clip = clip
         self.frame = int(np.clip(frame, 0, max(clip.num_frames - 1, 0)))
@@ -635,7 +774,7 @@ class DeployCore:
         q, dq, gyro = np.asarray(q, float), np.asarray(dq, float), np.asarray(gyro, float)
         quat_wxyz = np.asarray(quat_wxyz, float)
         g_vec = self.goal(cmd_vel=cmd_vel, advance=advance)
-        active_cmd = self.clip.last_c_cmd[:3].copy() if isinstance(self.clip, OmniVelGoalSource) else None
+        active_cmd = self.clip.last_c_cmd[:3].copy() if isinstance(self.clip, (OmniVelGoalSource, FreeVelGoalSource)) else None
 
         abort = self._check(q, dq, gyro, quat_wxyz, active_cmd=active_cmd if advance else None)
         n = np.linalg.norm(quat_wxyz)
@@ -650,7 +789,7 @@ class DeployCore:
         self.last_action = a
         if advance:
             self.frame += 1
-        if isinstance(self.clip, OmniVelGoalSource):
+        if isinstance(self.clip, (OmniVelGoalSource, FreeVelGoalSource)):
             done = bool(advance and self.clip.stopping and self.clip.stop_done)
         else:
             done = bool(advance and self.frame >= self.clip.num_frames - 1)

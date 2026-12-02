@@ -7,16 +7,27 @@ from dataclasses import dataclass
 from typing import Callable
 
 import torch
+import torch.nn as nn
 
 from supermimic.data.replay_buffer import StartBatch
 from supermimic.envs.imu_model import ImuImagCfg, imu_gravity_step, imu_observation, random_tilt
 from supermimic.envs.mdp.motion_library import MotionLibrary
-from supermimic.imagination.compiled import OMNI_REWARD_TERM_NAMES, REWARD_TERM_NAMES, ImagStep
+from supermimic.imagination.compiled import (
+    FREE_WALK_REWARD_TERM_NAMES,
+    OMNI_REWARD_TERM_NAMES,
+    REWARD_TERM_NAMES,
+    ImagStep,
+)
 from supermimic.kinematics.rotations import projected_gravity, quat_apply_inverse
 from supermimic.policy.nets import Policy
 from supermimic.world_model.heads import ReferenceFrame, analytic_observation, anchor_relative_obs, flatten_history_term_major
 from supermimic.world_model.wm_trainer import reference_at
 from supermimic.world_model.world_model import WorldModel
+
+try:
+    from supermimic.policy.amp import extract_amp_features as _extract_amp_features
+except ImportError:
+    _extract_amp_features = None
 
 # Paper Table A.1 sensor noise (uniform half-widths) in the 93-d observation order.
 OBS_NOISE_HALF = torch.tensor([0.01] * 29 + [0.5] * 29 + [0.2] * 3 + [0.05] * 3 + [0.0] * 29)
@@ -223,16 +234,37 @@ def imagine(
     imu: ImuImagCfg | None = None,
     *,
     omni_walk: bool | None = None,
+    free_walk: bool = False,
     goal_rollout_fn: Callable | None = None,
     split_mu_prob: float = 0.25,
     ema_alpha: float = 0.08,
     default_joint_pos: torch.Tensor | None = None,
+    stand_pelvis_z: float = 0.757,
+    amp_disc: nn.Module | None = None,
+    w_amp: float = 0.0,
+    imag_push_prob: float = 0.0,
+    push_scale: float = 0.0,
+    push_dv_xy_max: float = 1.2,
+    push_dw_max: tuple[float, float, float] = (1.2, 1.2, 1.5),
 ) -> ImagRollout:
     device = start.state.device
     n = start.state.shape[0]
-    is_omni = wm.cfg.omni_walk if omni_walk is None else bool(omni_walk)
+    is_free = bool(free_walk or getattr(policy.cfg, "free_walk", False))
+    if is_free:
+        if omni_walk is True:
+            raise ValueError("imagine() cannot enable both omni_walk and free_walk")
+        is_omni = False
+    else:
+        is_omni = wm.cfg.omni_walk if omni_walk is None else bool(omni_walk)
     q0 = default_joint_pos if default_joint_pos is not None else (lib.default_joint_pos if lib is not None else wm.heads.default_joint_pos)
-    step_fn = step_fn or ImagStep(wm, q0, omni_walk=is_omni, ema_alpha=ema_alpha)
+    step_fn = step_fn or ImagStep(
+        wm,
+        q0,
+        omni_walk=is_omni,
+        ema_alpha=ema_alpha,
+        free_walk=is_free,
+        stand_pelvis_z=stand_pelvis_z,
+    )
     noise_half = OBS_NOISE_HALF.to(device)
     if wm.spec.locked_joints:
         noise_half = noise_half.clone()
@@ -276,6 +308,128 @@ def imagine(
     states = [s]
     actions, rewards = [], []
     dhats, survivals = [torch.zeros(n, device=device)], [c]
+
+    if is_free:
+        # ---- free_walk=True pure 3D-command rollout + dual impulse + differentiable AMP ----
+        cmd_vel = start.cmd_raw if start.cmd_raw is not None else torch.zeros(n, 3, device=device, dtype=s.dtype)
+        walk_mask = ((cmd_vel[:, :2].norm(dim=-1) > 0.05) | (cmd_vel[:, 2].abs() > 0.08)).to(s.dtype)
+        goals = cmd_vel[None].expand(horizon + 1, n, 3).contiguous()
+
+        xi_traj = _sample_split_mu_xi(start.xi, horizon, split_mu_prob)
+        xi_norms = [wm.spec.normalize_xi(xi_traj[t]) for t in range(horizon + 1)]
+        a_prev_prev = start.prev_prev_action if start.prev_prev_action is not None else torch.zeros_like(a_prev)
+        ema_vel = start.ema_vel_err.clone() if start.ema_vel_err is not None else torch.zeros(n, 3, device=device, dtype=s.dtype)
+        e_vel_privs = [
+            wm.heads.vel_error_features(
+                s,
+                cmd_vel,
+                ema_vel,
+                stand_pelvis_z,
+                roughness_amp=xi_traj[0, :, 5],
+            )
+        ]
+        obs_hists = []
+        term_sum = torch.zeros(len(FREE_WALK_REWARD_TERM_NAMES), device=device)
+        amp_sum = torch.zeros((), device=device)
+
+        push_t_lo = 4
+        push_t_hi = min(19, horizon)
+        has_push = (imag_push_prob > 0.0) and (push_scale > 0.0) and (push_t_hi > push_t_lo)
+        if has_push:
+            with torch.no_grad():
+                do_push = torch.rand(n, device=device) < float(imag_push_prob)
+                t_push = torch.randint(push_t_lo, push_t_hi, (n,), device=device)
+                theta = (2.0 * math.pi) * torch.rand(n, device=device, dtype=s.dtype)
+                mag_xy = (0.25 + 0.75 * torch.rand(n, device=device, dtype=s.dtype)) * (
+                    float(push_dv_xy_max) * float(push_scale)
+                )
+                dw_scale = torch.tensor(push_dw_max, device=device, dtype=s.dtype) * float(push_scale)
+                dw_b = (2.0 * torch.rand(n, 3, device=device, dtype=s.dtype) - 1.0) * dw_scale
+                push_delta = torch.zeros(n, s.shape[-1], device=device, dtype=s.dtype)
+                push_delta[:, 36] = mag_xy * torch.cos(theta)
+                push_delta[:, 37] = mag_xy * torch.sin(theta)
+                push_delta[:, 39:42] = dw_b
+                zero_delta = torch.zeros_like(push_delta)
+
+        use_amp = (amp_disc is not None) and (w_amp > 0.0)
+        if use_amp:
+            fn_amp = _extract_amp_features
+            if fn_amp is None:
+                from supermimic.policy.amp import extract_amp_features as fn_amp
+            with torch.no_grad():
+                b0 = wm.heads.robot_bodies(s)
+                al, ar = int(wm.heads.ankle_indices[0]), int(wm.heads.ankle_indices[1])
+                ankle_z_0 = torch.stack([b0["pos"][..., al, 2], b0["pos"][..., ar, 2]], dim=-1)
+                phi_prev = fn_amp(s, ankle_z_0, q0)
+        else:
+            fn_amp = None
+            phi_prev = None
+
+        for t in range(horizon):
+            obs_flat = flatten_history_term_major(torch.stack(hist, 0))
+            obs_hists.append(obs_flat)
+            a = policy(obs_flat, cmd_vel)
+            s_next, r, term_vec, logits, obs_clean, ema_next, e_vp, ankle_z_next = step_fn(
+                s,
+                a,
+                a_prev,
+                xi_traj[t],
+                a_prev_prev=a_prev_prev,
+                ema_vel_err=ema_vel,
+                cmd_vel=cmd_vel,
+                walk_mask=walk_mask,
+            )
+            if has_push and push_t_lo <= t < push_t_hi:
+                mask_t = (do_push & (t_push == t)).unsqueeze(-1)
+                s_next = s_next + torch.where(mask_t, push_delta, zero_delta)
+                obs_clean = analytic_observation(s_next, a, xi_traj[t], q0)
+                e_vp = wm.heads.vel_error_features(
+                    s_next,
+                    cmd_vel,
+                    ema_next,
+                    stand_pelvis_z,
+                    roughness_amp=xi_traj[t, :, 5],
+                )
+            if use_amp:
+                phi_next = fn_amp(s_next, ankle_z_next, q0)
+                r_amp = (wm.spec.dt * float(w_amp)) * amp_disc.reward(phi_prev, phi_next)
+                r = r + r_amp
+                amp_sum = amp_sum + r_amp.detach().mean()
+                phi_prev = phi_next
+            d = torch.sigmoid(logits)
+            c = c * (1.0 - d)
+            term_sum += term_vec.detach().mean(-1)
+
+            if use_imu:
+                obs_clean, g_est = imu_obs(obs_clean, s_next, g_est)
+            hist = hist[1:] + [add_noise(obs_clean)]
+            a_prev_prev = a_prev
+            a_prev = a
+            ema_vel = ema_next
+            s = s_next
+            states.append(s)
+            actions.append(a)
+            rewards.append(r)
+            dhats.append(d)
+            survivals.append(c)
+            e_vel_privs.append(e_vp)
+
+        frames_out = start.frame[None, :] + torch.arange(horizon + 1, device=device)[:, None]
+        rew_terms = {k: float(v / horizon) for k, v in zip(FREE_WALK_REWARD_TERM_NAMES, term_sum.tolist())}
+        rew_terms["amp_style"] = float(amp_sum.item() / horizon)
+        return ImagRollout(
+            states=torch.stack(states),
+            actions=torch.stack(actions),
+            rewards=torch.stack(rewards),
+            dhat=torch.stack(dhats),
+            survival=torch.stack(survivals),
+            goals=goals,
+            e_root=torch.stack(e_vel_privs),
+            frames=frames_out,
+            reward_terms=rew_terms,
+            obs_hists=torch.stack(obs_hists),
+            xi_norms=torch.stack(xi_norms),
+        )
 
     if not is_omni:
         assert lib is not None, "MotionLibrary required when omni_walk=False"

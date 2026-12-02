@@ -43,6 +43,7 @@ from supermimic.envs.mdp import observations as sm_obs
 from supermimic.envs.mdp import rewards as sm_rew
 from supermimic.envs.mdp import terminations as sm_term
 from supermimic.envs.mdp.commands import MultiClipMotionCommandCfg
+from supermimic.envs.mdp.free_vel_commands import FreeVelocityCommandCfg
 from supermimic.envs.rough_tribology import (
     SpatialFootTribology,
     apply_foot_elliptic_condim6,
@@ -93,7 +94,7 @@ def _safe_clip_end(env: ManagerBasedRlEnv, command_name: str) -> torch.Tensor:
 
 @dataclass
 class SuperMimicEnvCfgArgs:
-    npz_files: list[str]
+    npz_files: list[str] = field(default_factory=list)
     num_envs: int = 4096
     future_frames: int = 10
     history_length: int = 10
@@ -158,6 +159,14 @@ class SuperMimicEnvCfgArgs:
     joint_vel_hinge_thr: float = 12.0
     unitree_hip_roll_effort: bool = False
     omni_reward_cfg: sm_rew.TrackingRewardCfg | None = None
+    # V2 Free-Walk mode (default off -> 100% backward compatible with legacy & V1 omni_walk):
+    free_walk: bool = False
+    free_walk_reward_cfg: sm_rew.TrackingRewardCfg | None = None
+    free_push_enabled: bool = True
+    free_push_dv_xy: float = 1.2
+    free_push_dw: tuple[float, float, float] = (1.2, 1.2, 1.5)
+    elbow_soft_upper: float = 1.30
+    stand_pelvis_z: float = 0.757
     extra_command_kwargs: dict = field(default_factory=dict)
 
 
@@ -166,7 +175,32 @@ def _resolve_obs_history(a: SuperMimicEnvCfgArgs) -> int:
         return int(a.obs_history)
     if a.history_length != 10:
         return int(a.history_length)
-    return 15 if a.omni_walk else 10
+    return 15 if (a.omni_walk or a.free_walk) else 10
+
+
+def _build_free_command_cfg(
+    a: SuperMimicEnvCfgArgs,
+    pose_range: dict,
+    vel_range: dict,
+    locked_ids: tuple[int, ...],
+) -> FreeVelocityCommandCfg:
+    """Build ``FreeVelocityCommandCfg`` for Omni-Walk V2 (no motion library / synthesizer)."""
+    base_kwargs = dict(
+        entity_name="robot",
+        anchor_body_name=ANCHOR_BODY,
+        root_body_name=ROOT_BODY,
+        body_names=TRACKED_BODIES,
+        pose_range=pose_range if a.reset_noise else {},
+        velocity_range=vel_range if a.reset_noise else {},
+        joint_position_range=(-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
+        stand_pelvis_z=float(a.stand_pelvis_z),
+        locked_joint_ids=locked_ids,
+    )
+    valid_names = {f.name for f in dataclasses.fields(FreeVelocityCommandCfg)}
+    for k, v in a.extra_command_kwargs.items():
+        if k in valid_names:
+            base_kwargs[k] = v
+    return FreeVelocityCommandCfg(**base_kwargs)  # type: ignore[arg-type]
 
 
 def _build_omni_command_cfg(
@@ -254,7 +288,50 @@ def make_default_omni_reward_cfg(
     )
 
 
+def make_default_free_walk_reward_cfg(
+    a: SuperMimicEnvCfgArgs,
+    locked_ids: tuple[int, ...] = (),
+) -> sm_rew.TrackingRewardCfg:
+    """Default Omni-Walk V2 (``free_walk``) reward configuration (Section 4)."""
+    leg_ids, leg_thrs = sm_rew.leg_joint_vel_hinge_spec(vel_frac=0.70, knee_cap=a.joint_vel_hinge_thr)
+    return sm_rew.TrackingRewardCfg(
+        free_walk=True,
+        omni_walk=False,
+        stand_pelvis_z=float(a.stand_pelvis_z),
+        w_free_lin_vel=1.0,
+        w_free_ang_vel=1.0,
+        w_free_vel_win=-2.0,
+        w_free_stand=-1.0,
+        w_world_upright=1.0,
+        w_torso_ang_vel_xy=-0.35,
+        w_waist_posture=-0.8,
+        w_tilt_hinge=a.tilt_hinge_weight if a.tilt_hinge_weight != 0.0 else -20.0,
+        tilt_hinge_knee=a.tilt_hinge_knee,
+        w_elbow_hyperext=-8.0,
+        elbow_cap_rad=float(a.elbow_soft_upper),
+        w_arm_posture=-0.6,
+        w_free_slip=-0.6,
+        w_free_clear=-12.0,
+        w_base_z_vel=-0.5,
+        w_leg_sym_reg=-0.15,
+        w_joint_limit=a.joint_limit_weight,
+        w_action_rate=-0.12,
+        w_action_acc=-0.05,
+        w_joint_torque=a.joint_torque_weight if a.joint_torque_weight != 0.0 else -0.02,
+        w_joint_vel_hinge=a.joint_vel_hinge_weight if a.joint_vel_hinge_weight != 0.0 else -0.05,
+        joint_vel_hinge_ids=leg_ids,
+        joint_vel_hinge_thr=a.joint_vel_hinge_thr,
+        joint_vel_hinge_thrs=leg_thrs,
+        w_gyro_sat_hinge=-0.10,
+        gyro_sat_thr=a.yaw_rate_hinge_thr if a.yaw_rate_hinge_thr > 0 else 7.5,
+        locked_action_ids=locked_ids,
+        w_locked_action=a.locked_action_weight if a.lock_waist else 0.0,
+    )
+
+
 def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
+    if a.free_walk and a.omni_walk:
+        raise ValueError("free_walk and omni_walk are mutually exclusive")
     # ---------------------------------------------------------------- observations
     hist_len = _resolve_obs_history(a)
     noise = (lambda lo, hi: Unoise(n_min=lo, n_max=hi)) if a.obs_noise else (lambda lo, hi: None)
@@ -307,7 +384,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                         "anchor_pos": ObservationTermCfg(func=track_mdp.motion_anchor_pos_b, params={"command_name": "motion"}, noise=noise(-0.25, 0.25)),
                         "anchor_ori": ObservationTermCfg(func=track_mdp.motion_anchor_ori_b, params={"command_name": "motion"}, noise=noise(-0.05, 0.05)),
                     }
-                    if a.anchor_obs
+                    if (a.anchor_obs and not a.free_walk)
                     else {}
                 ),
             },
@@ -333,11 +410,15 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     pose_range = {"x": (-0.05, 0.05), "y": (-0.05, 0.05), "z": (-0.01, 0.01), "roll": (-0.1, 0.1), "pitch": (-0.1, 0.1), "yaw": (-0.2, 0.2)}
     vel_range = {"x": (-0.5, 0.5), "y": (-0.5, 0.5), "z": (-0.2, 0.2), "roll": (-0.52, 0.52), "pitch": (-0.52, 0.52), "yaw": (-0.78, 0.78)}
     commands = {
-        "motion": _build_omni_command_cfg(a, pose_range, vel_range, locked_ids),
+        "motion": (
+            _build_free_command_cfg(a, pose_range, vel_range, locked_ids)
+            if a.free_walk
+            else _build_omni_command_cfg(a, pose_range, vel_range, locked_ids)
+        ),
     }
 
-    # ---------------------------------------------------------------- events (plan D8 + V1 roughness/tribology)
-    use_omni_trib = bool(a.omni_walk or a.rough_flat)
+    # ---------------------------------------------------------------- events (plan D8 + V1/V2 roughness/tribology)
+    use_omni_trib = bool(a.omni_walk or a.free_walk or a.rough_flat)
     events: dict[str, EventTermCfg] = {}
     if a.domain_randomization:
         events["base_com"] = EventTermCfg(
@@ -452,8 +533,40 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             params={},
         )
 
+    if a.free_walk:
+        events["free_walk_reward_tracker_reset"] = EventTermCfg(
+            mode="reset",
+            func=sm_rew.reset_free_walk_reward_tracker,
+            params={},
+        )
+        if a.free_push_enabled:
+            events["random_velocity_impulse"] = EventTermCfg(
+                mode="step",
+                func=sm_ev.RandomVelocityImpulse,
+                params={
+                    "dv_xy_max": float(a.free_push_dv_xy),
+                    "dw_max": tuple(float(x) for x in a.free_push_dw),
+                    "entity_name": "robot",
+                },
+            )
+
     # ---------------------------------------------------------------- rewards
-    if not a.omni_walk:
+    if a.free_walk:
+        rcfg = a.free_walk_reward_cfg or make_default_free_walk_reward_cfg(a, locked_ids)
+        rewards = {
+            tname: RewardTermCfg(
+                func=sm_rew.free_walk_reward_term_unscaled,
+                weight=1.0,
+                params={
+                    "term_name": tname,
+                    "command_name": "motion",
+                    "reward_cfg": rcfg,
+                    "tracked_bodies": TRACKED_BODIES,
+                },
+            )
+            for tname in sm_rew.FREE_WALK_REWARD_NAMES
+        }
+    elif not a.omni_walk:
         rewards = {
             "motion_global_root_pos": RewardTermCfg(func=track_mdp.motion_global_anchor_position_error_exp, weight=0.5, params={"command_name": "motion", "std": 0.3}),
             "motion_global_root_ori": RewardTermCfg(func=track_mdp.motion_global_anchor_orientation_error_exp, weight=0.5, params={"command_name": "motion", "std": 0.4}),
@@ -512,7 +625,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     terminations = {
         "time_out": TerminationTermCfg(func=base_mdp.time_out, time_out=True),
         "clip_end": TerminationTermCfg(
-            func=_safe_clip_end if a.omni_walk else sm_term.clip_end,
+            func=_safe_clip_end if (a.omni_walk or a.free_walk) else sm_term.clip_end,
             params={"command_name": "motion"},
             time_out=True,
         ),
@@ -528,6 +641,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                 "foot_geom_regex": FOOT_GEOM_REGEX,
                 "com_body_name": "torso_link",
                 "omni_walk": a.omni_walk,
+                "free_walk": a.free_walk,
             }
         )
 
@@ -644,6 +758,15 @@ def keep_nominal_waist_roll_soft_limits(env: ManagerBasedRlEnv) -> None:
     robot.data.soft_joint_pos_limits[:, j, 1] = f * NOMINAL_RANGE
 
 
+def apply_elbow_soft_upper_limit(env: ManagerBasedRlEnv, elbow_soft_upper: float = 1.30) -> None:
+    """Asymmetrically tighten G1 left/right elbow soft upper limit to prevent hyperextension (> +1.57 rad)."""
+    robot = env.scene["robot"]
+    names = [n.split("/")[-1] for n in robot.joint_names]
+    elbow_ids = [names.index(j) for j in ("left_elbow_joint", "right_elbow_joint") if j in names]
+    if elbow_ids:
+        robot.data.soft_joint_pos_limits[:, elbow_ids, 1] = float(elbow_soft_upper)
+
+
 def make_env(a: SuperMimicEnvCfgArgs, device: str = "cuda:0") -> ManagerBasedRlEnv:
     from mjlab.utils.torch import configure_torch_backends
 
@@ -653,4 +776,6 @@ def make_env(a: SuperMimicEnvCfgArgs, device: str = "cuda:0") -> ManagerBasedRlE
     env = ManagerBasedRlEnv(make_env_cfg(a), device=device)
     if a.waist_roll_range is not None and not a.waist_roll_model_soft_limits:
         keep_nominal_waist_roll_soft_limits(env)
+    if a.free_walk:
+        apply_elbow_soft_upper_limit(env, a.elbow_soft_upper)
     return env
