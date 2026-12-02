@@ -11,10 +11,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import torch
 from mjlab.managers.event_manager import requires_model_fields
+from mjlab.utils.lab_api.math import quat_apply
 
 if TYPE_CHECKING:
     from mjlab.envs import ManagerBasedRlEnv
@@ -105,3 +107,117 @@ class PelvisPushWindow:
         self.on = on
         w = on[:, None].float()
         self.robot.write_external_wrench_to_sim((self.force * w)[:, None], (self.torque * w)[:, None], body_ids=self.body_ids)
+
+
+class RandomVelocityImpulse:
+    """Step event: periodic random instantaneous root velocity impulse for Omni-Walk V2 (``free_walk``).
+
+    Each environment keeps a countdown timer ``steps_until_push ~ U[100, 225]`` steps (2.0..4.5 s @ 50 Hz).
+    When ``push_scale > 0`` and the timer reaches 0:
+      * Horizontal linear velocity impulse ``dv_xy`` at random angle ``theta ~ U[0, 2*pi)`` with
+        magnitude ``U[0.25, 1.0] * dv_xy_max * push_scale`` (default ``dv_xy_max = 1.2 m/s``);
+      * Body-frame 3-axis angular velocity impulse ``dw_b ~ U[-1, 1]^3 * dw_max * push_scale``
+        (default ``dw_max = (1.2, 1.2, 1.5) rad/s``);
+      * Written immediately via ``robot.write_root_link_velocity_to_sim`` and recorded in
+        ``env._sm_push_step_mask (N,)`` so ``ReplayBuffer.window_mask(k)`` excludes pushed transitions
+        while retaining all subsequent passive recovery steps for WorldModel training.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        p = cfg.params
+        self.env = env
+        self.robot = env.scene[p.get("entity_name", "robot")]
+        n, dev = env.num_envs, env.device
+        interval = p.get("interval_steps", (100, 225))
+        self.interval_steps: tuple[int, int] = (int(interval[0]), int(interval[1]))
+        assert 1 <= self.interval_steps[0] <= self.interval_steps[1], self.interval_steps
+        self.dv_xy_max: float = float(p.get("dv_xy_max", 1.2))
+        dw_max = p.get("dw_max", (1.2, 1.2, 1.5))
+        self.dw_max = torch.tensor(dw_max, dtype=torch.float32, device=dev).reshape(3)
+        self.min_mag_frac: float = float(p.get("min_mag_frac", 0.25))
+        self.push_scale: float = float(max(0.0, min(1.0, p.get("push_scale", 0.0))))
+
+        self.steps_until_push = self._sample_countdown(n)
+        self.push_step_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+        env._sm_push_step_mask = self.push_step_mask
+        env._sm_velocity_impulse = self
+
+    def _sample_countdown(self, m: int) -> torch.Tensor:
+        lo, hi = self.interval_steps
+        return torch.randint(lo, hi + 1, (m,), dtype=torch.long, device=self.env.device)
+
+    def set_push_scale(self, scale: float) -> None:
+        """Set curriculum impulse scale in ``[0, 1]`` (``<= 0`` disables impulses cleanly)."""
+        self.push_scale = float(max(0.0, min(1.0, scale)))
+        if self.push_scale <= 0.0:
+            self.push_step_mask.zero_()
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        dev = self.env.device
+        ids = (
+            torch.arange(self.env.num_envs, device=dev, dtype=torch.long)
+            if env_ids is None
+            else env_ids.to(device=dev, dtype=torch.long)
+        )
+        if ids.numel() == 0:
+            return
+        self.steps_until_push[ids] = self._sample_countdown(ids.numel())
+        self.push_step_mask[ids] = False
+
+    def __call__(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor | None = None, **params) -> None:
+        self.push_step_mask.zero_()
+        env._sm_push_step_mask = self.push_step_mask
+        if self.push_scale <= 0.0:
+            return
+
+        dev = env.device
+        if env_ids is None:
+            self.steps_until_push -= 1
+            due = self.steps_until_push <= 0
+        else:
+            sel = env_ids.to(device=dev, dtype=torch.long)
+            self.steps_until_push[sel] -= 1
+            due = torch.zeros(env.num_envs, dtype=torch.bool, device=dev)
+            due[sel] = self.steps_until_push[sel] <= 0
+
+        reset_buf = getattr(env, "reset_buf", None)
+        if reset_buf is not None:
+            due &= ~reset_buf
+
+        ids = due.nonzero(as_tuple=False).squeeze(-1)
+        if ids.numel() == 0:
+            return
+
+        m = ids.numel()
+        s = self.push_scale
+        theta = torch.rand(m, device=dev) * (2.0 * math.pi)
+        mag = (self.min_mag_frac + (1.0 - self.min_mag_frac) * torch.rand(m, device=dev)) * (self.dv_xy_max * s)
+        dv_xy = torch.stack([mag * torch.cos(theta), mag * torch.sin(theta)], dim=-1)  # (m, 2)
+        dw_b = (2.0 * torch.rand(m, 3, device=dev) - 1.0) * (self.dw_max * s)  # (m, 3) body frame
+
+        # Prefer reading fresh post-substep qpos/qvel (zero 1-substep staleness) when available on mjlab Entity;
+        # fall back cleanly to root_link_vel_w / root_link_quat_w for lightweight mocks.
+        if (
+            hasattr(self.robot, "indexing")
+            and hasattr(self.robot.data, "data")
+            and hasattr(self.robot.data.data, "qvel")
+            and hasattr(self.robot.data.data, "qpos")
+        ):
+            q_adr = self.robot.indexing.free_joint_q_adr
+            v_adr = self.robot.indexing.free_joint_v_adr
+            quat_w = self.robot.data.data.qpos[:][ids][:, q_adr[3:7]]
+            qvel_root = self.robot.data.data.qvel[:][ids][:, v_adr]
+            lin_w = qvel_root[:, 0:3].clone()
+            ang_b = qvel_root[:, 3:6].clone()
+            lin_w[:, 0:2] = lin_w[:, 0:2] + dv_xy
+            ang_w = quat_apply(quat_w, ang_b + dw_b)
+            v_new = torch.cat([lin_w, ang_w], dim=-1)
+        else:
+            v_new = self.robot.data.root_link_vel_w[ids].clone()
+            quat_w = self.robot.data.root_link_quat_w[ids]
+            v_new[:, 0:2] = v_new[:, 0:2] + dv_xy
+            v_new[:, 3:6] = v_new[:, 3:6] + quat_apply(quat_w, dw_b)
+
+        self.robot.write_root_link_velocity_to_sim(v_new, env_ids=ids)
+        self.steps_until_push[ids] = self._sample_countdown(m)
+        self.push_step_mask[ids] = True

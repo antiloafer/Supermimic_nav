@@ -15,7 +15,13 @@ from dataclasses import dataclass
 
 import torch
 
-from supermimic.envs.mdp.rewards import TrackingRewardCfg, reanchor_reference, tilt_error_angle, tracking_reward_terms
+from supermimic.envs.mdp.rewards import (
+    TrackingRewardCfg,
+    free_walk_reward_terms,
+    reanchor_reference,
+    tilt_error_angle,
+    tracking_reward_terms,
+)
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import (
     heading_quat,
@@ -365,6 +371,54 @@ class AnalyticHeads:
                 dt=self.reward_cfg.dt,
             )
         return terms
+
+    def free_walk_reward(
+        self,
+        s_next: torch.Tensor,
+        action: torch.Tensor,
+        prev_action: torch.Tensor,
+        bodies: dict[str, torch.Tensor] | None = None,
+        *,
+        cmd_vel: torch.Tensor,
+        walk_mask: torch.Tensor | None = None,
+        ema_vel_err: torch.Tensor | None = None,
+        prev_prev_action: torch.Tensor | None = None,
+        roughness_amp: torch.Tensor | float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Omni-Walk V2 (``free_walk``) analytic reward dict (20 terms + ``'total'``) for reaching ``s_next``."""
+        b = bodies if bodies is not None else self.robot_bodies(s_next)
+        return free_walk_reward_terms(
+            robot_body_pos_w=b["pos"],
+            robot_body_quat_w=b["quat"],
+            robot_body_lin_vel_w=b["lin_vel"],
+            robot_body_ang_vel_w=b["ang_vel"],
+            anchor_index=self.anchor_index,
+            action=action,
+            prev_action=prev_action,
+            joint_pos=s_next[..., 7:36],
+            soft_limits=self.soft_limits,
+            cfg=self.reward_cfg,
+            cmd_vel=cmd_vel,
+            default_joint_pos=self.default_joint_pos,
+            robot_root_pos_w=b["root_pos"],
+            robot_root_quat_w=b["root_quat"],
+            root_lin_vel_w=s_next[..., 36:39],
+            root_ang_vel_b=s_next[..., 39:42],
+            joint_vel=s_next[..., 42:71],
+            pd=self.pd,
+            walk_mask=walk_mask,
+            ema_vel_err=ema_vel_err,
+            prev_prev_action=prev_prev_action,
+            roughness_amp=roughness_amp,
+        )
+
+    @staticmethod
+    def free_walk_termination_features(s_next: torch.Tensor, stand_pelvis_z: float = 0.757) -> torch.Tensor:
+        """World-upright ``[height_err, tilt_err]`` (..., 2) matching ``TerminationHead`` input."""
+        root_quat = quat_normalize(s_next[..., 3:7])
+        height = float(stand_pelvis_z) - s_next[..., 2]
+        tilt = -1.0 - projected_gravity(root_quat)[..., 2]
+        return torch.stack([height, tilt], dim=-1)
 
     @staticmethod
     def termination_features(root_pos: torch.Tensor, root_quat: torch.Tensor, ref: ReferenceFrame) -> torch.Tensor:

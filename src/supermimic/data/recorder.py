@@ -35,20 +35,31 @@ class ReplayRecorder(RecorderTerm):
         super().__init__(cfg, env)
         p = cfg.params
         self.omni_walk = bool(p.get("omni_walk", False))
+        self.free_walk = bool(p.get("free_walk", False))
+        self._use_vel_ctx = self.omni_walk or self.free_walk
         self.state_io = StateIO(env)
-        ctx_kw = {"omni_walk": True} if (self.omni_walk and "omni_walk" in _SIM_CTX_PARAMS) else {}
+        ctx_kw = {"omni_walk": True} if (self._use_vel_ctx and "omni_walk" in _SIM_CTX_PARAMS) else {}
         self.ctx = SimContext(env, p["foot_geom_regex"], p.get("com_body_name", "torso_link"), **ctx_kw)
         self.command_name = p.get("command_name", "motion")
         self.action_name = p.get("action_name", "joint_pos")
         n = env.num_envs
-        xi_dim = int(getattr(self.ctx, "xi_dim", OMNI_XI_DIM if self.omni_walk else XI_DIM))
-        self.buffer = ReplayBuffer(n, int(p["capacity"]), STATE_DIM, 29, xi_dim, env.device, omni_walk=self.omni_walk)
+        xi_dim = int(getattr(self.ctx, "xi_dim", getattr(self.ctx, "dim", OMNI_XI_DIM if self._use_vel_ctx else XI_DIM)))
+        self.buffer = ReplayBuffer(
+            n,
+            int(p["capacity"]),
+            STATE_DIM,
+            29,
+            xi_dim,
+            env.device,
+            omni_walk=self.omni_walk,
+            free_walk=self.free_walk,
+        )
         self.prev_s = torch.zeros(n, STATE_DIM, device=env.device)
         self.prev_xi = torch.zeros(n, xi_dim, device=env.device)
         self.prev_frame = torch.zeros(n, dtype=torch.long, device=env.device)
         self.prev_clip = torch.zeros(n, dtype=torch.long, device=env.device)
         self.ep_start = torch.ones(n, dtype=torch.bool, device=env.device)
-        if self.omni_walk:
+        if self._use_vel_ctx:
             self.prev_ema_vel_err = torch.zeros(n, 3, device=env.device)
             self.prev_cmd_raw = torch.zeros(n, 3, device=env.device)
             self.prev_c_cmd = torch.zeros(n, 12, device=env.device)
@@ -84,11 +95,15 @@ class ReplayRecorder(RecorderTerm):
         fr, cl = self._read_cmd_frame_clip(ids)
         self.prev_frame[ids] = fr
         self.prev_clip[ids] = cl
-        if self.omni_walk:
+        if self._use_vel_ctx:
             ema = getattr(cmd, "ema_vel_err", None)
             if ema is not None:
                 self.prev_ema_vel_err[ids] = ema[ids]
-            c_raw = getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
+            c_raw = (
+                getattr(cmd, "cmd_vel", getattr(cmd, "cmd_raw", None))
+                if self.free_walk
+                else getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
+            )
             if c_raw is not None:
                 self.prev_cmd_raw[ids] = c_raw[ids]
             c_cmd = getattr(cmd, "c_cmd", None)
@@ -116,15 +131,17 @@ class ReplayRecorder(RecorderTerm):
     def _write_rows(self, ids: torch.Tensor, done_next: torch.Tensor) -> None:
         env = self._env
         omni_kw = {}
-        if self.omni_walk:
+        if self._use_vel_ctx:
             omni_kw = dict(
                 ema_vel_err=self.prev_ema_vel_err[ids],
                 cmd_raw=self.prev_cmd_raw[ids],
-                c_cmd=self.prev_c_cmd[ids],
+                c_cmd=self.prev_c_cmd[ids] if self.omni_walk else None,
                 ref_root_pos=self.prev_ref_root_pos[ids],
                 ref_root_quat=self.prev_ref_root_quat[ids],
                 extra_state={k: v[ids] for k, v in self.prev_extra.items()} if self.prev_extra else None,
             )
+        push_mask = getattr(env, "_sm_push_step_mask", None)
+        pushed = push_mask[ids] if push_mask is not None else None
         self.buffer.add(
             ids,
             s=self.prev_s[ids],
@@ -137,6 +154,7 @@ class ReplayRecorder(RecorderTerm):
             clip=self.prev_clip[ids],
             terminal=torch.zeros_like(done_next, dtype=torch.bool),
             ep_start=self.ep_start[ids],
+            pushed=pushed,
             **omni_kw,
         )
         self.ep_start[ids] = False
@@ -153,7 +171,7 @@ class ReplayRecorder(RecorderTerm):
         zeros_a = torch.zeros(env_ids.numel(), 29, device=env.device)
         fr, cl = self._read_cmd_frame_clip(env_ids)
         omni_term_kw = {}
-        if self.omni_walk:
+        if self._use_vel_ctx:
             rp = getattr(cmd, "root_pos_w", None)
             rq = getattr(cmd, "root_quat_w", None)
             if rp is not None and rq is not None:
@@ -171,6 +189,7 @@ class ReplayRecorder(RecorderTerm):
             clip=cl,
             terminal=torch.ones(env_ids.numel(), dtype=torch.bool, device=env.device),
             ep_start=torch.zeros(env_ids.numel(), dtype=torch.bool, device=env.device),
+            pushed=None,
             **omni_term_kw,
         )
         self.buffer.end_episode(env_ids)

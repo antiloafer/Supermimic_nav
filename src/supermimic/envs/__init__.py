@@ -18,6 +18,8 @@ from supermimic.envs.sim_context import (  # noqa: F401
 )
 from supermimic.envs.tracking_env_cfg import (  # noqa: F401
     SuperMimicEnvCfgArgs,
+    apply_elbow_soft_upper_limit,
+    make_default_free_walk_reward_cfg,
     make_default_omni_reward_cfg,
     make_env,
     make_env_cfg,
