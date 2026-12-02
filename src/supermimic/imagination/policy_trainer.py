@@ -47,9 +47,16 @@ class PolicyTrainerCfg:
     aux_contact_weight: float = 0.1
     split_mu_prob: float = 0.25
     ema_vel_alpha: float = 0.08
+    # V2 free_walk extensions.
+    free_walk: bool = False
+    stand_pelvis_z: float = 0.757
+    push_dv_xy_max: float = 1.2
+    push_dw_max: tuple[float, float, float] = (1.2, 1.2, 1.5)
 
     def __post_init__(self) -> None:
-        if self.omni_walk and self.history == 10:
+        if self.omni_walk and self.free_walk:
+            raise ValueError("PolicyTrainerCfg cannot enable both omni_walk and free_walk")
+        if (self.omni_walk or self.free_walk) and self.history == 10:
             self.history = 15
 
 
@@ -64,15 +71,33 @@ class PolicyTrainer:
         *,
         goal_rollout_fn: Callable | None = None,
         default_joint_pos: torch.Tensor | None = None,
+        amp_disc: torch.nn.Module | None = None,
     ):
         self.wm, self.policy, self.critic, self.lib, self.cfg = wm, policy, critic, lib, cfg
         self.goal_rollout_fn = goal_rollout_fn
+        self.amp_disc = amp_disc
+        self.w_amp: float = 1.0 if (cfg.free_walk and amp_disc is not None) else 0.0
+        self.push_scale: float = 0.0
+        self.imag_push_prob: float = 0.0
         self.q0 = default_joint_pos if default_joint_pos is not None else (lib.default_joint_pos if lib is not None else wm.heads.default_joint_pos)
         self.opt = torch.optim.Adam(policy.parameters(), lr=cfg.lr, betas=cfg.betas)
         self.critic_opt = torch.optim.Adam(critic.parameters(), lr=cfg.critic_lr)
         from supermimic.imagination.compiled import ImagStep
 
-        self.step_fn = ImagStep(wm, self.q0, compile_mode=cfg.compile, omni_walk=cfg.omni_walk, ema_alpha=cfg.ema_vel_alpha)
+        self.step_fn = ImagStep(
+            wm,
+            self.q0,
+            compile_mode=cfg.compile,
+            omni_walk=cfg.omni_walk,
+            ema_alpha=cfg.ema_vel_alpha,
+            free_walk=cfg.free_walk,
+            stand_pelvis_z=cfg.stand_pelvis_z,
+        )
+
+    def set_curriculum(self, w_amp: float, push_scale: float, imag_push_prob: float) -> None:
+        self.w_amp = float(w_amp)
+        self.push_scale = float(push_scale)
+        self.imag_push_prob = float(imag_push_prob)
 
     def set_lr(self, lr: float) -> None:
         for g in self.opt.param_groups:
@@ -90,55 +115,73 @@ class PolicyTrainer:
         start = buffer.sample_starts(cfg.batch_size, cfg.history)
         xi_norm = self.wm.spec.normalize_xi(start.xi)
 
-        # ---- actor: BPTT through the frozen world model ------------------------------------
+        # ---- actor: BPTT through the frozen world model (& frozen AMP discriminator) -------
         self.wm.requires_grad_(False)
         self.critic.requires_grad_(False)
-        imu = None
-        if cfg.imu_sat_prob > 0.0:
-            from supermimic.envs.imu_model import ImuImagCfg
+        amp_was_training = False
+        if self.amp_disc is not None:
+            amp_was_training = self.amp_disc.training
+            self.amp_disc.requires_grad_(False)
+            self.amp_disc.eval()
+        try:
+            imu = None
+            if cfg.imu_sat_prob > 0.0:
+                from supermimic.envs.imu_model import ImuImagCfg
 
-            imu = ImuImagCfg(cfg.imu_sat_prob, cfg.imu_gyro_limit, cfg.imu_accel_k_max, cfg.imu_init_tilt_deg)
-        ro = imagine(
-            self.wm,
-            self.policy,
-            self.lib,
-            start,
-            cfg.horizon,
-            cfg.future_frames,
-            obs_noise=cfg.obs_noise,
-            step_fn=self.step_fn,
-            anchor_obs=cfg.anchor_obs,
-            imu=imu,
-            omni_walk=cfg.omni_walk,
-            goal_rollout_fn=self.goal_rollout_fn,
-            split_mu_prob=cfg.split_mu_prob,
-            ema_alpha=cfg.ema_vel_alpha,
-            default_joint_pos=self.q0,
-        )
-        feat, goals, e_root = self._critic_inputs(ro)
-        xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
-        if cfg.use_critic:
-            v_H = self.critic(feat[-1], goals[-1], xi_H, e_root[-1])
-        else:
-            v_H = None
-        J = policy_objective(ro, v_H, cfg.gamma)
-        loss = -J / cfg.horizon
-        aux_loss = None
-        if cfg.omni_walk and cfg.aux_contact_weight > 0.0 and ro.obs_hists is not None and ro.xi_norms is not None:
-            H, n, _ = ro.obs_hists.shape
-            pred_xi6 = self.policy.predict_contact_xi(ro.obs_hists.detach().reshape(H * n, -1))
-            target_xi6 = ro.xi_norms[:-1, :, :6].detach().reshape(H * n, 6)
-            aux_loss = F.mse_loss(pred_xi6, target_xi6)
-            loss = loss + cfg.aux_contact_weight * aux_loss
+                imu = ImuImagCfg(cfg.imu_sat_prob, cfg.imu_gyro_limit, cfg.imu_accel_k_max, cfg.imu_init_tilt_deg)
+            ro = imagine(
+                self.wm,
+                self.policy,
+                self.lib,
+                start,
+                cfg.horizon,
+                cfg.future_frames,
+                obs_noise=cfg.obs_noise,
+                step_fn=self.step_fn,
+                anchor_obs=cfg.anchor_obs,
+                imu=imu,
+                omni_walk=cfg.omni_walk,
+                free_walk=cfg.free_walk,
+                goal_rollout_fn=self.goal_rollout_fn,
+                split_mu_prob=cfg.split_mu_prob,
+                ema_alpha=cfg.ema_vel_alpha,
+                default_joint_pos=self.q0,
+                stand_pelvis_z=cfg.stand_pelvis_z,
+                amp_disc=self.amp_disc,
+                w_amp=self.w_amp,
+                imag_push_prob=self.imag_push_prob,
+                push_scale=self.push_scale,
+                push_dv_xy_max=cfg.push_dv_xy_max,
+                push_dw_max=cfg.push_dw_max,
+            )
+            feat, goals, e_root = self._critic_inputs(ro)
+            xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
+            if cfg.use_critic:
+                v_H = self.critic(feat[-1], goals[-1], xi_H, e_root[-1])
+            else:
+                v_H = None
+            J = policy_objective(ro, v_H, cfg.gamma)
+            loss = -J / cfg.horizon
+            aux_loss = None
+            if (cfg.omni_walk or cfg.free_walk) and cfg.aux_contact_weight > 0.0 and ro.obs_hists is not None and ro.xi_norms is not None:
+                H, n, _ = ro.obs_hists.shape
+                pred_xi6 = self.policy.predict_contact_xi(ro.obs_hists.detach().reshape(H * n, -1))
+                target_xi6 = ro.xi_norms[:-1, :, :6].detach().reshape(H * n, 6)
+                aux_loss = F.mse_loss(pred_xi6, target_xi6)
+                loss = loss + cfg.aux_contact_weight * aux_loss
 
-        self.opt.zero_grad(set_to_none=True)
-        loss.backward()
-        allreduce_grads(self.policy)
-        gn = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.grad_clip_norm)
-        torch.nn.utils.clip_grad_value_(self.policy.parameters(), cfg.grad_clip_value)
-        self.opt.step()
-        self.wm.requires_grad_(True)
-        self.critic.requires_grad_(True)
+            self.opt.zero_grad(set_to_none=True)
+            loss.backward()
+            allreduce_grads(self.policy)
+            gn = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.grad_clip_norm)
+            torch.nn.utils.clip_grad_value_(self.policy.parameters(), cfg.grad_clip_value)
+            self.opt.step()
+        finally:
+            self.wm.requires_grad_(True)
+            self.critic.requires_grad_(True)
+            if self.amp_disc is not None:
+                self.amp_disc.requires_grad_(True)
+                self.amp_disc.train(amp_was_training)
 
         metrics = {
             "imag_objective": float(J.detach()),
