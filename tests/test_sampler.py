@@ -351,6 +351,8 @@ def stub_trainer(lib: StubLib, **cfg_kw):
     tr = object.__new__(Trainer)
     tr.cfg = TrainConfig(device="cpu", **cfg_kw)
     tr.device, tr.is_main = "cpu", True
+    tr.amp_disc = None
+    tr.amp_trainer = None
     tr.wm, tr.policy, tr.critic = torch.nn.Linear(3, 3), torch.nn.Linear(3, 2), torch.nn.Linear(3, 1)
     tr.wm_trainer = object.__new__(WorldModelTrainer)
     tr.wm_trainer.opt = torch.optim.Adam(tr.wm.parameters(), lr=2e-4)
