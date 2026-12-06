@@ -42,12 +42,20 @@ def load_policy_from_checkpoint(path: str | Path, device: str) -> tuple[Policy, 
     cfg = ck["config"]
     pc = dict(cfg["policy"])
     valid_fields = {f.name for f in dataclasses.fields(PolicyCfg)}
-    if "free_walk" in valid_fields and "free_walk" not in pc and (
+    if "footstep_walk" in valid_fields and "footstep_walk" not in pc and (
+        cfg.get("footstep_walk", False) or cfg.get("env", {}).get("footstep_walk", False)
+    ):
+        pc["footstep_walk"] = True
+    if "free_walk" in valid_fields and "free_walk" not in pc and not pc.get("footstep_walk", False) and (
         cfg.get("free_walk", False) or cfg.get("env", {}).get("free_walk", False)
     ):
         pc["free_walk"] = True
-    if "omni_walk" in valid_fields and "omni_walk" not in pc and not pc.get("free_walk", False) and (
-        cfg.get("omni_walk", False) or cfg.get("env", {}).get("omni_walk", False)
+    if (
+        "omni_walk" in valid_fields
+        and "omni_walk" not in pc
+        and not pc.get("free_walk", False)
+        and not pc.get("footstep_walk", False)
+        and (cfg.get("omni_walk", False) or cfg.get("env", {}).get("omni_walk", False))
     ):
         pc["omni_walk"] = True
     kwargs = {k: (tuple(v) if isinstance(v, list) else v) for k, v in pc.items() if k in valid_fields}

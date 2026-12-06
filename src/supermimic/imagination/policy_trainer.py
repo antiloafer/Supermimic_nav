@@ -47,17 +47,21 @@ class PolicyTrainerCfg:
     aux_contact_weight: float = 0.1
     split_mu_prob: float = 0.25
     ema_vel_alpha: float = 0.08
-    # V2 free_walk extensions.
+    # V2 free_walk & discrete footstep_walk extensions.
     free_walk: bool = False
+    footstep_walk: bool = False
     stand_pelvis_z: float = 0.757
     push_dv_xy_max: float = 1.2
     push_dw_max: tuple[float, float, float] = (1.2, 1.2, 1.5)
 
     def __post_init__(self) -> None:
-        if self.omni_walk and self.free_walk:
-            raise ValueError("PolicyTrainerCfg cannot enable both omni_walk and free_walk")
-        if (self.omni_walk or self.free_walk) and self.history == 10:
+        n_modes = int(bool(self.omni_walk)) + int(bool(self.free_walk)) + int(bool(self.footstep_walk))
+        if n_modes > 1:
+            raise ValueError("PolicyTrainerCfg allows at most one of omni_walk, free_walk, footstep_walk")
+        if (self.omni_walk or self.free_walk or self.footstep_walk) and self.history == 10:
             self.history = 15
+        if self.footstep_walk and self.horizon == 32:
+            self.horizon = 36
 
 
 class PolicyTrainer:
@@ -76,9 +80,11 @@ class PolicyTrainer:
         self.wm, self.policy, self.critic, self.lib, self.cfg = wm, policy, critic, lib, cfg
         self.goal_rollout_fn = goal_rollout_fn
         self.amp_disc = amp_disc
-        self.w_amp: float = 1.0 if (cfg.free_walk and amp_disc is not None) else 0.0
+        self.w_amp: float = 1.0 if ((cfg.free_walk or cfg.footstep_walk) and amp_disc is not None) else 0.0
         self.push_scale: float = 0.0
         self.imag_push_prob: float = 0.0
+        self.step_scale: float = 1.0
+        self.retarget_prob: float = 0.0
         self.q0 = default_joint_pos if default_joint_pos is not None else (lib.default_joint_pos if lib is not None else wm.heads.default_joint_pos)
         self.opt = torch.optim.Adam(policy.parameters(), lr=cfg.lr, betas=cfg.betas)
         self.critic_opt = torch.optim.Adam(critic.parameters(), lr=cfg.critic_lr)
@@ -91,13 +97,23 @@ class PolicyTrainer:
             omni_walk=cfg.omni_walk,
             ema_alpha=cfg.ema_vel_alpha,
             free_walk=cfg.free_walk,
+            footstep_walk=cfg.footstep_walk,
             stand_pelvis_z=cfg.stand_pelvis_z,
         )
 
-    def set_curriculum(self, w_amp: float, push_scale: float, imag_push_prob: float) -> None:
+    def set_curriculum(
+        self,
+        w_amp: float,
+        push_scale: float,
+        imag_push_prob: float,
+        step_scale: float = 1.0,
+        retarget_prob: float = 0.0,
+    ) -> None:
         self.w_amp = float(w_amp)
         self.push_scale = float(push_scale)
         self.imag_push_prob = float(imag_push_prob)
+        self.step_scale = float(step_scale)
+        self.retarget_prob = float(retarget_prob)
 
     def set_lr(self, lr: float) -> None:
         for g in self.opt.param_groups:
@@ -142,6 +158,7 @@ class PolicyTrainer:
                 imu=imu,
                 omni_walk=cfg.omni_walk,
                 free_walk=cfg.free_walk,
+                footstep_walk=cfg.footstep_walk,
                 goal_rollout_fn=self.goal_rollout_fn,
                 split_mu_prob=cfg.split_mu_prob,
                 ema_alpha=cfg.ema_vel_alpha,
@@ -153,6 +170,8 @@ class PolicyTrainer:
                 push_scale=self.push_scale,
                 push_dv_xy_max=cfg.push_dv_xy_max,
                 push_dw_max=cfg.push_dw_max,
+                step_scale=self.step_scale,
+                retarget_prob=self.retarget_prob,
             )
             feat, goals, e_root = self._critic_inputs(ro)
             xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
@@ -163,7 +182,12 @@ class PolicyTrainer:
             J = policy_objective(ro, v_H, cfg.gamma)
             loss = -J / cfg.horizon
             aux_loss = None
-            if (cfg.omni_walk or cfg.free_walk) and cfg.aux_contact_weight > 0.0 and ro.obs_hists is not None and ro.xi_norms is not None:
+            if (
+                (cfg.omni_walk or cfg.free_walk or cfg.footstep_walk)
+                and cfg.aux_contact_weight > 0.0
+                and ro.obs_hists is not None
+                and ro.xi_norms is not None
+            ):
                 H, n, _ = ro.obs_hists.shape
                 pred_xi6 = self.policy.predict_contact_xi(ro.obs_hists.detach().reshape(H * n, -1))
                 target_xi6 = ro.xi_norms[:-1, :, :6].detach().reshape(H * n, 6)

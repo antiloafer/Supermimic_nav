@@ -1,7 +1,7 @@
 [project]
 name = "supermimic"
 version = "0.1.0"
-description = "Reproduction of SuperMimic (arXiv 2610.28480): one differentiable world model + BPTT for humanoid whole-body tracking, on mjlab / MuJoCo Warp"
+description = "Unitree G1 omnidirectional locomotion and discrete footstep planning framework built on SuperMimic (arXiv:2610.28480) differentiable world model + BPTT"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.13"

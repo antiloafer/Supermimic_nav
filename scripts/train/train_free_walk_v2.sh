@@ -7,14 +7,14 @@
 # full 60,000-iteration continuous cosine curriculum with NO default max-hours cap.
 #
 # Usage (from repository root):
-#   bash scripts/train/train_free_walk_v2.sh [extra sm-train flags...]
+#   RUN_NAME=free_walk_v2_alternate_2gpu bash scripts/train/train_free_walk_v2.sh [extra sm-train flags...]
 #   NPROC=1 RUN_NAME=free_walk_v2_1gpu bash scripts/train/train_free_walk_v2.sh
 
 set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 
 NPROC=${NPROC:-2}
-RUN_NAME=${RUN_NAME:-free_walk_v2_2gpu}
+RUN_NAME=${RUN_NAME:-free_walk_v2_alternate_2gpu}
 WARMSTART_WM_CKPT=${WARMSTART_WM_CKPT:-logs/lafan1_paper_2gpu/ckpt_latest.pt}
 AMP_LIBRARY=${AMP_LIBRARY:-data/library/amp_loco_v2.pt}
 TOTAL_ITERS=${TOTAL_ITERS:-60000}

@@ -13,6 +13,11 @@ from pathlib import Path
 
 import torch
 
+from supermimic.envs.footstep_sampler import FootstepStepTargets, build_footstep_goal_tensor
+from supermimic.envs.mdp.rewards import (
+    FOOTSTEP_WALK_REWARD_NAMES as FOOTSTEP_WALK_REWARD_TERM_NAMES,
+    FREE_WALK_REWARD_NAMES as FREE_WALK_REWARD_TERM_NAMES,
+)
 from supermimic.world_model.heads import ReferenceFrame, analytic_observation, compute_vel_step_error
 from supermimic.world_model.world_model import WorldModel
 
@@ -45,32 +50,6 @@ OMNI_REWARD_TERM_NAMES = REWARD_TERM_NAMES + (
     "gyro_sat_hinge",
 )
 
-try:
-    from supermimic.envs.mdp.rewards import FREE_WALK_REWARD_NAMES as FREE_WALK_REWARD_TERM_NAMES
-except ImportError:
-    FREE_WALK_REWARD_TERM_NAMES = (
-        "free_lin_vel",
-        "free_ang_vel",
-        "free_vel_win",
-        "free_stand",
-        "world_upright",
-        "torso_ang_vel_xy",
-        "waist_posture",
-        "tilt_hinge",
-        "elbow_hyperext",
-        "arm_posture",
-        "free_slip",
-        "free_clear",
-        "base_z_vel",
-        "leg_symmetry_reg",
-        "joint_limit",
-        "action_rate_l2",
-        "action_acc_l2",
-        "joint_torque",
-        "joint_vel_hinge",
-        "gyro_sat_hinge",
-    )
-
 
 class ImagStep:
     def __init__(
@@ -82,19 +61,29 @@ class ImagStep:
         ema_alpha: float = 0.08,
         *,
         free_walk: bool = False,
+        footstep_walk: bool = False,
         stand_pelvis_z: float = 0.757,
     ):
-        if free_walk and omni_walk is True:
-            raise ValueError("ImagStep cannot enable both omni_walk and free_walk")
+        n_modes = int(bool(omni_walk is True)) + int(bool(free_walk)) + int(bool(footstep_walk))
+        if n_modes > 1:
+            raise ValueError("ImagStep allows at most one of omni_walk, free_walk, footstep_walk")
         self.wm = wm
         self.q0 = default_joint_pos
         self.free_walk = bool(free_walk)
-        self.omni_walk = False if self.free_walk else (wm.cfg.omni_walk if omni_walk is None else bool(omni_walk))
+        self.footstep_walk = bool(footstep_walk)
+        self.omni_walk = (
+            False
+            if (self.free_walk or self.footstep_walk)
+            else (wm.cfg.omni_walk if omni_walk is None else bool(omni_walk))
+        )
         self.ema_alpha = float(ema_alpha)
         self.stand_pelvis_z = float(stand_pelvis_z)
         self._ankle_l = int(wm.heads.ankle_indices[0])
         self._ankle_r = int(wm.heads.ankle_indices[1])
-        if self.free_walk:
+        if self.footstep_walk:
+            self.term_names = FOOTSTEP_WALK_REWARD_TERM_NAMES
+            base = self._step_footstep_walk
+        elif self.free_walk:
             self.term_names = FREE_WALK_REWARD_TERM_NAMES
             base = self._step_free_walk
         elif self.omni_walk:
@@ -186,13 +175,14 @@ class ImagStep:
         ema_vel_err,
         cmd_vel,
         walk_mask,
+        lagged_support_diff,
     ):
         s_next = self.wm.step(s, a, xi, prev_action=a_prev)
         e_v = compute_vel_step_error(s_next, cmd_vel)
         ema_next = (1.0 - self.ema_alpha) * ema_vel_err + self.ema_alpha * e_v
         bodies = self.wm.heads.robot_bodies(s_next)
         roughness_amp = xi[..., 5]
-        terms = self.wm.heads.free_walk_reward(
+        terms, support_diff = self.wm.heads.free_walk_reward_with_support(
             s_next,
             a,
             a_prev,
@@ -202,10 +192,10 @@ class ImagStep:
             ema_vel_err=ema_next,
             prev_prev_action=a_prev_prev,
             roughness_amp=roughness_amp,
+            lagged_support_diff=lagged_support_diff,
         )
         r = terms["total"]
-        zero_r = torch.zeros_like(r)
-        term_vec = torch.stack([terms.get(k, zero_r) for k in FREE_WALK_REWARD_TERM_NAMES], dim=0)
+        term_vec = torch.stack([terms[k] for k in FREE_WALK_REWARD_TERM_NAMES], dim=0)
         logits = self.wm.term_head(
             self.wm.heads.free_walk_termination_features(s_next, stand_pelvis_z=self.stand_pelvis_z)
         )
@@ -221,7 +211,91 @@ class ImagStep:
             [bodies["pos"][..., self._ankle_l, 2], bodies["pos"][..., self._ankle_r, 2]],
             dim=-1,
         )
-        return s_next, r, term_vec, logits, obs_clean, ema_next, e_vel_priv, ankle_z
+        return s_next, r, term_vec, logits, obs_clean, ema_next, e_vel_priv, ankle_z, support_diff
+
+    def _step_footstep_walk(
+        self,
+        s,
+        a,
+        a_prev,
+        a_prev_prev,
+        xi,
+        mode_t,
+        p0_t,
+        psi0_t,
+        p1_t,
+        psi1_t,
+        phi_t,
+        p2_t,
+        stop2_t,
+        t2_t,
+        mode_n,
+        p0_n,
+        psi0_n,
+        p1_n,
+        psi1_n,
+        phi_n,
+        trem_n,
+        p2_n,
+        psi2_n,
+        stop2_n,
+        t2_n,
+    ):
+        s_next = self.wm.step(s, a, xi, prev_action=a_prev)
+        bodies = self.wm.heads.robot_bodies(s_next)
+        ankle_poses = (
+            bodies["pos"][..., self._ankle_l, :],
+            bodies["quat"][..., self._ankle_l, :],
+            bodies["pos"][..., self._ankle_r, :],
+            bodies["quat"][..., self._ankle_r, :],
+        )
+        roughness_amp = xi[..., 5]
+        terms = self.wm.heads.footstep_walk_reward(
+            s_next,
+            a,
+            a_prev,
+            bodies,
+            mode=mode_t,
+            p0_w=p0_t,
+            psi0_w=psi0_t,
+            p1_w=p1_t,
+            psi1_w=psi1_t,
+            phi=phi_t,
+            p2_w=p2_t,
+            stop_flag_2=stop2_t,
+            t2_dur=t2_t,
+            prev_prev_action=a_prev_prev,
+            roughness_amp=roughness_amp,
+        )
+        r = terms["total"]
+        term_vec = torch.stack([terms[k] for k in FOOTSTEP_WALK_REWARD_TERM_NAMES], dim=0)
+        logits = self.wm.term_head(
+            self.wm.heads.free_walk_termination_features(s_next, stand_pelvis_z=self.stand_pelvis_z)
+        )
+        obs_clean = analytic_observation(s_next, a, xi, self.q0)
+        targets_next = FootstepStepTargets(
+            mode=mode_n,
+            p0_w=p0_n,
+            psi0_w=psi0_n,
+            p1_w=p1_n,
+            psi1_w=psi1_n,
+            phi=phi_n,
+            t_rem=trem_n,
+            p2_w=p2_n,
+            psi2_w=psi2_n,
+            stop_flag_2=stop2_n,
+            t2_dur=t2_n,
+        )
+        g_next = build_footstep_goal_tensor(s_next, targets_next, self.wm.heads.fk, ankle_poses=ankle_poses)
+        e_step_priv = self.wm.heads.footstep_error_features(
+            s_next,
+            targets_next,
+            stand_pelvis_z=self.stand_pelvis_z,
+            bodies=bodies,
+            ankle_poses=ankle_poses,
+        )
+        ankle_z = torch.stack([ankle_poses[0][..., 2], ankle_poses[2][..., 2]], dim=-1)
+        return s_next, r, term_vec, logits, obs_clean, g_next, e_step_priv, ankle_z
 
     def __call__(
         self,
@@ -235,9 +309,43 @@ class ImagStep:
         ema_vel_err=None,
         cmd_vel=None,
         walk_mask=None,
+        lagged_support_diff=None,
+        step_targets_t: FootstepStepTargets | None = None,
+        step_targets_next: FootstepStepTargets | None = None,
     ):
+        """A Free-Walk call with a support lag also returns the reached state's support difference."""
+        if self.footstep_walk:
+            assert step_targets_t is not None and step_targets_next is not None
+            return self._fn(
+                s,
+                a,
+                a_prev,
+                a_prev_prev,
+                xi,
+                step_targets_t.mode,
+                step_targets_t.p0_w,
+                step_targets_t.psi0_w,
+                step_targets_t.p1_w,
+                step_targets_t.psi1_w,
+                step_targets_t.phi,
+                step_targets_t.p2_w,
+                step_targets_t.stop_flag_2,
+                step_targets_t.t2_dur,
+                step_targets_next.mode,
+                step_targets_next.p0_w,
+                step_targets_next.psi0_w,
+                step_targets_next.p1_w,
+                step_targets_next.psi1_w,
+                step_targets_next.phi,
+                step_targets_next.t_rem,
+                step_targets_next.p2_w,
+                step_targets_next.psi2_w,
+                step_targets_next.stop_flag_2,
+                step_targets_next.t2_dur,
+            )
         if self.free_walk:
-            return self._fn(s, a, a_prev, a_prev_prev, xi, ema_vel_err, cmd_vel, walk_mask)
+            result = self._fn(s, a, a_prev, a_prev_prev, xi, ema_vel_err, cmd_vel, walk_mask, lagged_support_diff)
+            return result if lagged_support_diff is not None else result[:-1]
         if not self.omni_walk:
             assert ref is not None
             return self._fn(s, a, a_prev, xi, ref.body_pos_w, ref.body_quat_w, ref.body_lin_vel_w, ref.body_ang_vel_w, ref.root_pos_w, ref.root_quat_w)

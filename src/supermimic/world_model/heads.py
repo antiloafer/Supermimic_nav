@@ -15,9 +15,11 @@ from dataclasses import dataclass
 
 import torch
 
+from supermimic.envs.footstep_sampler import compute_e_step_priv
 from supermimic.envs.mdp.rewards import (
     TrackingRewardCfg,
-    free_walk_reward_terms,
+    footstep_walk_reward_terms,
+    free_walk_reward_with_support,
     reanchor_reference,
     tilt_error_angle,
     tracking_reward_terms,
@@ -378,16 +380,28 @@ class AnalyticHeads:
         action: torch.Tensor,
         prev_action: torch.Tensor,
         bodies: dict[str, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        """The 22 analytic rewards and their total for reaching ``s_next``."""
+        terms, _ = self.free_walk_reward_with_support(s_next, action, prev_action, bodies, **kwargs)
+        return terms
+
+    def free_walk_reward_with_support(
+        self,
+        s_next: torch.Tensor,
+        action: torch.Tensor,
+        prev_action: torch.Tensor,
+        bodies: dict[str, torch.Tensor] | None = None,
         *,
         cmd_vel: torch.Tensor,
         walk_mask: torch.Tensor | None = None,
         ema_vel_err: torch.Tensor | None = None,
         prev_prev_action: torch.Tensor | None = None,
         roughness_amp: torch.Tensor | float | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """Omni-Walk V2 (``free_walk``) analytic reward dict (20 terms + ``'total'``) for reaching ``s_next``."""
+        lagged_support_diff: torch.Tensor | None = None,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         b = bodies if bodies is not None else self.robot_bodies(s_next)
-        return free_walk_reward_terms(
+        return free_walk_reward_with_support(
             robot_body_pos_w=b["pos"],
             robot_body_quat_w=b["quat"],
             robot_body_lin_vel_w=b["lin_vel"],
@@ -410,6 +424,84 @@ class AnalyticHeads:
             ema_vel_err=ema_vel_err,
             prev_prev_action=prev_prev_action,
             roughness_amp=roughness_amp,
+            lagged_support_diff=lagged_support_diff,
+        )
+
+    def footstep_walk_reward(
+        self,
+        s_next: torch.Tensor,
+        action: torch.Tensor,
+        prev_action: torch.Tensor,
+        bodies: dict[str, torch.Tensor] | None = None,
+        *,
+        mode: torch.Tensor,
+        p0_w: torch.Tensor,
+        psi0_w: torch.Tensor,
+        p1_w: torch.Tensor,
+        psi1_w: torch.Tensor,
+        phi: torch.Tensor,
+        p2_w: torch.Tensor | None = None,
+        stop_flag_2: torch.Tensor | None = None,
+        t2_dur: torch.Tensor | None = None,
+        prev_prev_action: torch.Tensor | None = None,
+        roughness_amp: torch.Tensor | float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """The 20 smooth differentiable footstep-walk rewards and their total for reaching ``s_next``."""
+        b = bodies if bodies is not None else self.robot_bodies(s_next)
+        return footstep_walk_reward_terms(
+            robot_body_pos_w=b["pos"],
+            robot_body_quat_w=b["quat"],
+            robot_body_lin_vel_w=b["lin_vel"],
+            robot_body_ang_vel_w=b["ang_vel"],
+            anchor_index=self.anchor_index,
+            action=action,
+            prev_action=prev_action,
+            joint_pos=s_next[..., 7:36],
+            soft_limits=self.soft_limits,
+            cfg=self.reward_cfg,
+            mode=mode,
+            p0_w=p0_w,
+            psi0_w=psi0_w,
+            p1_w=p1_w,
+            psi1_w=psi1_w,
+            phi=phi,
+            p2_w=p2_w,
+            stop_flag_2=stop_flag_2,
+            t2_dur=t2_dur,
+            default_joint_pos=self.default_joint_pos,
+            robot_root_pos_w=b["root_pos"],
+            robot_root_quat_w=b["root_quat"],
+            root_lin_vel_w=s_next[..., 36:39],
+            root_ang_vel_b=s_next[..., 39:42],
+            joint_vel=s_next[..., 42:71],
+            pd=self.pd,
+            prev_prev_action=prev_prev_action,
+            roughness_amp=roughness_amp,
+        )
+
+    def footstep_error_features(
+        self,
+        s: torch.Tensor,
+        targets_t,
+        stand_pelvis_z: float = 0.757,
+        bodies: dict[str, torch.Tensor] | None = None,
+        ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Critic-only 12-D privileged footstep & DCM capture residual ``e_step_priv``."""
+        if ankle_poses is None and bodies is not None:
+            al, ar = int(self.ankle_indices[0]), int(self.ankle_indices[1])
+            ankle_poses = (
+                bodies["pos"][..., al, :],
+                bodies["quat"][..., al, :],
+                bodies["pos"][..., ar, :],
+                bodies["quat"][..., ar, :],
+            )
+        return compute_e_step_priv(
+            s,
+            targets_t,
+            self.fk,
+            stand_pelvis_z=stand_pelvis_z,
+            ankle_poses=ankle_poses,
         )
 
     @staticmethod

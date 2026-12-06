@@ -5,9 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from supermimic.envs.mdp.rewards import TrackingRewardCfg
 from supermimic.imagination.policy_trainer import PolicyTrainerCfg
 from supermimic.policy.nets import CriticCfg, PolicyCfg
-from supermimic.training.schedule import FreeWalkCurriculumCfg
+from supermimic.training.schedule import FootstepCurriculumCfg, FreeWalkCurriculumCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg
 from supermimic.world_model.world_model import WorldModelCfg
 
@@ -51,6 +52,11 @@ class EnvCfg:
     omni_walk: bool = False
     # V2 Free-Walk: pure 3D velocity command + lower-body AMP + dual impulse (default off).
     free_walk: bool = False
+    # Discrete 17-D Footstep-Walk: stance-relative discrete footsteps + 12-D DCM Critic (default off).
+    footstep_walk: bool = False
+    free_flight_weight: float = TrackingRewardCfg.w_free_flight
+    free_alternate_support_weight: float = TrackingRewardCfg.w_free_alternate_support
+    free_support_lag_steps: int = TrackingRewardCfg.free_support_lag_steps
     free_push_enabled: bool = True
     free_push_dv_xy: float = 1.2
     free_push_dw: tuple[float, float, float] = (1.2, 1.2, 1.5)
@@ -123,9 +129,9 @@ class EnvCfg:
     real_reset_joint_vel_noise: float = 0.3
 
     def __post_init__(self) -> None:
-        if self.omni_walk and self.free_walk:
-            raise ValueError("EnvCfg cannot enable both omni_walk and free_walk")
-        if (self.omni_walk or self.free_walk) and self.obs_history == 10:
+        if int(bool(self.omni_walk)) + int(bool(self.free_walk)) + int(bool(self.footstep_walk)) > 1:
+            raise ValueError("EnvCfg allows at most one of omni_walk, free_walk, footstep_walk")
+        if (self.omni_walk or self.free_walk or self.footstep_walk) and self.obs_history == 10:
             self.obs_history = 15
         if self.fail_reset_frac > 0 and self.fail_reset_list is None:
             raise ValueError(f"--env.fail-reset-frac {self.fail_reset_frac} > 0 needs --env.fail-reset-list")
@@ -182,13 +188,28 @@ class TrainConfig:
     warmstart_ckpt: Path | None = None
     # V2 Free-Walk preset, lower-body AMP config, continuous curriculum, and WM-only warm-start checkpoint.
     free_walk: bool = False
+    # Discrete 17-D Footstep-Walk preset and curriculum.
+    footstep_walk: bool = False
     amp: AMPCfg = field(default_factory=AMPCfg)
     free_curriculum: FreeWalkCurriculumCfg = field(default_factory=FreeWalkCurriculumCfg)
+    footstep_curriculum: FootstepCurriculumCfg = field(default_factory=FootstepCurriculumCfg)
     warmstart_wm_ckpt: Path | None = None
+    warmstart_free_ckpt: Path | None = None
 
     def apply_omni_walk_preset(self) -> None:
-        if self.free_walk or self.env.free_walk or self.policy.free_walk or self.critic.free_walk or self.policy_trainer.free_walk:
-            raise ValueError("omni_walk and free_walk are mutually exclusive")
+        if (
+            self.free_walk
+            or self.env.free_walk
+            or self.policy.free_walk
+            or self.critic.free_walk
+            or self.policy_trainer.free_walk
+            or self.footstep_walk
+            or self.env.footstep_walk
+            or self.policy.footstep_walk
+            or self.critic.footstep_walk
+            or self.policy_trainer.footstep_walk
+        ):
+            raise ValueError("omni_walk, free_walk, and footstep_walk are mutually exclusive")
         self.omni_walk = True
         self.env.omni_walk = True
         if self.env.obs_history == 10:
@@ -239,8 +260,19 @@ class TrainConfig:
             self.schedule.total_iterations = 55_000
 
     def apply_free_walk_preset(self) -> None:
-        if self.omni_walk or self.env.omni_walk or self.policy.omni_walk or self.critic.omni_walk or self.policy_trainer.omni_walk:
-            raise ValueError("free_walk and omni_walk are mutually exclusive")
+        if (
+            self.omni_walk
+            or self.env.omni_walk
+            or self.policy.omni_walk
+            or self.critic.omni_walk
+            or self.policy_trainer.omni_walk
+            or self.footstep_walk
+            or self.env.footstep_walk
+            or self.policy.footstep_walk
+            or self.critic.footstep_walk
+            or self.policy_trainer.footstep_walk
+        ):
+            raise ValueError("free_walk, omni_walk, and footstep_walk are mutually exclusive")
         self.free_walk = True
         self.env.free_walk = True
         if self.env.obs_history == 10:
@@ -293,6 +325,74 @@ class TrainConfig:
         if self.schedule.total_iterations == 320_000:
             self.schedule.total_iterations = 60_000
 
+    def apply_footstep_walk_preset(self) -> None:
+        if (
+            self.omni_walk
+            or self.env.omni_walk
+            or self.policy.omni_walk
+            or self.critic.omni_walk
+            or self.policy_trainer.omni_walk
+            or self.free_walk
+            or self.env.free_walk
+            or self.policy.free_walk
+            or self.critic.free_walk
+            or self.policy_trainer.free_walk
+        ):
+            raise ValueError("footstep_walk, free_walk, and omni_walk are mutually exclusive")
+        self.footstep_walk = True
+        self.env.footstep_walk = True
+        if self.env.obs_history == 10:
+            self.env.obs_history = 15
+        self.env.rough_flat = True
+        if not self.env.lock_waist:
+            self.env.waist_coupling = True
+            if self.env.waist_roll_range is None:
+                self.env.waist_roll_range = 0.72
+            if self.env.dr_waist_roll_damping is None:
+                self.env.dr_waist_roll_damping = (0.0, 3.6)
+            if self.env.dr_waist_roll_friction is None:
+                self.env.dr_waist_roll_friction = (0.0, 2.0)
+        if self.env.dr_kp_range is None:
+            self.env.dr_kp_range = (0.85, 1.15)
+        if self.env.dr_torso_mass_add is None:
+            self.env.dr_torso_mass_add = (0.0, 1.8)
+        if self.env.dr_action_delay_substeps == 0:
+            self.env.dr_action_delay_substeps = 4
+        if self.env.imu_sat_prob == 0.0:
+            self.env.imu_sat_prob = 0.75
+        if self.env.tilt_hinge_weight == 0.0:
+            self.env.tilt_hinge_weight = -20.0
+        if self.env.joint_torque_weight == 0.0:
+            self.env.joint_torque_weight = -0.02
+        if self.env.joint_vel_hinge_weight == 0.0:
+            self.env.joint_vel_hinge_weight = -0.05
+        self.env.__post_init__()
+
+        # Shared task-agnostic 170-D WorldModel (41-D SimContext + prev_action).
+        self.world_model.omni_walk = True
+        self.world_model.__post_init__()
+
+        self.policy.footstep_walk = True
+        self.policy.history = self.env.obs_history
+        self.policy.__post_init__()
+
+        self.critic.footstep_walk = True
+        self.critic.__post_init__()
+
+        self.policy_trainer.footstep_walk = True
+        self.policy_trainer.history = self.env.obs_history
+        self.policy_trainer.stand_pelvis_z = self.env.stand_pelvis_z
+        self.policy_trainer.push_dv_xy_max = self.env.free_push_dv_xy
+        self.policy_trainer.push_dw_max = self.env.free_push_dw
+        if self.policy_trainer.horizon == 32:
+            self.policy_trainer.horizon = 36
+        if self.policy_trainer.batch_size == 4096:
+            self.policy_trainer.batch_size = 2048
+        self.policy_trainer.__post_init__()
+
+        if self.schedule.total_iterations == 320_000:
+            self.schedule.total_iterations = 60_000
+
     def __post_init__(self) -> None:
         want_omni = (
             self.omni_walk
@@ -308,9 +408,25 @@ class TrainConfig:
             or self.critic.free_walk
             or self.policy_trainer.free_walk
         )
-        if want_omni and want_free:
-            raise ValueError("TrainConfig cannot enable both omni_walk and free_walk")
-        if want_free:
+        want_footstep = (
+            self.footstep_walk
+            or self.env.footstep_walk
+            or self.policy.footstep_walk
+            or self.critic.footstep_walk
+            or self.policy_trainer.footstep_walk
+        )
+        if int(bool(want_omni)) + int(bool(want_free)) + int(bool(want_footstep)) > 1:
+            raise ValueError("TrainConfig allows at most one of omni_walk, free_walk, footstep_walk")
+        if self.warmstart_free_ckpt is not None and self.warmstart_wm_ckpt is not None:
+            raise ValueError(
+                "TrainConfig cannot set both warmstart_free_ckpt and warmstart_wm_ckpt; "
+                "choose Tier B (--warmstart-free-ckpt) or Tier A (--warmstart-wm-ckpt)"
+            )
+        if self.warmstart_free_ckpt is not None and not want_footstep:
+            raise ValueError("--warmstart-free-ckpt requires footstep_walk=True (--footstep-walk)")
+        if want_footstep:
+            self.apply_footstep_walk_preset()
+        elif want_free:
             self.apply_free_walk_preset()
         elif want_omni:
             self.apply_omni_walk_preset()

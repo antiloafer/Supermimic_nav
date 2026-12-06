@@ -61,8 +61,33 @@ FREE_WALK_REWARD_NAMES: tuple[str, ...] = (
     "arm_posture",
     "free_slip",
     "free_clear",
+    "free_flight",
+    "free_alternate_support",
     "base_z_vel",
     "leg_symmetry_reg",
+    "joint_limit",
+    "action_rate_l2",
+    "action_acc_l2",
+    "joint_torque",
+    "joint_vel_hinge",
+    "gyro_sat_hinge",
+)
+
+FOOTSTEP_WALK_REWARD_NAMES: tuple[str, ...] = (
+    "footstep_landing_xy",
+    "footstep_landing_z_yaw",
+    "footstep_stance_anchor",
+    "footstep_swing_clearance",
+    "footstep_soft_touchdown",
+    "footstep_stance_slip",
+    "footstep_ds_stand",
+    "world_upright",
+    "torso_ang_vel_xy",
+    "waist_posture",
+    "tilt_hinge",
+    "elbow_hyperext",
+    "arm_posture",
+    "base_z_vel",
     "joint_limit",
     "action_rate_l2",
     "action_acc_l2",
@@ -156,16 +181,40 @@ class TrackingRewardCfg:
     w_arm_posture: float = -0.6
     w_free_slip: float = -0.6
     w_free_clear: float = -12.0
+    w_free_flight: float = -2.0
+    w_free_alternate_support: float = -0.5
+    free_support_lag_steps: int = 15
     w_base_z_vel: float = -0.5
     w_leg_sym_reg: float = -0.15
+    # Discrete Footstep-Walk mode (default off -> 100% backward compatible with legacy, omni_walk & free_walk).
+    footstep_walk: bool = False
+    w_footstep_xy: float = 1.0
+    w_footstep_zyaw: float = 1.0
+    w_footstep_stance: float = 1.0
+    w_footstep_clear: float = -12.0
+    w_footstep_touchdown: float = -2.5
+    w_footstep_slip: float = -0.8
+    w_footstep_ds_stand: float = -1.2
+
+    def __post_init__(self) -> None:
+        if self.free_support_lag_steps < 1:
+            raise ValueError("free_support_lag_steps must be at least one control step")
 
     @property
     def max_step_reward(self) -> float:
+        if self.footstep_walk:
+            return self.dt * (
+                3.0 * self.w_footstep_xy
+                + 1.5 * self.w_footstep_zyaw
+                + 1.2 * self.w_footstep_stance
+                + 1.05 * self.w_world_upright
+            )
         if self.free_walk:
             return self.dt * (
                 2.5 * self.w_free_lin_vel
                 + 1.5 * self.w_free_ang_vel
                 + 1.05 * self.w_world_upright
+                + abs(self.w_free_alternate_support)
             )
         if not self.omni_walk:
             return self.dt * (
@@ -812,7 +861,13 @@ def omni_reward_term_unscaled(
 # ---------------------------------------------------------------------- Omni-Walk V2 (free_walk) differentiable rewards
 
 
-def free_walk_reward_terms(
+def free_walk_reward_terms(**kwargs) -> dict[str, torch.Tensor]:
+    """Weighted, dt-scaled Free-Walk reward terms and their total."""
+    terms, _ = free_walk_reward_with_support(**kwargs)
+    return terms
+
+
+def free_walk_reward_with_support(
     *,
     robot_body_pos_w: torch.Tensor,
     robot_body_quat_w: torch.Tensor,
@@ -836,13 +891,9 @@ def free_walk_reward_terms(
     ema_vel_err: torch.Tensor | None = None,
     prev_prev_action: torch.Tensor | None = None,
     roughness_amp: torch.Tensor | float | None = None,
-) -> dict[str, torch.Tensor]:
-    """Differentiable Omni-Walk V2 (``free_walk``) per-term weighted, dt-scaled rewards plus ``'total'``.
-
-    Shared identically by the simulator (``FreeWalkEnvRewardTracker``) and world-model imagination
-    (``AnalyticHeads.free_walk_reward`` / ``ImagStep``). Does NOT include ``amp_style``, which ``ImagStep``
-    appends during imagined BPTT rollouts.
-    """
+    lagged_support_diff: torch.Tensor | None = None,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+    """Free-Walk rewards and the walk-masked support difference of the reached state."""
     dt = cfg.dt
     dtype = action.dtype
     dev = action.device
@@ -972,6 +1023,13 @@ def free_walk_reward_terms(
     free_slip = -dt * (abs(cfg.w_free_slip) / 3.0) * (c_st_fp * v_sole_xy_sq).sum(dim=(-2, -1))
 
     c_st_f = c_st_fp.amax(dim=-1)  # (..., 2)
+    c_left, c_right = c_st_f.unbind(dim=-1)
+    free_flight = -dt * abs(cfg.w_free_flight) * m_walk * (1.0 - c_left) * (1.0 - c_right)
+    support_diff = m_walk * (c_left - c_right)
+    free_alternate_support = (
+        -dt * abs(cfg.w_free_alternate_support) * support_diff * lagged_support_diff
+        if lagged_support_diff is not None else zeros
+    )
     z_min_f = sole_pos_w[..., 2].amin(dim=-1)  # (..., 2)
     v_center_xy = torch.sqrt((sole_vel_w[..., 1, :2] ** 2).sum(-1) + 1e-8)  # (..., 2)
     cmd_vxy = torch.sqrt(cmd_vel[..., 0] ** 2 + cmd_vel[..., 1] ** 2 + 1e-8)
@@ -1036,6 +1094,8 @@ def free_walk_reward_terms(
         "arm_posture": arm_posture,
         "free_slip": free_slip,
         "free_clear": free_clear,
+        "free_flight": free_flight,
+        "free_alternate_support": free_alternate_support,
         "base_z_vel": base_z_vel,
         "leg_symmetry_reg": leg_symmetry_reg,
         "joint_limit": joint_limit,
@@ -1049,7 +1109,7 @@ def free_walk_reward_terms(
     for k in FREE_WALK_REWARD_NAMES[1:]:
         total = total + terms[k]
     terms["total"] = total
-    return terms
+    return terms, support_diff
 
 
 class FreeWalkEnvRewardTracker:
@@ -1071,6 +1131,8 @@ class FreeWalkEnvRewardTracker:
         self.prev_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
         self.last_seen_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
         self.ema_vel_err = torch.zeros((n, 3), dtype=torch.float32, device=dev)
+        self._support_history = torch.zeros((reward_cfg.free_support_lag_steps, n), device=dev)
+        self._lagged_support_diff = torch.zeros(n, device=dev)
         self._cached_step: int = -1
         self._cached_terms: dict[str, torch.Tensor] | None = None
 
@@ -1090,17 +1152,25 @@ class FreeWalkEnvRewardTracker:
             else None
         )
 
+    @property
+    def support_diff(self) -> torch.Tensor:
+        """Support measured for the last completed control step, zero at episode start."""
+        return self._support_history[self._cached_step % len(self._support_history)]
+
     def reset(self, env_ids: torch.Tensor | None = None) -> None:
         ids = slice(None) if env_ids is None else env_ids
         self.prev_prev_action[ids] = 0.0
         self.last_seen_prev_action[ids] = 0.0
         self.ema_vel_err[ids] = 0.0
-        self._cached_step = -1
+        self._support_history[:, ids] = 0.0
+        self._lagged_support_diff[ids] = 0.0
 
     def evaluate(self, update_state: bool = True) -> dict[str, torch.Tensor]:
+        """Return the completed transition's rewards, or re-evaluate the current pose on a read-only call."""
         step_now = int(getattr(self.env, "common_step_counter", -1))
         if update_state and self._cached_terms is not None and step_now == self._cached_step and step_now >= 0:
             return self._cached_terms
+        update_state = update_state and step_now > 0
 
         env = self.env
         robot = self.robot
@@ -1163,7 +1233,9 @@ class FreeWalkEnvRewardTracker:
         trib = getattr(env, "_sm_tribology", None)
         rough_amp = trib.roughness_amp if trib is not None else None
 
-        terms = free_walk_reward_terms(
+        slot = step_now % len(self._support_history)
+        lagged = self._lagged_support_diff if step_now == self._cached_step else self._support_history[slot]
+        terms, support_diff = free_walk_reward_with_support(
             robot_body_pos_w=rob_pos_w,
             robot_body_quat_w=rob_quat_w,
             robot_body_lin_vel_w=rob_lin_w,
@@ -1186,8 +1258,12 @@ class FreeWalkEnvRewardTracker:
             ema_vel_err=ema_err,
             prev_prev_action=prev_prev,
             roughness_amp=rough_amp,
+            lagged_support_diff=lagged,
         )
         if update_state:
+            # Keep the lag for read-only post-forward evaluations before reusing its slot.
+            self._lagged_support_diff.copy_(lagged)
+            self._support_history[slot].copy_(support_diff)
             self._cached_step = step_now
             self._cached_terms = terms
         return terms
@@ -1207,7 +1283,7 @@ def get_free_walk_reward_tracker(
 
 
 def reset_free_walk_reward_tracker(env, env_ids: torch.Tensor | None = None, **_) -> None:
-    """Reset event hook clearing ``prev_prev_action`` and fallback ``ema_vel_err`` on episode reset."""
+    """Clear action, velocity-error and support history for the resetting robots."""
     tracker = getattr(env, "_sm_free_walk_reward_tracker", None)
     if tracker is not None:
         tracker.reset(env_ids)
@@ -1222,5 +1298,457 @@ def free_walk_reward_term_unscaled(
 ) -> torch.Tensor:
     """Env-side RewardManager wrapper returning ``terms[term_name] / dt`` (RewardManager multiplies by ``dt``)."""
     tracker = get_free_walk_reward_tracker(env, command_name, reward_cfg, tracked_bodies)
+    terms = tracker.evaluate()
+    return terms[term_name] / reward_cfg.dt
+
+
+# ---------------------------------------------------------------------- Discrete Footstep-Walk differentiable rewards
+
+
+def footstep_walk_reward_terms(
+    *,
+    robot_body_pos_w: torch.Tensor,
+    robot_body_quat_w: torch.Tensor,
+    robot_body_lin_vel_w: torch.Tensor,
+    robot_body_ang_vel_w: torch.Tensor,
+    anchor_index: int,
+    action: torch.Tensor,
+    prev_action: torch.Tensor,
+    joint_pos: torch.Tensor,
+    soft_limits: torch.Tensor,
+    cfg: TrackingRewardCfg,
+    mode: torch.Tensor,
+    p0_w: torch.Tensor,
+    psi0_w: torch.Tensor,
+    p1_w: torch.Tensor,
+    psi1_w: torch.Tensor,
+    phi: torch.Tensor,
+    p2_w: torch.Tensor | None = None,
+    stop_flag_2: torch.Tensor | None = None,
+    t2_dur: torch.Tensor | None = None,
+    default_joint_pos: torch.Tensor | None = None,
+    robot_root_pos_w: torch.Tensor | None = None,
+    robot_root_quat_w: torch.Tensor | None = None,
+    root_lin_vel_w: torch.Tensor | None = None,
+    root_ang_vel_b: torch.Tensor | None = None,
+    joint_vel: torch.Tensor | None = None,
+    pd: dict[str, torch.Tensor] | None = None,
+    prev_prev_action: torch.Tensor | None = None,
+    roughness_amp: torch.Tensor | float | None = None,
+) -> dict[str, torch.Tensor]:
+    """20 smooth C^infinity / C^1 differentiable reward terms for discrete footstep whole-body control."""
+    dt = cfg.dt
+    dtype = action.dtype
+    dev = action.device
+    nb = robot_body_pos_w.shape[-2]
+
+    rp_w = robot_root_pos_w if robot_root_pos_w is not None else robot_body_pos_w[..., 0, :]
+    rq_w = robot_root_quat_w if robot_root_quat_w is not None else robot_body_quat_w[..., 0, :]
+    rv_w = root_lin_vel_w if root_lin_vel_w is not None else robot_body_lin_vel_w[..., 0, :]
+    rw_b = root_ang_vel_b if root_ang_vel_b is not None else quat_apply_inverse(rq_w, robot_body_ang_vel_w[..., 0, :])
+
+    torso_quat = robot_body_quat_w[..., anchor_index, :]
+    torso_ang_w = robot_body_ang_vel_w[..., anchor_index, :]
+
+    action_rate = ((action - prev_action) ** 2).sum(-1)
+    zeros = torch.zeros_like(action_rate)
+    lead_shape = action_rate.shape
+
+    hq_rob = heading_quat(rq_w)
+    v_h = quat_apply_inverse(hq_rob, rv_w)
+    wz_w = quat_apply(rq_w, rw_b)[..., 2]
+
+    if roughness_amp is None:
+        r_amp_val: torch.Tensor | float = 0.0
+        r_amp_sole: torch.Tensor | float = 0.0
+    elif isinstance(roughness_amp, torch.Tensor):
+        r_amp_val = roughness_amp.to(dtype=dtype, device=dev).reshape(lead_shape)
+        r_amp_sole = r_amp_val[..., None, None]
+    else:
+        r_amp_val = float(roughness_amp)
+        r_amp_sole = r_amp_val
+
+    if nb > max(cfg.ankle_body_indices):
+        ank_idx = list(cfg.ankle_body_indices)
+    else:
+        ank_idx = [0, min(1, nb - 1)]
+
+    ank_pos = robot_body_pos_w[..., ank_idx, :]  # (..., 2, 3)
+    ank_quat = robot_body_quat_w[..., ank_idx, :]  # (..., 2, 4)
+    ank_lin = robot_body_lin_vel_w[..., ank_idx, :]
+    ank_ang = robot_body_ang_vel_w[..., ank_idx, :]
+    sole_pos_w, sole_vel_w = sole_points_fk(ank_pos, ank_quat, ank_lin, ank_ang)  # (..., 2, 3, 3)
+
+    # Smooth algebraic foot heading cos/sin (zero atan2 / wrap_to_pi branch cut)
+    qn_ank = ank_quat / ank_quat.norm(dim=-1, keepdim=True).clamp_min(1.0e-8)
+    qw, qx, qy, qz = qn_ank.unbind(-1)
+    sy_ank = 2.0 * (qw * qz + qx * qy)
+    cy_ank = 1.0 - 2.0 * (qy * qy + qz * qz)
+    inv_ank = torch.rsqrt(cy_ank * cy_ank + sy_ank * sy_ank + 1.0e-12)
+    cos_ank = cy_ank * inv_ank  # (..., 2)
+    sin_ank = sy_ank * inv_ank  # (..., 2)
+
+    # 3-point soft sole contact probability c_soft in (0, 1)
+    c_soft_fp = torch.sigmoid((0.020 + r_amp_sole - sole_pos_w[..., 2]) / 0.005)  # (..., 2, 3)
+    c_soft_f = c_soft_fp.amax(dim=-1)  # (..., 2)
+
+    mode_l = mode.to(dtype=torch.long)
+    is_l_sw = mode_l == 0
+    is_ds = mode_l == 2
+    m_ds = is_ds.to(dtype)
+    m_swing = (~is_ds).to(dtype)
+
+    # Active target foot (L when mode==0; R when mode in {1, 2}) and stance foot (R when mode==0; L when mode in {1, 2})
+    sole_pos_l, sole_pos_r = sole_pos_w[..., 0, :, :], sole_pos_w[..., 1, :, :]  # (..., 3, 3)
+    sole_vel_l, sole_vel_r = sole_vel_w[..., 0, :, :], sole_vel_w[..., 1, :, :]  # (..., 3, 3)
+    sole_act = torch.where(is_l_sw[..., None, None], sole_pos_l, sole_pos_r)
+    vel_act = torch.where(is_l_sw[..., None, None], sole_vel_l, sole_vel_r)
+    sole_st = torch.where(is_l_sw[..., None, None], sole_pos_r, sole_pos_l)
+
+    p_act_ctr = sole_act[..., 1, :]  # (..., 3) center keypoint = SOLE_CENTER_OFFSET
+    p_st_ctr = sole_st[..., 1, :]
+    cos_act = torch.where(is_l_sw, cos_ank[..., 0], cos_ank[..., 1])
+    sin_act = torch.where(is_l_sw, sin_ank[..., 0], sin_ank[..., 1])
+    cos_st = torch.where(is_l_sw, cos_ank[..., 1], cos_ank[..., 0])
+    sin_st = torch.where(is_l_sw, sin_ank[..., 1], sin_ank[..., 0])
+    c_soft_act = torch.where(is_l_sw, c_soft_f[..., 0], c_soft_f[..., 1])
+
+    # 1. Phase-gated landing XY + Z/chordal-yaw dual-scale Gaussian + smooth-Charbonnier reward
+    w_land_swing = torch.sigmoid((phi - 0.80) / 0.05)
+    w_land = torch.where(is_ds, torch.ones_like(w_land_swing), w_land_swing)
+
+    e_xy_sq = ((p_act_ctr[..., :2] - p1_w[..., :2]) ** 2).sum(-1)
+    eps_ch = 1.0e-5
+    r_xy_raw = 1.2 * torch.exp(-e_xy_sq / (0.22**2)) + 1.8 * torch.exp(
+        -(torch.sqrt(e_xy_sq + eps_ch) - math.sqrt(eps_ch)) / 0.06
+    )
+    footstep_landing_xy = dt * cfg.w_footstep_xy * w_land * r_xy_raw
+
+    z1_target = p1_w[..., 2] + r_amp_val
+    dz_act = p_act_ctr[..., 2] - z1_target
+    c1_t, s1_t = torch.cos(psi1_w), torch.sin(psi1_w)
+    chord_act_sq = 2.0 * (1.0 - (cos_act * c1_t + sin_act * s1_t)).clamp(min=0.0)
+    r_zyaw_raw = 0.6 * torch.exp(-(dz_act**2) / (0.035**2)) + 0.9 * torch.exp(-chord_act_sq / (0.20**2))
+    footstep_landing_z_yaw = dt * cfg.w_footstep_zyaw * w_land * r_zyaw_raw
+
+    # 2. Stance-foot anchor & DCM capture progress reward
+    e_st_xy_sq = ((p_st_ctr[..., :2] - p0_w[..., :2]) ** 2).sum(-1)
+    c0_t, s0_t = torch.cos(psi0_w), torch.sin(psi0_w)
+    chord_st_sq = 2.0 * (1.0 - (cos_st * c0_t + sin_st * s0_t)).clamp(min=0.0)
+
+    omega_0 = math.sqrt(9.81 / max(float(cfg.stand_pelvis_z), 0.20))
+    xi_dcm_xy = rp_w[..., :2] + rv_w[..., :2] / omega_0
+    if p2_w is not None and t2_dur is not None:
+        sf2 = torch.zeros_like(phi) if stop_flag_2 is None else stop_flag_2
+        p_end_stop = 0.5 * (p1_w[..., :2] + p2_w[..., :2])
+        p_end = torch.where((sf2 > 0.5).unsqueeze(-1), p_end_stop, p2_w[..., :2])
+        p_cap_step = p1_w[..., :2] + torch.exp(-omega_0 * t2_dur.clamp(min=0.10)).unsqueeze(-1) * (p_end - p1_w[..., :2])
+    else:
+        p_cap_step = p1_w[..., :2]
+    p_cap_ds = 0.5 * (p0_w[..., :2] + p1_w[..., :2])
+    p_cap_xy = torch.where(is_ds.unsqueeze(-1), p_cap_ds, p_cap_step)
+    e_dcm_sq = ((xi_dcm_xy - p_cap_xy) ** 2).sum(-1)
+
+    r_st_raw = (
+        0.5 * torch.exp(-e_st_xy_sq / (0.12**2))
+        + 0.3 * torch.exp(-chord_st_sq / (0.20**2))
+        + 0.4 * torch.exp(-e_dcm_sq / (0.30**2))
+    )
+    footstep_stance_anchor = dt * cfg.w_footstep_stance * r_st_raw
+
+    # 3. Sinusoidal 6.5 cm swing-foot clearance shaping
+    z_floor_interp = (1.0 - phi) * p0_w[..., 2] + phi * p1_w[..., 2] + r_amp_val
+    z_des_sw = z_floor_interp + 0.065 * (torch.sin(math.pi * phi.clamp(0.0, 1.0)) ** 2)
+    z_min_act = sole_act[..., 2].amin(dim=-1)
+    under_clear = (z_des_sw - z_min_act).clamp(min=0.0) ** 2
+    over_clear = (p_act_ctr[..., 2] - (z_des_sw + 0.045)).clamp(min=0.0) ** 2
+    footstep_swing_clearance = -dt * abs(cfg.w_footstep_clear) * m_swing * (under_clear + 0.25 * over_clear)
+
+    # 4. Soft-touchdown grazing velocity & flat-sole alignment penalty
+    vz_impact = (-vel_act[..., 1, 2] - 0.15).clamp(min=0.0) ** 2
+    vxy_scuff = (vel_act[..., 1, :2] ** 2).sum(-1)
+    flat_heel_toe = (sole_act[..., 0, 2] - z1_target) ** 2 + (sole_act[..., 2, 2] - z1_target) ** 2
+    footstep_soft_touchdown = -dt * abs(cfg.w_footstep_touchdown) * (
+        m_swing * c_soft_act * (vz_impact + 0.5 * vxy_scuff) + w_land * flat_heel_toe
+    )
+
+    # 5. 3-point lever-arm stance sole anti-slip penalty (XY translation + torsional yaw spin)
+    v_sole_xy_sq = (sole_vel_w[..., :2] ** 2).sum(-1)  # (..., 2, 3)
+    gate_l = torch.where(is_ds, torch.ones_like(m_ds), torch.where(is_l_sw, w_land_swing, torch.ones_like(m_ds)))
+    gate_r = torch.where(is_ds, torch.ones_like(m_ds), torch.where(is_l_sw, torch.ones_like(m_ds), w_land_swing))
+    stance_gate = torch.stack([gate_l, gate_r], dim=-1).unsqueeze(-1)  # (..., 2, 1)
+    footstep_stance_slip = -dt * (abs(cfg.w_footstep_slip) / 3.0) * (stance_gate * c_soft_fp * v_sole_xy_sq).sum(dim=(-2, -1))
+
+    # 6. Double-support stop stillness
+    qd_sq = (joint_vel**2).sum(-1) if joint_vel is not None else zeros
+    footstep_ds_stand = (
+        -dt
+        * abs(cfg.w_footstep_ds_stand)
+        * m_ds
+        * (v_h[..., 0] ** 2 + v_h[..., 1] ** 2 + 0.5 * (wz_w**2) + 0.08 * qd_sq)
+    )
+
+    # 7. Upper-body world-frame posture & hardware safety hinges
+    g0 = torch.zeros_like(rp_w)
+    g0[..., 2] = -1.0
+    dz_pelvis = rp_w[..., 2] - r_amp_val - float(cfg.stand_pelvis_z)
+    dg_torso_sq = ((_proj_grav(torso_quat) - g0) ** 2).sum(-1)
+    dg_pelvis_sq = ((_proj_grav(rq_w) - g0) ** 2).sum(-1)
+    world_upright = dt * cfg.w_world_upright * (
+        0.35 * torch.exp(-(dz_pelvis**2) / (0.10**2))
+        + 0.45 * torch.exp(-dg_torso_sq / (0.20**2))
+        + 0.25 * torch.exp(-dg_pelvis_sq / (0.20**2))
+    )
+
+    torso_ang_b = quat_apply_inverse(torso_quat, torso_ang_w)
+    torso_ang_vel_xy = -dt * abs(cfg.w_torso_ang_vel_xy) * (torso_ang_b[..., 0] ** 2 + torso_ang_b[..., 1] ** 2)
+
+    q_wy, q_wr, q_wp = joint_pos[..., 12], joint_pos[..., 13], joint_pos[..., 14]
+    dq_waist_sq = (joint_vel[..., 12:15] ** 2).sum(-1) if joint_vel is not None else zeros
+    waist_posture = -dt * abs(cfg.w_waist_posture) * (
+        1.5 * (q_wr**2) + 1.5 * (q_wp**2) + 0.6 * (q_wy**2) + 0.05 * dq_waist_sq
+    )
+
+    if cfg.w_tilt_hinge != 0.0:
+        q_world = torch.zeros_like(rq_w)
+        q_world[..., 0] = 1.0
+        tilt_world = tilt_error_angle(rq_w, q_world)
+        tilt_hinge_term = -dt * abs(cfg.w_tilt_hinge) * (tilt_world - cfg.tilt_hinge_knee).clamp(min=0.0)
+    else:
+        tilt_hinge_term = zeros
+
+    elbow_q = joint_pos[..., list(_ELBOW_IDS)]
+    elbow_exc = (elbow_q - float(cfg.elbow_cap_rad)).clamp(min=0.0)
+    elbow_hyperext = -dt * abs(cfg.w_elbow_hyperext) * (elbow_exc**2 + 2.0 * elbow_exc).sum(-1)
+
+    if default_joint_pos is not None:
+        q0 = default_joint_pos.to(dtype=dtype, device=dev)
+    elif pd is not None and "q0" in pd:
+        q0 = pd["q0"].to(dtype=dtype, device=dev)
+    else:
+        q0 = torch.tensor(_G1_DEFAULT_Q0, dtype=dtype, device=dev)
+
+    sh_ry_sq = ((joint_pos[..., list(_SH_ROLL_YAW_IDS)] - q0[list(_SH_ROLL_YAW_IDS)]) ** 2).sum(-1)
+    wrist_sq = ((joint_pos[..., list(_WRIST_IDS)] - q0[list(_WRIST_IDS)]) ** 2).sum(-1)
+    elbow_post_sq = ((elbow_q - 0.65) ** 2).sum(-1)
+    sh_pitch_sq = ((joint_pos[..., list(_SH_PITCH_IDS)] - q0[list(_SH_PITCH_IDS)]) ** 2).sum(-1)
+    arm_posture = -dt * abs(cfg.w_arm_posture) * (
+        1.0 * sh_ry_sq + 0.8 * wrist_sq + 0.4 * elbow_post_sq + 0.08 * sh_pitch_sq
+    )
+
+    base_z_vel = -dt * abs(cfg.w_base_z_vel) * (rv_w[..., 2] ** 2)
+
+    lo = soft_limits[..., 0]
+    hi = soft_limits[..., 1]
+    out = (-(joint_pos - lo)).clamp(min=0.0) + (joint_pos - hi).clamp(min=0.0)
+    joint_limit = -dt * abs(cfg.w_joint_limit) * out.sum(-1)
+
+    action_rate_l2 = -dt * abs(cfg.w_action_rate) * action_rate
+
+    if cfg.w_action_acc != 0.0 and prev_prev_action is not None:
+        action_acc_l2 = -dt * abs(cfg.w_action_acc) * ((action - 2.0 * prev_action + prev_prev_action) ** 2).sum(-1)
+    else:
+        action_acc_l2 = zeros
+
+    if cfg.w_joint_torque != 0.0 and pd is not None and joint_vel is not None:
+        tau = pd["kp"] * (pd["q0"] + pd["scale"] * action - joint_pos) - pd["kd"] * joint_vel
+        joint_torque = -dt * abs(cfg.w_joint_torque) * (pd["jw"] * (tau / pd["effort"]) ** 2).sum(-1)
+    else:
+        joint_torque = zeros
+
+    if cfg.w_joint_vel_hinge != 0.0 and cfg.joint_vel_hinge_ids and joint_vel is not None:
+        dq = joint_vel[..., list(cfg.joint_vel_hinge_ids)]
+        if cfg.joint_vel_hinge_thrs and len(cfg.joint_vel_hinge_thrs) == len(cfg.joint_vel_hinge_ids):
+            thr_t = torch.tensor(cfg.joint_vel_hinge_thrs, dtype=dq.dtype, device=dq.device)
+            jv_val = ((dq.abs() - thr_t).clamp(min=0.0) ** 2).sum(-1)
+        else:
+            jv_val = ((dq.abs() - cfg.joint_vel_hinge_thr).clamp(min=0.0) ** 2).sum(-1)
+        joint_vel_hinge = -dt * abs(cfg.w_joint_vel_hinge) * jv_val
+    else:
+        joint_vel_hinge = zeros
+
+    if cfg.w_gyro_sat_hinge != 0.0:
+        gyro_sat_hinge = -dt * abs(cfg.w_gyro_sat_hinge) * (((rw_b.abs() - cfg.gyro_sat_thr).clamp(min=0.0) ** 2).sum(-1))
+    else:
+        gyro_sat_hinge = zeros
+
+    terms: dict[str, torch.Tensor] = {
+        "footstep_landing_xy": footstep_landing_xy,
+        "footstep_landing_z_yaw": footstep_landing_z_yaw,
+        "footstep_stance_anchor": footstep_stance_anchor,
+        "footstep_swing_clearance": footstep_swing_clearance,
+        "footstep_soft_touchdown": footstep_soft_touchdown,
+        "footstep_stance_slip": footstep_stance_slip,
+        "footstep_ds_stand": footstep_ds_stand,
+        "world_upright": world_upright,
+        "torso_ang_vel_xy": torso_ang_vel_xy,
+        "waist_posture": waist_posture,
+        "tilt_hinge": tilt_hinge_term,
+        "elbow_hyperext": elbow_hyperext,
+        "arm_posture": arm_posture,
+        "base_z_vel": base_z_vel,
+        "joint_limit": joint_limit,
+        "action_rate_l2": action_rate_l2,
+        "action_acc_l2": action_acc_l2,
+        "joint_torque": joint_torque,
+        "joint_vel_hinge": joint_vel_hinge,
+        "gyro_sat_hinge": gyro_sat_hinge,
+    }
+    total = terms[FOOTSTEP_WALK_REWARD_NAMES[0]]
+    for k in FOOTSTEP_WALK_REWARD_NAMES[1:]:
+        total = total + terms[k]
+    terms["total"] = total
+    return terms
+
+
+class FootstepEnvRewardTracker:
+    """Single-evaluation per-step cache of ``footstep_walk_reward_terms`` on ``ManagerBasedRlEnv``."""
+
+    def __init__(self, env, command_name: str, reward_cfg: TrackingRewardCfg, tracked_bodies: tuple[str, ...]):
+        self.env = env
+        self.command_name = command_name
+        self.reward_cfg = reward_cfg
+        self.robot = env.scene["robot"]
+        bnames = [nm.split("/")[-1] for nm in self.robot.body_names]
+        self.tracked_body_ids = torch.tensor([bnames.index(nm) for nm in tracked_bodies], dtype=torch.long, device=env.device)
+        self.anchor_index = tracked_bodies.index("torso_link") if "torso_link" in tracked_bodies else 7
+
+        n, dev = env.num_envs, env.device
+        self.prev_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
+        self.last_seen_prev_action = torch.zeros((n, 29), dtype=torch.float32, device=dev)
+        self._cached_step: int = -1
+        self._cached_terms: dict[str, torch.Tensor] | None = None
+
+        if len(self.robot.joint_names) == 29:
+            self.default_joint_pos = self.robot.data.default_joint_pos[0].detach().clone()
+        else:
+            from supermimic.envs.lock_waist import full_joint_constants
+
+            self.default_joint_pos, _ = full_joint_constants(self.robot)
+
+        from supermimic.config import EnvCfg
+
+        ec = EnvCfg()
+        self.pd = (
+            joint_torque_constants(ec.joint_torque_jw, ec.joint_torque_jw_default, dev, unitree_hip_roll_effort=True)
+            if reward_cfg.w_joint_torque != 0.0
+            else None
+        )
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        ids = slice(None) if env_ids is None else env_ids
+        self.prev_prev_action[ids] = 0.0
+        self.last_seen_prev_action[ids] = 0.0
+
+    def evaluate(self, update_state: bool = True) -> dict[str, torch.Tensor]:
+        step_now = int(getattr(self.env, "common_step_counter", -1))
+        if update_state and self._cached_terms is not None and step_now == self._cached_step and step_now >= 0:
+            return self._cached_terms
+        update_state = update_state and step_now > 0
+
+        env = self.env
+        robot = self.robot
+        cmd = env.command_manager.get_term(self.command_name)
+        origins = env.scene.env_origins
+
+        idx = self.tracked_body_ids
+        rob_pos_w = robot.data.body_link_pos_w[:, idx, :] - origins[:, None, :]
+        rob_quat_w = robot.data.body_link_quat_w[:, idx, :]
+        rob_lin_w = robot.data.body_link_lin_vel_w[:, idx, :]
+        rob_ang_w = robot.data.body_link_ang_vel_w[:, idx, :]
+
+        rob_root_p = robot.data.root_link_pos_w - origins
+        rob_root_q = robot.data.root_link_quat_w
+        rob_root_v_w = robot.data.root_link_lin_vel_w
+        rob_root_w_b = robot.data.root_link_ang_vel_b
+
+        if len(robot.joint_names) == 29:
+            q_j = robot.data.joint_pos
+            qd_j = robot.data.joint_vel
+            soft_lim = robot.data.soft_joint_pos_limits
+        else:
+            from supermimic.envs.lock_waist import expand_joints, full_joint_constants, joint_slots
+
+            slots = torch.tensor(joint_slots(robot.joint_names), dtype=torch.long, device=env.device)
+            q_j = expand_joints(robot.data.joint_pos, slots, 0.0)
+            qd_j = expand_joints(robot.data.joint_vel, slots, 0.0)
+            _, soft_lim = full_joint_constants(robot)
+
+        action = env.action_manager.action
+        prev_action = env.action_manager.prev_action
+        if update_state:
+            prev_prev = self.last_seen_prev_action.clone()
+            self.prev_prev_action.copy_(prev_prev)
+            self.last_seen_prev_action.copy_(prev_action)
+        else:
+            prev_prev = self.prev_prev_action
+
+        trib = getattr(env, "_sm_tribology", None)
+        rough_amp = trib.roughness_amp if trib is not None else None
+        st = cmd.current_step_targets()
+
+        terms = footstep_walk_reward_terms(
+            robot_body_pos_w=rob_pos_w,
+            robot_body_quat_w=rob_quat_w,
+            robot_body_lin_vel_w=rob_lin_w,
+            robot_body_ang_vel_w=rob_ang_w,
+            anchor_index=self.anchor_index,
+            action=action,
+            prev_action=prev_action,
+            joint_pos=q_j,
+            soft_limits=soft_lim,
+            cfg=self.reward_cfg,
+            mode=st.mode,
+            p0_w=st.p0_w,
+            psi0_w=st.psi0_w,
+            p1_w=st.p1_w,
+            psi1_w=st.psi1_w,
+            phi=st.phi,
+            p2_w=st.p2_w,
+            stop_flag_2=st.stop_flag_2,
+            t2_dur=st.t2_dur,
+            default_joint_pos=self.default_joint_pos,
+            robot_root_pos_w=rob_root_p,
+            robot_root_quat_w=rob_root_q,
+            root_lin_vel_w=rob_root_v_w,
+            root_ang_vel_b=rob_root_w_b,
+            joint_vel=qd_j,
+            pd=self.pd,
+            prev_prev_action=prev_prev,
+            roughness_amp=rough_amp,
+        )
+        if update_state:
+            self._cached_step = step_now
+            self._cached_terms = terms
+        return terms
+
+
+def get_footstep_walk_reward_tracker(
+    env,
+    command_name: str,
+    reward_cfg: TrackingRewardCfg,
+    tracked_bodies: tuple[str, ...],
+) -> FootstepEnvRewardTracker:
+    tracker = getattr(env, "_sm_footstep_walk_reward_tracker", None)
+    if tracker is None:
+        tracker = FootstepEnvRewardTracker(env, command_name, reward_cfg, tracked_bodies)
+        env._sm_footstep_walk_reward_tracker = tracker
+    return tracker
+
+
+def reset_footstep_walk_reward_tracker(env, env_ids: torch.Tensor | None = None, **_) -> None:
+    tracker = getattr(env, "_sm_footstep_walk_reward_tracker", None)
+    if tracker is not None:
+        tracker.reset(env_ids)
+
+
+def footstep_walk_reward_term_unscaled(
+    env,
+    term_name: str,
+    command_name: str,
+    reward_cfg: TrackingRewardCfg,
+    tracked_bodies: tuple[str, ...],
+) -> torch.Tensor:
+    tracker = get_footstep_walk_reward_tracker(env, command_name, reward_cfg, tracked_bodies)
     terms = tracker.evaluate()
     return terms[term_name] / reward_cfg.dt

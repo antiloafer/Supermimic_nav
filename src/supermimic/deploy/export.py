@@ -7,8 +7,8 @@ Runs in the training venv (torch + mjlab).  Subcommands:
            against a live 2-env training env (compiled MjModel, GPU model, action term scale/offset)
   clips    deploy_artifacts/clips/<name>.npz fp32 goal tables (+ reference root/joint state)
   onnx     deploy_artifacts/<ckpt>/policy.onnx (standard [1,930],[1,680], omni_walk IR 9 [1,1395],[1,692],
-           or free_walk IR 9 [1,1395],[1,3] -> [1,29]), verified against torch (<1e-5 for omni/free_walk)
-           with onnxruntime (or onnx ReferenceEvaluator fallback)
+           free_walk IR 9 [1,1395],[1,3], or footstep_walk IR 9 [1,1395],[1,17] -> [1,29]), verified against
+           torch (<1e-5 for omni/free/footstep_walk) with onnxruntime (or onnx ReferenceEvaluator fallback)
   mjcf     deploy_artifacts/models/g1_train_scene.xml (+ assets/) of the training scene
   all      everything above
 """
@@ -99,7 +99,17 @@ def _resolve_sample_npz(clip: str) -> str:
     return str(cand)
 
 
+def _is_footstep_walk_ckpt_cfg(pcfg: dict) -> bool:
+    return bool(
+        pcfg.get("footstep_walk", False)
+        or pcfg.get("policy", {}).get("footstep_walk", False)
+        or pcfg.get("env", {}).get("footstep_walk", False)
+    )
+
+
 def _is_free_walk_ckpt_cfg(pcfg: dict) -> bool:
+    if _is_footstep_walk_ckpt_cfg(pcfg):
+        return False
     return bool(
         pcfg.get("free_walk", False)
         or pcfg.get("policy", {}).get("free_walk", False)
@@ -108,7 +118,7 @@ def _is_free_walk_ckpt_cfg(pcfg: dict) -> bool:
 
 
 def _is_omni_ckpt_cfg(pcfg: dict) -> bool:
-    if _is_free_walk_ckpt_cfg(pcfg):
+    if _is_footstep_walk_ckpt_cfg(pcfg) or _is_free_walk_ckpt_cfg(pcfg):
         return False
     return bool(pcfg.get("omni_walk", False) or pcfg.get("policy", {}).get("omni_walk", False) or pcfg.get("env", {}).get("omni_walk", False))
 
@@ -155,10 +165,23 @@ def constants_from_mjlab(joint_names: list[str]) -> dict[str, np.ndarray]:
     return out
 
 
-def _small_env(npz: list[str], num_envs: int, device: str, training_like: bool, future_frames: int = 10, anchor_obs: bool = False, free_walk: bool = False):
+def _small_env(
+    npz: list[str],
+    num_envs: int,
+    device: str,
+    training_like: bool,
+    future_frames: int = 10,
+    anchor_obs: bool = False,
+    free_walk: bool = False,
+    footstep_walk: bool = False,
+):
     from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 
-    extra = {"free_walk": True} if free_walk else {}
+    extra: dict = {}
+    if footstep_walk:
+        extra["footstep_walk"] = True
+    elif free_walk:
+        extra["free_walk"] = True
     if training_like:
         args = SuperMimicEnvCfgArgs(npz_files=npz, num_envs=num_envs, record_transitions=False, future_frames=future_frames, anchor_obs=anchor_obs, **extra)
     else:
@@ -167,6 +190,46 @@ def _small_env(npz: list[str], num_envs: int, device: str, training_like: bool, 
             reset_noise=False, domain_randomization=False, sampling_mode="start", record_transitions=False, seed=0, anchor_obs=anchor_obs, **extra,
         )
     return make_env(args, device=device)
+
+
+def _base_config_cpu(lock_waist: bool = False) -> dict:
+    """CPU-only robot constants extraction & MJCF cross-check (zero GPU allocation)."""
+    from supermimic.envs.tracking_env_cfg import robot_cfg
+
+    rcfg = robot_cfg(lock_waist=lock_waist)
+    m = rcfg.spec_fn().compile()
+    names = [m.joint(i).name for i in range(m.njnt) if m.jnt_type[i] != 0]
+    jid = [m.joint(j).id for j in names]
+    mj_range = m.jnt_range[jid].astype(np.float64)
+    c = constants_from_mjlab(names)
+    soft_factor = float(rcfg.articulation.soft_joint_pos_limit_factor)
+    scale_check = float(np.abs(0.25 * c["effort_limit"] / c["kp"] - c["action_scale"]).max())
+    if not (scale_check < 1e-5):
+        raise RuntimeError(f"CPU deploy config action_scale cross-check failed: {scale_check}")
+    base_cfg = {
+        "joint_names": names,
+        "default_joint_pos": c["default_joint_pos"].tolist(),
+        "action_scale": c["action_scale"].tolist(),
+        "kp": c["kp"].tolist(),
+        "kd": c["kd"].tolist(),
+        "effort_limit": c["effort_limit"].tolist(),
+        "joint_lower": mj_range[:, 0].tolist(),
+        "joint_upper": mj_range[:, 1].tolist(),
+        "velocity_limit": c["velocity_limit"].tolist(),
+        "soft_limit_factor": soft_factor,
+        "control_dt": 0.02,
+        "armature": c["armature"].tolist(),
+        "sim_dt": 0.005,
+        "decimation": 4,
+        "source": "supermimic.deploy.export config (mjlab compiled MJCF CPU model, cross-checked)",
+    }
+    if lock_waist:
+        from supermimic.envs.lock_waist import LOCKED_JOINT_IDS, LOCKED_JOINT_NAMES
+
+        assert [names[i] for i in LOCKED_JOINT_IDS] == list(LOCKED_JOINT_NAMES)
+        base_cfg["locked_joints"] = list(LOCKED_JOINT_IDS)
+        base_cfg["robot_model"] = "g1_29dof_lock_waist_rev_1_0 (training: --env.lock-waist, feasible references)"
+    return base_cfg
 
 
 def _gpu_field(env, name: str, mj_value: np.ndarray) -> float:
@@ -179,6 +242,64 @@ def _gpu_field(env, name: str, mj_value: np.ndarray) -> float:
         return float("nan")
 
 
+def _write_ckpt_deploy_configs(
+    base_cfg: dict,
+    ckpts: tuple[str, ...],
+    out_root: Path,
+    deploy_table: Path | None,
+) -> dict:
+    last_cfg = base_cfg
+    for ck in ckpts:
+        cfg = dict(base_cfg)
+        src_ck = out_root / "ckpts" / Path(ck).name
+        src_ck = src_ck if src_ck.exists() else Path(ck)
+        bundle_dir = out_root / ckpt_tag(ck)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        if src_ck.exists():
+            ck_data = torch.load(src_ck, map_location="cpu", weights_only=False)
+            pcfg = ck_data.get("config", {})
+            if _is_footstep_walk_ckpt_cfg(pcfg):
+                hist = int(pcfg.get("policy", {}).get("history", 15))
+                gdim = int(pcfg.get("policy", {}).get("goal_dim", 17))
+                elbow_cap = float(pcfg.get("env", {}).get("elbow_soft_upper", 1.30))
+                cfg["footstep_walk"] = True
+                cfg["free_walk"] = False
+                cfg["omni_walk"] = False
+                cfg["obs_history"] = hist
+                cfg["obs_dim"] = 93 * hist
+                cfg["goal_dim"] = gdim
+                cfg["elbow_soft_upper"] = elbow_cap
+            elif _is_free_walk_ckpt_cfg(pcfg):
+                hist = int(pcfg.get("policy", {}).get("history", 15))
+                gdim = int(pcfg.get("policy", {}).get("goal_dim", 3))
+                elbow_cap = float(pcfg.get("env", {}).get("elbow_soft_upper", 1.30))
+                cfg["footstep_walk"] = False
+                cfg["free_walk"] = True
+                cfg["omni_walk"] = False
+                cfg["obs_history"] = hist
+                cfg["obs_dim"] = 93 * hist
+                cfg["goal_dim"] = gdim
+                cfg["elbow_soft_upper"] = elbow_cap
+            elif _is_omni_ckpt_cfg(pcfg):
+                hist = int(pcfg.get("policy", {}).get("history", 15))
+                gdim = int(pcfg.get("policy", {}).get("goal_dim", 692))
+                cfg["footstep_walk"] = False
+                cfg["omni_walk"] = True
+                cfg["obs_history"] = hist
+                cfg["obs_dim"] = 93 * hist
+                cfg["goal_dim"] = gdim
+                if deploy_table is not None and Path(deploy_table).exists():
+                    dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
+                    if Path(deploy_table).resolve() != dst_tbl.resolve():
+                        shutil.copy2(deploy_table, dst_tbl)
+                    cfg["deploy_table"] = "loco_v1_deploy_table.npz"
+        out = bundle_dir / "deploy_config.json"
+        out.write_text(json.dumps(cfg, indent=1))
+        print(f"  wrote {out}")
+        last_cfg = cfg
+    return last_cfg
+
+
 def config(
     ckpts: tuple[str, ...] = CKPTS,
     device: str = "cuda:0",
@@ -187,7 +308,12 @@ def config(
     out_root: Path = ART,
     deploy_table: Path | None = DEFAULT_DEPLOY_TABLE,
 ) -> dict:
-    """Dump deploy_config.json for each checkpoint (robot constants + omni_walk / free_walk metadata)."""
+    """Dump deploy_config.json for each checkpoint (robot constants + omni_walk / free_walk / footstep_walk metadata)."""
+    if str(device).startswith("cpu") or not torch.cuda.is_available():
+        base_cfg = _base_config_cpu(lock_waist=lock_waist)
+        print_table(base_cfg)
+        return _write_ckpt_deploy_configs(base_cfg, ckpts, out_root, deploy_table)
+
     sample_npz = _resolve_sample_npz(clip)
     use_free_env = not Path(sample_npz).exists()
     env = _small_env([] if use_free_env else [sample_npz], 2, device, training_like=True, free_walk=use_free_env)
@@ -268,43 +394,7 @@ def config(
         print(f"  control_dt {env.step_dt} (sim dt {m.opt.timestep} x decimation {env.cfg.decimation}), soft factor {soft_factor}")
         print_table(base_cfg)
 
-        last_cfg = base_cfg
-        for ck in ckpts:
-            cfg = dict(base_cfg)
-            src_ck = out_root / "ckpts" / Path(ck).name
-            src_ck = src_ck if src_ck.exists() else Path(ck)
-            bundle_dir = out_root / ckpt_tag(ck)
-            bundle_dir.mkdir(parents=True, exist_ok=True)
-            if src_ck.exists():
-                ck_data = torch.load(src_ck, map_location="cpu", weights_only=False)
-                pcfg = ck_data.get("config", {})
-                if _is_free_walk_ckpt_cfg(pcfg):
-                    hist = int(pcfg.get("policy", {}).get("history", 15))
-                    gdim = int(pcfg.get("policy", {}).get("goal_dim", 3))
-                    elbow_cap = float(pcfg.get("env", {}).get("elbow_soft_upper", 1.30))
-                    cfg["free_walk"] = True
-                    cfg["omni_walk"] = False
-                    cfg["obs_history"] = hist
-                    cfg["obs_dim"] = 93 * hist
-                    cfg["goal_dim"] = gdim
-                    cfg["elbow_soft_upper"] = elbow_cap
-                elif _is_omni_ckpt_cfg(pcfg):
-                    hist = int(pcfg.get("policy", {}).get("history", 15))
-                    gdim = int(pcfg.get("policy", {}).get("goal_dim", 692))
-                    cfg["omni_walk"] = True
-                    cfg["obs_history"] = hist
-                    cfg["obs_dim"] = 93 * hist
-                    cfg["goal_dim"] = gdim
-                    if deploy_table is not None and Path(deploy_table).exists():
-                        dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
-                        if Path(deploy_table).resolve() != dst_tbl.resolve():
-                            shutil.copy2(deploy_table, dst_tbl)
-                        cfg["deploy_table"] = "loco_v1_deploy_table.npz"
-            out = bundle_dir / "deploy_config.json"
-            out.write_text(json.dumps(cfg, indent=1))
-            print(f"  wrote {out}")
-            last_cfg = cfg
-        return last_cfg
+        return _write_ckpt_deploy_configs(base_cfg, ckpts, out_root, deploy_table)
     finally:
         env.close()
 
@@ -460,12 +550,14 @@ def onnx(
         src = out_root / "ckpts" / Path(ck).name
         src = src if src.exists() else Path(ck)
         policy, pcfg = load_policy_from_checkpoint(src, "cpu")
-        is_free = _is_free_walk_ckpt_cfg(pcfg)
-        is_omni = (not is_free) and _is_omni_ckpt_cfg(pcfg)
-        if not is_free:
+        is_footstep = _is_footstep_walk_ckpt_cfg(pcfg)
+        is_free = (not is_footstep) and _is_free_walk_ckpt_cfg(pcfg)
+        is_omni = (not is_footstep) and (not is_free) and _is_omni_ckpt_cfg(pcfg)
+        is_loco_cmd = is_omni or is_free or is_footstep
+        if not (is_free or is_footstep):
             assert not pcfg["env"].get("anchor_obs", False) and pcfg["env"].get("future_frames", 10) == 10, pcfg["env"]
-        default_hist = 15 if (is_omni or is_free) else 10
-        default_goal = 3 if is_free else (692 if is_omni else 680)
+        default_hist = 15 if is_loco_cmd else 10
+        default_goal = 17 if is_footstep else (3 if is_free else (692 if is_omni else 680))
         obs_dim = 93 * int(pcfg["policy"].get("history", default_hist))
         goal_dim = int(pcfg["policy"].get("goal_dim", default_goal))
 
@@ -478,7 +570,7 @@ def onnx(
             prog = torch.onnx.export(model, ex, dynamo=True, input_names=["obs", "goal"], output_names=["action"], opset_version=opset, external_data=False)
         prog.save(str(out), external_data=False)
         m = onnx_lib.load(str(out))
-        if (is_omni or is_free) and m.ir_version > 9:
+        if is_loco_cmd and m.ir_version > 9:
             shutil.copy2(out, bundle_dir / "policy_ir10.onnx")
             m.ir_version = 9
             onnx_lib.save(m, str(out))
@@ -489,8 +581,8 @@ def onnx(
         ins, outs = io(m.graph.input), io(m.graph.output)
         assert ins == [("obs", [1, obs_dim], 1), ("goal", [1, goal_dim], 1)] and outs == [("action", [1, 29], 1)], (ins, outs)
         assert not any(t.data_location == onnx_lib.TensorProto.EXTERNAL for t in m.graph.initializer), "external data"
-        if is_omni or is_free:
-            assert m.ir_version <= 9, f"expected ONNX IR <= 9 for omni/free_walk, got {m.ir_version}"
+        if is_loco_cmd:
+            assert m.ir_version <= 9, f"expected ONNX IR <= 9 for omni/free/footstep_walk, got {m.ir_version}"
             assert not any("aux_contact" in t.name for t in m.graph.initializer), "aux_contact_head leaked into ONNX graph"
         if is_omni and deploy_table is not None and Path(deploy_table).exists():
             dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
@@ -502,7 +594,7 @@ def onnx(
         rnd_o = torch.randn(n_random, obs_dim, generator=g) * 0.5
         rnd_g = torch.randn(n_random, goal_dim, generator=g) * 0.5
         test_pairs: list[tuple[str, np.ndarray, np.ndarray]] = [("random", rnd_o.numpy(), rnd_g.numpy())]
-        if not (is_omni or is_free):
+        if not is_loco_cmd:
             clip_paths = [clips_dir / f"{c}.npz" for c in TEST_CLIPS if (clips_dir / f"{c}.npz").exists()]
             cfg_path = bundle_dir / "deploy_config.json"
             if clip_paths and cfg_path.exists():
@@ -515,7 +607,7 @@ def onnx(
             got = np.concatenate([sess.run(["action"], {"obs": O[i : i + 1], "goal": G[i : i + 1]})[0] for i in range(len(O))])
             d = float(np.abs(got - ref).max())
             stats[tag] = {"n": len(O), "max_abs_diff": d, "max_abs_action": float(np.abs(ref).max()), "backend": backend_name}
-        tol = 1e-5 if (is_omni or is_free) else 1e-4
+        tol = 1e-5 if is_loco_cmd else 1e-4
         for tag, st in stats.items():
             assert st["max_abs_diff"] < tol, (tag, tol, st)
         res[ckpt_tag(ck)] = {
@@ -525,6 +617,7 @@ def onnx(
             "opset": opset,
             "omni_walk": is_omni,
             "free_walk": is_free,
+            "footstep_walk": is_footstep,
             "inputs": ins,
             "outputs": outs,
             **stats,

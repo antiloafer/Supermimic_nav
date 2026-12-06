@@ -19,7 +19,7 @@ All BibTeX entries for the work this repository uses. Unitree projects and BONES
 }
 ```
 
-## CuboiLeo/SuperMimic-Reproduced (upstream code)
+## CuboiLeo/SuperMimic-Reproduced (first-tier upstream code)
 
 ```bibtex
 @misc{liu2026supermimicreproduced,
@@ -28,6 +28,18 @@ All BibTeX entries for the work this repository uses. Unitree projects and BONES
   year         = {2026},
   howpublished = {\url{https://github.com/CuboiLeo/SuperMimic-Reproduced}},
   note         = {GitHub repository, MIT License}
+}
+```
+
+## NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real (direct base repository)
+
+```bibtex
+@misc{ding2026supermimicreprosim2real,
+  title        = {SuperMimic-Repro-Sim2Real: Unofficial SuperMimic Reproduction and Sim2Real Deployment on Unitree G1},
+  author       = {Ding, Hongyu and {NJU R\&L Group Embodied Lab}},
+  year         = {2026},
+  howpublished = {\url{https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real}},
+  note         = {GitHub repository, v1.1 (commit f8f60d7), MIT License}
 }
 ```
 

@@ -1,145 +1,335 @@
-# SuperMimic-Repro-Sim2Real
+# SuperMimic-Nav
 
 [中文](README.md) | English
 
-This repository teaches a Unitree G1 humanoid robot to copy human motion. First we train it in simulation to follow a reference motion. Then we export the trained policy and run it on the real robot. With it, a G1 danced a full ~46 s routine from start to finish.
+An **omnidirectional locomotion and discrete footstep planning framework for the Unitree G1 (29-DoF) humanoid**, built on the [SuperMimic](https://arxiv.org/abs/2610.28480) differentiable world model codebase.
 
-The method comes from the [SuperMimic paper](https://arxiv.org/abs/2610.28480) (Liao et al., CoRL 2026). It first trains a neural network to stand in for the physics simulator and predict how the robot will move (the paper calls it a "world model"). Because this network is differentiable, the controller can then be trained with ordinary backpropagation through it, instead of trial-and-error reinforcement learning.
+> **Safety warning**: The real-robot code sends low-level commands (`rt/lowcmd`) directly to the Unitree G1's joint motors. A mistake in the model, parameters, network, or operation can make the robot fall, break, or injure people. **Always run with a hoist/gantry and one operator holding the remote controller, ready to press `L2+B` to enter damping mode (soft emergency stop).** Read [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) in full before going on hardware. Provided "as is" under the MIT License; use at your own risk.
 
-<p align="center"><a href="https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real/releases/download/v1.0/shanshenbu_real_robot_v3.mp4"><img src="docs/assets/shanshenbu_demo.gif" alt="Real G1 dancing shanshenbu: human source video on the left, robot on the right" width="720"></a><br><sub>Left: human source video. Right: real G1. Click for the full video with sound (~46 s).</sub></p>
+## Contents
 
-<p align="center"><a href="https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real/releases/download/v1.1/shanshenbu_pro_real_robot.mp4"><img src="docs/assets/shanshenbu_pro_demo.gif" alt="Real G1 dancing shanshenbu Pro: human source video on the left, robot on the right" width="480"></a><br><sub>Shanshenbu Pro (v1.1, checkpoint <code>e24_0355000</code>): two fast spins and a jump with a one-foot landing. Left: human source video. Right: real G1. Click for the video with sound (~15 s). Details in <a href="docs/REAL_ROBOT_LEAN35KFS.md">docs/REAL_ROBOT_LEAN35KFS.md</a>.</sub></p>
+- [1. Overview](#1-overview)
+- [2. Showcase and Results](#2-showcase-and-results)
+- [3. Full Pipeline (Training → Sim2Sim → Sim2Real)](#3-full-pipeline-training--sim2sim--sim2real)
+- [4. Project Structure](#4-project-structure)
+- [5. Roadmap](#5-roadmap)
+- [6. Troubleshooting](#6-troubleshooting)
+- [7. Upstream Citation, License, and Disclaimers](#7-upstream-citation-license-and-disclaimers)
 
-The real-robot demo video and pretrained models are on [GitHub Releases](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real/releases).
+---
 
-> **Safety warning**: the real-robot code drives the G1's motors directly. A wrong model, wrong settings or an operator mistake can make the robot fall, break, or hurt someone. Only run it with the robot on a hoist, and always have one person holding the remote, ready to press L2+B to put the robot into damping mode (a soft emergency stop). Read [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) in full before you start. This project is provided as is. Use it at your own risk.
+## 1. Overview
 
-## Who this builds on
+Running on `mjlab` / `MuJoCo Warp` with a single differentiable world model and imagination BPTT, this repository extends offline reference motion tracking on the Unitree G1 29-DoF humanoid toward **agile omnidirectional walking** and **discrete footstep planning for navigation-to-manipulation**, covering the end-to-end `Training → ONNX → CPU MuJoCo Sim2Sim → G1 PC2 (Orin NX) Sim2Real` stack.
 
-- The code was not written from scratch. The training algorithm builds on Yuxi Liu's open-source reproduction [CuboiLeo/SuperMimic-Reproduced](https://github.com/CuboiLeo/SuperMimic-Reproduced) (MIT License).
-- On top of it we added: training on a large dataset, custom dance motions, a tool that extracts motion from video, and the full code for running on the real robot.
-- This is an unofficial reproduction. It is not affiliated with the paper authors or with Unitree. Where the paper leaves details out, we made our own choices, so our numbers may not match the paper.
+> **Upstream attribution**: This repository forks [NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real) (`v1.1`, commit `f8f60d7`, MIT), whose training stack builds on [CuboiLeo/SuperMimic-Reproduced](https://github.com/CuboiLeo/SuperMimic-Reproduced) (MIT), an unofficial reproduction of [SuperMimic](https://arxiv.org/abs/2610.28480) (CoRL 2026). The original upstream READMEs are archived at [docs/SUPERMIMIC_README_EN.md](docs/SUPERMIMIC_README_EN.md) and [docs/SUPERMIMIC_README.md](docs/SUPERMIMIC_README.md). Full BibTeX, license, and third-party notices are in [Section 7](#7-upstream-citation-license-and-disclaimers).
 
-## Results
+### Supported Control Modes
 
-A score of 1.0 means the robot follows the reference motion perfectly. Higher is better.
+| Mode | Flag / Launcher | ONNX I/O (50 Hz) | Core Design | Design Doc | Status |
+|---|---|---|---|---|---|
+| **Clip Mimic** (base tracker) | default / `train_lean35kfs_e24.sh` | `obs [1, 930]` (10 frames)<br>`goal [1, 680]` → `[1, 29]` | 133-D world model + 10-frame future reference tracking | [docs/METHOD.md](docs/METHOD.md) | Verified Sim2Real upstream |
+| **Omni-Walk V1** | `--omni-walk`<br>`train_omni_walk_v1.sh` | `obs [1, 1395]` (15 frames)<br>`goal [1, 692]` → `[1, 29]` (IR 9) | 170-D world model + `HybridPolicy` + motion synthesizer + rough-flat tribology DR | [docs/LOCOMOTION.md](docs/LOCOMOTION.md) | Train / export / Sim2Sim / real `--mode vel` integrated |
+| **Free-Walk V2** | `--free-walk`<br>`train_free_walk_v2.sh` | `obs [1, 1395]` (15 frames)<br>`goal [1, 3]` → `[1, 29]` (IR 9) | Synthesizer-free raw 3D velocity `(vx*, vy*, wz*)` + 36-D lower-body AMP + dual-impulse push curriculum | [docs/LOCOMOTION.md](docs/LOCOMOTION.md) | Train / export / Sim2Sim integrated; real runner pending |
+| **Footstep-Walk** (discrete gait planner) | `--footstep-walk`<br>`train_footstep_walk.sh` | `obs [1, 1395]` (15 frames)<br>`goal [1, 17]` → `[1, 29]` (IR 9) | Velocity-free 17-D `g_step` + pure-NumPy/SciPy local planner (A* / DCM-DCBF-QP / terminal stance) + dual-mode stance estimator | [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | **WIP**: train / export / planner / estimator / CPU E2E tests ready; `sim2sim.py` & runner CLI pending |
 
-| Training data | Our score | Paper's score |
-|---|---|---|
-| LAFAN1 (40 clips), exactly the paper's setup | 0.56 | 0.82 |
-| LAFAN1, plus the robot's position relative to the reference (`--env.anchor-obs`) | 0.90 | – |
-| BONES-SEED (~130k clips), exactly the paper's setup | 0.93; 46 of ~130k clips failed | above 0.90; 25 failed |
+> Single-step proprioceptive observation is **93-D**: `joint_pos (29) + joint_vel (29) + base_ang_vel (3) + projected_gravity (3) + actions (29)`.
 
-- With the paper's exact setup our LAFAN1 score is well below the paper's. Adding that position input closes the gap, but the real robot can't measure its own position in the room, so such a model can't be deployed.
-- Real robot: a G1 ran the full ~46 s sequence of 4 dances back to back. Its body tilt was never more than 16.3° off the reference (the safety stop is at 20°).
-- New in v1.1 (2026-10): a G1 ran the 22 s dance `shanshen_duosuomao_lean35kfs_pad2`, which has two fast spins and a jump landing on one foot, from start to end twice in a row (`e24_0355000`, rope attached but slack). This is one checkpoint run twice, with no ablation. All real attempts on this dance with 9 earlier checkpoints had failed. The failures, what we changed and which sim tests predicted the result are in [docs/REAL_ROBOT_LEAN35KFS.md](docs/REAL_ROBOT_LEAN35KFS.md).
-- For detailed numbers and the reasons behind them, see [docs/METHOD.md](docs/METHOD.md#results).
+---
 
-## Quick start
+## 2. Showcase and Results
 
-### Install
+> Local simulation/Sim2Sim results below are separated from the upstream `clip`-mode real-robot baseline. No real-robot demo is published yet for the new locomotion and footstep-planning modes; demo GIFs can be added under `docs/assets/` once rendered/recorded.
 
-Training needs Linux and an NVIDIA GPU (driver ≥ 580); the robot side only needs numpy, onnxruntime and the Unitree SDK. Dependencies are managed with [uv](https://docs.astral.sh/uv/).
+### Local Simulation & Sim2Sim Results
 
-```bash
-git clone https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real.git && cd SuperMimic-Repro-Sim2Real
-uv sync --group dev
-uv run pytest tests -q          # some tests need a GPU or converted data
+| Mode / Checkpoint | Protocol & Environment | Scale | Survival / Pass | Key Metrics |
+|---|---|---:|---:|---|
+| `clip` baseline (`lafan1_paper_2gpu`) | LAFAN1 training-env benchmark (paper setup, no `anchor-obs`) | 40 clips | 35/40 (5 failed) | Mean norm return **`0.578`** (`tilt_mean = 7.78°`) |
+| **Omni-Walk V1** (`omni_walk_v1_93k`) | Unitree 29-DoF MJCF 1 kHz Sim2Sim, `flat` / `none`, IMU + waist coupling `(1.4, 0.95)` + roll `±0.7` | 144 trials (9×16) | **100%** (0 fall / 0 abort) | Lin vel RMSE `0.0352 m/s` (p95 `0.0555`), yaw RMSE `0.0615 rad/s`, max tilt `8.17°` (max `13.07°`) |
+| **Omni-Walk V1** (`omni_walk_v1_93k`) | Same as above, `uniform_8mm` roughness + `split_025_120` friction boundary | 144 trials (9×16) | **100%** (0 fall / 0 abort) | Lin vel RMSE `0.0476 m/s` (p95 `0.0722`), yaw RMSE `0.0871 rad/s`, max tilt `8.15°` (max `12.78°`) |
+| **Free-Walk V2** (`ckpt_0060000`) | Unitree 29-DoF MJCF 1 kHz Sim2Sim, `flat` / `none` nominal smoke | 9 trials (9×1) | **100%** (0 fall / 0 abort) | Lin vel RMSE `0.0642 m/s`, yaw RMSE `0.1028 rad/s`, max tilt `6.29°` (max `7.15°`), max elbow `1.07 rad` (no hyperext) |
+| **Footstep-Walk** (`footstep_walk_v1_2gpu`) | 17-D `g_step` discrete footstep policy (Tier B warm-start) | — | Training in progress | 1 kHz Sim2Sim & push benchmarks pending completion |
+
+- Details in [docs/LOCOMOTION.md](docs/LOCOMOTION.md); local JSON reports and rendered `.mp4` videos live in git-ignored `deploy_artifacts/reports/` and `logs/videos/`.
+
+### Upstream Base Reference (`clip` mode)
+
+The direct base `SuperMimic-Repro-Sim2Real` (`v1.0` / `v1.1`) reported `0.93` on BONES-SEED (~130k clips, 46 failed) and completed a ~46 s 4-dance sequence (`e13i_0291000`) and a ~22 s spin-and-landing dance (`e24_0355000`) on a real G1. See archived demos and write-ups in [docs/SUPERMIMIC_README_EN.md](docs/SUPERMIMIC_README_EN.md) and [docs/REAL_ROBOT_LEAN35KFS.md](docs/REAL_ROBOT_LEAN35KFS.md).
+
+---
+
+## 3. Full Pipeline (Training → Sim2Sim → Sim2Real)
+
+```text
+Raw motions (LAFAN1 / BONES-SEED / custom CSV / monocular video)
+  │  csv_to_npz_batch.py / prepare_omni_loco_v1.py / prepare_amp_loco.py
+  ▼
+Training data (data/npz/*.npz, data/library/*.pt)
+  │  sm-train / torchrun (train_omni_walk_v1.sh | train_free_walk_v2.sh | train_footstep_walk.sh)
+  ▼
+Checkpoints logs/<run>/ckpt_XXXXXXX.pt ──► Training-env eval (eval_benchmark / eval_push / play / render_*)
+  │  python -m supermimic.deploy.export (--cmd freeze, config, clips, onnx, mjcf)
+  ▼
+Deploy bundle deploy_artifacts/<name>/{policy.onnx, deploy_config.json} (+ clips/*.npz / loco_v1_deploy_table.npz)
+  │  CPU MuJoCo + onnxruntime (shared supermimic.deploy.core.DeployCore, zero torch)
+  ▼
+Sim2Sim gates (sim2sim.py: g1/g2/g3/standby/vel | gate_*.sh | CPU planner E2E tests)
+  │  Copy bundle to deploy PC or G1 PC2 (Orin NX), build C++ g1_bridge
+  ▼
+DDS sim E2E (run_sim_e2e_bridge.sh, domain 1/lo) ──► Read-only check (ro_bridge_check.py)
+  │  g1_bridge (C++ unitree_sdk2, 500 Hz lowcmd, shm + watchdog, optional --foot-imu-port)
+  │  ▲ POSIX shm / unix socket ▼
+  ▼  g1_runner_bridge.py (Python state machine, 50 Hz policy, safety & thermal guards)
+Unitree G1 staged rollout (--stage air -> feet -> slack -> ground, domain 0)
 ```
 
-### Data
+### Environment setup
 
-The datasets are not shipped with this repository. Download them yourself and follow their licenses. The smallest example is LAFAN1. Download it, then convert it to the training format:
+- **Training environment (GPU server)**: Linux + NVIDIA GPU (driver **≥ 580**, `pytorch-cu130` index), Python `3.12`, [uv](https://docs.astral.sh/uv/).
+  ```bash
+  git clone https://github.com/antiloafer/Supermimic_nav.git
+  cd Supermimic_nav
+  uv sync --group dev
+  uv run pytest tests -q          # some tests require a GPU or converted datasets
+  ```
+- **Deploy / Sim2Sim environment (no `torch` or `mjlab`)**: Python 3.8+ (x86 3.10 recommended, PC2 ships with 3.8), `numpy`, `scipy` (for `planner`), `onnxruntime`, `unitree_sdk2py` + CycloneDDS (0.10.5), C++ [unitree_sdk2](https://github.com/unitreerobotics/unitree_sdk2); Sim2Sim and DDS E2E also need `mujoco` and [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco). Create `$G1_DEPLOY_HOME/env.sh` per [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md):
+  ```bash
+  export G1_DEPLOY_HOME=${G1_DEPLOY_HOME:-~/workspace/g1_deploy}
+  source "$G1_DEPLOY_HOME/env.sh"   # activates venv, sets CYCLONEDDS_HOME, unsets PYTHONPATH
+  # Optional MJCF override (defaults to $G1_DEPLOY_HOME/unitree_mujoco, then deploy_artifacts/unitree_mujoco):
+  # export G1_UNITREE_XML=/path/to/unitree_mujoco/unitree_robots/g1/scene_29dof.xml
+  ```
+
+### Data preparation
+
+Datasets are **not distributed** with this repository; download them under their own licenses:
 
 ```bash
+# 1. Minimal example: download and convert LAFAN1 (30 fps CSV -> 50 Hz mjlab npz)
 uv run hf download lvhaidong/LAFAN1_Retargeting_Dataset --repo-type dataset --local-dir data/raw/lafan1
-uv run python scripts/data/csv_to_npz_batch.py --input-dir data/raw/lafan1/g1 --output-dir data/npz/lafan1 --input-fps 30 --workers 16
+uv run python scripts/data/csv_to_npz_batch.py \
+  --input-dir data/raw/lafan1/g1 --output-dir data/npz/lafan1 --input-fps 30 --workers 16
+
+# 2. (Optional) Omni-Walk V1 library + CPU lookup table (auto-built by train_omni_walk_v1.sh if missing)
+uv run python scripts/data/prepare_omni_loco_v1.py \
+  --lafan-npz-dir data/npz/lafan1 \
+  --out-lib data/library/loco_v1_compact.pt \
+  --out-deploy deploy_artifacts/loco_v1_deploy_table.npz
+
+# 3. (Optional) Free-Walk V2 / Footstep-Walk lower-body AMP expert library (auto-built if missing)
+uv run python scripts/data/prepare_amp_loco.py \
+  --lafan-npz-dir data/npz/lafan1 --out data/library/amp_loco_v2.pt
 ```
 
-For the large BONES-SEED dataset (download, filtering, packing), see [docs/METHOD.md](docs/METHOD.md#data-and-filtering).
+> Add `--bones-raw-dir data/raw/bones_seed/g1` to steps 2–3 if BONES-SEED raw CSVs are present. See [docs/METHOD.md](docs/METHOD.md#data-and-filtering), [docs/CUSTOM_MOTIONS.md](docs/CUSTOM_MOTIONS.md), and [docs/VIDEO_TO_MOTION.md](docs/VIDEO_TO_MOTION.md).
 
-### Training in simulation
+### Training
+
+Checkpoints are written to `logs/<run>/ckpt_XXXXXXX.pt` (`ckpt_latest.pt`). Inspect curves via `uv run tensorboard --logdir logs` and all flags via `uv run sm-train --help`.
 
 ```bash
-uv run sm-train --run-name lafan1_paper --data.npz-dir data/npz/lafan1 \
-  --env.num-envs 4096 --policy-trainer.batch-size 4096 --schedule.max-hours 3
+# A. Base clip tracker (2-GPU example producing default warm-start logs/lafan1_paper_2gpu/ckpt_latest.pt)
+uv run torchrun --nproc_per_node=2 -m supermimic.scripts.train \
+  --run-name lafan1_paper_2gpu --data.npz-dir data/npz/lafan1 \
+  --env.num-envs 4096 --policy-trainer.batch-size 2048
+
+# B. Omni-Walk V1 (warm-starts HybridPolicy + 170-D WM, 55k iters; set NPROC=1 for single GPU)
+WARMSTART_CKPT=logs/lafan1_paper_2gpu/ckpt_latest.pt \
+  bash scripts/train/train_omni_walk_v1.sh
+
+# C. Free-Walk V2 (WM-only warm-start + lower-body AMP + dual impulse, 60k iters)
+RUN_NAME=free_walk_v2_alternate_2gpu \
+WARMSTART_WM_CKPT=logs/lafan1_paper_2gpu/ckpt_latest.pt \
+  bash scripts/train/train_free_walk_v2.sh
+
+# D. Footstep-Walk (WIP; default Tier B full inheritance from free_walk_v2, horizon=36, 60k iters)
+RUN_NAME=footstep_walk_v1_2gpu bash scripts/train/train_footstep_walk.sh
+# Tier A (WM-only warm-start): WARMSTART_FREE_CKPT="" WARMSTART_WM_CKPT=... bash scripts/train/train_footstep_walk.sh
 ```
 
-- The defaults follow the paper. Run `uv run sm-train --help` to see every option.
-- Checkpoints are saved every so often to `logs/<run>/ckpt_XXXXXXX.pt`. Watch training curves in TensorBoard.
-- For BONES-SEED or several GPUs, see [docs/METHOD.md](docs/METHOD.md#data-and-filtering).
+> Resume any script by setting `RESUME_CKPT=logs/<run>/ckpt_latest.pt`.
 
 ### Evaluation and visualization
 
 ```bash
-# Play every clip from start to end; report the score and the number of failures
-uv run python scripts/eval_benchmark.py --ckpt logs/lafan1_paper/ckpt_XXXXXXX.pt --npz-dir data/npz/lafan1
-# Replay in a window (with no display, it uses the browser instead: http://localhost:8080)
-uv run python scripts/play.py --ckpt logs/lafan1_paper/ckpt_XXXXXXX.pt --clips dance1_subject1
-# Render an mp4 without a window (solid = policy, see-through blue = reference)
+# Clip Mimic benchmark over all clips
+uv run python scripts/eval_benchmark.py --ckpt logs/lafan1_paper_2gpu/ckpt_latest.pt --npz-dir data/npz/lafan1
+# Push-recovery eval (auto-detects legacy / omni_walk / free_walk)
+uv run python scripts/eval_push.py --ckpt logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt
+# Interactive viewer (falls back to viser browser at http://localhost:8080 when headless)
+uv run python scripts/play.py --ckpt <ckpt.pt> --clips dance1_subject1
+# Headless EGL mp4 rendering (solid = policy, translucent blue = reference)
 MUJOCO_GL=egl uv run --with imageio --with imageio-ffmpeg python scripts/render_video.py \
-  --ckpt <ckpt> --clips dance1_subject1 --seconds 30 --tag demo
+  --ckpt <ckpt.pt> --clips dance1_subject1 --seconds 30 --tag demo
+# Headless EGL world-model imagination rollout (mode: compare | pure; legacy / omni_walk / free_walk)
+MUJOCO_GL=egl uv run --with imageio --with imageio-ffmpeg python scripts/render_imagination.py \
+  --ckpt <ckpt.pt> --mode compare --reanchor-steps 32 --seconds 8 --tag wm_h32
+# Global root drift diagnostic
+uv run python scripts/diag_drift.py --ckpt <ckpt.pt> --npz-dir data/npz/lafan1
 ```
 
-## Real-robot deployment
-
-There are three steps:
-
-1. Export the trained model to an ONNX file.
-2. Test it again and again in simulation on Unitree's official robot model, with added disturbances such as delay, extra weight and changed friction. It only counts as ready if it passes every test (see [docs/SIM2SIM.md](docs/SIM2SIM.md)).
-3. Run the control program on the robot's own computer. Start with the robot hanging in the air, then lower it to the ground step by step.
+### Export and Sim2Sim
 
 ```bash
-# sim2sim gates (Release model)
-python scripts/deploy/sim2sim.py --cmd g2,g3,report --clips combo_c4_full_vc_b15f20 --tag combo --ckpt e13i_0291000 --workers 16
-# first real-robot stage: hanging
+# 1. Export bundle (training env; auto-detects clip / omni_walk / free_walk / footstep_walk; IR 9 for loco modes)
+EXP="env -u PYTHONPATH uv run --with onnxruntime python -m supermimic.deploy.export"
+$EXP --cmd freeze --ckpts logs/<run>/ckpt_XXXXXXX.pt
+$EXP --cmd config --ckpts logs/<run>/ckpt_XXXXXXX.pt
+$EXP --cmd onnx   --ckpts logs/<run>/ckpt_XXXXXXX.pt   # add --allow-reference-fallback if offline w/o onnxruntime
+# Clip Mimic also needs: --cmd clips --npz-dir data/npz/<dir> --clip-names <clip> and --cmd mjcf
+
+# 2. [Clip Mimic] G2 / G3 / standby gates (deploy env, see docs/SIM2SIM.md)
+python scripts/deploy/sim2sim.py --cmd g2,g3,report \
+  --clips combo_c4_full_vc_b15f20 --tag combo --ckpt e13i_0291000 --workers 16
+
+# 3. [Omni-Walk V1] Export + 1 kHz velocity gate helper
+bash scripts/train/gate_omni_walk_v1.sh logs/omni_walk_v1_2gpu/ckpt_latest.pt omni_walk_v1
+
+# 4. [Omni-Walk V1 / Free-Walk V2] Manual velocity / roughness / split-mu Sim2Sim (+ optional mp4)
+python scripts/deploy/sim2sim.py --cmd vel --ckpt <deploy_name> --tag vel_eval \
+  --imu-model --waist-coupling --waist-roll-range 0.72 --waist-roll-damping 1.8 \
+  --roughness uniform_8mm --friction-patches split_025_120 \
+  --workers 16 --record-dir deploy_artifacts/reports/videos
+
+# 5. [Footstep-Walk + Planner] Pure-CPU closed-loop & ONNX parity tests (zero GPU; sim2sim.py CLI pending)
+uv run pytest tests/test_local_planner.py tests/test_stance_estimator.py tests/test_footstep_deploy_e2e.py -q
+```
+
+### Real-robot deployment (Sim2Real)
+
+Run the C++ bridge runner (`g1_runner_bridge.py`) on the local console of G1's onboard **PC2 (Orin NX, aarch64)** or an Ethernet-attached `192.168.123.x` Ubuntu PC (see [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md)):
+
+```bash
+# 1. Build & self-test C++ DDS bridge (optional --foot-imu-port <PORT> for 1 kHz dorsal-foot IMU UDP)
+bash scripts/deploy/bridge/build.sh /path/to/unitree_sdk2
+python scripts/deploy/bridge/test_bridge.py                                 # domain 2 / lo
+CKPT=<deploy_name> bash scripts/deploy/bridge/run_sim_e2e_bridge.sh auto    # domain 1 / lo DDS sim E2E
+
+# 2. Read-only check before every robot session (confirm 0 foreign rt/lowcmd publishers & verify mode_machine)
+python scripts/deploy/bridge/ro_bridge_check.py --iface <nic> --secs 10     # typically eth0 on PC2
+
+# 3. Staged rollout: air -> feet -> slack -> ground
+# Clip Mimic:
 python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --stage air \
-  --artifacts deploy_artifacts/<ckpt> \
-  --clip deploy_artifacts/clips/<clip>.npz \
-  --log-dir deploy_logs/real
+  --artifacts deploy_artifacts/<deploy_name> --clip deploy_artifacts/clips/<clip>.npz --log-dir deploy_logs/real
+
+# Omni-Walk V1 joystick mode (Free-Walk V2 & Footstep-Walk runner integration pending):
+python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --stage air --mode vel \
+  --artifacts deploy_artifacts/<omni_deploy_name> \
+  --vel-table deploy_artifacts/<omni_deploy_name>/loco_v1_deploy_table.npz --log-dir deploy_logs/real
 ```
 
-These run in the deploy environment; setup is in [docs/SIM2SIM.md](docs/SIM2SIM.md) and [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md). The program stops itself on large tilt, fast joints or hot motors, but you still need the hoist and the remote (see the safety warning above).
+**Remote state machine**: `L2+up` (`PASSIVE → INTERP → HOLD`, hoist carrying; press twice in `STANDBY_*` to exit) → `R1+A` (`HOLD → STANDBY_PRE`) → `R1+X` (`STANDBY_PRE → POLICY`, gated by 3 s stability & thermal forecast) | `R1+Y` (`--mode vel` only, ramp velocity to zero) | **`L2+B` (any state → `DAMP` `kp=0, kd=3`, restart required to leave)**.
 
-## Documentation
+### Pretrained models and documentation
 
-| File | What it covers |
+- Upstream `clip`-mode checkpoints (`e11c_0220000`, `e13i_0291000`, `e24_0355000`) are hosted on [upstream GitHub Releases](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real/releases) (subject to BONES-SEED data terms; usage in [docs/SUPERMIMIC_README_EN.md](docs/SUPERMIMIC_README_EN.md#pretrained-models)).
+
+| Document | Topic |
 |---|---|
-| [docs/METHOD.md](docs/METHOD.md) | How the algorithm is implemented, where it differs from the paper, and why |
-| [docs/CUSTOM_MOTIONS.md](docs/CUSTOM_MOTIONS.md) | How to train on your own dance motions and run them on the robot |
-| [docs/VIDEO_TO_MOTION.md](docs/VIDEO_TO_MOTION.md) | How to turn a dance video into motion the robot can perform |
-| [docs/SIM2SIM.md](docs/SIM2SIM.md) | How to export a model, and which simulation tests it must pass before the real robot |
-| [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | Real-robot manual: safety, remote buttons, step-by-step procedure, troubleshooting |
-| [docs/REAL_ROBOT_LEAN35KFS.md](docs/REAL_ROBOT_LEAN35KFS.md) | The spin / landing dance on the real robot (`e24_0355000`): failures and causes, training recipe, sim gates, deploy command |
-| [docs/REFERENCES.md](docs/REFERENCES.md) | BibTeX for everything we cite |
+| [docs/LOCOMOTION.md](docs/LOCOMOTION.md) | **[New, ZH]** Omni-Walk V1 & Free-Walk V2 (AMP) architecture, curriculum, rewards, and Sim2Sim summary |
+| [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | **[New, ZH]** 17-D `g_step` contract, A* / DCM-DCBF-QP planner, `StanceStateEstimator`, and foot-IMU UDP wire format |
+| [docs/METHOD.md](docs/METHOD.md) | Base SuperMimic implementation, paper differences, and BONES-SEED filtering |
+| [docs/SIM2SIM.md](docs/SIM2SIM.md) | Bundle export, Sim2Sim gates, perturbation grids, and pass criteria |
+| [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | G1 real-robot manual: setup, safety checks, state machine, thermal guards, troubleshooting |
+| [docs/CUSTOM_MOTIONS.md](docs/CUSTOM_MOTIONS.md) | Custom dance motions: prep, training, and deployment |
+| [docs/VIDEO_TO_MOTION.md](docs/VIDEO_TO_MOTION.md) | Monocular video-to-motion extraction (non-commercial license notes) |
+| [docs/REAL_ROBOT_LEAN35KFS.md](docs/REAL_ROBOT_LEAN35KFS.md) | Upstream `v1.1` spin-and-landing dance (`e24_0355000`) notes |
+| [docs/SUPERMIMIC_README_EN.md](docs/SUPERMIMIC_README_EN.md) | **[Archived]** Original upstream English README (ZH: [docs/SUPERMIMIC_README.md](docs/SUPERMIMIC_README.md)) |
+| [docs/REFERENCES.md](docs/REFERENCES.md) | Complete BibTeX entries |
+| [LICENSES/THIRD_PARTY_NOTICES.md](LICENSES/THIRD_PARTY_NOTICES.md) | Third-party software, robot asset, and dataset notices |
 
-## Pretrained models
+---
 
-Download them from [GitHub Releases](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real/releases). Each model comes with its training checkpoint and ready-to-deploy ONNX files.
+## 4. Project Structure
 
-- `e11c_0220000`: the base model, trained on BONES-SEED.
-- `e13i_0291000`: the base model trained further on BONES-SEED plus 4 custom dances (not on the 4 dances alone). The Release also has a video of it dancing on the real robot.
-- `e24_0355000` (v1.1, `e24_0355000_lean35kfs.tar.gz`): a fine-tune on the single dance `shanshen_duosuomao_lean35kfs_pad2` only. It is not a general tracker, so use it only with this clip. The archive also contains the clip (training npz and deploy goal table), the one-clip training library and the real-robot reset states, and it extracts at the repository root. Its training command is [scripts/train/train_lean35kfs_e24.sh](scripts/train/train_lean35kfs_e24.sh) (the parent checkpoint is not released), and its sim gate is [scripts/train/gate_lean35kfs.sh](scripts/train/gate_lean35kfs.sh). The new training options it uses (waist coupling and waist roll range, command-latency, push and waist-roll randomization, saturating IMU observation, knee-speed and yaw-rate hinges, real-state resets) are all off by default; see [docs/METHOD.md](docs/METHOD.md#options-that-deviate-from-the-paper-and-known-differences).
+`[New]` indicates additions in this repository; `[Extended]` marks upstream modules extended for locomotion/footstep planning.
 
-To use one: extract it into `deploy_artifacts/`, re-run the simulation tests from [docs/SIM2SIM.md](docs/SIM2SIM.md), then follow [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) to run it on the robot. The scripts default to older models that are not in the Release, so always pass `--ckpt e13i_0291000` (sim2sim) or `--artifacts deploy_artifacts/e13i_0291000` (runner). Both models were trained on BONES-SEED; check its data terms before you use them.
+```text
+Supermimic_nav/                            # Repo root (may be named SuperMimic-Repro-Sim2Real/ locally)
+├── README.md / README_EN.md               # Chinese / English main READMEs
+├── LICENSE                                # MIT License (Yuxi Liu, Hongyu Ding, antiloafer)
+├── LICENSES/                              # Third-party notices & unitree_sdk2 BSD-3-Clause
+├── pyproject.toml / uv.lock               # uv dependencies & `sm-train` entry point
+├── docs/
+│   ├── LOCOMOTION.md                      # [New] V1 / V2 locomotion design doc
+│   ├── FOOTSTEP_PLANNER.md                # [New] Discrete footstep planner & foot-IMU protocol
+│   ├── SUPERMIMIC_README.md / _EN.md      # [Archived] Original upstream READMEs
+│   ├── METHOD.md / SIM2SIM.md / DEPLOY_G1.md / CUSTOM_MOTIONS.md / VIDEO_TO_MOTION.md
+│   ├── REAL_ROBOT_LEAN35KFS.md / REFERENCES.md
+│   └── assets/                            # Upstream real-robot demo GIFs
+├── src/supermimic/
+│   ├── config.py                          # [Extended] TrainConfig (clip / omni_walk / free_walk / footstep_walk)
+│   ├── data/                              # motion_convert, omni_mirror [New], vel_command_filter [New], vel_synthesizer [New], recorder & replay_buffer [Extended]
+│   ├── envs/                              # tracking_env_cfg [Extended], footstep_sampler [New], rough_tribology [New], mdp/{vel_commands,free_vel_commands} [New], rewards [Extended]
+│   ├── kinematics/                        # g1_fk.py (PyTorch FK) / rotations.py
+│   ├── world_model/                       # 133-D & 170-D dynamics, state_spec, wm_trainer, heads [Extended]
+│   ├── policy/                            # nets.py [Extended] (Hybrid/FreeWalk/FootstepWalk), amp.py [New] (36-D lower-body AMP)
+│   ├── imagination/ / training/ / eval/   # [Extended] BPTT rollout, curricula, warm-start, benchmark
+│   ├── planner/                           # [New] Pure-NumPy/SciPy onboard local footstep planner (zero torch)
+│   │   ├── types.py                       # 17-D g_step codec, frame transforms, mid-swing lock
+│   │   ├── spatiotemporal_astar.py        # 10–20 Hz Anytime spatiotemporal A*
+│   │   ├── dcm_dcbf_qp.py                 # 4-step DCM-Footstep QP + DCBF + Capture-Stop fallback
+│   │   └── terminal_stance.py             # Manipulation dual-foot stance & FAST-LIO2/D435i HybridGoalAnchor
+│   ├── deploy/                            # core.py [Extended], stance_estimator.py [New], export.py [Extended], imu_model / waist_*
+│   └── scripts/train.py                   # `sm-train` CLI
+├── scripts/
+│   ├── data/                              # csv_to_npz_batch, filter_bones_seed, build_library, prepare_omni_loco_v1 [New], prepare_amp_loco [New]
+│   ├── train/                             # train_omni_walk_v1, gate_omni_walk_v1, train_free_walk_v2, train_footstep_walk [New], *_lean35kfs*
+│   ├── deploy/                            # sim2sim.py [Extended], sim_g1_mujoco, realstate_gate, g1_runner, bridge/ [Extended]
+│   └── eval_*.py / diag_drift.py / play.py / render_*.py / bench_*.py / pull_and_eval.sh / tb_tail.py
+├── motions/                               # Upstream retargeted custom dance CSVs
+├── tools/video2motion/                    # Monocular video -> G1 glue scripts (external GVHMR/GMR)
+└── tests/                                 # pytest unit & integration tests
 
-The Release does not include the motion goal table `deploy_artifacts/clips/<clip>.npz`; generate it with `--cmd clips` as in [docs/SIM2SIM.md](docs/SIM2SIM.md#exporting-the-deploy-bundle). The robot's onboard computer (PC2) has an older onnxruntime, so copy `policy_ir9.onnx` over `policy.onnx` there.
-
-```bash
-mkdir -p deploy_artifacts
-tar -xzf /path/to/e13i_0291000.tar.gz -C deploy_artifacts/   # -> deploy_artifacts/e13i_0291000/
-tar -xzf /path/to/e24_0355000_lean35kfs.tar.gz -C .            # v1.1, from the repository root: deploy_artifacts/e24_0355000/, deploy_artifacts/clips/, data/...
+# Git-ignored runtime directories (not distributed):
+#   data/  logs/  deploy_artifacts/  deploy_logs/
 ```
 
-In the v1.1 package `policy.onnx` is already ONNX IR 9 and runs on PC2 as it is; `policy_ir10.onnx` is the original export. For `e24_0355000` the Release already includes the goal table `deploy_artifacts/clips/shanshen_duosuomao_lean35kfs_pad2.npz`.
+---
 
-## License
+## 5. Roadmap
 
-This project uses the MIT License; see [LICENSE](LICENSE). It keeps the copyright notices of both the upstream author, Yuxi Liu, and this repository's author, Hongyu Ding. Notices for third-party software and datasets are in [LICENSES/](LICENSES/).
+- [x] **Base reproduction**: 2-GPU LAFAN1 training and `SuperMimic-Repro-Sim2Real` (`v1.1`) verification
+- [x] **Omni-Walk V1**: 170-D world model, `HybridPolicy`, motion synthesizer, rough-flat tribology DR, 144-trial Sim2Sim (100% survival on flat & rough/split-mu), and `g1_runner_bridge --mode vel`
+- [x] **Free-Walk V2**: Raw 3D velocity commands, 36-D lower-body AMP, dual-impulse push curriculum, ONNX IR 9 export, and `sim2sim.py --cmd vel`
+- [x] **Discrete footstep core**: 17-D `g_step` sampler, pure-NumPy/SciPy `supermimic.planner`, dual-mode `StanceStateEstimator`, `FootstepGoalSource`, `g1_bridge --foot-imu-port`, and CPU E2E tests
+- [ ] **Free-Walk V2 full gate & runner**: Complete 16-trial DR + rough/split-mu + real-G1 hardware Sim2Sim suite and wire `FreeVelGoalSource` into `g1_runner_bridge.py`
+- [ ] **Footstep-Walk training & Sim2Sim**: Finish 60k-iteration training and add a `footstep` gate command in `sim2sim.py`
+- [ ] **Footstep-Walk real-robot loop**: Integrate `FootstepGoalSource` + `HierarchicalFootstepPlanner` into `g1_runner_bridge.py` and test Mode A (sensorless) & Mode B (1 kHz dorsal-foot IMU UDP)
+- [ ] **Perception-to-manipulation handoff**: Connect `FAST-LIO2` odometry and D435i visual anchoring on the real G1
 
-## Citation
+---
 
-If this repository helps you, please cite the original paper first, and please also cite the upstream reproduction code:
+## 6. Troubleshooting
+
+| Issue | Resolution |
+|---|---|
+| Multi-GPU NVML user-space/kernel mismatch (no reboot) | `scripts/train/train_footstep_walk.sh` auto-recovers in two tiers: checks `/usr/local/lib/nvidia-smi-compat/<kernel_ver>/libnvidia-ml.so.1` first (keeps NCCL + `expandable_segments:True`), then falls back to `expandable_segments:False` + `SM_DIST_BACKEND=gloo` (`GLOO_SOCKET_IFNAME=lo`). Set these manually for other scripts if needed. |
+| `sim2sim.py` cannot find `scene_29dof.xml` | Searches `$G1_DEPLOY_HOME/unitree_mujoco/...` then `deploy_artifacts/unitree_mujoco/...`; override explicitly with `export G1_UNITREE_XML=/path/to/scene_29dof.xml`. |
+| Offline ONNX export lacks `onnxruntime` | Run via `uv run --with onnxruntime`, set `SM_ORT_OVERLAY=<dir>`, or pass `--allow-reference-fallback` to `supermimic.deploy.export --cmd onnx`. |
+| Older `onnxruntime` on PC2 rejects ONNX IR version | `omni_walk`, `free_walk`, `footstep_walk`, and upstream `v1.1` export **ONNX IR 9** by default. For upstream `v1.0` releases (`e13i_0291000`), copy `policy_ir9.onnx` over `policy.onnx`. |
+| `ro_bridge_check.py` reports non-zero foreign `rt/lowcmd` | Unitree's built-in controller is still active; switch G1 into Debug mode per [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md). |
+| Runner rejects `mode_machine` | `5` = unlocked 3-DoF waist (default); `6` = waist-locked (`g1_29dof_lock_waist_rev_1_0`), which requires `--lock-waist`. |
+| Headless rendering / replay | `scripts/play.py` falls back to `viser` (`http://localhost:8080`); set `MUJOCO_GL=egl` when rendering `.mp4` videos. |
+
+---
+
+## 7. Upstream Citation, License, and Disclaimers
+
+### Lineage
+
+| Layer | Project / Paper | Author(s) | License | What it provides |
+|---|---|---|---|---|
+| **Method paper** | [SuperMimic (arXiv:2610.28480)](https://arxiv.org/abs/2610.28480) | Qiayuan Liao et al. (CoRL 2026) | Paper © authors | Differentiable world model + BPTT method (**no official code**) |
+| **1st-tier upstream** | [CuboiLeo/SuperMimic-Reproduced](https://github.com/CuboiLeo/SuperMimic-Reproduced) | Yuxi Liu | MIT | World model, BPTT actor-critic, reset sampler, training loop & benchmark on `mjlab` |
+| **Direct fork base** | [NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real) (`v1.1`, `f8f60d7`) | Hongyu Ding (NJU R&L Group Embodied Lab) | MIT | BONES-SEED pipeline, custom dances, `tools/video2motion/`, `DeployCore`, `sim2sim.py`, C++ `g1_bridge`, G1 runner |
+| **This repository** | [antiloafer/Supermimic_nav](https://github.com/antiloafer/Supermimic_nav) | antiloafer | MIT | `omni_walk` V1, `free_walk` V2 (AMP), `footstep_walk`, `planner`, `stance_estimator`, `g1_bridge` foot-IMU slot |
+
+### BibTeX
+
+Please cite the original paper first, along with the first-tier upstream reproduction and direct base repository (all other entries are in [docs/REFERENCES.md](docs/REFERENCES.md)):
 
 ```bibtex
 @inproceedings{liao2026supermimic,
@@ -160,17 +350,26 @@ If this repository helps you, please cite the original paper first, and please a
   howpublished = {\url{https://github.com/CuboiLeo/SuperMimic-Reproduced}},
   note         = {GitHub repository, MIT License}
 }
+
+@misc{ding2026supermimicreprosim2real,
+  title        = {SuperMimic-Repro-Sim2Real: Unofficial SuperMimic Reproduction and Sim2Real Deployment on Unitree G1},
+  author       = {Ding, Hongyu and {NJU R\&L Group Embodied Lab}},
+  year         = {2026},
+  howpublished = {\url{https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real}},
+  note         = {GitHub repository, v1.1 (commit f8f60d7), MIT License}
+}
 ```
 
-## Acknowledgements
+### License and Third-Party Notices
 
-Thanks to these projects. All BibTeX entries are in [docs/REFERENCES.md](docs/REFERENCES.md).
+- **MIT License**: see [LICENSE](LICENSE), preserving `Copyright (c) 2026 Yuxi Liu` and `Copyright (c) 2026 Hongyu Ding` alongside `Copyright (c) 2026 antiloafer`.
+- **Included snippets**: `Crc32Core` in `scripts/deploy/bridge/g1_bridge.cpp` (`unitree_sdk2`, BSD-3-Clause; [LICENSES/unitree_sdk2-BSD-3-Clause.txt](LICENSES/unitree_sdk2-BSD-3-Clause.txt)); `SONIC_KEYWORDS` in `scripts/data/filter_bones_seed.py` (`NVlabs/GR00T-WholeBodyControl`, Apache-2.0).
+- **External dependencies & datasets** (not redistributed; full table in [LICENSES/THIRD_PARTY_NOTICES.md](LICENSES/THIRD_PARTY_NOTICES.md)):
+  - `mjlab`, `MuJoCo`, `MuJoCo Warp`, `warp-lang` (Apache-2.0; scenes exported by `export --cmd mjcf` remain under upstream/Unitree terms);
+  - `PyTorch`, `unitree_sdk2`, `unitree_sdk2_python`, `unitree_mujoco` (BSD-3-Clause); `Eclipse Cyclone DDS` (EPL-2.0 OR EDL-1.0); `ONNX Runtime`, `GMR` (MIT);
+  - **LAFAN1** (**CC BY-NC-ND 4.0**, non-commercial, no derivatives); **BONES-SEED** (gated Hugging Face terms, also apply to checkpoints trained on it); **GVHMR / SMPL-X** (**non-commercial research only**; YOLOv8 weights AGPL-3.0).
 
-- [mjlab](https://github.com/mujocolab/mjlab): the simulation training framework
-- [BeyondMimic](https://arxiv.org/abs/2508.08241): how the motion-tracking task is set up
-- [MuJoCo](https://github.com/google-deepmind/mujoco) / [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp): the physics engines
-- [Unitree SDK](https://github.com/unitreerobotics/unitree_sdk2) / [Unitree MuJoCo model](https://github.com/unitreerobotics/unitree_mujoco): talking to the real robot, and the official robot model
-- [GVHMR](https://github.com/zju3dv/GVHMR) / [GMR](https://github.com/YanjieZe/GMR) / [SMPL-X](https://smpl-x.is.tue.mpg.de/): extracting motion from video (GVHMR and SMPL-X are for non-commercial use only)
-- [LAFAN1](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset) / [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed): the motion datasets
+### Disclaimers and Acknowledgements
 
-"Unitree" and "G1" are trademarks of Unitree Robotics.
+- Unofficial derivative work, not affiliated with or endorsed by the SuperMimic paper authors, NJU R&L Group Embodied Lab, CuboiLeo, or Unitree Robotics. `"Unitree"` and `"G1"` are trademarks of Unitree Robotics. Provided **"AS IS"** without warranty of any kind.
+- Thanks to [SuperMimic](https://arxiv.org/abs/2610.28480), [CuboiLeo/SuperMimic-Reproduced](https://github.com/CuboiLeo/SuperMimic-Reproduced), [NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real), [mjlab](https://github.com/mujocolab/mjlab), [BeyondMimic](https://arxiv.org/abs/2508.08241), [MuJoCo](https://github.com/google-deepmind/mujoco) / [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp), [unitree_sdk2](https://github.com/unitreerobotics/unitree_sdk2) / [unitree_mujoco](https://github.com/unitreerobotics/unitree_mujoco), [GVHMR](https://github.com/zju3dv/GVHMR) / [GMR](https://github.com/YanjieZe/GMR) / [SMPL-X](https://smpl-x.is.tue.mpg.de/), [LAFAN1](https://huggingface.co/datasets/lvhaidong/LAFAN1_Retargeting_Dataset), and [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed).

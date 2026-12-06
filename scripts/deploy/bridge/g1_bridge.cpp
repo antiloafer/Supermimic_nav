@@ -5,15 +5,19 @@
 // This process does ALL rt/lowstate / rt/lowcmd traffic; the runner keeps obs, policy, safety and the state machine.
 //
 //   rt/lowstate (listener, every sample): CRC check (--crc), seqlock snapshot + per-sample ring in shm (g1_bridge_shm.h)
-//   rt/lowcmd   (main thread)          : fixed --hz stream of the latest runner command + an immediate publish for
-//                                        commands flagged NOW; nothing is written before the first runner command
-//   rt/lowcmd   (watch reader)         : counts every sample (foreign-publisher watch, as the runner's watcher child did)
-//   watchdog                           : no runner command for > --wd-ms, runner gone (stdin EOF) or SIGTERM once
-//                                        publishing -> LATCHED damping (kp 0, kd --damp-kd, q measured) on the motors the
-//                                        runner had enabled; runner gone/SIGTERM: damping for --orphan-s, then exit
-//   QUIT command                       : stop publishing at once and exit (the runner already sent its final damping second)
+//   foot_imu    (UDP, optional)         : non-blocking 1 kHz left/right dorsal-foot 6-axis IMU UDP listener (--foot-imu-port)
+//   rt/lowcmd   (main thread)           : fixed --hz stream of the latest runner command + an immediate publish for
+//                                         commands flagged NOW; nothing is written before the first runner command
+//   rt/lowcmd   (watch reader)          : counts every sample (foreign-publisher watch, as the runner's watcher child did)
+//   watchdog                            : no runner command for > --wd-ms, runner gone (stdin EOF) or SIGTERM once
+//                                         publishing -> LATCHED damping (kp 0, kd --damp-kd, q measured) on the motors the
+//                                         runner had enabled; runner gone/SIGTERM: damping for --orphan-s, then exit
+//   QUIT command                        : stop publishing at once and exit (the runner already sent its final damping second)
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -76,6 +80,7 @@ struct Args {
   bool crc = false, listen_only = false;
   double hz = 500.0, wd_ms = 100.0, damp_kd = 3.0, orphan_s = 10.0;
   int cpu = -1, prio = 0;
+  int foot_imu_port = 0;  // 0 = disabled by default (100% backwards compatible)
 };
 
 static void store_d(double* p, double v) { __atomic_store(p, &v, __ATOMIC_RELAXED); }
@@ -83,6 +88,7 @@ static void store_d(double* p, double v) { __atomic_store(p, &v, __ATOMIC_RELAXE
 static G1BShm* S = nullptr;
 static Args A;
 static volatile sig_atomic_t g_sigterm = 0;
+static uint64_t g_foot_seq[G1B_NUM_FEET] = {0, 0};
 
 static void on_term(int) { g_sigterm = 1; }
 
@@ -164,11 +170,76 @@ static void on_lowcmd_watch(const void*) {
   __atomic_fetch_add(&st.lc_count, 1, __ATOMIC_RELEASE);
 }
 
+// ------------------------------------------------------------------------------------------- 1 kHz dorsal-foot IMU UDP
+static int open_udp_port(int port) {
+  int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) { perror("foot_imu socket"); return -1; }
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(uint16_t(port));
+  if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    perror("foot_imu bind");
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static void drain_foot_imu(int ufd) {
+  uint8_t buf[128];
+  while (true) {
+    ssize_t n = recv(ufd, buf, sizeof(buf), 0);
+    if (n < 0) break;
+    const double t = mono();
+    if (n != ssize_t(sizeof(G1BFootImuPkt))) {
+      __atomic_fetch_add(&S->foot_imu_rx_bad, 1, __ATOMIC_RELAXED);
+      continue;
+    }
+    G1BFootImuPkt pkt;
+    memcpy(&pkt, buf, sizeof(pkt));
+    if (pkt.magic != G1B_FOOT_IMU_MAGIC || pkt.foot_id >= G1B_NUM_FEET) {
+      __atomic_fetch_add(&S->foot_imu_rx_bad, 1, __ATOMIC_RELAXED);
+      continue;
+    }
+    if (pkt.crc32 != 0) {
+      const uint32_t want = Crc32Core(reinterpret_cast<const uint32_t*>(&pkt), 12);
+      if (pkt.crc32 != want) {
+        __atomic_fetch_add(&S->foot_imu_rx_bad, 1, __ATOMIC_RELAXED);
+        continue;
+      }
+    }
+    bool finite_ok = true;
+    for (int k = 0; k < 3; k++) {
+      if (!isfinite(pkt.gyro[k]) || !isfinite(pkt.acc[k])) finite_ok = false;
+    }
+    if (!finite_ok) {
+      __atomic_fetch_add(&S->foot_imu_rx_bad, 1, __ATOMIC_RELAXED);
+      continue;
+    }
+    const int f = int(pkt.foot_id);
+    g_foot_seq[f] = pkt.seq > g_foot_seq[f] ? pkt.seq : (g_foot_seq[f] + 1u);
+    G1BFootImu out{};
+    out.seq = g_foot_seq[f];
+    out.timestamp_ns = pkt.timestamp_ns ? pkt.timestamp_ns : uint64_t(t * 1e9);
+    out.t_rx = t;
+    for (int k = 0; k < 3; k++) {
+      out.gyro[k] = double(pkt.gyro[k]);
+      out.acc[k] = double(pkt.acc[k]);
+    }
+    out.valid = pkt.valid ? 1u : 0u;
+    g1b_foot_imu_write(S, f, &out);
+    __atomic_fetch_add(&S->foot_imu_rx_ok, 1, __ATOMIC_RELAXED);
+  }
+}
+
 // ------------------------------------------------------------------------------------------- setup helpers
 static int usage() {
   fprintf(stderr,
           "usage: g1_bridge --domain D --shm NAME --sock PATH [--iface IF] [--crc] [--listen-only] [--hz 500] [--wd-ms 100] [--damp-kd 3]\n"
-          "                 [--orphan-s 10] [--cpu N] [--prio P]\n");
+          "                 [--orphan-s 10] [--cpu N] [--prio P] [--foot-imu-port PORT]\n");
   return 2;
 }
 
@@ -190,9 +261,11 @@ static bool parse(int argc, char** argv) {
     else if (k == "--orphan-s") A.orphan_s = atof(v);
     else if (k == "--cpu") A.cpu = atoi(v);
     else if (k == "--prio") A.prio = atoi(v);
+    else if (k == "--foot-imu-port") A.foot_imu_port = atoi(v);
     else return false;
   }
-  return A.domain >= 0 && !A.shm.empty() && !A.sock.empty() && A.hz > 0 && A.wd_ms > 0;
+  return A.domain >= 0 && !A.shm.empty() && !A.sock.empty() && A.hz > 0 && A.wd_ms > 0
+      && A.foot_imu_port >= 0 && A.foot_imu_port <= 65535;
 }
 
 static G1BShm* map_shm(const std::string& name) {
@@ -255,6 +328,16 @@ int main(int argc, char** argv) {
   if (!S) return 1;
   const int sfd = open_sock(A.sock);
   if (sfd < 0) return 1;
+  int ufd = -1;
+  if (A.foot_imu_port > 0) {
+    ufd = open_udp_port(A.foot_imu_port);
+    if (ufd < 0) {
+      close(sfd);
+      unlink(A.sock.c_str());
+      shm_unlink(A.shm.c_str());
+      return 1;
+    }
+  }
 
   if (A.iface.empty()) ChannelFactory::Instance()->Init(A.domain);
   else ChannelFactory::Instance()->Init(A.domain, A.iface);
@@ -269,8 +352,9 @@ int main(int argc, char** argv) {
   rt_setup();
   G1BStatus& st = S->status;
   __atomic_store_n(&st.ready, 1u, __ATOMIC_RELEASE);
-  fprintf(stderr, "[bridge] up%s: domain %d iface '%s' crc %d hz %.0f wd %.0f ms damp kd %.1f shm %s sock %s pid %d\n", A.listen_only ? " (LISTEN ONLY: no rt/lowcmd writer)" : "", A.domain,
-          A.iface.c_str(), int(A.crc), A.hz, A.wd_ms, A.damp_kd, A.shm.c_str(), A.sock.c_str(), int(getpid()));
+  fprintf(stderr, "[bridge] up%s: domain %d iface '%s' crc %d hz %.0f wd %.0f ms damp kd %.1f foot_imu_port %d shm %s sock %s pid %d\n",
+          A.listen_only ? " (LISTEN ONLY: no rt/lowcmd writer)" : "", A.domain, A.iface.c_str(), int(A.crc), A.hz, A.wd_ms, A.damp_kd,
+          A.foot_imu_port, A.shm.c_str(), A.sock.c_str(), int(getpid()));
 
   G1BCmd cmd{};       // latest runner command
   G1BCmd rx{};
@@ -335,11 +419,20 @@ int main(int argc, char** argv) {
     double rem = deadline - now;
     if (rem < 0) rem = 0;
     timespec to{time_t(rem), long((rem - double(time_t(rem))) * 1e9)};
-    pollfd pf[2] = {{sfd, POLLIN, 0}, {0, POLLIN, 0}};
-    int nfd = parent_gone ? 1 : 2;
+    pollfd pf[3]{};
+    int nfd = 0;
+    pf[nfd++] = {sfd, POLLIN, 0};
+    const int stdin_slot = parent_gone ? -1 : nfd;
+    if (!parent_gone) pf[nfd++] = {0, POLLIN, 0};
+    const int udp_slot = ufd >= 0 ? nfd : -1;
+    if (ufd >= 0) pf[nfd++] = {ufd, POLLIN, 0};
+
     int pr = ppoll(pf, nfd, &to, nullptr);
     now = mono();
     bool now_flag = false;
+    if (pr > 0 && udp_slot >= 0 && (pf[udp_slot].revents & POLLIN)) {
+      drain_foot_imu(ufd);
+    }
     if (pr > 0 && (pf[0].revents & POLLIN)) {
       while (true) {
         ssize_t n = recv(sfd, &rx, sizeof rx, 0);
@@ -357,7 +450,7 @@ int main(int argc, char** argv) {
         store_d(&st.t_last_cmd, now);
       }
     }
-    if (nfd == 2 && pr > 0 && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (stdin_slot >= 0 && pr > 0 && (pf[stdin_slot].revents & (POLLIN | POLLHUP | POLLERR))) {
       char b[64];
       ssize_t n = read(0, b, sizeof b);
       if (n <= 0) {
@@ -404,6 +497,7 @@ int main(int argc, char** argv) {
       if (now - deadline > 10 * period) deadline = now + period;  // no burst after a stall
     }
   }
+  if (ufd >= 0) close(ufd);
   close(sfd);
   unlink(A.sock.c_str());
   shm_unlink(A.shm.c_str());

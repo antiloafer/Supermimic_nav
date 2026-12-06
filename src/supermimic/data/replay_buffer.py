@@ -43,6 +43,7 @@ class StartBatch:
     cmd_raw: torch.Tensor | None = None  # (n, 3) raw target velocity command (vx, vy, wz)
     c_cmd: torch.Tensor | None = None  # (n, 12) causal command vector at step t
     synth_state: dict[str, torch.Tensor] | None = None  # optional synthesizer / filter state for rollout_horizon
+    support_history: torch.Tensor | None = None  # (lag, n) d[t-lag+1..t], zero for unavailable rows
 
 
 class ReplayBuffer:
@@ -56,11 +57,14 @@ class ReplayBuffer:
         device,
         omni_walk: bool = False,
         free_walk: bool = False,
+        footstep_walk: bool = False,
+        support_lag_steps: int = 15,
     ):
         self.E, self.T = num_envs, capacity
         self.device = torch.device(device)
         self.free_walk = bool(free_walk)
-        self.omni_walk = bool(omni_walk or free_walk or xi_dim == 41)
+        self.footstep_walk = bool(footstep_walk)
+        self.omni_walk = bool(omni_walk or free_walk or footstep_walk or xi_dim == 41)
         E, T = num_envs, capacity
         f = lambda *shape: torch.zeros(E, T, *shape, device=self.device)  # noqa: E731
         self.s = f(state_dim)
@@ -82,6 +86,11 @@ class ReplayBuffer:
         self._env_ar = torch.arange(E, device=self.device)
         self._has_ref_root = False
         self.extra_state: dict[str, torch.Tensor] = {}
+        if self.free_walk:
+            if support_lag_steps < 1:
+                raise ValueError("support_lag_steps must be at least one control step")
+            self.support_lag_steps = support_lag_steps
+            self.support_diff = f()
         if self.omni_walk:
             self.ema_vel_err = f(3)
             self.cmd_raw = f(3)
@@ -114,6 +123,7 @@ class ReplayBuffer:
         ref_root_quat: torch.Tensor | None = None,
         extra_state: dict[str, torch.Tensor] | None = None,
         pushed: torch.Tensor | None = None,
+        support_diff: torch.Tensor | None = None,
     ) -> None:
         p = self.ptr[env_ids]
         self.s[env_ids, p] = s
@@ -128,6 +138,8 @@ class ReplayBuffer:
         self.terminal[env_ids, p] = terminal
         self.ep_start[env_ids, p] = ep_start
         self.valid[env_ids, p] = True
+        if self.free_walk:
+            self.support_diff[env_ids, p] = support_diff if support_diff is not None else 0.0
         if pushed is not None:
             self.pushed[env_ids, p] = pushed.to(device=self.device, dtype=torch.bool)
         else:
@@ -234,6 +246,14 @@ class ReplayBuffer:
         prev_ok = (self.ep_id[ee, tprev] == self.ep_id[e, t][None, :]) & self.valid[ee, tprev] & ~self.ep_start[ee, tt_fixed]
         hist_actions = torch.where(prev_ok[..., None], self.a[ee, tprev], torch.zeros_like(self.a[ee, tprev]))
         prev_prev_action = hist_actions[-2] if hist >= 2 else torch.zeros_like(hist_actions[-1])
+        support_history = None
+        if self.free_walk:
+            back = torch.arange(self.support_lag_steps - 1, -1, -1, device=self.device)[:, None]
+            slots = (t - back) % self.T
+            # Across the write pointer, even matching episode IDs can refer to future states.
+            available = (back + dist_to_ptr[e, t] < self.T) & self.valid[e, slots]
+            available &= self.ep_id[e, slots] == self.ep_id[e, t]
+            support_history = torch.where(available, self.support_diff[e, slots], 0.0)
         return StartBatch(
             state=self.s[e, t],
             xi=self.xi[e, t],
@@ -246,4 +266,5 @@ class ReplayBuffer:
             cmd_raw=self.cmd_raw[e, t] if self.omni_walk else None,
             c_cmd=self.c_cmd[e, t] if self.omni_walk else None,
             synth_state=({k: v[e, t] for k, v in self.extra_state.items()} if (self.omni_walk and self.extra_state) else None),
+            support_history=support_history,
         )

@@ -4,7 +4,7 @@ Covers:
   1. FreeVelocityCommand L-R symmetry, raw 3D sampling, agile jumps, and curriculum scaling.
   2. Elbow asymmetric soft upper limit (1.30 rad) & elbow_hyperext / arm_posture gradients.
   3. World-frame world_upright, torso_ang_vel_xy, waist_posture, and tilt_hinge gradients.
-  4. Live GPU simulator vs AnalyticHeads.free_walk_reward numerical parity (< 2e-5 across all 20 terms).
+  4. Live GPU simulator vs AnalyticHeads.free_walk_reward numerical parity (< 2e-5 across all 22 terms).
   5. RandomVelocityImpulse + ReplayBuffer.window_mask(8) zero leakage of pushed transitions (unit + live GPU).
   6. LAFAN1 133 -> 170 WorldModel warm-start exact parity on logs/lafan1_paper_2gpu/ckpt_latest.pt.
   7. Full WorldModelTrainer + AMPTrainer + PolicyTrainer step (finite grads, dual impulse in imagine(),
@@ -71,7 +71,7 @@ from supermimic.policy.nets import (
 )
 from supermimic.training.schedule import FreeWalkCurriculumCfg, free_walk_curriculum_at
 from supermimic.envs.lock_waist import full_joint_constants
-from supermimic.world_model.heads import AnalyticHeads
+from supermimic.world_model.heads import AnalyticHeads, compute_vel_step_error
 from supermimic.envs.state_io import StateIO
 from supermimic.world_model.state_spec import StateSpec, StateSpecCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg, WorldModelTrainer
@@ -282,7 +282,86 @@ def test_world_upright_and_torso_ang_vel_xy_gradients():
     assert float(w_torso_w.grad[2, 1]) > 0.0        # pushes wy (-0.8) -> 0
 
 
-# --------------------------------------------------------------------------- 3. ReplayBuffer push mask (unit)
+@pytest.mark.parametrize("dt, flight_weight, alternate_weight", [(0.02, -2.0, -0.5), (0.01, -3.0, -0.75)])
+def test_free_foot_rewards(dt, flight_weight, alternate_weight):
+    args = SuperMimicEnvCfgArgs(
+        free_walk=True, free_flight_weight=flight_weight,
+        free_alternate_support_weight=alternate_weight, free_support_lag_steps=7,
+    )
+    cfg = make_default_free_walk_reward_cfg(args)
+    cfg.dt = dt
+    assert cfg.free_support_lag_steps == 7 and cfg.w_base_z_vel == -0.5
+    assert cfg.max_step_reward == pytest.approx(dt * (5.05 + abs(alternate_weight)))
+    # Flight, double support, two swaps, two holds, standing in flight and on one foot.
+    z = torch.tensor([[.14, .14], [0, 0], [0, .14], [.14, 0], [0, .14], [.14, 0], [.14, .14], [0, .14]])
+    prev = torch.tensor([1., 1., -1., 1., 1., -1., 1., -1.])
+    inp = _make_dummy_body_inputs(batch=len(z))
+    inp["robot_body_pos_w"][:, [3, 6], 2] = z + 0.035
+    inp["cmd_vel"][:6] = torch.tensor([[.8, 0, 0], [0, .3, 0], [-.5, 0, 0], [0, 0, .6], [.8, 0, 0], [0, -.3, 0]])
+    terms = free_walk_reward_terms(**inp, cfg=cfg, lagged_support_diff=prev)
+    c_l, c_r = torch.sigmoid((.020 - z) / .005).unbind(-1)
+    moving = torch.tensor([1.] * 6 + [0.] * 2)
+    torch.testing.assert_close(terms["free_flight"], dt * flight_weight * moving * (1 - c_l) * (1 - c_r))
+    torch.testing.assert_close(terms["free_alternate_support"], dt * alternate_weight * moving * (c_l - c_r) * prev)
+    assert terms["free_flight"][0] < terms["free_flight"][1] < 0
+    assert (terms["free_alternate_support"][2:4] > 0).all()
+    assert (terms["free_alternate_support"][4:6] < 0).all()
+    assert len(FREE_WALK_REWARD_NAMES) == 22 and set(terms) == {*FREE_WALK_REWARD_NAMES, "total"}
+    torch.testing.assert_close(terms["total"], sum(terms[k] for k in FREE_WALK_REWARD_NAMES))
+    assert not free_walk_reward_terms(**inp, cfg=cfg)["free_alternate_support"].any()
+
+
+def test_free_foot_reward_gradients_in_soft_contact_band():
+    cfg = TrackingRewardCfg(free_walk=True)
+    inp = _make_dummy_body_inputs(batch=1)
+    inp["cmd_vel"][:, 0] = 0.8
+    pos = inp["robot_body_pos_w"]
+    pos[:, [3, 6], 2] = torch.tensor([0.052, 0.058])
+    pos.requires_grad_()
+    prev = torch.tensor([-0.7], requires_grad=True)
+    terms = free_walk_reward_terms(**inp, cfg=cfg, lagged_support_diff=prev)
+    flight_grad, = torch.autograd.grad(terms["free_flight"].sum(), pos, retain_graph=True)
+    alt_grad, prev_grad = torch.autograd.grad(terms["free_alternate_support"].sum(), (pos, prev))
+    assert all(g.isfinite().all() for g in (flight_grad, alt_grad, prev_grad))
+    assert (flight_grad[0, [3, 6], 2] < 0).all()
+    assert alt_grad[0, 3, 2] < 0 < alt_grad[0, 6, 2] and prev_grad.item() < 0
+
+
+# --------------------------------------------------------------------------- 3. ReplayBuffer history and push mask
+
+
+@pytest.mark.parametrize("lag", [1, 15, 23])
+def test_replay_support_history_across_wrap_and_reset(monkeypatch, lag):
+    # The oldest surviving slot can sit in the middle of a long episode,
+    # with newer same-episode rows behind it.
+    capacity = 20
+    buf = ReplayBuffer(2, capacity, 71, 29, 41, "cpu", free_walk=True, support_lag_steps=lag)
+    envs = torch.arange(2)
+    a, s, xi = torch.zeros(2, 29), torch.zeros(2, 71), torch.zeros(2, 41)
+    for t in range(36):
+        terminal = (envs == 0) & (t == 24)
+        first = (t == 0) | ((envs == 0) & (t == 25))
+        diff = (envs + t + 1).float() / 50
+        buf.add(
+            envs, s, a, a, xi, s[:, 0], s[:, 0], torch.full_like(envs, t), envs, terminal, first,
+            support_diff=diff if t != 33 else None,
+        )
+        buf.end_episode(envs[terminal])
+
+    e = torch.tensor([0, 0, 0, 1, 1])
+    t = torch.tensor([23, 25, 35, 20, 35])
+
+    def select(mask, n):
+        assert n == len(t) and mask[e, t % capacity].all()
+        return e, t % capacity
+
+    monkeypatch.setattr(buf, "_sample_from_mask", select)
+    batch = buf.sample_starts(n=len(t), hist=2)
+    frames = t + torch.arange(1 - lag, 1)[:, None]
+    earliest = torch.where((e == 0) & (t >= 25), 25, 16)
+    expected = torch.where((frames >= earliest) & (frames != 33), (e + frames + 1) / 50, 0.)
+    torch.testing.assert_close(batch.support_history, expected)
+    assert buf.support_diff.shape == (2, capacity)
 
 
 def test_replay_buffer_window_mask_zero_push_leakage():
@@ -440,11 +519,12 @@ def test_free_walk_curriculum_schedule():
     assert s1.agile_prob == pytest.approx(0.0) and s1.push_scale == pytest.approx(0.0)
     assert s1.mu_range == (0.25, 1.35)
 
-    assert s2.phase == 3 and s2.w_amp == pytest.approx(0.12) and s2.cmd_scale == pytest.approx(1.0)
+    assert free_walk_curriculum_at(24_000, T, cfg).w_amp == pytest.approx(0.60)
+    assert s2.phase == 3 and s2.w_amp == pytest.approx(0.20) and s2.cmd_scale == pytest.approx(1.0)
     assert s2.agile_prob == pytest.approx(0.15) and s2.push_scale == pytest.approx(0.35)
     assert s2.imag_push_prob == pytest.approx(0.12) and s2.mu_range == (0.20, 1.35)
 
-    assert s3.phase == 3 and s3.w_amp == pytest.approx(0.12) and s3.cmd_scale == pytest.approx(1.0)
+    assert s3.phase == 3 and s3.w_amp == pytest.approx(0.20) and s3.cmd_scale == pytest.approx(1.0)
     assert s3.push_scale == pytest.approx(1.0) and s3.imag_push_prob == pytest.approx(0.35)
 
 
@@ -512,7 +592,7 @@ def test_live_gpu_free_walk_env_parity_push_and_trainers():
         assert obs["policy"].shape == (n_envs, 15 * 93)
         assert obs["goal"].shape == (n_envs, 3)
 
-        # Force deterministic commands & step 4 times, checking < 2e-5 parity on every term
+        # Exercise the full lag twice, including partial manual and automatic resets.
         cmd.forced_cmd_raw = torch.tensor(
             [[0.8, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.6], [0.0, 0.0, 0.0]] * 2,
             device=device,
@@ -520,16 +600,51 @@ def test_live_gpu_free_walk_env_parity_push_and_trainers():
         )
         tracker = get_free_walk_reward_tracker(env, "motion", rcfg, TRACKED_BODIES)
         torch.manual_seed(7)
-        prev_a = torch.zeros(n_envs, 29, device=device)
-        prev_prev_a = torch.zeros(n_envs, 29, device=device)
-        max_term_diff = 0.0
-        for step_i in range(4):
+        buf = recorder.buffer
+        env_ids = torch.arange(n_envs, device=device)
+        lag = rcfg.free_support_lag_steps
+        assert lag == 15
+        history = [torch.zeros(n_envs, device=device) for _ in range(lag)]
+        # Give lateral, turning and standing robots the same clear single-support poses.
+        # Small random actions from a grounded reset can leave both feet planted.
+        stand = torch.zeros(3, 71, device=device)
+        stand[:, 2] = rcfg.stand_pelvis_z
+        stand[:, 3] = 1
+        stand[:, 7:36] = q0_full
+        bend = torch.tensor([-0.45, 0.95, -0.50], device=device)
+        left = [7 + names.index(f"left_{j}_joint") for j in ("hip_pitch", "knee", "ankle_pitch")]
+        right = [7 + names.index(f"right_{j}_joint") for j in ("hip_pitch", "knee", "ankle_pitch")]
+        max_alt = 0.0
+        for step_i in range(2 * lag + 5):
+            single_support = stand.clone()
+            single_support[:, left if (step_i // lag) % 2 else right] += bend
+            state_io.write(env_ids[1:4], single_support)
+            if step_i == lag + 3:
+                env.reset(env_ids=env_ids[:1])
+                for row in history:
+                    row[0] = 0
+            if step_i == lag + 5:
+                env.episode_length_buf[1] = env.max_episode_length
+            slot = buf.ptr.clone()
+            prev_support = tracker.support_diff.clone()
+            lagged = history.pop(0)
             a = torch.randn(n_envs, 29, device=device) * 0.15
             obs, rew, term, trunc, _ = env.step(a)
-            # Evaluate sim tracker vs AnalyticHeads on exact same post-step state (non-reset envs)
+            torch.testing.assert_close(buf.support_diff[env_ids, slot], prev_support)
+            if step_i == lag + 5:
+                assert trunc[1] and buf.terminal[1, (slot[1] + 1) % buf.T]
+            cached = tracker.evaluate()
+            assert tracker.evaluate() is cached
+            torch.testing.assert_close(cached["total"], rew, atol=2e-5, rtol=0)
             alive = ~(term | trunc)
-            if bool(alive.any()) and step_i >= 1:
-                # Re-evaluate tracker on fresh post-forward state (zero 1-substep staleness)
+            terminal_slot = (slot + 1) % buf.T
+            reached_support = torch.where(alive, tracker.support_diff, buf.support_diff[env_ids, terminal_slot])
+            expected_alt = rcfg.w_free_alternate_support * rcfg.dt * reached_support * lagged
+            torch.testing.assert_close(cached["free_alternate_support"], expected_alt)
+            assert tracker.support_diff[3] == 0
+            if alive.any():
+                # mjlab refreshes FK after RewardManager runs. Compare sim and heads on
+                # that same fresh state, with the lagged values from the completed steps.
                 sim_terms = tracker.evaluate(update_state=False)
                 s_now = state_io.read()
                 trib = getattr(env, "_sm_tribology", None)
@@ -546,20 +661,23 @@ def test_live_gpu_free_walk_env_parity_push_and_trainers():
                     ema_vel_err=cmd.ema_vel_err,
                     prev_prev_action=a_pp_now,
                     roughness_amp=rough_amp,
+                    lagged_support_diff=lagged,
                 )
                 for k in (*FREE_WALK_REWARD_NAMES, "total"):
                     d = float((sim_terms[k][alive] - head_terms[k][alive]).abs().max())
-                    max_term_diff = max(max_term_diff, d)
                     assert d < 2e-5, f"sim vs AnalyticHeads mismatch on {k}: {d:.2e}"
-            prev_prev_a = prev_a
-            prev_a = a
-        assert max_term_diff < 2e-5, f"max sim-vs-heads diff {max_term_diff:.2e}"
+                max_alt = max(max_alt, float(sim_terms["free_alternate_support"][alive].abs().max()))
+            assert tracker.evaluate() is cached
+            for row in history:
+                row[~alive] = 0
+            history.append(tracker.support_diff.clone())
+        assert max_alt > 2e-5
+        start = buf.sample_starts(32, 15)
 
         # Now test live RandomVelocityImpulse + ReplayBuffer.window_mask(8) zero leakage
         push_ev.set_push_scale(1.0)
         push_ev.steps_until_push[:] = 500
         push_ev.steps_until_push[:4] = 2  # trigger impulse on envs 0..3 on step 2
-        buf = recorder.buffer
         saw_push = False
         for _ in range(18):
             a = torch.randn(n_envs, 29, device=device) * 0.05
@@ -632,17 +750,43 @@ def test_live_gpu_free_walk_env_parity_push_and_trainers():
         m_amp = amp_trainer.update(buf, _fk_ankle_z, q0_full)
         assert all(np.isfinite(v) for v in m_amp.values()), m_amp
 
-        # Verify dual impulse in imagine() changes velocities/obs vs imag_push_prob=0
-        start = buf.sample_starts(8, 15)
+        # Check the first imagined step against the replay seed, then follow a
+        # predicted support value through a full lag on the autograd graph.
+        predicted_support = []
+        first_terms = []
+
+        def record_step(*args, **kwargs):
+            result = pi_trainer.step_fn(*args, **kwargs)
+            if not predicted_support:
+                first_terms.append(result[2])
+            predicted_support.append(result[-1])
+            return result
+
         torch.manual_seed(123)
         ro_nopush = imagine(
-            wm, policy, None, start, horizon=12, future_frames=10, obs_noise=False,
+            wm, policy, None, start, horizon=lag + 1, obs_noise=False, step_fn=record_step,
             free_walk=True, default_joint_pos=q0_full, amp_disc=amp_disc, w_amp=0.8,
             imag_push_prob=0.0, push_scale=0.0,
         )
+        s1 = ro_nopush.states[1]
+        ema1 = 0.92 * start.ema_vel_err + 0.08 * compute_vel_step_error(s1, start.cmd_raw)
+        expected = heads.free_walk_reward(
+            s1, ro_nopush.actions[0], start.prev_action, cmd_vel=start.cmd_raw, ema_vel_err=ema1,
+            prev_prev_action=start.prev_prev_action, roughness_amp=start.xi[:, 5],
+            lagged_support_diff=start.support_history[0],
+        )
+        torch.testing.assert_close(
+            first_terms[0], torch.stack([expected[k] for k in FREE_WALK_REWARD_NAMES]), atol=2e-5, rtol=0,
+        )
+        assert expected["free_alternate_support"].abs().max() > 2e-5
+        grad, = torch.autograd.grad(ro_nopush.rewards[-1].sum(), predicted_support[0])
+        torch.testing.assert_close(grad, rcfg.w_free_alternate_support * rcfg.dt * predicted_support[-1])
+        assert grad.abs().max() > 0
+
+        # Verify the dual impulse changes imagined velocities/observations.
         torch.manual_seed(123)
         ro_push = imagine(
-            wm, policy, None, start, horizon=12, future_frames=10, obs_noise=False,
+            wm, policy, None, start, horizon=lag + 1, obs_noise=False,
             free_walk=True, default_joint_pos=q0_full, amp_disc=amp_disc, w_amp=0.8,
             imag_push_prob=1.0, push_scale=1.0,
         )
@@ -655,6 +799,8 @@ def test_live_gpu_free_walk_env_parity_push_and_trainers():
         pi_trainer.set_curriculum(w_amp=0.8, push_scale=1.0, imag_push_prob=0.5)
         m_pi = pi_trainer.update(buf)
         assert all(np.isfinite(v) for v in m_pi.values()), m_pi
+        assert m_pi["policy_grad_norm"] > 0
+        assert {"imag_r/free_flight", "imag_r/free_alternate_support"} <= m_pi.keys()
         for k, v0 in amp_before.items():
             assert torch.equal(amp_disc.state_dict()[k], v0), f"AMP disc param {k} mutated during PolicyTrainer.update!"
     finally:

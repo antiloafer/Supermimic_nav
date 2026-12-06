@@ -1,8 +1,9 @@
 """Python side of the C++ DDS bridge (bridge/g1_bridge.cpp, protocol in bridge/g1_bridge_shm.h).
 
-The bridge process does all rt/lowstate / rt/lowcmd traffic; this module reads its shared memory through the ctypes
-client (bridge/libg1bridge_client.so: seqlock / ring readers with proper memory barriers) and sends commands to it over a
-unix datagram socket. No DDS, no CRC and no per-sample Python callbacks in the runner.
+The bridge process does all rt/lowstate / rt/lowcmd traffic (plus optional 1 kHz dorsal-foot IMU UDP ingestion via
+--foot-imu-port); this module reads its shared memory through the ctypes client (bridge/libg1bridge_client.so: seqlock /
+ring readers with proper memory barriers) and sends commands to it over a unix datagram socket. No DDS, no CRC and no
+per-sample Python callbacks in the runner.
 
 Env: SM_BRIDGE_HOME = directory holding the built g1_bridge + libg1bridge_client.so (bridge/build.sh). Default:
 <tree>/bridge when that exists (deploy-tree layout: this file copied to <tree>/scripts/deploy/), else this file's own
@@ -25,6 +26,7 @@ import g1_common as gc
 
 NM = 35
 RING = 256
+NUM_FEET = 2
 _TREE_BRIDGE_DIR = Path(__file__).resolve().parents[2] / "bridge"
 BRIDGE_DIR = Path(os.environ.get("SM_BRIDGE_HOME") or (_TREE_BRIDGE_DIR if _TREE_BRIDGE_DIR.is_dir() else Path(__file__).resolve().parent))
 
@@ -44,10 +46,68 @@ STATUS_DTYPE = np.dtype([
     ("wd_fired", "<u4"), ("quit", "<u4"), ("bridge_pid", "<u4"), ("_pad", "<u4"), ("wd_s", "<f8"),
     ("pub_gap_max", "<f8"), ("n_gap_late", "<u8"), ("pub_write_max", "<f8"),
 ], align=True)
+FOOT_IMU_DTYPE = np.dtype([
+    ("seq", "<u8"), ("timestamp_ns", "<u8"), ("t_rx", "<f8"),
+    ("gyro", "<f8", 3), ("acc", "<f8", 3), ("valid", "<u4"), ("_pad", "<u4"),
+], align=True)
+
 CMD_MAGIC = 0x47314231
 CMD_NOW, CMD_Q_MEASURED, CMD_QUIT = 1, 2, 4
 CMD_HDR = struct.Struct(f"<IIQII{NM}s5x")
 CMD_SIZE = CMD_HDR.size + 3 * NM * 8
+
+FOOT_IMU_MAGIC = 0x47314649
+FOOT_IMU_PKT = struct.Struct("<IBBHQQ3f3fII")
+
+
+def crc32_unitree(buf48: bytes) -> int:
+    """Exact match to Crc32Core in g1_bridge.cpp over 32-bit little-endian words."""
+    if len(buf48) % 4 != 0:
+        raise ValueError(f"crc32_unitree expects multiple of 4 bytes, got {len(buf48)}")
+    crc = 0xFFFFFFFF
+    poly = 0x04C11DB7
+    n_words = len(buf48) // 4
+    words = struct.unpack(f"<{n_words}I", buf48)
+    for data in words:
+        xbit = 1 << 31
+        for _ in range(32):
+            if crc & 0x80000000:
+                crc = ((crc << 1) & 0xFFFFFFFF) ^ poly
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+            if data & xbit:
+                crc ^= poly
+            xbit >>= 1
+    return crc & 0xFFFFFFFF
+
+
+def pack_foot_imu_pkt(
+    foot_id: int,
+    gyro,
+    acc,
+    *,
+    seq: int = 1,
+    timestamp_ns: int = 0,
+    valid: bool = True,
+    flags: int = 0,
+    with_crc: bool = True,
+) -> bytes:
+    """Pack a 56-byte G1BFootImuPkt UDP datagram for ``g1_bridge --foot-imu-port``."""
+    g = np.asarray(gyro, dtype=np.float32).reshape(3)
+    a = np.asarray(acc, dtype=np.float32).reshape(3)
+    head48 = struct.pack(
+        "<IBBHQQ3f3f",
+        FOOT_IMU_MAGIC,
+        int(foot_id) & 0xFF,
+        1 if valid else 0,
+        int(flags) & 0xFFFF,
+        int(seq) & 0xFFFFFFFFFFFFFFFF,
+        int(timestamp_ns) & 0xFFFFFFFFFFFFFFFF,
+        float(g[0]), float(g[1]), float(g[2]),
+        float(a[0]), float(a[1]), float(a[2]),
+    )
+    crc = crc32_unitree(head48) if with_crc else 0
+    return head48 + struct.pack("<II", crc, 0)
 
 
 def _load_client(path: Path):
@@ -61,6 +121,19 @@ def _load_client(path: Path):
     lib.g1b_read_snap.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.g1b_read_ring.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
     lib.g1b_read_status.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    if hasattr(lib, "g1b_foot_imu_size"):
+        lib.g1b_foot_imu_size.restype = ctypes.c_longlong
+        lib.g1b_foot_imu_size.argtypes = []
+        lib.g1b_foot_imu_pkt_size.restype = ctypes.c_longlong
+        lib.g1b_foot_imu_pkt_size.argtypes = []
+        lib.g1b_foot_imu_offsets.argtypes = [ctypes.c_void_p]
+        lib.g1b_read_foot_imu.restype = ctypes.c_int
+        lib.g1b_read_foot_imu.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        lib.g1b_read_both_foot_imu.restype = ctypes.c_int
+        lib.g1b_read_both_foot_imu.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.g1b_foot_imu_counts.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
     sz = np.zeros(5, np.int64)
     lib.g1b_sizes(sz.ctypes.data)
     want = (SNAP_DTYPE.itemsize, RING_DTYPE.itemsize, STATUS_DTYPE.itemsize, CMD_SIZE)
@@ -72,6 +145,18 @@ def _load_client(path: Path):
         py = [dt.fields[k][1] for k in dt.names]
         if off[:n].tolist() != py:
             raise SystemExit(f"bridge layout mismatch: C offsets {off[:n].tolist()} vs Python {py}")
+    if hasattr(lib, "g1b_foot_imu_size"):
+        c_fimu_sz = int(lib.g1b_foot_imu_size())
+        c_pkt_sz = int(lib.g1b_foot_imu_pkt_size())
+        if c_fimu_sz != FOOT_IMU_DTYPE.itemsize or c_pkt_sz != FOOT_IMU_PKT.size:
+            raise SystemExit(
+                f"bridge foot_imu size mismatch: C ({c_fimu_sz}, {c_pkt_sz}) vs Python ({FOOT_IMU_DTYPE.itemsize}, {FOOT_IMU_PKT.size})"
+            )
+        off = np.zeros(16, np.int64)
+        n = lib.g1b_foot_imu_offsets(off.ctypes.data)
+        py = [FOOT_IMU_DTYPE.fields[k][1] for k in FOOT_IMU_DTYPE.names]
+        if off[:n].tolist() != py:
+            raise SystemExit(f"bridge foot_imu offset mismatch: C offsets {off[:n].tolist()} vs Python {py}")
     return lib
 
 
@@ -80,8 +165,10 @@ class Bridge:
 
     def __init__(self, domain: int, iface: str | None, crc: bool, hz: float, wd_ms: float, damp_kd: float,
                  log_path: Path, cpu: int = -1, prio: int = 0, orphan_s: float = 10.0,
-                 bridge_dir: Path = BRIDGE_DIR, start_timeout: float = 10.0, listen_only: bool = False):
+                 bridge_dir: Path = BRIDGE_DIR, start_timeout: float = 10.0, listen_only: bool = False,
+                 foot_imu_port: int = 0):
         self.lib = _load_client(bridge_dir / "libg1bridge_client.so")
+        self.foot_imu_port = int(foot_imu_port)
         tag = f"g1b_{os.getpid()}"
         self.shm_name = "/" + tag
         self.sock_path = f"/tmp/{tag}.sock"
@@ -94,6 +181,8 @@ class Bridge:
             args += ["--crc"]
         if listen_only:
             args += ["--listen-only"]
+        if self.foot_imu_port > 0:
+            args += ["--foot-imu-port", str(self.foot_imu_port)]
         env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "CYCLONEDDS_URI")}  # SDK libs via rpath
         self.log_path = log_path
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +225,29 @@ class Bridge:
     def read_status(self, buf: np.ndarray) -> np.ndarray:
         self.lib.g1b_read_status(self.shm, buf.ctypes.data)
         return buf
+
+    def read_foot_imu(self, foot: int, buf: np.ndarray | None = None) -> tuple[bool, np.ndarray]:
+        """Read latest 1 kHz dorsal-foot IMU slot for ``foot`` (0=left, 1=right)."""
+        out = np.zeros(1, FOOT_IMU_DTYPE) if buf is None else buf
+        if not hasattr(self.lib, "g1b_read_foot_imu"):
+            return False, out
+        ok = self.lib.g1b_read_foot_imu(self.shm, int(foot), out.ctypes.data) == 0
+        return ok, out
+
+    def read_both_foot_imu(self, buf2: np.ndarray | None = None) -> np.ndarray:
+        """Read both [left, right] dorsal-foot IMU slots in one call -> ``(2,)`` ``FOOT_IMU_DTYPE`` array."""
+        out = np.zeros(NUM_FEET, FOOT_IMU_DTYPE) if buf2 is None else buf2
+        if hasattr(self.lib, "g1b_read_both_foot_imu"):
+            self.lib.g1b_read_both_foot_imu(self.shm, out.ctypes.data)
+        return out
+
+    def foot_imu_counts(self) -> tuple[int, int]:
+        """Return ``(rx_ok, rx_bad)`` UDP packet counters from bridge shared memory."""
+        if not hasattr(self.lib, "g1b_foot_imu_counts"):
+            return 0, 0
+        cnt = np.zeros(2, dtype=np.uint64)
+        self.lib.g1b_foot_imu_counts(self.shm, cnt.ctypes.data)
+        return int(cnt[0]), int(cnt[1])
 
     def alive(self) -> bool:
         return self.p.poll() is None

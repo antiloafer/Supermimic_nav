@@ -8,6 +8,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
@@ -20,9 +21,21 @@ from supermimic.envs.mdp.rewards import TrackingRewardCfg, joint_torque_constant
 from supermimic.envs.tracking_env_cfg import ANCHOR_BODY, ROOT_BODY, TRACKED_BODIES
 from supermimic.imagination.policy_trainer import PolicyTrainer
 from supermimic.kinematics.g1_fk import G1Kinematics
-from supermimic.policy.nets import Critic, Policy, warmstart_omni_from_mimic_ckpt, warmstart_wm_from_mimic_ckpt
+from supermimic.policy.nets import (
+    Critic,
+    Policy,
+    warmstart_footstep_from_free_walk_ckpt,
+    warmstart_omni_from_mimic_ckpt,
+    warmstart_wm_from_mimic_ckpt,
+)
 from supermimic.training.distributed import allreduce_mean, broadcast_params, finalize, init_distributed
-from supermimic.training.schedule import FreeWalkSchedule, cosine_lr, free_walk_curriculum_at
+from supermimic.training.schedule import (
+    FootstepSchedule,
+    FreeWalkSchedule,
+    cosine_lr,
+    footstep_walk_curriculum_at,
+    free_walk_curriculum_at,
+)
 from supermimic.world_model.heads import AnalyticHeads
 from supermimic.world_model.wm_trainer import WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel
@@ -32,12 +45,67 @@ _REW_CFG_FIELDS = frozenset(TrackingRewardCfg.__dataclass_fields__)
 _JT_CONST_PARAMS = frozenset(inspect.signature(joint_torque_constants).parameters)
 
 
+def _write_scalar_quantiles(writer: SummaryWriter, tag: str, arr: np.ndarray, step: int) -> None:
+    if arr.size == 0:
+        return
+    q50, q90 = np.quantile(arr, (0.5, 0.9))
+    writer.add_scalar(tag, float(arr.mean()), step)
+    writer.add_scalar(f"{tag}_median", float(q50), step)
+    writer.add_scalar(f"{tag}_p90", float(q90), step)
+
+
+def _log_footstep_metrics(writer: SummaryWriter, metrics: dict[str, torch.Tensor], step: int) -> None:
+    keys = [
+        k
+        for k in ("error_foot_xy", "error_foot_yaw", "error_td_xy", "error_td_yaw")
+        if k in metrics
+    ]
+    if not keys:
+        return
+    if ("error_td_xy" in metrics or "error_td_yaw" in metrics) and "error_td_valid" in metrics:
+        keys.append("error_td_valid")
+    present = [(k, metrics[k].detach().reshape(-1).to(dtype=torch.float32)) for k in keys]
+    first_t = present[0][1]
+    n0, dev0 = first_t.numel(), first_t.device
+    if n0 > 0 and all(t.numel() == n0 and t.device == dev0 for _, t in present):
+        stacked = first_t.unsqueeze(0) if len(present) == 1 else torch.stack([t for _, t in present], dim=0)
+        block = stacked.cpu().numpy()
+        arrs = {k: block[i] for i, (k, _) in enumerate(present)}
+    else:
+        arrs = {k: (t.cpu().numpy() if t.numel() > 0 else np.empty(0, dtype=np.float32)) for k, t in present}
+    for key in ("error_foot_xy", "error_foot_yaw"):
+        if key in arrs:
+            _write_scalar_quantiles(writer, f"footstep/{key}", arrs[key], step)
+    td_valid = arrs["error_td_valid"] > 0.5 if "error_td_valid" in arrs else None
+    for key in ("error_td_xy", "error_td_yaw"):
+        if key not in arrs:
+            continue
+        vals = arrs[key]
+        valid = np.isfinite(vals) if td_valid is None else (td_valid & np.isfinite(vals))
+        if valid.any():
+            _write_scalar_quantiles(writer, f"footstep/{key}", vals[valid], step)
+
+
 class Trainer:
     def __init__(self, cfg: TrainConfig):
         self.cfg = cfg
-        if cfg.free_walk and cfg.omni_walk:
-            raise ValueError("TrainConfig cannot enable both free_walk and omni_walk")
-        if cfg.free_walk:
+        if int(bool(cfg.omni_walk)) + int(bool(cfg.free_walk)) + int(bool(cfg.footstep_walk)) > 1:
+            raise ValueError("TrainConfig allows at most one of omni_walk, free_walk, footstep_walk")
+        if cfg.warmstart_free_ckpt is not None and cfg.warmstart_wm_ckpt is not None:
+            raise ValueError(
+                "TrainConfig cannot set both warmstart_free_ckpt and warmstart_wm_ckpt; "
+                "choose Tier B (--warmstart-free-ckpt) or Tier A (--warmstart-wm-ckpt)"
+            )
+        if cfg.warmstart_free_ckpt is not None and not cfg.footstep_walk:
+            raise ValueError("--warmstart-free-ckpt requires footstep_walk=True (--footstep-walk)")
+        if cfg.footstep_walk:
+            cfg.apply_footstep_walk_preset()
+            cfg.policy.history = cfg.env.obs_history
+            cfg.policy_trainer.history = cfg.env.obs_history
+            cfg.policy_trainer.stand_pelvis_z = cfg.env.stand_pelvis_z
+            cfg.policy_trainer.push_dv_xy_max = cfg.env.free_push_dv_xy
+            cfg.policy_trainer.push_dw_max = cfg.env.free_push_dw
+        elif cfg.free_walk:
             cfg.apply_free_walk_preset()
             cfg.policy.history = cfg.env.obs_history
             cfg.policy_trainer.history = cfg.env.obs_history
@@ -70,7 +138,7 @@ class Trainer:
             cfg.wm_trainer.lr *= self.world**0.5
             cfg.policy_trainer.lr *= self.world**0.5
             cfg.policy_trainer.critic_lr *= self.world**0.5
-            if cfg.free_walk:
+            if cfg.free_walk or cfg.footstep_walk:
                 cfg.amp.lr *= self.world**0.5
             if cfg.schedule.lr_constant is not None:
                 cfg.schedule.lr_constant *= self.world**0.5
@@ -82,14 +150,14 @@ class Trainer:
             (self.log_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2, default=str))
         self.writer = SummaryWriter(str(self.log_dir / "tb")) if self.is_main else None
 
-        if cfg.free_walk:
+        if cfg.free_walk or cfg.footstep_walk:
             files: list[Path] = []
         elif cfg.data.library is not None:
             files = [cfg.data.library]
             cfg.env.compact_library = True
         else:
             files = discover_npz(cfg.data.npz_dir, limit=cfg.data.limit, names=cfg.data.clips, manifest=cfg.data.manifest)
-        if not cfg.free_walk and not files:
+        if not (cfg.free_walk or cfg.footstep_walk) and not files:
             raise FileNotFoundError(f"no clips under {cfg.data.npz_dir}")
 
         env_extra: dict = {}
@@ -99,6 +167,8 @@ class Trainer:
             env_extra["omni_walk"] = cfg.env.omni_walk
         if "free_walk" in _ENV_CFG_FIELDS:
             env_extra["free_walk"] = cfg.env.free_walk
+        if "footstep_walk" in _ENV_CFG_FIELDS:
+            env_extra["footstep_walk"] = cfg.env.footstep_walk
         if "free_push_enabled" in _ENV_CFG_FIELDS:
             env_extra["free_push_enabled"] = cfg.env.free_push_enabled
         if "free_push_dv_xy" in _ENV_CFG_FIELDS:
@@ -122,11 +192,11 @@ class Trainer:
         if "joint_vel_hinge_thr" in _ENV_CFG_FIELDS:
             env_extra["joint_vel_hinge_thr"] = cfg.env.joint_vel_hinge_thr
         if "unitree_hip_roll_effort" in _ENV_CFG_FIELDS:
-            env_extra["unitree_hip_roll_effort"] = cfg.omni_walk or cfg.free_walk
+            env_extra["unitree_hip_roll_effort"] = cfg.omni_walk or cfg.free_walk or cfg.footstep_walk
 
         extra_cmd_kw = (
             {}
-            if cfg.free_walk
+            if (cfg.free_walk or cfg.footstep_walk)
             else dict(
                 gmax_mode=cfg.env.sampler_gmax_mode,
                 softmax_temp=cfg.env.sampler_softmax_temp,
@@ -159,6 +229,9 @@ class Trainer:
             future_frames=cfg.env.future_frames,
             episode_length_s=cfg.env.episode_length_s,
             action_noise_std=cfg.env.action_noise_std,
+            free_flight_weight=cfg.env.free_flight_weight,
+            free_alternate_support_weight=cfg.env.free_alternate_support_weight,
+            free_support_lag_steps=cfg.env.free_support_lag_steps,
             obs_noise=cfg.env.obs_noise,
             reset_noise=cfg.env.reset_noise,
             domain_randomization=cfg.env.domain_randomization,
@@ -197,7 +270,12 @@ class Trainer:
             **env_extra,
             extra_command_kwargs=extra_cmd_kw,
         )
-        if cfg.free_walk:
+        if cfg.footstep_walk:
+            from supermimic.envs import make_default_footstep_walk_reward_cfg
+
+            locked_ids = tuple(cfg.world_model.state_spec.locked_joints) if cfg.env.lock_waist else ()
+            env_cfg_args.footstep_walk_reward_cfg = make_default_footstep_walk_reward_cfg(env_cfg_args, locked_ids)
+        elif cfg.free_walk:
             from supermimic.envs import make_default_free_walk_reward_cfg
 
             locked_ids = tuple(cfg.world_model.state_spec.locked_joints) if cfg.env.lock_waist else ()
@@ -217,7 +295,9 @@ class Trainer:
         fk = G1Kinematics(load_g1_model(), device=self.device)
         q0_full, soft_full = full_joint_constants(robot)
         self._q0_full = q0_full
-        if cfg.free_walk and getattr(env_cfg_args, "free_walk_reward_cfg", None) is not None:
+        if cfg.footstep_walk and getattr(env_cfg_args, "footstep_walk_reward_cfg", None) is not None:
+            reward_cfg = env_cfg_args.footstep_walk_reward_cfg
+        elif cfg.free_walk and getattr(env_cfg_args, "free_walk_reward_cfg", None) is not None:
             reward_cfg = env_cfg_args.free_walk_reward_cfg
         elif cfg.omni_walk and env_cfg_args.omni_reward_cfg is not None:
             reward_cfg = env_cfg_args.omni_reward_cfg
@@ -248,7 +328,7 @@ class Trainer:
         if reward_cfg.w_joint_torque != 0.0:
             jt_kw = (
                 {"unitree_hip_roll_effort": True}
-                if ((cfg.omni_walk or cfg.free_walk) and "unitree_hip_roll_effort" in _JT_CONST_PARAMS)
+                if ((cfg.omni_walk or cfg.free_walk or cfg.footstep_walk) and "unitree_hip_roll_effort" in _JT_CONST_PARAMS)
                 else {}
             )
             pd = joint_torque_constants(cfg.env.joint_torque_jw, cfg.env.joint_torque_jw_default, self.device, **jt_kw)
@@ -260,7 +340,31 @@ class Trainer:
         self.policy = Policy(cfg.policy).to(self.device)
         self.critic = Critic(cfg.critic, pcfg=cfg.policy).to(self.device)
 
-        if cfg.free_walk:
+        self.amp_expert = None
+        self.amp_disc = None
+        self.amp_trainer = None
+        if cfg.free_walk or (cfg.footstep_walk and cfg.amp.amp_library is not None):
+            from supermimic.policy.amp import AMPDiscriminator, AMPExpertBuffer, AMPTrainer
+
+            if cfg.amp.amp_library is None:
+                raise ValueError("free_walk requires --amp.amp-library pointing to amp_loco_v2.pt")
+            self.amp_expert = AMPExpertBuffer(cfg.amp.amp_library, device=self.device)
+            self.amp_disc = AMPDiscriminator(cfg.amp).to(self.device)
+            self.amp_trainer = AMPTrainer(self.amp_disc, self.amp_expert, cfg.amp)
+
+        if cfg.footstep_walk and cfg.warmstart_free_ckpt is not None and cfg.resume is None:
+            ws_info = warmstart_footstep_from_free_walk_ckpt(
+                self.policy,
+                self.wm,
+                cfg.warmstart_free_ckpt,
+                amp_disc=self.amp_disc,
+            )
+            if self.is_main:
+                print(
+                    f"[INFO] warm-started footstep_walk (Tier B: policy + 170-D WM + AMP) from {cfg.warmstart_free_ckpt}: {ws_info}",
+                    flush=True,
+                )
+        elif cfg.free_walk or cfg.footstep_walk:
             wm_ws = cfg.warmstart_wm_ckpt or cfg.warmstart_ckpt
             if wm_ws is not None and cfg.resume is None:
                 ws_info = warmstart_wm_from_mimic_ckpt(self.wm, wm_ws)
@@ -271,21 +375,10 @@ class Trainer:
             if self.is_main:
                 print(f"[INFO] warm-started omni policy & world model from {cfg.warmstart_ckpt}: {ws_info}", flush=True)
 
-        self.amp_expert = None
-        self.amp_disc = None
-        self.amp_trainer = None
-        if cfg.free_walk:
-            from supermimic.policy.amp import AMPDiscriminator, AMPExpertBuffer, AMPTrainer
-
-            if cfg.amp.amp_library is None:
-                raise ValueError("free_walk requires --amp.amp-library pointing to amp_loco_v2.pt")
-            self.amp_expert = AMPExpertBuffer(cfg.amp.amp_library, device=self.device)
-            self.amp_disc = AMPDiscriminator(cfg.amp).to(self.device)
-            broadcast_params(self.amp_disc)
-            self.amp_trainer = AMPTrainer(self.amp_disc, self.amp_expert, cfg.amp)
-
         for m in (self.wm, self.policy, self.critic):
             broadcast_params(m)
+        if self.amp_disc is not None:
+            broadcast_params(self.amp_disc)
 
         goal_rollout_fn = self._make_goal_rollout_fn() if cfg.omni_walk else None
         self.wm_trainer = WorldModelTrainer(self.wm, self.lib, cfg.wm_trainer)
@@ -316,6 +409,7 @@ class Trainer:
         self._utd_acc = 0.0
         self._curriculum_stage = 0
         self._free_schedule: FreeWalkSchedule | None = None
+        self._footstep_schedule: FootstepSchedule | None = None
         if cfg.resume is not None:
             self.load(cfg.resume)
         self.start_iteration = self.iteration
@@ -373,6 +467,43 @@ class Trainer:
         return torch.stack([bodies["pos"][..., al, 2], bodies["pos"][..., ar, 2]], dim=-1)
 
     def _apply_curriculum(self, iteration: int) -> None:
+        if self.cfg.footstep_walk:
+            sched = footstep_walk_curriculum_at(
+                iteration,
+                self.cfg.schedule.total_iterations,
+                self.cfg.footstep_curriculum,
+            )
+            self._footstep_schedule = sched
+            if hasattr(self.command, "set_curriculum") and callable(self.command.set_curriculum):
+                self.command.set_curriculum(sched.step_scale, sched.retarget_prob)
+            ev_mgr = getattr(self.env, "event_manager", None)
+            if ev_mgr is not None:
+                for fn in self._iter_event_funcs(ev_mgr):
+                    if hasattr(fn, "set_push_scale") and callable(fn.set_push_scale):
+                        fn.set_push_scale(sched.push_scale)
+            push_ev = getattr(self.env, "_sm_velocity_impulse", None)
+            if push_ev is not None and hasattr(push_ev, "set_push_scale") and callable(push_ev.set_push_scale):
+                push_ev.set_push_scale(sched.push_scale)
+            trib = getattr(self.env, "_sm_tribology", None)
+            if trib is not None and hasattr(trib, "set_mu_range") and callable(trib.set_mu_range):
+                trib.set_mu_range(sched.mu_range[0], sched.mu_range[1])
+            self.policy_trainer.set_curriculum(
+                sched.w_amp,
+                sched.push_scale,
+                sched.imag_push_prob,
+                step_scale=sched.step_scale,
+                retarget_prob=sched.retarget_prob,
+            )
+            if sched.phase != self._curriculum_stage:
+                self._curriculum_stage = sched.phase
+                if self.is_main:
+                    print(
+                        f"[INFO] footstep_walk curriculum entered Phase {sched.phase} at iteration {iteration} "
+                        f"(w_amp={sched.w_amp:.3f}, step_scale={sched.step_scale:.3f}, retarget={sched.retarget_prob:.3f}, "
+                        f"push_scale={sched.push_scale:.3f}, imag_push={sched.imag_push_prob:.3f}, mu={sched.mu_range})",
+                        flush=True,
+                    )
+            return
         if self.cfg.free_walk:
             sched = free_walk_curriculum_at(iteration, self.cfg.schedule.total_iterations, self.cfg.free_curriculum)
             self._free_schedule = sched
@@ -648,6 +779,16 @@ class Trainer:
                         self.writer.add_scalar("sampler/visited_frac", float((self.command.bin_visits > 0).float().mean()), it)
                     elif hasattr(self.command, "sampler") and hasattr(self.command.sampler, "visits"):
                         self.writer.add_scalar("sampler/visited_frac", float((self.command.sampler.visits > 0).float().mean()), it)
+                    if self.cfg.footstep_walk and self._footstep_schedule is not None:
+                        fss = self._footstep_schedule
+                        self.writer.add_scalar("curriculum/phase", fss.phase, it)
+                        self.writer.add_scalar("curriculum/w_amp", fss.w_amp, it)
+                        self.writer.add_scalar("curriculum/step_scale", fss.step_scale, it)
+                        self.writer.add_scalar("curriculum/retarget_prob", fss.retarget_prob, it)
+                        self.writer.add_scalar("curriculum/push_scale", fss.push_scale, it)
+                        self.writer.add_scalar("curriculum/imag_push_prob", fss.imag_push_prob, it)
+                        self.writer.add_scalar("curriculum/mu_lo", fss.mu_range[0], it)
+                        self.writer.add_scalar("curriculum/mu_hi", fss.mu_range[1], it)
                     if self.cfg.free_walk and self._free_schedule is not None:
                         fs = self._free_schedule
                         self.writer.add_scalar("curriculum/phase", fs.phase, it)
@@ -663,6 +804,7 @@ class Trainer:
                             self.writer.add_scalar("omni/error_lin_vel_xy", float(self.command.metrics["error_lin_vel_xy"].mean()), it)
                         if "error_ang_vel_z" in self.command.metrics:
                             self.writer.add_scalar("omni/error_ang_vel_z", float(self.command.metrics["error_ang_vel_z"].mean()), it)
+                        _log_footstep_metrics(self.writer, self.command.metrics, it)
                     if getattr(self.command.cfg, "sampling_mode", None) == "return" and hasattr(self.command, "hard_distribution") and self.tail_bins is not None:
                         hard = self.command.hard_distribution()
                         self.writer.add_scalar("sampler/hard_share_last_bin", float(hard[self.tail_bins].sum()), it)
@@ -671,10 +813,11 @@ class Trainer:
                     dt_log = time.time() - last_log
                     last_log = time.time()
                     amp_info = ""
-                    if self.amp_trainer is not None and self._free_schedule is not None:
+                    active_sched = self._footstep_schedule if self.cfg.footstep_walk else self._free_schedule
+                    if self.amp_trainer is not None and active_sched is not None:
                         s_pol = agg.get("amp/score_pol", float("nan")) / max(agg_n, 1)
                         s_exp = agg.get("amp/score_exp", float("nan")) / max(agg_n, 1)
-                        amp_info = f" | amp {s_pol:.2f}/{s_exp:.2f} w {self._free_schedule.w_amp:.2f} push {self._free_schedule.push_scale:.2f}"
+                        amp_info = f" | amp {s_pol:.2f}/{s_exp:.2f} w {active_sched.w_amp:.2f} push {active_sched.push_scale:.2f}"
                     msg = (
                         f"it {it} | {elapsed/3600:.2f} h | {sch.log_interval / dt_log:.1f} it/s | updates {self.num_updates} | "
                         f"train_ret {tr:.3f} (n={n_finished}) | "

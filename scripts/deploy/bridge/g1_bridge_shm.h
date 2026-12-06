@@ -2,20 +2,24 @@
 // (scripts/deploy/g1_runner.py, via the ctypes client libg1bridge_client.so built from g1_bridge_client.cpp).
 //
 //   bridge -> runner : POSIX shm /dev/shm/<name>, layout G1BShm below.
-//                      snap   : latest CRC-good rt/lowstate (seqlock, written by the DDS listener thread)
-//                      ring   : per-sample (t, tick, mode_machine, remote keys) of every accepted lowstate, so the runner
-//                               runs its button debouncer / mode_machine check on every sample as before
-//                      status : counters of the lowcmd publisher / watchdog / rt/lowcmd watch (single atomics)
+//                      snap     : latest CRC-good rt/lowstate (seqlock, written by the DDS listener thread)
+//                      ring     : per-sample (t, tick, mode_machine, remote keys) of every accepted lowstate, so the runner
+//                                 runs its button debouncer / mode_machine check on every sample as before
+//                      status   : counters of the lowcmd publisher / watchdog / rt/lowcmd watch (single atomics)
+//                      foot_imu : optional 1 kHz left/right dorsal-foot 6-axis MEMS IMU slots (per-foot seqlock,
+//                                 fed by non-blocking UDP listener when --foot-imu-port is enabled)
 //   runner -> bridge : unix datagram socket <sock>, one G1BCmd per datagram (latest wins).
 //
 // All times are CLOCK_MONOTONIC seconds (= Python time.monotonic() on Linux).
 #pragma once
 #include <stdint.h>
 
-#define G1B_MAGIC 0x47314231u  // "G1B1"
+#define G1B_MAGIC 0x47314231u           // "G1B1"
+#define G1B_FOOT_IMU_MAGIC 0x47314649u  // "G1FI"
 #define G1B_VERSION 1u
-#define G1B_NM 35               // motors in unitree_hg LowState_/LowCmd_
-#define G1B_RING 256            // power of two
+#define G1B_NM 35                       // motors in unitree_hg LowState_/LowCmd_
+#define G1B_RING 256                    // power of two
+#define G1B_NUM_FEET 2                  // 0 = left dorsal foot, 1 = right dorsal foot
 
 // ---------------------------------------------------------------------------------------- bridge -> runner
 typedef struct {
@@ -70,6 +74,31 @@ typedef struct {
   double pub_write_max;   // slowest Write() call [s]
 } G1BStatus;
 
+// 1 kHz dorsal-foot 6-axis MEMS IMU slot in shared memory (0 = left, 1 = right; 80 bytes, 8-byte aligned).
+typedef struct {
+  uint64_t seq;           // monotonically increasing accepted sample counter per foot (0 = never received)
+  uint64_t timestamp_ns;  // sensor/bridge CLOCK_MONOTONIC timestamp [ns]
+  double t_rx;            // bridge CLOCK_MONOTONIC receive time [s]
+  double gyro[3];         // angular velocity [rad/s] in ankle_roll_link frame
+  double acc[3];          // proper acceleration [m/s^2] in ankle_roll_link frame
+  uint32_t valid;         // 1 if sensor valid, 0 otherwise
+  uint32_t _pad;
+} G1BFootImu;
+
+// Wire UDP datagram for --foot-imu-port (little-endian, 56 bytes, 8-byte aligned).
+typedef struct {
+  uint32_t magic;         // G1B_FOOT_IMU_MAGIC (0x47314649u)
+  uint8_t foot_id;        // 0 = left foot, 1 = right foot
+  uint8_t valid;          // 1 = healthy, 0 = fault/invalid
+  uint16_t flags;         // reserved (0)
+  uint64_t seq;           // sender sequence number
+  uint64_t timestamp_ns;  // sensor timestamp [ns] (if 0, bridge fills mono()*1e9)
+  float gyro[3];          // [rad/s] IEEE-754 float32
+  float acc[3];           // [m/s^2] IEEE-754 float32
+  uint32_t crc32;         // optional CRC32 (0 = skip CRC check, else Crc32Core over preceding 12 uint32 words)
+  uint32_t _pad;
+} G1BFootImuPkt;
+
 typedef struct {
   uint32_t magic;
   uint32_t version;
@@ -78,6 +107,10 @@ typedef struct {
   uint64_t ring_head;  // next sample index to be written
   G1BRingEntry ring[G1B_RING];
   G1BStatus status;
+  uint64_t foot_imu_seq[G1B_NUM_FEET];  // per-foot seqlock: odd while writing foot_imu[f]
+  G1BFootImu foot_imu[G1B_NUM_FEET];    // [0] = left dorsal foot, [1] = right dorsal foot
+  uint64_t foot_imu_rx_ok;              // accepted UDP foot-IMU datagrams
+  uint64_t foot_imu_rx_bad;             // dropped UDP foot-IMU datagrams
 } G1BShm;
 
 // ---------------------------------------------------------------------------------------- runner -> bridge
@@ -98,7 +131,7 @@ typedef struct {
   double kd[G1B_NM];
 } G1BCmd;  // 904 bytes
 
-// ---------------------------------------------------------------------------------------- lock-free readers
+// ---------------------------------------------------------------------------------------- lock-free readers / writers
 // Seqlock read of the latest snapshot. Returns 0 on success, -1 if no consistent copy within `tries`.
 static inline int g1b_snap_read(const G1BShm* s, G1BSnap* out, int tries) {
   for (int k = 0; k < tries; k++) {
@@ -131,4 +164,28 @@ static inline int g1b_ring_read(const G1BShm* s, uint64_t* from, G1BRingEntry* o
   }
   *from = i;
   return n;
+}
+
+// Single-writer seqlock publish of one dorsal-foot IMU sample (foot in {0, 1}).
+static inline void g1b_foot_imu_write(G1BShm* s, int foot, const G1BFootImu* in) {
+  if (foot < 0 || foot >= G1B_NUM_FEET) return;
+  uint64_t seq0 = __atomic_load_n(&s->foot_imu_seq[foot], __ATOMIC_RELAXED);
+  __atomic_store_n(&s->foot_imu_seq[foot], seq0 + 1u, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __builtin_memcpy(&s->foot_imu[foot], in, sizeof(G1BFootImu));
+  __atomic_store_n(&s->foot_imu_seq[foot], seq0 + 2u, __ATOMIC_RELEASE);
+}
+
+// Lock-free seqlock read of the latest dorsal-foot IMU sample for `foot` (0 = left, 1 = right).
+static inline int g1b_foot_imu_read(const G1BShm* s, int foot, G1BFootImu* out, int tries) {
+  if (foot < 0 || foot >= G1B_NUM_FEET) return -1;
+  for (int k = 0; k < tries; k++) {
+    uint64_t a = __atomic_load_n(&s->foot_imu_seq[foot], __ATOMIC_ACQUIRE);
+    if (a & 1u) continue;
+    __builtin_memcpy(out, (const void*)&s->foot_imu[foot], sizeof(G1BFootImu));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t b = __atomic_load_n(&s->foot_imu_seq[foot], __ATOMIC_RELAXED);
+    if (a == b) return 0;
+  }
+  return -1;
 }
