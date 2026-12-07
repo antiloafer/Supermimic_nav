@@ -383,14 +383,19 @@ def test_high_speed_08ms_dcm_capture_rejects_backward_steps() -> None:
     assert res_qp.feasible
     assert res_qp.steps[0].pos[0] > 0.12, f"QP failed to step forward to capture 0.8 m/s: {res_qp.steps[0].pos}"
 
-    # Verify exact linear DCM recursion xi_k = p_k + exp(omega_0 * T_k) * (xi_{k-1} - p_k) & Conv capture
-    for k, step in enumerate(res_qp.steps):
-        b_k = math.exp(G1_OMEGA_0 * step.step_duration)
-        expected_xi = step.xy + b_k * (res_qp.xi_traj[k] - step.xy)
+    # Verify exact 1-step-corrected linear DCM recursion (k = 1..N-1 over T_{k+1} + T_DS_k) & Conv capture
+    assert res_qp.xi_traj.shape == (len(res_qp.steps), 2)
+    for k in range(len(res_qp.steps) - 1):
+        step_k = res_qp.steps[k]
+        step_next = res_qp.steps[k + 1]
+        b_k = math.exp(G1_OMEGA_0 * (step_next.step_duration + step_k.ds_duration))
+        expected_xi = step_k.xy + b_k * (res_qp.xi_traj[k] - step_k.xy)
         np.testing.assert_allclose(res_qp.xi_traj[k + 1], expected_xi, atol=1e-10)
 
     mid_34 = 0.5 * (res_qp.steps[-2].xy + res_qp.steps[-1].xy)
     assert np.linalg.norm(res_qp.xi_traj[-1] - mid_34) <= 0.07
+    # Backward normalized elimination must eliminate the ~1.5e7 Hessian ill-conditioning
+    assert qp.last_hessian_cond < 1e3, f"Expected well-conditioned Hessian, got cond(H)={qp.last_hessian_cond:.2e}"
 
 
 def test_dcbf_moving_obstacle_emergency_capture_stop_and_runtime() -> None:
@@ -473,7 +478,11 @@ def test_dcbf_moving_obstacle_emergency_capture_stop_and_runtime() -> None:
             t_now=t_sim,
         )
         full_times_ms.append((time.perf_counter() - t0) * 1e3)
-    assert float(np.median(full_times_ms)) < 5.0, f"Median planner runtime {np.median(full_times_ms):.2f} ms >= 5.0 ms"
+    assert float(np.median(full_times_ms)) < 3.5, f"Median planner runtime {np.median(full_times_ms):.2f} ms >= 3.5 ms"
+    assert float(np.percentile(full_times_ms, 99)) < 6.0, (
+        f"p99 planner runtime {np.percentile(full_times_ms, 99):.2f} ms >= 6.0 ms"
+    )
+    assert float(np.max(full_times_ms)) < 8.0, f"Max planner runtime {np.max(full_times_ms):.2f} ms >= 8.0 ms"
 
 
 @pytest.mark.parametrize("crossing_dir", [1.0, -1.0])
@@ -722,4 +731,200 @@ def test_cross_peer_g_step_parity_pytorch_and_stance_estimator() -> None:
 
     np.testing.assert_allclose(g_planner, g_torch, atol=1e-6, rtol=0.0)
     np.testing.assert_allclose(g_planner, g_est, atol=1e-10, rtol=0.0)
+
+
+def test_zero_ood_motion_primitives_and_asymmetric_dpsi_bounds() -> None:
+    """Verify every default A* motion primitive lies strictly inside training bounds (0 OOD)."""
+    from supermimic.planner import DEFAULT_PRIMITIVES
+
+    assert len(DEFAULT_PRIMITIVES) > 0
+    for p in DEFAULT_PRIMITIVES:
+        assert -0.22 - 1e-9 <= p.dx <= 0.38 + 1e-9, f"OOD dx in primitive {p}"
+        assert 0.15 - 1e-9 <= p.dy_outward <= 0.36 + 1e-9, f"OOD dy in primitive {p}"
+        # Outward-signed dpsi: inward >= -0.22 rad, outward <= +0.45 rad
+        assert -0.22 - 1e-9 <= p.dpsi <= 0.45 + 1e-9, f"OOD asymmetric dpsi in primitive {p}"
+        assert check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, p.dx, p.dy_outward, p.dpsi, FOOT_LEFT), p
+        assert check_step_kinematics(0.0, 0.0, 0.0, FOOT_LEFT, p.dx, -p.dy_outward, -p.dpsi, FOOT_RIGHT), p
+
+    # Verify asymmetric yaw rejection directly in check_step_kinematics
+    assert check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.10, 0.24, +0.40, FOOT_LEFT)      # L outward OK
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.10, 0.24, -0.30, FOOT_LEFT)  # L inward OOD
+    assert check_step_kinematics(0.0, 0.0, 0.0, FOOT_LEFT, 0.10, -0.24, -0.40, FOOT_RIGHT)     # R outward OK
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_LEFT, 0.10, -0.24, +0.30, FOOT_RIGHT) # R inward OOD
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.40, 0.24, 0.0, FOOT_LEFT)    # dx > 0.38 OOD
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.10, 0.145, 0.0, FOOT_LEFT)   # dy < 0.15 OOD
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.10, 0.37, 0.0, FOOT_LEFT)    # dy > 0.36 OOD
+
+    # Terminal stance stagger_x must be clamped to <= 0.08 m
+    st_clamp = compute_manipulation_terminal_stance(np.array([1.5, 0.0]), 0.0, stagger_x=0.12)
+    assert st_clamp.stagger_x <= 0.08 + 1e-9
+
+    # MidSwingTargetLock: v_swing_max <= 1.10 default, 0.14 m pert cap around original p1, fixed T_1
+    lock = MidSwingTargetLock()
+    assert lock.v_swing_max <= 1.10 + 1e-9
+    u1_0 = np.array([0.18, 0.24, 0.0])
+    lock.update_local(MODE_LEFT_SWING, u1_0, 0.0, phi=0.05, T_1=0.42)
+    u1_1, yaw_1, t1_1, _ = lock.update_local(
+        MODE_LEFT_SWING, np.array([0.38, 0.36, 0.0]), -0.40, phi=0.25, T_1=0.52,
+        p_swing_local=np.array([0.05, 0.24, 0.04]),
+    )
+    assert t1_1 == pytest.approx(0.42)  # T_1 stays fixed mid-swing
+    assert np.linalg.norm(u1_1[:2] - u1_0[:2]) <= 0.14 + 1e-9  # pert cap around original p1
+    assert -0.22 - 1e-9 <= yaw_1 <= 0.45 + 1e-9
+
+
+def test_dcm_qp_recursion_ds_duration_and_conditioning() -> None:
+    """Verify DCMFootstepQP propagates k=1..N-1 over T_{k+1}+T_DS_k without extra p_N divergence and low cond(H)."""
+    qp = DCMFootstepQP()
+    p_steps = np.array(
+        [[0.20, 0.12], [0.42, -0.12], [0.64, 0.12], [0.64, -0.12]],
+        dtype=np.float64,
+    )
+    durations = np.array([0.32, 0.42, 0.52, 0.36], dtype=np.float64)
+    ds_durations = np.array([0.05, 0.40, 0.05, 0.40], dtype=np.float64)
+    xi_td1 = np.array([0.21, 0.10], dtype=np.float64)
+
+    traj = qp.compute_dcm_trajectory(xi_td1, p_steps, durations, ds_durations)
+    assert traj.shape == (4, 2)
+    np.testing.assert_allclose(traj[0], xi_td1, atol=1e-12)
+    # T_1 (durations[0]=0.32) and T_DS_4 (ds_durations[3]=0.40) must NOT enter k=1..3 propagation!
+    traj_diff_t1 = qp.compute_dcm_trajectory(
+        xi_td1, p_steps, np.array([0.55, 0.42, 0.52, 0.36]), np.array([0.05, 0.40, 0.05, 0.0])
+    )
+    np.testing.assert_allclose(traj, traj_diff_t1, atol=1e-12)
+    for k in range(3):
+        b_k = math.exp(G1_OMEGA_0 * (durations[k + 1] + ds_durations[k]))
+        np.testing.assert_allclose(traj[k + 1], p_steps[k] + b_k * (traj[k] - p_steps[k]), atol=1e-12)
+
+    # Verify normalized backward affine matrices have |entries| <= 1.0 and exact match to forward recursion
+    M_norm, d_norm, s_list = qp._build_dcm_matrices(xi_td1, durations, ds_durations)
+    z = p_steps.reshape(-1)
+    for m in range(4):
+        assert float(np.max(np.abs(M_norm[m]))) <= 1.0 + 1e-12
+        np.testing.assert_allclose(M_norm[m] @ z + d_norm[m], s_list[m] * traj[m], atol=1e-12)
+
+    # Solve QP and verify cond(H) << 1e3 (vs legacy ~1.5e7)
+    refs = [
+        FootstepTarget(FOOT_LEFT, np.array([0.20, 0.12, 0.0]), 0.0, 0.32, ds_duration=0.05),
+        FootstepTarget(FOOT_RIGHT, np.array([0.42, -0.12, 0.0]), 0.0, 0.42, ds_duration=0.10),
+        FootstepTarget(FOOT_LEFT, np.array([0.64, 0.12, 0.0]), 0.0, 0.52, ds_duration=0.05),
+        FootstepTarget(FOOT_RIGHT, np.array([0.64, -0.12, 0.0]), 0.0, 0.36, ds_duration=0.40, is_stop=True),
+    ]
+    res = qp.solve(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, xi_td1, refs)
+    assert res.feasible
+    assert qp.last_hessian_cond < 100.0, f"cond(H)={qp.last_hessian_cond}"
+
+
+def test_oriented_ds_dwell_dcm_check_and_async_astar_worker() -> None:
+    """Verify DS dwell DCM check is rotation-invariant, rejects uncapturable divergence, and async A* works."""
+    # 1. Rotation invariance: rotate stance, landing, and capturable DCM by 45 deg, 90 deg, -1.1 rad -> identical accept/reject
+    # Start with xi_prev=(0.0, -0.05) so xi_td_y=+0.026 m lies inside Conv(Sole_R, Sole_L) and brakes toward midpoint.
+    xi0_x, xi0_y = 0.0, -0.05
+    ok_0, x0, y0 = propagate_and_check_dcm_capture(
+        0.0, -0.12, 0.0, xi0_x, xi0_y, 0.0, 0.12, 0.0, FOOT_LEFT, 0.32, 0.40
+    )
+    assert ok_0
+    for theta in (math.pi / 4.0, math.pi / 2.0, -1.1):
+        c, s = math.cos(theta), math.sin(theta)
+        xs, ys = -s * (-0.12), c * (-0.12)
+        xl, yl = -s * 0.12, c * 0.12
+        xir, yir = c * xi0_x - s * xi0_y, s * xi0_x + c * xi0_y
+        ok_r, xr, yr = propagate_and_check_dcm_capture(
+            xs, ys, theta, xir, yir, xl, yl, theta, FOOT_LEFT, 0.32, 0.40
+        )
+        assert ok_r == ok_0
+        np.testing.assert_allclose([xr, yr], [c * x0 - s * y0, s * x0 + c * y0], atol=1e-10)
+
+    # 2. Uncapturable DCM outside oriented DS polygon during 0.40 s DS dwell MUST NOT freeze — must diverge/reject!
+    ok_lat_uncap, _, y_lat_end = propagate_and_check_dcm_capture(
+        0.0, -0.12, 0.0, 0.0, 0.0, 0.0, 0.12, 0.0, FOOT_LEFT, 0.32, 0.40
+    )
+    assert not ok_lat_uncap
+    assert y_lat_end > 0.25
+    ok_uncap, x_end, y_end = propagate_and_check_dcm_capture(
+        0.0, -0.12, 0.0, 0.18, 0.0, 0.0, 0.12, 0.0, FOOT_LEFT, 0.32, 0.40
+    )
+    assert not ok_uncap
+    assert x_end > 0.45
+
+    # 3. Optional background 10-20 Hz A* worker thread runs & shuts down cleanly
+    with HierarchicalFootstepPlanner(async_astar=True, astar_period_s=0.05) as planner:
+        planner.set_manipulation_goal(np.array([2.2, 0.0]), 0.0, approach_pos_xy=np.array([0.0, 0.0]))
+        planner.set_obstacles(
+            [DynamicObstacleTube(pos_xy=np.array([1.1, -0.35]), vel_xy=np.array([0.0, 0.4]), radius=0.20)]
+        )
+        # First call seeds cache synchronously; subsequent calls use background worker without stalling
+        p0 = planner.plan_step(MODE_LEFT_SWING, np.array([0.0, 0.12, 0.0]), 0.0, np.array([0.0, -0.12, 0.0]), 0.0, phi=0.0, t_now=0.0)
+        assert p0.g_step.shape == (17,)
+        assert planner._bg_thread is not None and planner._bg_thread.is_alive()
+        t_async: list[float] = []
+        for k in range(1, 20):
+            ts = time.perf_counter()
+            pk = planner.plan_step(
+                MODE_LEFT_SWING, np.array([0.0, 0.12, 0.0]), 0.0, np.array([0.0, -0.12, 0.0]), 0.0,
+                phi=min(0.95, k * 0.04), t_now=k * 0.02,
+            )
+            t_async.append((time.perf_counter() - ts) * 1e3)
+            assert pk.g_step.shape == (17,)
+        assert float(np.percentile(t_async, 99)) < 6.0
+    assert planner._bg_thread is None
+
+
+def test_hybrid_goal_anchor_recovers_after_large_lio_drift() -> None:
+    """Verify HybridGoalAnchor does NOT permanently reject valid D435i frames when LIO drift >= 0.70 m."""
+    anchor = HybridGoalAnchor(handoff_dist=1.50, blend_band=0.30, blind_spot_dist=0.35, blind_spot_time=0.30)
+    true_obj = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+    # 0.90 m LIO drift (> legacy 0.65 / 0.95 = 0.684 m permanent-rejection threshold!)
+    drifted_lio = np.array([2.85, 0.30, 0.0], dtype=np.float64)
+
+    # Frame 1 right at handoff boundary d = 1.50 m (w_vis = 0.05)
+    ps1 = np.array([0.50, 0.0, 0.0])
+    s1 = anchor.update(
+        ps1, 0.0, FOOT_LEFT, drifted_lio, 0.0,
+        vis_obj_rel_stance=world_to_local_pose_np(true_obj, 0.0, ps1, 0.0),
+    )
+    assert s1.source == "visual_blend"
+    assert s1.visual_weight == pytest.approx(0.05)
+
+    # Frame 2 at d = 1.35 m: legacy code computed ||p_vis - p_anc|| = 0.95 * 0.90 = 0.855 > 0.65 and froze forever!
+    ps2 = np.array([0.65, 0.0, 0.0])
+    s2 = anchor.update(
+        ps2, 0.0, FOOT_LEFT, drifted_lio, 0.0,
+        vis_obj_rel_stance=world_to_local_pose_np(true_obj, 0.0, ps2, 0.0),
+    )
+    assert s2.source == "visual_blend" and not s2.blind_spot_frozen
+    assert s2.visual_weight > 0.30
+
+    # Frame 3 at d = 1.10 m: 100% locked onto true D435i object pose
+    ps3 = np.array([0.90, 0.0, 0.0])
+    s3 = anchor.update(
+        ps3, 0.0, FOOT_LEFT, drifted_lio, 0.0,
+        vis_obj_rel_stance=world_to_local_pose_np(true_obj, 0.0, ps3, 0.0),
+    )
+    assert s3.source == "visual" and s3.visual_weight == 1.0
+    np.testing.assert_allclose(s3.obj_pos[:2], true_obj[:2], atol=1e-9)
+
+    # Single-frame glitch spike is STILL rejected!
+    glitch_obj = np.array([4.5, -2.0, 0.0])
+    s_glitch = anchor.update(
+        ps3, 0.0, FOOT_LEFT, drifted_lio, 0.0,
+        vis_obj_rel_stance=world_to_local_pose_np(glitch_obj, 0.0, ps3, 0.0),
+    )
+    np.testing.assert_allclose(s_glitch.obj_pos[:2], true_obj[:2], atol=1e-9)
+
+    # Multi-frame mutually-consistent D435i re-localization after a 0.85 m drift shift IS accepted!
+    shifted_obj = np.array([2.85, 0.0, 0.0])  # 0.85 m jump, outside blind spot (dist=1.05 from ps4)
+    ps4 = np.array([1.80, 0.0, 0.0])
+    # Re-create anchor locked far from blind spot so pre_in_blind is False
+    anchor2 = HybridGoalAnchor(handoff_dist=1.50, blend_band=0.30, blind_spot_dist=0.35, blind_spot_time=0.30, reloc_confirm_frames=3)
+    ps_a = np.array([0.90, 0.0, 0.0])
+    anchor2.update(ps_a, 0.0, FOOT_LEFT, true_obj, 0.0, vis_obj_rel_stance=world_to_local_pose_np(true_obj, 0.0, ps_a, 0.0))
+    reloc_target = np.array([2.0, 0.85, 0.0])  # 0.85 m lateral shift, dist from ps_a is 1.39 m <= 1.50 m
+    for _ in range(2):
+        sr_wait = anchor2.update(ps_a, 0.0, FOOT_LEFT, reloc_target, 0.0, vis_obj_rel_stance=world_to_local_pose_np(reloc_target, 0.0, ps_a, 0.0))
+        np.testing.assert_allclose(sr_wait.obj_pos[:2], true_obj[:2], atol=1e-9)
+    sr_ok = anchor2.update(ps_a, 0.0, FOOT_LEFT, reloc_target, 0.0, vis_obj_rel_stance=world_to_local_pose_np(reloc_target, 0.0, ps_a, 0.0))
+    assert sr_ok.source in ("visual_blend", "visual")
+    np.testing.assert_allclose(sr_ok.obj_pos[:2], reloc_target[:2], atol=1e-6)
+    _ = (ps4, shifted_obj)
 

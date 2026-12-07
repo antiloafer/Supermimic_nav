@@ -533,9 +533,9 @@ def test_c_bridge_shm_ctypes_parity_and_live_udp_foot_imu(tmp_path: Path):
         check=True,
     )
 
-    # Pick an ephemeral localhost UDP port:
+    # Pick an ephemeral UDP port free on INADDR_ANY (matching open_udp_port in g1_bridge.cpp):
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    probe.bind(("127.0.0.1", 0))
+    probe.bind(("0.0.0.0", 0))
     udp_port = probe.getsockname()[1]
     probe.close()
 
@@ -587,10 +587,194 @@ def test_c_bridge_shm_ctypes_parity_and_live_udp_foot_imu(tmp_path: Path):
             dq = np.zeros(29)
             tau = compute_static_leg_torque_np(q[:12], np.array([0.0, 0.0, 300.0]), np.array([0.0, 0.0, 43.0]))
             est = StanceStateEstimator()
-            out = est.update(q, dq, tau, dt=0.002, t_now=float(both[0]["t_rx"]), left_foot_imu=both[0], right_foot_imu=both[1])
+            out = est.update(
+                q, dq, tau, dt=0.002,
+                t_now=max(float(both[0]["t_rx"]), float(both[1]["t_rx"])),
+                left_foot_imu=both[0], right_foot_imu=both[1],
+            )
             assert np.all(out.dorsal_imu_active)
             assert not out.zupt[0] and out.zupt[1]
+
+            # Wave 2 protocol: reject out-of-order / duplicate packets (no seq fabrication!)
+            dup_l = gb.pack_foot_imu_pkt(0, [9.0, 9.0, 9.0], [0.0, 0.0, 9.81], seq=11, timestamp_ns=123_456_789, valid=True)
+            ooo_l = gb.pack_foot_imu_pkt(0, [9.0, 9.0, 9.0], [0.0, 0.0, 9.81], seq=9, timestamp_ns=100_000_000, valid=True)
+            # Explicit valid==0 packet carrying NaN fields must be accepted with valid=0 and sanitized 0.0 payload!
+            fault_r = gb.pack_foot_imu_pkt(
+                1, [float("nan"), 0.0, float("inf")], [float("nan"), 1.0, 9.81],
+                seq=23, timestamp_ns=224_456_789, valid=False,
+            )
+            sender.sendto(dup_l, ("127.0.0.1", udp_port))
+            sender.sendto(ooo_l, ("127.0.0.1", udp_port))
+            sender.sendto(fault_r, ("127.0.0.1", udp_port))
+
+            deadline2 = time.monotonic() + 1.0
+            while time.monotonic() < deadline2:
+                ok_cnt, bad_cnt = bridge.foot_imu_counts()
+                if ok_cnt >= 3 and bad_cnt >= 4:
+                    break
+                time.sleep(0.005)
+            ok_cnt, bad_cnt = bridge.foot_imu_counts()
+            assert ok_cnt == 3 and bad_cnt == 4
+            both2 = bridge.read_both_foot_imu()
+            assert int(both2[0]["seq"]) == 11  # NOT overwritten or fabricated to 12!
+            assert int(both2[1]["seq"]) == 23 and int(both2[1]["valid"]) == 0
+            assert np.all(np.isfinite(both2[1]["gyro"])) and np.all(np.isfinite(both2[1]["acc"]))
+            assert float(both2[1]["gyro"][0]) == 0.0 and float(both2[1]["acc"][0]) == 0.0
         finally:
             sender.close()
     finally:
         bridge.quit()
+
+
+def test_c_bridge_v2_ring_buffer_retains_burst(tmp_path: Path):
+    """Verify G1B_VERSION == 2u and 64-slot foot IMU ring buffer retains all 20 frames across a 50 Hz burst."""
+    gpp = shutil.which("g++")
+    if gpp is None:
+        pytest.skip("g++ not installed")
+    src = tmp_path / "ring_test.cpp"
+    exe = tmp_path / "ring_test"
+    src.write_text(
+        '#include <assert.h>\n'
+        '#include <string.h>\n'
+        '#include "g1_bridge_shm.h"\n'
+        'static G1BShm shm;\n'
+        'int main() {\n'
+        '  static_assert(G1B_VERSION == 2u, "G1B_VERSION must be 2u");\n'
+        '  static_assert(G1B_FOOT_IMU_RING >= 32, "ring >= 32");\n'
+        '  static_assert(G1B_FOOT_IMU_MAX_PKTS_PER_TICK > 0 && G1B_FOOT_IMU_MAX_PKTS_PER_TICK <= 128, "bounded");\n'
+        '  memset(&shm, 0, sizeof(shm));\n'
+        '  for (int f = 0; f < G1B_NUM_FEET; ++f)\n'
+        '    for (int i = 0; i < G1B_FOOT_IMU_RING; ++i) shm.foot_imu_ring[f][i].idx = ~0ull;\n'
+        '  for (uint64_t k = 1; k <= 20; ++k) {\n'
+        '    G1BFootImu s{}; s.seq = 100 + k; s.timestamp_ns = k * 1000000ull;\n'
+        '    s.t_rx = 1.0 + k * 0.001; s.gyro[2] = 0.01 * double(k); s.acc[2] = 9.81; s.valid = 1u;\n'
+        '    g1b_foot_imu_write(&shm, 0, &s);\n'
+        '  }\n'
+        '  uint64_t from = 0, lost = 0;\n'
+        '  G1BFootImu out[64];\n'
+        '  int n = g1b_foot_imu_ring_read(&shm, 0, &from, out, 64, &lost);\n'
+        '  assert(n == 20 && lost == 0 && from == 20);\n'
+        '  for (int i = 0; i < 20; ++i) assert(out[i].seq == uint64_t(101 + i));\n'
+        '  return 0;\n'
+        '}\n'
+    )
+    subprocess.run([gpp, "-O2", "-std=c++17", "-Wall", f"-I{BRIDGE_SRC_DIR}", str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+def test_force_stance_foot_survives_subsequent_update():
+    """Verify force_stance_foot sets contact + positive log-odds and survives subsequent unloaded update(dt)."""
+    q = DEFAULT_JOINT_POS_29.copy()
+    dq = np.zeros(29, dtype=np.float64)
+    est = StanceStateEstimator()
+    est.reset(stance_foot=FOOT_RIGHT, stance_pos_xy=(0.2, -0.12), stance_yaw=0.1)
+
+    # Drive left foot strongly negative in log-odds (unloaded swing, p_L ~ 0.003)
+    tau_r = compute_static_leg_torque_np(q[:12], np.zeros(3), np.array([0.0, 0.0, 327.0]))
+    for _ in range(15):
+        out0 = est.update(q, dq, tau_r, dt=0.02, mode=MODE_L_SWING, phi=0.5, allow_stance_switch=False)
+    assert not out0.contact_state[FOOT_LEFT]
+    assert out0.contact_prob[FOOT_LEFT] < 0.05
+    expected_l_odom = out0.left_sole_pos_odom.copy()
+
+    # Force stance foot via string label "L" (and check 0/1 / "R" too)
+    est.force_stance_foot("L")
+    assert est.stance_foot == FOOT_LEFT
+    assert bool(est._contact_state[FOOT_LEFT])
+    np.testing.assert_allclose(est.stance_pos_odom[:2], expected_l_odom[:2], atol=1e-9)
+
+    # Subsequent update(dt=0.02) even with 0 N on left foot MUST NOT immediately flip it back to False!
+    out_after = est.update(q, dq, tau_r, dt=0.02, mode=MODE_R_SWING, phi=0.0, allow_stance_switch=True)
+    assert out_after.stance_foot == FOOT_LEFT
+    assert bool(out_after.contact_state[FOOT_LEFT])
+    assert out_after.contact_prob[FOOT_LEFT] > 0.50
+
+    est.force_stance_foot(FOOT_RIGHT)
+    assert est.stance_foot == FOOT_RIGHT
+    assert bool(est._contact_state[FOOT_RIGHT])
+
+
+def test_foot_imu_monotonic_timeout_and_clock_mismatch_fallback():
+    """Verify omitted t_now uses time.monotonic() and rejects expired or negative-delta (future) t_rx."""
+    q = DEFAULT_JOINT_POS_29.copy()
+    dq = np.zeros(29, dtype=np.float64)
+    tau = compute_static_leg_torque_np(q[:12], np.array([0.0, 0.0, 170.0]), np.array([0.0, 0.0, 170.0]))
+
+    est = StanceStateEstimator()
+    now_mono = time.monotonic()
+    # Stale CLOCK_MONOTONIC packet (100 ms old, e.g. ~1e5 s uptime) with t_now omitted -> Mode A fallback!
+    stale_imu = FootImuReading(gyro=np.zeros(3), acc=np.array([0.0, 0.0, GRAVITY]), seq=1, valid=True, t_rx=now_mono - 0.10)
+    out_stale = est.update(q, dq, tau, dt=0.002, left_foot_imu=stale_imu)
+    assert not out_stale.dorsal_imu_active[FOOT_LEFT]
+
+    # Fresh CLOCK_MONOTONIC packet with t_now omitted -> Mode B active!
+    fresh_imu = FootImuReading(gyro=np.zeros(3), acc=np.array([0.0, 0.0, GRAVITY]), seq=2, valid=True, t_rx=time.monotonic())
+    out_fresh = est.update(q, dq, tau, dt=0.002, left_foot_imu=fresh_imu)
+    assert out_fresh.dorsal_imu_active[FOOT_LEFT]
+
+    # Negative delta (clock domain mismatch: t_rx ~ 1e5 s while explicit t_now = 0.02 s) -> Mode A fallback!
+    future_imu = FootImuReading(gyro=np.zeros(3), acc=np.array([0.0, 0.0, GRAVITY]), seq=3, valid=True, t_rx=1e5)
+    out_neg = est.update(q, dq, tau, dt=0.002, t_now=0.02, left_foot_imu=future_imu)
+    assert not out_neg.dorsal_imu_active[FOOT_LEFT]
+
+
+def test_stance_estimator_latency_under_2ms():
+    """Verify single-pass scalar FK achieves mean and p99 < 2.0 ms on CPU (500 Hz budget)."""
+    q = DEFAULT_JOINT_POS_29.copy()
+    dq = np.zeros(29, dtype=np.float64)
+    tau = compute_static_leg_torque_np(q[:12], np.array([0.0, 0.0, 170.0]), np.array([0.0, 0.0, 170.0]))
+    est = StanceStateEstimator()
+    for _ in range(10):
+        est.update(q, dq, tau, dt=0.002)
+    times_ms: list[float] = []
+    for _ in range(200):
+        t0 = time.perf_counter()
+        est.update(q, dq, tau, dt=0.002)
+        times_ms.append((time.perf_counter() - t0) * 1e3)
+    assert float(np.mean(times_ms)) < 2.0, f"Mean latency {np.mean(times_ms):.3f} ms >= 2.0 ms"
+    assert float(np.percentile(times_ms, 99)) < 2.0, f"p99 latency {np.percentile(times_ms, 99):.3f} ms >= 2.0 ms"
+
+
+def test_straight_knee_grf_recovery_dt_scaled_log_odds_and_no_z_ratchet():
+    """Verify q_knee=0.05 recovers Fz >> 45 N under 327 N, 500 Hz log-odds threshold ~45 N, and no Z ratchet."""
+    # 1. Straight-knee (q_knee = 0.05 rad) vertical GRF recovery under 327 N (was crushed to 18.0 N!)
+    q_sk = np.zeros(29, dtype=np.float64)
+    q_sk[3] = 0.05
+    q_sk[9] = 0.05
+    tau_sk = compute_static_leg_torque_np(q_sk[:12], np.array([0.0, 0.0, 327.0]), np.zeros(3))
+    est_sk = StanceStateEstimator()
+    out_sk = est_sk.update(q_sk, np.zeros(29), tau_sk, dt=0.002)
+    assert out_sk.fz_est[FOOT_LEFT] > 150.0, f"Straight-knee Fz crushed to {out_sk.fz_est[FOOT_LEFT]:.1f} N"
+
+    # 2. dt-scaled log-odds at 500 Hz: 48 N (just above 45 N load gate, no phase prior, neutral rel_z) must trigger contact!
+    q_ref = DEFAULT_JOINT_POS_29.copy()
+    # Slightly lift left foot by ~1.5 cm (in neutral [0.008, 0.025] m band so neither rel_z bonus nor penalty applies)
+    q_ref[0] -= 0.04
+    q_ref[3] += 0.08
+    q_ref[4] -= 0.04
+    tau_48 = compute_static_leg_torque_np(q_ref[:12], np.array([0.0, 0.0, 48.0]), np.array([0.0, 0.0, 279.0]))
+    est_500 = StanceStateEstimator()
+    est_500._log_odds[FOOT_LEFT] = 0.0
+    est_500._contact_state[FOOT_LEFT] = False
+    for _ in range(600):  # 1.2 s at 500 Hz
+        out_500 = est_500.update(q_ref, np.zeros(29), tau_48, dt=0.002, allow_stance_switch=False)
+    assert out_500.contact_prob[FOOT_LEFT] > 0.65, f"500 Hz log-odds threshold inflated: p={out_500.contact_prob[FOOT_LEFT]:.3f}"
+    assert bool(out_500.contact_state[FOOT_LEFT])
+
+    # 3. Non-ratcheting Z odometry under zero-mean alternating +/- 5 mm step height noise
+    est_z = StanceStateEstimator()
+    rng = np.random.default_rng(0)
+    zs = []
+    for k in range(200):
+        dz = 0.005 if (k % 2 == 0) else -0.005
+        est_z._apply_stance_switch_odom(1 - est_z.stance_foot, (0.2, 0.24 if k % 2 == 0 else -0.24, dz), 0.0)
+        zs.append(float(est_z.stance_pos_odom[2]))
+    assert abs(float(np.mean(zs))) < 0.003
+    assert min(zs) < 0.0  # symmetric around z_ground=0, NOT clamped upward at 0!
+    zs_rand = []
+    est_z.reset()
+    for k in range(300):
+        dz = float(rng.normal(0.0, 0.005))
+        est_z._apply_stance_switch_odom(1 - est_z.stance_foot, (0.2, 0.24 if k % 2 == 0 else -0.24, dz), 0.0)
+        zs_rand.append(float(est_z.stance_pos_odom[2]))
+    assert abs(float(np.mean(zs_rand))) < 0.008 and max(abs(z) for z in zs_rand) < 0.04

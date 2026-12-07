@@ -19,6 +19,7 @@ Runs 100% on CPU (``device="cpu"``) without allocating GPU memory. Covers:
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import math
 import subprocess
@@ -278,7 +279,12 @@ def test_pytorch_vs_numpy_fk_frame_and_g_step_parity() -> None:
         t2_dur=torch.full((n_batch,), 0.42, dtype=torch.float32),
     )
 
-    g_torch = build_footstep_goal_tensor(state_t, targets_t, fk).numpy()
+    _gt_kwargs = (
+        {"use_target_dz": False}
+        if "use_target_dz" in inspect.signature(build_footstep_goal_tensor).parameters
+        else {}
+    )
+    g_torch = build_footstep_goal_tensor(state_t, targets_t, fk, **_gt_kwargs).numpy()
 
     g_est_np = build_footstep_goal_np(
         state_np[:, 7:36].astype(np.float64),
@@ -832,7 +838,7 @@ def _run_closed_loop_walk_sim(
         gyro_pelvis = np.zeros(3, dtype=np.float64)
         acc_pelvis = quat_apply_inverse_np(q_pelvis, np.array([0.0, 0.0, GRAVITY]))
 
-        # Step DeployCore!
+        # Step DeployCore! Pass explicit synthetic sim timestamp matching t_rx above.
         sr = core.step(
             q_cur,
             dq_cur,
@@ -843,6 +849,7 @@ def _run_closed_loop_walk_sim(
             acc_b=acc_pelvis,
             vis_obj_rel_stance=vis_rel,
             vis_valid=vis_valid,
+            t_now=t_now + dt,
         )
         assert sr.abort is None, f"Unexpected safety abort at tick {tick}: {sr.abort}"
         assert sr.g_step is not None and sr.g_step.shape == (17,)
@@ -1053,3 +1060,146 @@ def test_closed_loop_dynamic_obstacle_dorsal_imu_slip_e2e(tmp_path: Path) -> Non
     assert max(res_dorsal_only["err_L_yaw_deg"], res_dorsal_only["err_R_yaw_deg"]) < 4.0, res_dorsal_only
     assert max(res_no_imu["err_L_pos"], res_no_imu["err_R_pos"]) > 0.12, res_no_imu
     assert max(res_no_imu["err_L_yaw_deg"], res_no_imu["err_R_yaw_deg"]) > 12.0, res_no_imu
+
+
+def test_deploy_core_p0_p1_regressions() -> None:
+    """Regressions: T_DS>=0.15 MODE_DS_STOP dwell, late-TD force_stance_foot, slip anti-crossing, xi_td1, clamp_dz."""
+    dcfg = _make_dummy_deploy_config()
+    q0 = dcfg.default_joint_pos.copy()
+    dq0 = np.zeros(29)
+    gyro0 = np.zeros(3)
+    quat0 = np.array([1.0, 0.0, 0.0, 0.0])
+
+    # 1. clamp_dz=True zeros g_step[5] (dz1) and g_step[13] (dz2); clamp_dz=False preserves them
+    g_with_dz = encode_g_step_local_np(
+        MODE_L_SWING, np.array([0.22, 0.24, 0.025]), 0.05,
+        phi=0.2, T_1=0.42, u2_pos=np.array([0.20, -0.24, -0.018]), u2_yaw=0.0,
+    )
+    src_clamp = FootstepGoalSource(dcfg, clamp_dz=True)
+    out_c = src_clamp.step_goal(g_step=g_with_dz, q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0)
+    assert out_c[5] == 0.0 and out_c[13] == 0.0
+
+    src_noclamp = FootstepGoalSource(dcfg, clamp_dz=False)
+    out_nc = src_noclamp.step_goal(g_step=g_with_dz, q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0)
+    assert out_nc[5] == pytest.approx(0.025, abs=1e-6)
+    assert out_nc[13] == pytest.approx(-0.018, abs=1e-6)
+
+    # 2. Slip compensation (+0.15 rad yaw slip on dx=0.35, dy=0.15) MUST NOT cross legs (|dy| >= 0.15 m!)
+    src_slip = FootstepGoalSource(dcfg, enable_slip_compensation=True, enable_mid_swing_lock=False)
+    src_slip.estimator.reset(stance_foot=FOOT_RIGHT)
+    src_slip.estimator.dpsi_slip = 0.15  # legacy code rotated (0.35, 0.15) -> dy = 0.096 m!
+    g_narrow = encode_g_step_local_np(MODE_L_SWING, np.array([0.35, 0.15, 0.0]), 0.0, phi=0.3, T_1=0.42)
+    out_slip = src_slip.step_goal(g_step=g_narrow, q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0)
+    assert out_slip[4] >= 0.15 - 1e-6, f"Slip caused leg crossover: dy={out_slip[4]:.4f} m"
+    assert -0.22 - 1e-6 <= out_slip[3] <= 0.38 + 1e-6
+
+    # 3. Emergency capture-stop extrapolates xi_td1 (not raw xi_0!)
+    src_em = FootstepGoalSource(dcfg)
+    src_em.set_manipulation_goal(np.array([2.5, 0.0]), 0.0, approach_pos_xy=np.array([0.0, 0.0]))
+    src_em.active_mode = MODE_R_SWING  # Left is stance at (0, +0.12)
+    src_em.phi = 0.0
+    src_em.current_step_dur = 0.42
+    est_em = src_em.update_estimator(q0, dq0, dt=0.02, allow_stance_switch=False)
+    est_em.left_sole_pos_odom = np.array([0.0, 0.12, 0.0])
+    est_em.left_yaw_odom = 0.0
+    est_em.right_sole_pos_odom = np.array([0.0, -0.12, 0.0])
+    est_em.right_yaw_odom = 0.0
+    # Modest forward DCM offset +0.08 m: raw xi_0.x = 0.08, extrapolated xi_td1.x = 0.08 * exp(3.6*0.42) = 0.363 m!
+    est_em.xi_dcm_odom = np.array([0.08, 0.0])
+    src_em._plan_emergency_stop_goal(est_em)
+    assert src_em.planner is not None and src_em.planner._direct_goal_pair is not None
+    _, _, pR_stop, _ = src_em.planner._direct_goal_pair
+    assert pR_stop[0] > 0.30, f"Emergency stop used raw xi_0 instead of xi_td1: pR_stop.x={pR_stop[0]:.3f}"
+
+    # 4. Closed-loop T_DS >= 0.15 s emits MODE_DS_STOP dwell (not discarded via _ds_rem = 0.0)
+    #    AND does NOT prematurely switch estimator stance foot on tick 1 of dwell!
+    class _DummyYieldPlanner:
+        def __init__(self):
+            from supermimic.planner.types import MidSwingTargetLock
+
+            self._obstacles = []
+            self.calls = 0
+            self.target_lock = MidSwingTargetLock()
+
+        def plan_step(self, mode, pL, psiL, pR, psiR, **kwargs):
+            self.calls += 1
+            st_f = FOOT_LEFT if mode == MODE_R_SWING else FOOT_RIGHT
+            sw_f = 1 - st_f
+            ps = pL if st_f == FOOT_LEFT else pR
+            psis = psiL if st_f == FOOT_LEFT else psiR
+            lat = -0.24 if sw_f == FOOT_RIGHT else 0.24
+            s1 = FootstepTarget(sw_f, ps + np.array([0.10, lat, 0.0]), psis, step_duration=0.32, ds_duration=0.40)
+            s2 = FootstepTarget(st_f, ps + np.array([0.20, 0.0, 0.0]), psis, step_duration=0.42, ds_duration=0.05)
+            from supermimic.planner.types import FootstepPlan
+            plan = FootstepPlan(
+                mode=mode,
+                stance_foot=FootstepTarget(st_f, ps, psis),
+                steps=[s1, s2],
+                phi=kwargs.get("phi", 0.0),
+                t_rem=(1.0 - kwargs.get("phi", 0.0)) * 0.32,
+            )
+            plan.g_step = plan.to_g_step(ps, psis, ds_canonical_u2=True)
+            return plan
+
+        def reset(self):
+            pass
+
+    src_ds = FootstepGoalSource(
+        dcfg,
+        planner=_DummyYieldPlanner(),
+        initial_stance_foot=FOOT_LEFT,
+        initial_stance_pos_xy=(0.0, 0.12),
+        require_contact_for_switch=False,
+    )
+    src_ds._has_finite_goal = True
+    src_ds.active_mode = MODE_R_SWING
+    src_ds.phi = 0.0
+    ds_ticks = 0
+    saw_next_swing = False
+    for _ in range(45):
+        g = src_ds.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, advance=True)
+        m = int(np.argmax(g[:3]))
+        phi_out = math.atan2(float(g[8]), float(g[9])) / math.pi
+        if m == MODE_DS_STOP:
+            ds_ticks += 1
+            assert not src_ds.stop_done, "Yield dwell must not prematurely signal stop_done!"
+            # Stance foot must remain FOOT_LEFT throughout the DS dwell (no premature switch on tick 1!)
+            assert src_ds.estimator.stance_foot == FOOT_LEFT
+        elif m == MODE_R_SWING:
+            assert phi_out < 1.0 - 1e-4, f"OOD swing e_mode with phi=1.0 emitted: {phi_out}"
+        elif m == MODE_L_SWING:
+            saw_next_swing = True
+            assert src_ds.estimator.stance_foot == FOOT_RIGHT
+            break
+    assert ds_ticks >= 18, f"Expected ~20 ticks (0.40 s) of MODE_DS_STOP dwell, got {ds_ticks}"
+    assert saw_next_swing
+
+    # 5. Late-touchdown timeout cleanly calls force_stance_foot and keeps estimator on req_st (no OOD phi=1.0!)
+    tau_l_only = compute_static_leg_torque_np(q0[:12], np.array([0.0, 0.0, 327.0]), np.zeros(3))
+    src_lt = FootstepGoalSource(
+        dcfg,
+        initial_stance_foot=FOOT_LEFT,
+        initial_stance_pos_xy=(0.0, 0.12),
+        require_contact_for_switch=True,
+        max_late_touchdown_s=0.06,
+    )
+    src_lt.set_footstep_queue(
+        [
+            FootstepTarget(FOOT_RIGHT, np.array([0.20, -0.12, 0.0]), 0.0, step_duration=0.32, ds_duration=0.0),
+            FootstepTarget(FOOT_LEFT, np.array([0.40, 0.12, 0.0]), 0.0, step_duration=0.32, ds_duration=0.0, is_stop=True),
+        ]
+    )
+    switched = False
+    for _ in range(30):
+        g = src_lt.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, tau_est=tau_l_only, advance=True)
+        m = int(np.argmax(g[:3]))
+        phi_out = math.atan2(float(g[8]), float(g[9])) / math.pi
+        if m == MODE_R_SWING:
+            assert phi_out < 0.995, f"OOD swing phi=1.0 emitted during late-TD wait: {phi_out}"
+        if m == MODE_L_SWING:
+            switched = True
+            # On timeout, force_stance_foot promoted FOOT_RIGHT even though tau_est on Right was 0 N!
+            assert src_lt.estimator.stance_foot == FOOT_RIGHT
+            assert bool(src_lt.estimator.last_estimate.contact_state[FOOT_RIGHT])
+            break
+    assert switched, "Late-touchdown timeout never transitioned to next swing step"

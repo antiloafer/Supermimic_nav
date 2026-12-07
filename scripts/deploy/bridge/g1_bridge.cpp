@@ -88,7 +88,9 @@ static void store_d(double* p, double v) { __atomic_store(p, &v, __ATOMIC_RELAXE
 static G1BShm* S = nullptr;
 static Args A;
 static volatile sig_atomic_t g_sigterm = 0;
-static uint64_t g_foot_seq[G1B_NUM_FEET] = {0, 0};
+static bool g_foot_have_pkt[G1B_NUM_FEET] = {false, false};
+static uint64_t g_foot_last_seq[G1B_NUM_FEET] = {0, 0};
+static uint64_t g_foot_last_ts_ns[G1B_NUM_FEET] = {0, 0};
 
 static void on_term(int) { g_sigterm = 1; }
 
@@ -190,7 +192,8 @@ static int open_udp_port(int port) {
 
 static void drain_foot_imu(int ufd) {
   uint8_t buf[128];
-  while (true) {
+  // Bound UDP reads per rt/lowcmd tick so a packet storm can never starve the 500 Hz realtime loop.
+  for (int pkt_i = 0; pkt_i < G1B_FOOT_IMU_MAX_PKTS_PER_TICK; pkt_i++) {
     ssize_t n = recv(ufd, buf, sizeof(buf), 0);
     if (n < 0) break;
     const double t = mono();
@@ -211,25 +214,42 @@ static void drain_foot_imu(int ufd) {
         continue;
       }
     }
+    const bool pkt_valid = (pkt.valid != 0);
     bool finite_ok = true;
     for (int k = 0; k < 3; k++) {
       if (!isfinite(pkt.gyro[k]) || !isfinite(pkt.acc[k])) finite_ok = false;
     }
-    if (!finite_ok) {
+    // Drop packets claiming valid==1 with non-finite payload; for explicit valid==0 fault packets,
+    // sanitize non-finite numeric fields to 0.0 while preserving valid=0, seq, and timestamp_ns!
+    if (pkt_valid && !finite_ok) {
       __atomic_fetch_add(&S->foot_imu_rx_bad, 1, __ATOMIC_RELAXED);
       continue;
     }
     const int f = int(pkt.foot_id);
-    g_foot_seq[f] = pkt.seq > g_foot_seq[f] ? pkt.seq : (g_foot_seq[f] + 1u);
+    // Reject duplicate or out-of-order packets instead of overwriting and fabricating monotonic seq.
+    if (g_foot_have_pkt[f]) {
+      const bool seq_ooo = (pkt.seq <= g_foot_last_seq[f]);
+      const bool ts_ooo =
+          (pkt.timestamp_ns != 0 && g_foot_last_ts_ns[f] != 0 && pkt.timestamp_ns < g_foot_last_ts_ns[f]);
+      if (seq_ooo || ts_ooo) {
+        __atomic_fetch_add(&S->foot_imu_rx_ooo, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&S->foot_imu_rx_bad, 1, __ATOMIC_RELAXED);
+        continue;
+      }
+    }
+    g_foot_have_pkt[f] = true;
+    g_foot_last_seq[f] = pkt.seq;
+    if (pkt.timestamp_ns != 0) g_foot_last_ts_ns[f] = pkt.timestamp_ns;
+
     G1BFootImu out{};
-    out.seq = g_foot_seq[f];
+    out.seq = pkt.seq;
     out.timestamp_ns = pkt.timestamp_ns ? pkt.timestamp_ns : uint64_t(t * 1e9);
     out.t_rx = t;
     for (int k = 0; k < 3; k++) {
-      out.gyro[k] = double(pkt.gyro[k]);
-      out.acc[k] = double(pkt.acc[k]);
+      out.gyro[k] = isfinite(pkt.gyro[k]) ? double(pkt.gyro[k]) : 0.0;
+      out.acc[k] = isfinite(pkt.acc[k]) ? double(pkt.acc[k]) : 0.0;
     }
-    out.valid = pkt.valid ? 1u : 0u;
+    out.valid = pkt_valid ? 1u : 0u;
     g1b_foot_imu_write(S, f, &out);
     __atomic_fetch_add(&S->foot_imu_rx_ok, 1, __ATOMIC_RELAXED);
   }
@@ -279,6 +299,9 @@ static G1BShm* map_shm(const std::string& name) {
   G1BShm* s = static_cast<G1BShm*>(p);
   memset(s, 0, sizeof(G1BShm));
   for (int i = 0; i < G1B_RING; i++) s->ring[i].idx = ~0ull;
+  for (int f = 0; f < G1B_NUM_FEET; f++) {
+    for (int i = 0; i < G1B_FOOT_IMU_RING; i++) s->foot_imu_ring[f][i].idx = ~0ull;
+  }
   s->status.bridge_pid = uint32_t(getpid());
   s->status.wd_s = A.wd_ms * 1e-3;
   s->version = G1B_VERSION;
