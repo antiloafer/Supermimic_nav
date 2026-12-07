@@ -81,6 +81,9 @@ FOOTSTEP_WALK_REWARD_NAMES: tuple[str, ...] = (
     "footstep_soft_touchdown",
     "footstep_stance_slip",
     "footstep_ds_stand",
+    "footstep_free_flight",
+    "footstep_pelvis_yaw",
+    "footstep_leg_posture",
     "world_upright",
     "torso_ang_vel_xy",
     "waist_posture",
@@ -95,6 +98,7 @@ FOOTSTEP_WALK_REWARD_NAMES: tuple[str, ...] = (
     "joint_vel_hinge",
     "gyro_sat_hinge",
 )
+FOOTSTEP_WALK_REWARD_TERM_NAMES: tuple[str, ...] = FOOTSTEP_WALK_REWARD_NAMES
 
 # Exact 29-DoF G1 joint indices (G1_JOINT_NAMES order):
 # Legs 0..11, Waist 12..14 (yaw=12, roll=13, pitch=14), Arms 15..28.
@@ -188,13 +192,17 @@ class TrackingRewardCfg:
     w_leg_sym_reg: float = -0.15
     # Discrete Footstep-Walk mode (default off -> 100% backward compatible with legacy, omni_walk & free_walk).
     footstep_walk: bool = False
-    w_footstep_xy: float = 1.0
-    w_footstep_zyaw: float = 1.0
+    w_footstep_xy: float = 1.5
+    w_footstep_zyaw: float = 1.5
     w_footstep_stance: float = 1.0
-    w_footstep_clear: float = -12.0
+    w_footstep_clear: float = -250.0
     w_footstep_touchdown: float = -2.5
     w_footstep_slip: float = -0.8
     w_footstep_ds_stand: float = -1.2
+    w_footstep_flight: float = -2.0
+    w_footstep_pelvis_yaw: float = -0.35
+    w_footstep_leg_posture: float = -0.15
+    footstep_ds_land_scale: float = 0.12
 
     def __post_init__(self) -> None:
         if self.free_support_lag_steps < 1:
@@ -1305,6 +1313,32 @@ def free_walk_reward_term_unscaled(
 # ---------------------------------------------------------------------- Discrete Footstep-Walk differentiable rewards
 
 
+def _smooth_cap_pos(x: torch.Tensor, cap: float) -> torch.Tensor:
+    """C^1-smooth upper saturation for non-negative penalty terms (Audit §2 P0 #4).
+
+    Exact identity on ``[0, 0.5 * cap]``; smoothly approaches ``cap`` via ``tanh`` above ``0.5 * cap``
+    so runaway imagined trajectories cannot explode gradients or Critic targets.
+    """
+    half = 0.5 * float(cap)
+    excess = (x - half).clamp(min=0.0)
+    return torch.where(x <= half, x, half + half * torch.tanh(excess / half))
+
+
+def _footstep_xy_kernel(e_xy_sq: torch.Tensor) -> torch.Tensor:
+    """Tri-scale wide Gaussian (0.45 m) + medium Gaussian (0.22 m) + fine Charbonnier (0.06 m), peak 3.0 at 0."""
+    eps_ch = 1.0e-5
+    return (
+        0.6 * torch.exp(-e_xy_sq / (0.45**2))
+        + 0.6 * torch.exp(-e_xy_sq / (0.22**2))
+        + 1.8 * torch.exp(-(torch.sqrt(e_xy_sq + eps_ch) - math.sqrt(eps_ch)) / 0.06)
+    )
+
+
+def _footstep_zyaw_kernel(dz: torch.Tensor, chord_sq: torch.Tensor) -> torch.Tensor:
+    """Landing Z + chordal-yaw Gaussian kernel, peak 1.5 at zero error."""
+    return 0.6 * torch.exp(-(dz**2) / (0.035**2)) + 0.9 * torch.exp(-chord_sq / (0.20**2))
+
+
 def footstep_walk_reward_terms(
     *,
     robot_body_pos_w: torch.Tensor,
@@ -1326,6 +1360,8 @@ def footstep_walk_reward_terms(
     p2_w: torch.Tensor | None = None,
     stop_flag_2: torch.Tensor | None = None,
     t2_dur: torch.Tensor | None = None,
+    stop_flag_1: torch.Tensor | None = None,
+    t1_dur: torch.Tensor | None = None,
     default_joint_pos: torch.Tensor | None = None,
     robot_root_pos_w: torch.Tensor | None = None,
     robot_root_quat_w: torch.Tensor | None = None,
@@ -1336,7 +1372,18 @@ def footstep_walk_reward_terms(
     prev_prev_action: torch.Tensor | None = None,
     roughness_amp: torch.Tensor | float | None = None,
 ) -> dict[str, torch.Tensor]:
-    """20 smooth C^infinity / C^1 differentiable reward terms for discrete footstep whole-body control."""
+    """23 smooth C^infinity / C^1 differentiable reward terms for discrete footstep whole-body control.
+
+    Includes Wave 1 + Wave 2 fixes from ``docs/FOOTSTEP_WALK_AUDIT.md``:
+      * C^1 upper saturation caps on quadratic velocity penalties (P0 #4);
+      * Tighter ``w_land_swing = sigmoid((phi - 0.90) / 0.03)``, level ``(z_heel - z_toe)^2``, stronger clearance (P0 #7);
+      * Midpoint closing-step DCM via ``stop_flag_1`` + 3D-LIPM phase-interpolated ``xi*(phi)`` (P0 #8 & P1 #6);
+      * Anti-saturation wide-tail ``sigma=0.45 m`` XY kernel + gentle mid-swing XY guidance (P1 #2);
+      * Parity-scaled & strictly L/R-symmetric ``DS-stop`` scoring (P1 #4);
+      * ``footstep_free_flight``, stance Z+contact anchor, and 50% contact-gated late-swing landing (P1 #5);
+      * Late-swing gated 3-keypoint vertical ``soft_touchdown`` without duplicate XY slip (P1 #7);
+      * Lightweight no-AMP lower-body/heading regularization: ``footstep_pelvis_yaw`` & ``footstep_leg_posture`` (§7.2).
+    """
     dt = cfg.dt
     dtype = action.dtype
     dev = action.device
@@ -1379,18 +1426,27 @@ def footstep_walk_reward_terms(
     ank_ang = robot_body_ang_vel_w[..., ank_idx, :]
     sole_pos_w, sole_vel_w = sole_points_fk(ank_pos, ank_quat, ank_lin, ank_ang)  # (..., 2, 3, 3)
 
-    # Smooth algebraic foot heading cos/sin (zero atan2 / wrap_to_pi branch cut)
+    # Smooth algebraic foot & pelvis heading cos/sin (zero atan2 / wrap_to_pi branch cut, guarded at ±90° pitch)
     qn_ank = ank_quat / ank_quat.norm(dim=-1, keepdim=True).clamp_min(1.0e-8)
     qw, qx, qy, qz = qn_ank.unbind(-1)
     sy_ank = 2.0 * (qw * qz + qx * qy)
     cy_ank = 1.0 - 2.0 * (qy * qy + qz * qz)
-    inv_ank = torch.rsqrt(cy_ank * cy_ank + sy_ank * sy_ank + 1.0e-12)
+    inv_ank = torch.rsqrt(cy_ank * cy_ank + sy_ank * sy_ank + 1.0e-8)
     cos_ank = cy_ank * inv_ank  # (..., 2)
     sin_ank = sy_ank * inv_ank  # (..., 2)
+
+    qn_root = rq_w / rq_w.norm(dim=-1, keepdim=True).clamp_min(1.0e-8)
+    rw, rx, ry, rz = qn_root.unbind(-1)
+    sy_root = 2.0 * (rw * rz + rx * ry)
+    cy_root = 1.0 - 2.0 * (ry * ry + rz * rz)
+    inv_root = torch.rsqrt(cy_root * cy_root + sy_root * sy_root + 1.0e-8)
+    cos_root = cy_root * inv_root
+    sin_root = sy_root * inv_root
 
     # 3-point soft sole contact probability c_soft in (0, 1)
     c_soft_fp = torch.sigmoid((0.020 + r_amp_sole - sole_pos_w[..., 2]) / 0.005)  # (..., 2, 3)
     c_soft_f = c_soft_fp.amax(dim=-1)  # (..., 2)
+    c_soft_l, c_soft_r = c_soft_f[..., 0], c_soft_f[..., 1]
 
     mode_l = mode.to(dtype=torch.long)
     is_l_sw = mode_l == 0
@@ -1398,97 +1454,186 @@ def footstep_walk_reward_terms(
     m_ds = is_ds.to(dtype)
     m_swing = (~is_ds).to(dtype)
 
-    # Active target foot (L when mode==0; R when mode in {1, 2}) and stance foot (R when mode==0; L when mode in {1, 2})
+    # Per-foot poses: L=index 0, R=index 1. In DS-stop canonical contract, p0_w=L* and p1_w=R*.
     sole_pos_l, sole_pos_r = sole_pos_w[..., 0, :, :], sole_pos_w[..., 1, :, :]  # (..., 3, 3)
     sole_vel_l, sole_vel_r = sole_vel_w[..., 0, :, :], sole_vel_w[..., 1, :, :]  # (..., 3, 3)
+    p_l_ctr = sole_pos_l[..., 1, :]
+    p_r_ctr = sole_pos_r[..., 1, :]
+    cos_l, sin_l = cos_ank[..., 0], sin_ank[..., 0]
+    cos_r, sin_r = cos_ank[..., 1], sin_ank[..., 1]
+
+    # Active swing foot (L when mode==0; R when mode==1) and stance foot (R when mode==0; L when mode==1)
     sole_act = torch.where(is_l_sw[..., None, None], sole_pos_l, sole_pos_r)
     vel_act = torch.where(is_l_sw[..., None, None], sole_vel_l, sole_vel_r)
-    sole_st = torch.where(is_l_sw[..., None, None], sole_pos_r, sole_pos_l)
+    p_act_ctr = torch.where(is_l_sw[..., None], p_l_ctr, p_r_ctr)
+    p_st_ctr = torch.where(is_l_sw[..., None], p_r_ctr, p_l_ctr)
+    cos_act = torch.where(is_l_sw, cos_l, cos_r)
+    sin_act = torch.where(is_l_sw, sin_l, sin_r)
+    cos_st = torch.where(is_l_sw, cos_r, cos_l)
+    sin_st = torch.where(is_l_sw, sin_r, sin_l)
+    c_soft_act = torch.where(is_l_sw, c_soft_l, c_soft_r)
+    c_soft_st = torch.where(is_l_sw, c_soft_r, c_soft_l)
 
-    p_act_ctr = sole_act[..., 1, :]  # (..., 3) center keypoint = SOLE_CENTER_OFFSET
-    p_st_ctr = sole_st[..., 1, :]
-    cos_act = torch.where(is_l_sw, cos_ank[..., 0], cos_ank[..., 1])
-    sin_act = torch.where(is_l_sw, sin_ank[..., 0], sin_ank[..., 1])
-    cos_st = torch.where(is_l_sw, cos_ank[..., 1], cos_ank[..., 0])
-    sin_st = torch.where(is_l_sw, sin_ank[..., 1], sin_ank[..., 0])
-    c_soft_act = torch.where(is_l_sw, c_soft_f[..., 0], c_soft_f[..., 1])
-
-    # 1. Phase-gated landing XY + Z/chordal-yaw dual-scale Gaussian + smooth-Charbonnier reward
-    w_land_swing = torch.sigmoid((phi - 0.80) / 0.05)
-    w_land = torch.where(is_ds, torch.ones_like(w_land_swing), w_land_swing)
-
-    e_xy_sq = ((p_act_ctr[..., :2] - p1_w[..., :2]) ** 2).sum(-1)
-    eps_ch = 1.0e-5
-    r_xy_raw = 1.2 * torch.exp(-e_xy_sq / (0.22**2)) + 1.8 * torch.exp(
-        -(torch.sqrt(e_xy_sq + eps_ch) - math.sqrt(eps_ch)) / 0.06
-    )
-    footstep_landing_xy = dt * cfg.w_footstep_xy * w_land * r_xy_raw
-
-    z1_target = p1_w[..., 2] + r_amp_val
-    dz_act = p_act_ctr[..., 2] - z1_target
-    c1_t, s1_t = torch.cos(psi1_w), torch.sin(psi1_w)
-    chord_act_sq = 2.0 * (1.0 - (cos_act * c1_t + sin_act * s1_t)).clamp(min=0.0)
-    r_zyaw_raw = 0.6 * torch.exp(-(dz_act**2) / (0.035**2)) + 0.9 * torch.exp(-chord_act_sq / (0.20**2))
-    footstep_landing_z_yaw = dt * cfg.w_footstep_zyaw * w_land * r_zyaw_raw
-
-    # 2. Stance-foot anchor & DCM capture progress reward
-    e_st_xy_sq = ((p_st_ctr[..., :2] - p0_w[..., :2]) ** 2).sum(-1)
     c0_t, s0_t = torch.cos(psi0_w), torch.sin(psi0_w)
+    c1_t, s1_t = torch.cos(psi1_w), torch.sin(psi1_w)
+    z0_target = p0_w[..., 2] + r_amp_val
+    z1_target = p1_w[..., 2] + r_amp_val
+
+    # 1. Phase-gated & 50% contact-gated landing XY + Z/chordal-yaw reward.
+    # Tightened swing gate (center=0.90, scale=0.03) kills early phi=0.70 touchdown hacking (P0 #7).
+    # DS-stop uses parity-scaled w_land_ds (~0.12, matching mean w_land_swing=0.101) with exact L/R symmetry (P1 #4).
+    phi_c = phi.clamp(0.0, 1.0)
+    w_land_swing = torch.sigmoid((phi - 0.90) / 0.03)
+    w_land_ds = float(cfg.footstep_ds_land_scale)
+
+    land_gate_act = 0.5 + 0.5 * c_soft_act
+    land_gate_l = 0.5 + 0.5 * c_soft_l
+    land_gate_r = 0.5 + 0.5 * c_soft_r
+
+    e_act_xy_sq = ((p_act_ctr[..., :2] - p1_w[..., :2]) ** 2).sum(-1)
+    e_l_xy_sq = ((p_l_ctr[..., :2] - p0_w[..., :2]) ** 2).sum(-1)
+    e_r_xy_sq = ((p_r_ctr[..., :2] - p1_w[..., :2]) ** 2).sum(-1)
+
+    # Gentle mid-swing wide-Gaussian XY guidance (no Z pull, prevents gradient saturation for e > 0.22 m, P1 #2)
+    w_mid_xy = 0.12 * (1.0 - w_land_swing) * torch.sigmoid((phi - 0.35) / 0.10)
+    r_xy_swing = w_land_swing * land_gate_act * _footstep_xy_kernel(e_act_xy_sq) + w_mid_xy * torch.exp(
+        -e_act_xy_sq / (0.45**2)
+    )
+    r_xy_ds = w_land_ds * 0.5 * (
+        land_gate_l * _footstep_xy_kernel(e_l_xy_sq) + land_gate_r * _footstep_xy_kernel(e_r_xy_sq)
+    )
+    footstep_landing_xy = dt * cfg.w_footstep_xy * torch.where(is_ds, r_xy_ds, r_xy_swing)
+
+    dz_act = p_act_ctr[..., 2] - z1_target
+    dz_l = p_l_ctr[..., 2] - z0_target
+    dz_r = p_r_ctr[..., 2] - z1_target
+    chord_act_sq = 2.0 * (1.0 - (cos_act * c1_t + sin_act * s1_t)).clamp(min=0.0)
+    chord_l_sq = 2.0 * (1.0 - (cos_l * c0_t + sin_l * s0_t)).clamp(min=0.0)
+    chord_r_sq = 2.0 * (1.0 - (cos_r * c1_t + sin_r * s1_t)).clamp(min=0.0)
+
+    r_zyaw_swing = w_land_swing * land_gate_act * _footstep_zyaw_kernel(dz_act, chord_act_sq)
+    r_zyaw_ds = w_land_ds * 0.5 * (
+        land_gate_l * _footstep_zyaw_kernel(dz_l, chord_l_sq)
+        + land_gate_r * _footstep_zyaw_kernel(dz_r, chord_r_sq)
+    )
+    footstep_landing_z_yaw = dt * cfg.w_footstep_zyaw * torch.where(is_ds, r_zyaw_ds, r_zyaw_swing)
+
+    # 2. Stance-foot XY/yaw/Z+contact anchor & phase-interpolated 3D-LIPM DCM tracking (P0 #8, P1 #4, P1 #5, P1 #6).
+    # Note: omega_0 uses stand_pelvis_z to stay 100% consistent with compute_e_step_priv and pelvis CoM proxy.
+    e_st_xy_sq = ((p_st_ctr[..., :2] - p0_w[..., :2]) ** 2).sum(-1)
+    dz_st = p_st_ctr[..., 2] - z0_target
     chord_st_sq = 2.0 * (1.0 - (cos_st * c0_t + sin_st * s0_t)).clamp(min=0.0)
 
     omega_0 = math.sqrt(9.81 / max(float(cfg.stand_pelvis_z), 0.20))
     xi_dcm_xy = rp_w[..., :2] + rv_w[..., :2] / omega_0
+    p_cap_mid = 0.5 * (p0_w[..., :2] + p1_w[..., :2])
+    is_mid = is_ds if stop_flag_1 is None else (is_ds | (stop_flag_1 > 0.5))
     if p2_w is not None and t2_dur is not None:
         sf2 = torch.zeros_like(phi) if stop_flag_2 is None else stop_flag_2
         p_end_stop = 0.5 * (p1_w[..., :2] + p2_w[..., :2])
         p_end = torch.where((sf2 > 0.5).unsqueeze(-1), p_end_stop, p2_w[..., :2])
-        p_cap_step = p1_w[..., :2] + torch.exp(-omega_0 * t2_dur.clamp(min=0.10)).unsqueeze(-1) * (p_end - p1_w[..., :2])
+        p_cap_step = p1_w[..., :2] + torch.exp(-omega_0 * t2_dur.clamp(min=0.10)).unsqueeze(-1) * (
+            p_end - p1_w[..., :2]
+        )
     else:
         p_cap_step = p1_w[..., :2]
-    p_cap_ds = 0.5 * (p0_w[..., :2] + p1_w[..., :2])
-    p_cap_xy = torch.where(is_ds.unsqueeze(-1), p_cap_ds, p_cap_step)
-    e_dcm_sq = ((xi_dcm_xy - p_cap_xy) ** 2).sum(-1)
+    p_cap_end_xy = torch.where(is_mid.unsqueeze(-1), p_cap_mid, p_cap_step)
 
-    r_st_raw = (
-        0.5 * torch.exp(-e_st_xy_sq / (0.12**2))
-        + 0.3 * torch.exp(-chord_st_sq / (0.20**2))
-        + 0.4 * torch.exp(-e_dcm_sq / (0.30**2))
+    # Phase-interpolate target DCM xi*(phi) along the exact 3D-LIPM divergent trajectory during swing
+    t1_eff = 0.42 if t1_dur is None else t1_dur.clamp(min=0.30)
+    t_rem_dcm = (1.0 - phi_c) * t1_eff
+    xi_swing_xy = p0_w[..., :2] + torch.exp(-omega_0 * t_rem_dcm).unsqueeze(-1) * (p_cap_end_xy - p0_w[..., :2])
+    xi_tgt_xy = torch.where(is_ds.unsqueeze(-1), p_cap_mid, xi_swing_xy)
+    e_dcm_sq = ((xi_dcm_xy - xi_tgt_xy) ** 2).sum(-1)
+    # Tighter DS-stop DCM sigma (0.15 m < 0.24 m nominal stance width) vs swing sigma (0.28 m)
+    sigma_dcm_sq = torch.where(is_ds, torch.full_like(phi, 0.15**2), torch.full_like(phi, 0.28**2))
+    r_dcm = 0.40 * torch.exp(-e_dcm_sq / sigma_dcm_sq)
+
+    r_st_swing = (
+        0.35 * torch.exp(-e_st_xy_sq / (0.12**2))
+        + 0.20 * torch.exp(-chord_st_sq / (0.20**2))
+        + 0.25 * c_soft_st * torch.exp(-(dz_st**2) / (0.030**2))
+        + r_dcm
     )
-    footstep_stance_anchor = dt * cfg.w_footstep_stance * r_st_raw
+    r_st_ds = (
+        0.35 * 0.5 * (torch.exp(-e_l_xy_sq / (0.12**2)) + torch.exp(-e_r_xy_sq / (0.12**2)))
+        + 0.20 * 0.5 * (torch.exp(-chord_l_sq / (0.20**2)) + torch.exp(-chord_r_sq / (0.20**2)))
+        + 0.25
+        * 0.5
+        * (
+            c_soft_l * torch.exp(-(dz_l**2) / (0.030**2))
+            + c_soft_r * torch.exp(-(dz_r**2) / (0.030**2))
+        )
+        + r_dcm
+    )
+    footstep_stance_anchor = dt * cfg.w_footstep_stance * torch.where(is_ds, r_st_ds, r_st_swing)
 
-    # 3. Sinusoidal 6.5 cm swing-foot clearance shaping
-    z_floor_interp = (1.0 - phi) * p0_w[..., 2] + phi * p1_w[..., 2] + r_amp_val
-    z_des_sw = z_floor_interp + 0.065 * (torch.sin(math.pi * phi.clamp(0.0, 1.0)) ** 2)
+    # 3. Sinusoidal 6.5 cm swing-foot clearance shaping (effective peak ~-1.06/s at w=-250, P0 #7, C^1 capped P0 #4)
+    z_floor_interp = (1.0 - phi_c) * p0_w[..., 2] + phi_c * p1_w[..., 2] + r_amp_val
+    z_des_sw = z_floor_interp + 0.065 * (torch.sin(math.pi * phi_c) ** 2)
     z_min_act = sole_act[..., 2].amin(dim=-1)
-    under_clear = (z_des_sw - z_min_act).clamp(min=0.0) ** 2
-    over_clear = (p_act_ctr[..., 2] - (z_des_sw + 0.045)).clamp(min=0.0) ** 2
+    under_clear = _smooth_cap_pos((z_des_sw - z_min_act).clamp(min=0.0) ** 2, 0.06)
+    over_clear = _smooth_cap_pos((p_act_ctr[..., 2] - (z_des_sw + 0.045)).clamp(min=0.0) ** 2, 0.06)
     footstep_swing_clearance = -dt * abs(cfg.w_footstep_clear) * m_swing * (under_clear + 0.25 * over_clear)
 
-    # 4. Soft-touchdown grazing velocity & flat-sole alignment penalty
-    vz_impact = (-vel_act[..., 1, 2] - 0.15).clamp(min=0.0) ** 2
-    vxy_scuff = (vel_act[..., 1, :2] ** 2).sum(-1)
-    flat_heel_toe = (sole_act[..., 0, 2] - z1_target) ** 2 + (sole_act[..., 2, 2] - z1_target) ** 2
-    footstep_soft_touchdown = -dt * abs(cfg.w_footstep_touchdown) * (
-        m_swing * c_soft_act * (vz_impact + 0.5 * vxy_scuff) + w_land * flat_heel_toe
-    )
+    # 4. Late-swing gated 3-point vertical soft-touchdown & pitch-only flat-sole alignment (P0 #7, P1 #4, P1 #7)
+    # No duplicate horizontal scuff penalty (covered by footstep_stance_slip); flat_heel_toe uses (z_heel - z_toe)^2
+    # so airborne feet are leveled without being pulled downward prematurely.
+    w_td_phase = torch.sigmoid((phi - 0.55) / 0.05)
+    c_soft_act_fp = torch.where(is_l_sw[..., None], c_soft_fp[..., 0, :], c_soft_fp[..., 1, :])  # (..., 3)
+    vz_impact_fp = _smooth_cap_pos((-vel_act[..., :, 2] - 0.15).clamp(min=0.0) ** 2, 16.0)
+    vz_impact = (c_soft_act_fp * vz_impact_fp).mean(dim=-1)
 
-    # 5. 3-point lever-arm stance sole anti-slip penalty (XY translation + torsional yaw spin)
-    v_sole_xy_sq = (sole_vel_w[..., :2] ** 2).sum(-1)  # (..., 2, 3)
+    flat_l = _smooth_cap_pos((sole_pos_l[..., 0, 2] - sole_pos_l[..., 2, 2]) ** 2, 0.25)
+    flat_r = _smooth_cap_pos((sole_pos_r[..., 0, 2] - sole_pos_r[..., 2, 2]) ** 2, 0.25)
+    flat_act = torch.where(is_l_sw, flat_l, flat_r)
+    flat_term = torch.where(is_ds, w_land_ds * 0.5 * (flat_l + flat_r), w_land_swing * flat_act)
+    footstep_soft_touchdown = -dt * abs(cfg.w_footstep_touchdown) * (m_swing * w_td_phase * vz_impact + flat_term)
+
+    # 5. 3-point lever-arm stance sole anti-slip penalty (strictly L/R symmetric in DS-stop, C^1 capped)
+    v_sole_xy_sq = _smooth_cap_pos((sole_vel_w[..., :2] ** 2).sum(-1), 16.0)  # (..., 2, 3)
     gate_l = torch.where(is_ds, torch.ones_like(m_ds), torch.where(is_l_sw, w_land_swing, torch.ones_like(m_ds)))
     gate_r = torch.where(is_ds, torch.ones_like(m_ds), torch.where(is_l_sw, torch.ones_like(m_ds), w_land_swing))
     stance_gate = torch.stack([gate_l, gate_r], dim=-1).unsqueeze(-1)  # (..., 2, 1)
     footstep_stance_slip = -dt * (abs(cfg.w_footstep_slip) / 3.0) * (stance_gate * c_soft_fp * v_sole_xy_sq).sum(dim=(-2, -1))
 
-    # 6. Double-support stop stillness
+    # 6. Double-support stop stillness (C^1 capped)
     qd_sq = (joint_vel**2).sum(-1) if joint_vel is not None else zeros
-    footstep_ds_stand = (
-        -dt
-        * abs(cfg.w_footstep_ds_stand)
-        * m_ds
-        * (v_h[..., 0] ** 2 + v_h[..., 1] ** 2 + 0.5 * (wz_w**2) + 0.08 * qd_sq)
+    ds_vel_pen = _smooth_cap_pos(v_h[..., 0] ** 2 + v_h[..., 1] ** 2 + 0.5 * (wz_w**2) + 0.08 * qd_sq, 25.0)
+    footstep_ds_stand = -dt * abs(cfg.w_footstep_ds_stand) * m_ds * ds_vel_pen
+
+    # 7. Anti-flight (double-airborne) penalty (Audit §3.2 P1 #5, §7.2)
+    footstep_free_flight = -dt * abs(cfg.w_footstep_flight) * (1.0 - c_soft_l) * (1.0 - c_soft_r)
+
+    # 8. Lightweight Tier-A no-AMP pelvis yaw & lower-body posture regularization (Audit §7.2)
+    # Circular mean of (psi0_w, psi1_w) avoids +-pi wrap bugs and is strictly L/R symmetric.
+    cm_raw = c0_t + c1_t
+    sm_raw = s0_t + s1_t
+    inv_cm = torch.rsqrt(cm_raw * cm_raw + sm_raw * sm_raw + 1.0e-8)
+    c_mid_t, s_mid_t = cm_raw * inv_cm, sm_raw * inv_cm
+    chord_pelv_sq = 2.0 * (1.0 - (cos_root * c_mid_t + sin_root * s_mid_t)).clamp(min=0.0)
+    footstep_pelvis_yaw = -dt * abs(cfg.w_footstep_pelvis_yaw) * chord_pelv_sq
+
+    if default_joint_pos is not None:
+        q0 = default_joint_pos.to(dtype=dtype, device=dev)
+    elif pd is not None and "q0" in pd:
+        q0 = pd["q0"].to(dtype=dtype, device=dev)
+    else:
+        q0 = torch.tensor(_G1_DEFAULT_Q0, dtype=dtype, device=dev)
+
+    # Mild hip_roll (1,7), hip_yaw (2,8), ankle_roll (5,11) reg + anti-straight-knee hinge (q_knee < 0.15 rad,
+    # keeping legs clear of stance_estimator's Jacobian singularity near q_knee = 0.05 rad).
+    leg_roll_yaw_sq = (
+        0.5 * ((joint_pos[..., 1] - q0[1]) ** 2 + (joint_pos[..., 7] - q0[7]) ** 2)
+        + 1.0 * ((joint_pos[..., 2] - q0[2]) ** 2 + (joint_pos[..., 8] - q0[8]) ** 2)
+        + 0.5 * ((joint_pos[..., 5] - q0[5]) ** 2 + (joint_pos[..., 11] - q0[11]) ** 2)
+    )
+    knee_lock_sq = (0.15 - joint_pos[..., 3]).clamp(min=0.0) ** 2 + (0.15 - joint_pos[..., 9]).clamp(min=0.0) ** 2
+    footstep_leg_posture = -dt * abs(cfg.w_footstep_leg_posture) * (
+        _smooth_cap_pos(leg_roll_yaw_sq, 20.0) + 25.0 * _smooth_cap_pos(knee_lock_sq, 4.0)
     )
 
-    # 7. Upper-body world-frame posture & hardware safety hinges
+    # 9. Upper-body world-frame posture & hardware safety hinges (quadratic velocity terms C^1 capped)
     g0 = torch.zeros_like(rp_w)
     g0[..., 2] = -1.0
     dz_pelvis = rp_w[..., 2] - r_amp_val - float(cfg.stand_pelvis_z)
@@ -1501,12 +1646,14 @@ def footstep_walk_reward_terms(
     )
 
     torso_ang_b = quat_apply_inverse(torso_quat, torso_ang_w)
-    torso_ang_vel_xy = -dt * abs(cfg.w_torso_ang_vel_xy) * (torso_ang_b[..., 0] ** 2 + torso_ang_b[..., 1] ** 2)
+    torso_ang_vel_xy = (
+        -dt * abs(cfg.w_torso_ang_vel_xy) * _smooth_cap_pos(torso_ang_b[..., 0] ** 2 + torso_ang_b[..., 1] ** 2, 40.0)
+    )
 
     q_wy, q_wr, q_wp = joint_pos[..., 12], joint_pos[..., 13], joint_pos[..., 14]
-    dq_waist_sq = (joint_vel[..., 12:15] ** 2).sum(-1) if joint_vel is not None else zeros
+    dq_waist_sq = _smooth_cap_pos((joint_vel[..., 12:15] ** 2).sum(-1), 100.0) if joint_vel is not None else zeros
     waist_posture = -dt * abs(cfg.w_waist_posture) * (
-        1.5 * (q_wr**2) + 1.5 * (q_wp**2) + 0.6 * (q_wy**2) + 0.05 * dq_waist_sq
+        _smooth_cap_pos(1.5 * (q_wr**2) + 1.5 * (q_wp**2) + 0.6 * (q_wy**2), 20.0) + 0.05 * dq_waist_sq
     )
 
     if cfg.w_tilt_hinge != 0.0:
@@ -1519,40 +1666,37 @@ def footstep_walk_reward_terms(
 
     elbow_q = joint_pos[..., list(_ELBOW_IDS)]
     elbow_exc = (elbow_q - float(cfg.elbow_cap_rad)).clamp(min=0.0)
-    elbow_hyperext = -dt * abs(cfg.w_elbow_hyperext) * (elbow_exc**2 + 2.0 * elbow_exc).sum(-1)
-
-    if default_joint_pos is not None:
-        q0 = default_joint_pos.to(dtype=dtype, device=dev)
-    elif pd is not None and "q0" in pd:
-        q0 = pd["q0"].to(dtype=dtype, device=dev)
-    else:
-        q0 = torch.tensor(_G1_DEFAULT_Q0, dtype=dtype, device=dev)
+    elbow_hyperext = -dt * abs(cfg.w_elbow_hyperext) * _smooth_cap_pos((elbow_exc**2 + 2.0 * elbow_exc).sum(-1), 12.0)
 
     sh_ry_sq = ((joint_pos[..., list(_SH_ROLL_YAW_IDS)] - q0[list(_SH_ROLL_YAW_IDS)]) ** 2).sum(-1)
     wrist_sq = ((joint_pos[..., list(_WRIST_IDS)] - q0[list(_WRIST_IDS)]) ** 2).sum(-1)
     elbow_post_sq = ((elbow_q - 0.65) ** 2).sum(-1)
     sh_pitch_sq = ((joint_pos[..., list(_SH_PITCH_IDS)] - q0[list(_SH_PITCH_IDS)]) ** 2).sum(-1)
-    arm_posture = -dt * abs(cfg.w_arm_posture) * (
-        1.0 * sh_ry_sq + 0.8 * wrist_sq + 0.4 * elbow_post_sq + 0.08 * sh_pitch_sq
+    arm_posture = -dt * abs(cfg.w_arm_posture) * _smooth_cap_pos(
+        1.0 * sh_ry_sq + 0.8 * wrist_sq + 0.4 * elbow_post_sq + 0.08 * sh_pitch_sq, 40.0
     )
 
-    base_z_vel = -dt * abs(cfg.w_base_z_vel) * (rv_w[..., 2] ** 2)
+    base_z_vel = -dt * abs(cfg.w_base_z_vel) * _smooth_cap_pos(rv_w[..., 2] ** 2, 16.0)
 
     lo = soft_limits[..., 0]
     hi = soft_limits[..., 1]
     out = (-(joint_pos - lo)).clamp(min=0.0) + (joint_pos - hi).clamp(min=0.0)
-    joint_limit = -dt * abs(cfg.w_joint_limit) * out.sum(-1)
+    joint_limit = -dt * abs(cfg.w_joint_limit) * _smooth_cap_pos(out.sum(-1), 20.0)
 
-    action_rate_l2 = -dt * abs(cfg.w_action_rate) * action_rate
+    action_rate_l2 = -dt * abs(cfg.w_action_rate) * _smooth_cap_pos(action_rate, 120.0)
 
     if cfg.w_action_acc != 0.0 and prev_prev_action is not None:
-        action_acc_l2 = -dt * abs(cfg.w_action_acc) * ((action - 2.0 * prev_action + prev_prev_action) ** 2).sum(-1)
+        action_acc_l2 = (
+            -dt
+            * abs(cfg.w_action_acc)
+            * _smooth_cap_pos(((action - 2.0 * prev_action + prev_prev_action) ** 2).sum(-1), 200.0)
+        )
     else:
         action_acc_l2 = zeros
 
     if cfg.w_joint_torque != 0.0 and pd is not None and joint_vel is not None:
         tau = pd["kp"] * (pd["q0"] + pd["scale"] * action - joint_pos) - pd["kd"] * joint_vel
-        joint_torque = -dt * abs(cfg.w_joint_torque) * (pd["jw"] * (tau / pd["effort"]) ** 2).sum(-1)
+        joint_torque = -dt * abs(cfg.w_joint_torque) * _smooth_cap_pos((pd["jw"] * (tau / pd["effort"]) ** 2).sum(-1), 80.0)
     else:
         joint_torque = zeros
 
@@ -1563,12 +1707,13 @@ def footstep_walk_reward_terms(
             jv_val = ((dq.abs() - thr_t).clamp(min=0.0) ** 2).sum(-1)
         else:
             jv_val = ((dq.abs() - cfg.joint_vel_hinge_thr).clamp(min=0.0) ** 2).sum(-1)
-        joint_vel_hinge = -dt * abs(cfg.w_joint_vel_hinge) * jv_val
+        joint_vel_hinge = -dt * abs(cfg.w_joint_vel_hinge) * _smooth_cap_pos(jv_val, 80.0)
     else:
         joint_vel_hinge = zeros
 
     if cfg.w_gyro_sat_hinge != 0.0:
-        gyro_sat_hinge = -dt * abs(cfg.w_gyro_sat_hinge) * (((rw_b.abs() - cfg.gyro_sat_thr).clamp(min=0.0) ** 2).sum(-1))
+        gyro_val = ((rw_b.abs() - cfg.gyro_sat_thr).clamp(min=0.0) ** 2).sum(-1)
+        gyro_sat_hinge = -dt * abs(cfg.w_gyro_sat_hinge) * _smooth_cap_pos(gyro_val, 80.0)
     else:
         gyro_sat_hinge = zeros
 
@@ -1580,6 +1725,9 @@ def footstep_walk_reward_terms(
         "footstep_soft_touchdown": footstep_soft_touchdown,
         "footstep_stance_slip": footstep_stance_slip,
         "footstep_ds_stand": footstep_ds_stand,
+        "footstep_free_flight": footstep_free_flight,
+        "footstep_pelvis_yaw": footstep_pelvis_yaw,
+        "footstep_leg_posture": footstep_leg_posture,
         "world_upright": world_upright,
         "torso_ang_vel_xy": torso_ang_vel_xy,
         "waist_posture": waist_posture,
@@ -1707,6 +1855,8 @@ class FootstepEnvRewardTracker:
             p2_w=st.p2_w,
             stop_flag_2=st.stop_flag_2,
             t2_dur=st.t2_dur,
+            stop_flag_1=st.stop_flag_1,
+            t1_dur=st.t1_dur,
             default_joint_pos=self.default_joint_pos,
             robot_root_pos_w=rob_root_p,
             robot_root_quat_w=rob_root_q,

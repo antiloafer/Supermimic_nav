@@ -76,12 +76,32 @@ def rot6d_from_quat(q: torch.Tensor) -> torch.Tensor:
     return m[..., :, :2].reshape(*q.shape[:-1], 6)
 
 
+_ATAN2_SINGULAR_EPS = 1.0e-3
+
+
+def safe_atan2(y: torch.Tensor, x: torch.Tensor, eps: float = _ATAN2_SINGULAR_EPS) -> torch.Tensor:
+    """``atan2(y, x)`` guarded against gradient explosion near ``(0, 0)``.
+
+    Exact to 0 ULP whenever ``sqrt(x^2 + y^2) >= eps``. Inside the ``eps``-disk around the
+    origin, pushes ``x`` away from zero by ``eps`` along its own sign so ``x_safe^2 + y^2 >= eps^2``
+    and ``|d/dx|, |d/dy| <= 1 / eps`` (eliminating ``0/0`` NaNs and ``~2.4e7`` gimbal-lock spikes).
+    """
+    r_sq = x * x + y * y
+    eps_f = float(eps)
+    sign_x = torch.where(x >= 0.0, torch.ones_like(x), -torch.ones_like(x))
+    x_safe = torch.where(r_sq < (eps_f * eps_f), x + sign_x * eps_f, x)
+    return torch.atan2(y, x_safe)
+
+
 def heading_yaw(q: torch.Tensor) -> torch.Tensor:
-    """Yaw angle of the heading frame of q (rotation of the body x-axis about world z)."""
+    """Yaw angle of the heading frame of q (rotation of the body x-axis about world z).
+
+    Guarded against ±90° pitch gimbal-lock gradient explosion via :func:`safe_atan2`.
+    """
     w, x, y, z = q.unbind(-1)
     siny_cosp = 2.0 * (w * z + x * y)
     cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
-    return torch.atan2(siny_cosp, cosy_cosp)
+    return safe_atan2(siny_cosp, cosy_cosp)
 
 
 def quat_from_yaw(yaw: torch.Tensor) -> torch.Tensor:

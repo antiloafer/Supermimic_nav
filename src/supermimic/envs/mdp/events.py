@@ -132,10 +132,18 @@ class RandomVelocityImpulse:
         self.interval_steps: tuple[int, int] = (int(interval[0]), int(interval[1]))
         assert 1 <= self.interval_steps[0] <= self.interval_steps[1], self.interval_steps
         self.dv_xy_max: float = float(p.get("dv_xy_max", 1.2))
+        dv_clamp_raw = p.get("dv_xy_clamp", None)
+        self.dv_xy_clamp: float | None = None if dv_clamp_raw is None else max(0.0, float(dv_clamp_raw))
+        if self.dv_xy_clamp is not None:
+            self.dv_xy_max = min(self.dv_xy_max, self.dv_xy_clamp)
         dw_max = p.get("dw_max", (1.2, 1.2, 1.5))
         self.dw_max = torch.tensor(dw_max, dtype=torch.float32, device=dev).reshape(3)
+        self._has_nonzero_impulse: bool = (self.dv_xy_max > 0.0) or bool(max(abs(float(x)) for x in dw_max) > 0.0)
         self.min_mag_frac: float = float(p.get("min_mag_frac", 0.25))
         self.push_scale: float = float(max(0.0, min(1.0, p.get("push_scale", 0.0))))
+        self.enabled: bool = bool(p.get("enabled", True))
+        self.command_name: str = str(p.get("command_name", "motion"))
+        self.replan_on_push: bool = bool(p.get("replan_on_push", True))
 
         self.steps_until_push = self._sample_countdown(n)
         self.push_step_mask = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -145,6 +153,12 @@ class RandomVelocityImpulse:
     def _sample_countdown(self, m: int) -> torch.Tensor:
         lo, hi = self.interval_steps
         return torch.randint(lo, hi + 1, (m,), dtype=torch.long, device=self.env.device)
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Enable or disable velocity impulses cleanly (zeros ``push_step_mask`` when disabled)."""
+        self.enabled = bool(enabled)
+        if not self.enabled:
+            self.push_step_mask.zero_()
 
     def set_push_scale(self, scale: float) -> None:
         """Set curriculum impulse scale in ``[0, 1]`` (``<= 0`` disables impulses cleanly)."""
@@ -167,7 +181,7 @@ class RandomVelocityImpulse:
     def __call__(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor | None = None, **params) -> None:
         self.push_step_mask.zero_()
         env._sm_push_step_mask = self.push_step_mask
-        if self.push_scale <= 0.0:
+        if (not self.enabled) or (self.push_scale <= 0.0) or (not self._has_nonzero_impulse):
             return
 
         dev = env.device
@@ -192,6 +206,8 @@ class RandomVelocityImpulse:
         s = self.push_scale
         theta = torch.rand(m, device=dev) * (2.0 * math.pi)
         mag = (self.min_mag_frac + (1.0 - self.min_mag_frac) * torch.rand(m, device=dev)) * (self.dv_xy_max * s)
+        if self.dv_xy_clamp is not None:
+            mag = mag.clamp(max=self.dv_xy_clamp)
         dv_xy = torch.stack([mag * torch.cos(theta), mag * torch.sin(theta)], dim=-1)  # (m, 2)
         dw_b = (2.0 * torch.rand(m, 3, device=dev) - 1.0) * (self.dw_max * s)  # (m, 3) body frame
 
@@ -221,3 +237,96 @@ class RandomVelocityImpulse:
         self.robot.write_root_link_velocity_to_sim(v_new, env_ids=ids)
         self.steps_until_push[ids] = self._sample_countdown(m)
         self.push_step_mask[ids] = True
+
+        # Trigger synchronous 3D-LIPM DCM replanning (and DS-stop exit) if the command term supports it (Audit P1 #3).
+        if (
+            self.replan_on_push
+            and hasattr(env, "command_manager")
+            and self.command_name in env.command_manager.active_terms
+        ):
+            cmd = env.command_manager.get_term(self.command_name)
+            replan_fn = getattr(cmd, "replan_on_push", None)
+            if callable(replan_fn):
+                replan_fn(ids, root_lin_vel_w=v_new[:, 0:3])
+
+
+class StaggerInitialEpisodeLength:
+    """One-shot step event staggering ``env.episode_length_buf`` on the first policy step (Audit §4 P2).
+
+    Eliminates synchronous 500-step reset aliasing across vectorized envs while leaving small deterministic
+    unit-test envs (``num_envs < min_envs``) untouched.
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        p = cfg.params
+        self.env = env
+        self.min_envs: int = int(p.get("min_envs", 8))
+        self.applied: bool = False
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        if env_ids is None and int(getattr(self.env, "common_step_counter", 0)) == 0:
+            self.applied = False
+
+    def __call__(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor | None = None, **_) -> None:
+        if self.applied:
+            return
+        self.applied = True
+        n = int(env.num_envs)
+        max_len = int(getattr(env, "max_episode_length", 0))
+        if n < self.min_envs or max_len <= 2:
+            return
+        offsets = torch.randint(0, max_len - 1, (n,), device=env.device, dtype=env.episode_length_buf.dtype)
+        reset_buf = getattr(env, "reset_buf", None)
+        if reset_buf is not None:
+            env.episode_length_buf[:] = torch.where(reset_buf, env.episode_length_buf, offsets + 1)
+        else:
+            env.episode_length_buf[:] = offsets + 1
+
+
+class FootstepTerminationStats:
+    """Sync-free per-reason termination counter accumulator exposed on ``env._sm_term_counts`` for TB logging."""
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        self.env = env
+        self.counts: dict[str, torch.Tensor] = {}
+        env._sm_term_counts = self.counts
+        env._sm_term_stats = self
+
+    def reset_counters(self) -> None:
+        for v in self.counts.values():
+            v.zero_()
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        # Keep cumulative counts across auto-resets; only clear miss streak if stored on env.
+        streak = getattr(self.env, "_sm_fs_td_miss_streak", None)
+        if streak is not None:
+            if env_ids is None:
+                streak.zero_()
+            else:
+                streak[env_ids] = 0
+
+    def __call__(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor | None = None, **_) -> None:
+        tm = getattr(env, "termination_manager", None)
+        if tm is None:
+            return
+        dev = env.device
+        for name in getattr(tm, "active_terms", ()):
+            try:
+                mask = tm.get_term(name)
+            except Exception:
+                continue
+            if not isinstance(mask, torch.Tensor):
+                continue
+            acc = self.counts.get(name)
+            if acc is None:
+                acc = torch.zeros((), dtype=torch.long, device=dev)
+                self.counts[name] = acc
+            acc.add_(mask.to(dtype=torch.long).sum())
+        for key, buf_name in (("total_terminated", "reset_terminated"), ("total_timeout", "reset_time_outs")):
+            buf = getattr(env, buf_name, None)
+            if isinstance(buf, torch.Tensor):
+                acc = self.counts.get(key)
+                if acc is None:
+                    acc = torch.zeros((), dtype=torch.long, device=dev)
+                    self.counts[key] = acc
+                acc.add_(buf.to(dtype=torch.long).sum())

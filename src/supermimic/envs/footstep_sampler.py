@@ -1,5 +1,5 @@
-"""Procedural discrete 2-step footstep sampler, pre-rolled ``FootstepHorizonTargets``,
-differentiable 17-D ``g_step`` projection, and 12-D privileged Critic residual ``e_step_priv``.
+"""Procedural discrete 2-step footstep sampler, correlated gait bouts, closed-loop & pre-rolled targets,
+differentiable 17-D ``g_step`` projection, and 84-D normalized privileged Critic residual ``e_step_priv``.
 
 Locked Canonical Interface Contract:
   * Sole center in ``ankle_roll_link`` frame: ``SOLE_CENTER_OFFSET = (0.04, 0.0, -0.035)`` m
@@ -36,19 +36,33 @@ from mjlab.utils.lab_api.math import quat_apply, quat_from_euler_xyz, quat_mul, 
 from supermimic.data.motion_convert import load_g1_model
 from supermimic.data.vel_synthesizer import build_symmetric_stand_ref71
 from supermimic.kinematics.g1_fk import G1Kinematics
-from supermimic.kinematics.rotations import quat_normalize
+from supermimic.kinematics.rotations import quat_normalize, safe_atan2
 
 if TYPE_CHECKING:
     from mjlab.entity import Entity
     from mjlab.envs import ManagerBasedRlEnv
 
 FOOTSTEP_CMD_DIM: int = 17
-FOOTSTEP_PRIV_ERR_DIM: int = 12
+FOOTSTEP_PRIV_ERR_DIM: int = 84
 FOOTSTEP_HORIZON_DEFAULT: int = 36
 
 MODE_LEFT_SWING: int = 0
 MODE_RIGHT_SWING: int = 1
 MODE_DS_STOP: int = 2
+
+# Correlated gait bout types (Wave 2 / P1 #1)
+BOUT_FWD_CRUISE: int = 0
+BOUT_BWD_CRUISE: int = 1
+BOUT_STRAFE_LEFT: int = 2
+BOUT_STRAFE_RIGHT: int = 3
+BOUT_ARC_TURN: int = 4
+BOUT_INPLACE_TURN: int = 5
+BOUT_ACCEL_DECEL: int = 6
+BOUT_MIXED_RANDOM: int = 7
+BOUT_STEPS_MIN: int = 4
+BOUT_STEPS_MAX: int = 12
+STEP_DV_MAX: float = 0.75
+DCM_CAP_OFFSET_MAX: float = 0.145
 
 SOLE_CENTER_OFFSET: tuple[float, float, float] = (0.04, 0.0, -0.035)
 FOOTSTEP_CMD_SCALE: tuple[float, ...] = (
@@ -99,10 +113,10 @@ def _heading_cos_sin_from_quat(q_wxyz: torch.Tensor) -> tuple[torch.Tensor, torc
     w, x, y, z = q.unbind(-1)
     s = 2.0 * (w * z + x * y)
     c = 1.0 - 2.0 * (y * y + z * z)
-    inv_norm = torch.rsqrt(c * c + s * s + 1.0e-12)
+    inv_norm = torch.rsqrt(c * c + s * s + 1.0e-8)
     cos_psi = c * inv_norm
     sin_psi = s * inv_norm
-    psi = torch.atan2(s, c)
+    psi = safe_atan2(s, c)
     return cos_psi, sin_psi, psi
 
 
@@ -260,6 +274,11 @@ class FootstepStepTargets:
     psi2_w: torch.Tensor  # (n,) u_2 lookahead yaw [rad]
     stop_flag_2: torch.Tensor  # (n,) float in {0.0, 1.0}
     t2_dur: torch.Tensor  # (n,) duration T_2 of step 2 [s]
+    # Optional privileged / reward-consistency fields (appended to keep 11-field positional contract intact):
+    stop_flag_1: torch.Tensor | None = None  # (n,) float in {0.0, 1.0}: closing step into DS-stop
+    t1_dur: torch.Tensor | None = None  # (n,) duration T_1 of step 1 [s]
+    ds_hold_rem: torch.Tensor | None = None  # (n,) remaining DS-stop dwell timer [s]
+    retarget_done: torch.Tensor | None = None  # (n,) bool/float mid-swing retarget flag
 
 
 @dataclass
@@ -277,6 +296,10 @@ class FootstepHorizonTargets:
     psi2_w: torch.Tensor  # (H+1, n)
     stop_flag_2: torch.Tensor  # (H+1, n)
     t2_dur: torch.Tensor  # (H+1, n)
+    stop_flag_1: torch.Tensor | None = None  # (H+1, n)
+    t1_dur: torch.Tensor | None = None  # (H+1, n)
+    ds_hold_rem: torch.Tensor | None = None  # (H+1, n)
+    retarget_done: torch.Tensor | None = None  # (H+1, n)
 
     def at(self, t: int) -> FootstepStepTargets:
         return FootstepStepTargets(
@@ -291,10 +314,14 @@ class FootstepHorizonTargets:
             psi2_w=self.psi2_w[t],
             stop_flag_2=self.stop_flag_2[t],
             t2_dur=self.t2_dur[t],
+            stop_flag_1=None if self.stop_flag_1 is None else self.stop_flag_1[t],
+            t1_dur=None if self.t1_dur is None else self.t1_dur[t],
+            ds_hold_rem=None if self.ds_hold_rem is None else self.ds_hold_rem[t],
+            retarget_done=None if self.retarget_done is None else self.retarget_done[t],
         )
 
 
-# ---------------------------------------------------------------------- Canonical 17-D g_step & 12-D e_step_priv
+# ---------------------------------------------------------------------- Canonical 17-D g_step & 84-D e_step_priv
 
 
 def encode_g_step_torch(
@@ -311,6 +338,7 @@ def encode_g_step_torch(
     *,
     cos_stance: torch.Tensor | None = None,
     sin_stance: torch.Tensor | None = None,
+    dz1_override: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Encode the locked canonical 17-D ``g_step`` tensor from world-frame poses and stance frame."""
     dtype = p_stance_w.dtype
@@ -324,6 +352,9 @@ def encode_g_step_torch(
     s_st = torch.sin(psi_stance_w) if sin_stance is None else sin_stance
 
     dp1 = _rot3d_inv(c_st, s_st, p1_w - p_stance_w)
+    if dz1_override is not None:
+        dz1 = dz1_override.to(device=dev, dtype=dtype).expand_as(dp1[..., 2])
+        dp1 = torch.stack([dp1[..., 0], dp1[..., 1], dz1], dim=-1)
     c1, s1 = torch.cos(psi1_w), torch.sin(psi1_w)
     cos_dpsi1 = c1 * c_st + s1 * s_st
     sin_dpsi1 = s1 * c_st - c1 * s_st
@@ -360,11 +391,15 @@ def build_footstep_goal_tensor(
     left_body_idx: int | None = None,
     right_body_idx: int | None = None,
     ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    *,
+    use_target_dz: bool = True,
 ) -> torch.Tensor:
     """Smooth C^infinity projection of ``targets_t`` into the live gravity-leveled stance-foot frame -> ``(..., 17)``.
 
     For ``mode == 0`` (Left swing), Right sole is ``F_stance``.
     For ``mode in {1, 2}`` (Right swing or ``DS-stop``), Left sole is ``F_stance``.
+    When ``use_target_dz=True`` (default), ``dp1.z = targets_t.p1_w.z - targets_t.p0_w.z`` to eliminate
+    live ``-p_st.z`` micro-roughness noise leakage on flat ground (Audit §3.3 P1 #10).
     """
     p_l, cos_l, sin_l, p_r, cos_r, sin_r = _fk_sole_centers_cos_sin(
         state, fk, left_body_idx, right_body_idx, ankle_poses=ankle_poses
@@ -374,6 +409,7 @@ def build_footstep_goal_tensor(
     c_st = torch.where(is_l_swing, cos_r, cos_l)
     s_st = torch.where(is_l_swing, sin_r, sin_l)
     psi_dummy = torch.zeros_like(c_st)
+    dz1_ov = (targets_t.p1_w[..., 2] - targets_t.p0_w[..., 2]) if use_target_dz else None
     return encode_g_step_torch(
         mode=targets_t.mode,
         p_stance_w=p_st,
@@ -387,6 +423,7 @@ def build_footstep_goal_tensor(
         stop_flag_2=targets_t.stop_flag_2,
         cos_stance=c_st,
         sin_stance=s_st,
+        dz1_override=dz1_ov,
     )
 
 
@@ -398,9 +435,15 @@ def compute_target_capture_point_xy(
     stop_flag_2: torch.Tensor,
     t2_dur: torch.Tensor,
     omega_0: float,
+    stop_flag_1: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Ideal target 2D Capture Point ``p_cap_xy*`` in world frame for DCM residual computation."""
+    """Ideal end-of-step 2D Capture Point ``p_cap_xy*`` in world frame for DCM residual computation.
+
+    In ``DS-stop`` or during a closing stop step (``stop_flag_1 > 0.5``), targets the exact
+    double-support midpoint ``0.5 * (p0_w[:2] + p1_w[:2])`` (eliminates the 7.92 cm entry jump).
+    """
     is_ds = mode == MODE_DS_STOP
+    is_mid = is_ds if stop_flag_1 is None else (is_ds | (stop_flag_1 > 0.5))
     p_cap_ds = 0.5 * (p0_w[..., :2] + p1_w[..., :2])
 
     is_stop2 = stop_flag_2 > 0.5
@@ -408,7 +451,36 @@ def compute_target_capture_point_xy(
     p_end = torch.where(is_stop2.unsqueeze(-1), p_end_stop, p2_w[..., :2])
     decay = torch.exp(-float(omega_0) * t2_dur.clamp(min=0.10)).unsqueeze(-1)
     p_cap_step = p1_w[..., :2] + decay * (p_end - p1_w[..., :2])
-    return torch.where(is_ds.unsqueeze(-1), p_cap_ds, p_cap_step)
+    return torch.where(is_mid.unsqueeze(-1), p_cap_ds, p_cap_step)
+
+
+def compute_phase_interpolated_dcm_xy(
+    mode: torch.Tensor,
+    p0_w: torch.Tensor,
+    p1_w: torch.Tensor,
+    phi: torch.Tensor,
+    p_cap_end_xy: torch.Tensor,
+    omega_0: float,
+    t1_dur: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """3D-LIPM phase-interpolated DCM target ``xi*(phi)`` in world frame (Audit §3.2 P1 #6).
+
+    During swing: ``p0_xy + exp(-omega_0 * (1 - phi) * T_1) * (p_cap_end_xy - p0_xy)``.
+    During ``DS-stop``: ``p_cap_end_xy`` (= ``0.5 * (p0_xy + p1_xy)``).
+    """
+    is_ds = mode == MODE_DS_STOP
+    t1 = 0.42 if t1_dur is None else t1_dur.clamp(min=STEP_T_MIN)
+    t_rem = (1.0 - phi.clamp(0.0, 1.0)) * t1
+    alpha = torch.exp(-float(omega_0) * t_rem).unsqueeze(-1)
+    xi_swing = p0_w[..., :2] + alpha * (p_cap_end_xy - p0_w[..., :2])
+    return torch.where(is_ds.unsqueeze(-1), p_cap_end_xy, xi_swing)
+
+
+def _soft_clamp_sym(x: torch.Tensor, knee: float = 8.0, margin: float = 2.0) -> torch.Tensor:
+    """Piecewise C^1-smooth clamp: exact identity inside ``[-knee, knee]``, saturating to ``+-(knee + margin)``."""
+    ax = x.abs()
+    excess = (ax - knee).clamp(min=0.0)
+    return torch.where(ax <= knee, x, x.sign() * (knee + margin * torch.tanh(excess / margin)))
 
 
 def compute_e_step_priv(
@@ -419,36 +491,65 @@ def compute_e_step_priv(
     left_body_idx: int | None = None,
     right_body_idx: int | None = None,
     ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    *,
+    ankle_lin_vels: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None,
+    prev_action: torch.Tensor | None = None,
+    prev_prev_action: torch.Tensor | None = None,
+    roughness_amp: torch.Tensor | float | None = None,
 ) -> torch.Tensor:
-    """12-D privileged Critic residual ``e_step_priv`` (SE(2)-aligned to ``psi0_w``):
-    ``[p_stance - p0*(3), p_swing - p1*(3), cos(dpsi1)-1 (1), sin(dpsi1) (1), v_com_xy (2), xi_dcm_xy - p_cap_xy* (2)]``.
+    """84-D normalized privileged Critic residual ``e_step_priv`` (SE(2)-aligned to ``psi0_w``).
+
+    Layout (total = 84 dims, smoothly soft-clamped outside ``[-8, 8]`` to ``(-10, 10)``):
+      0..3   ``e_stance``       (3)  / ``[0.15, 0.15, 0.05]``
+      3..6   ``e_swing``        (3)  / ``[0.35, 0.35, 0.10]``
+      6..8   ``swing_yaw_err``  (2)  ``[cos-1, sin] / 0.5``
+      8..10  ``v_com_xy``       (2)  / ``1.0``
+      10..12 ``e_dcm_xy``       (2)  phase-interpolated ``(xi - xi*(phi)) / 0.30``
+      12..13 ``ds_hold_rem``    (1)  / ``1.30`` (zeros if ``None``)
+      13..14 ``stop_flag_1``    (1)  / ``1.0`` (``(mode == DS_STOP).float()`` if ``None``)
+      14..15 ``t2_dur``         (1)  / ``0.55``
+      15..16 ``retarget_done``  (1)  / ``1.0`` (zeros if ``None``)
+      16..18 ``stance_yaw_err`` (2)  ``[cos-1, sin] / 0.5``
+      18..24 ``v_feet``         (6)  ``[v_L(3), v_R(3)]`` in ``psi0_w`` frame / ``[1.5,1.5,1.0,1.5,1.5,1.0]``
+      24..26 ``c_soft``         (2)  ``[c_soft_L, c_soft_R]`` in ``(0, 1)``
+      26..55 ``prev_action``    (29) (zeros if ``None``)
+      55..84 ``prev_prev_act``  (29) (zeros if ``None``)
     """
     p_l, cos_l, sin_l, p_r, cos_r, sin_r = _fk_sole_centers_cos_sin(
         state, fk, left_body_idx, right_body_idx, ankle_poses=ankle_poses
     )
+    dtype = p_l.dtype
+    dev = p_l.device
+    lead = p_l.shape[:-1]
     is_l_swing = targets_t.mode == MODE_LEFT_SWING
 
     p_stance = torch.where(is_l_swing.unsqueeze(-1), p_r, p_l)
     p_swing = torch.where(is_l_swing.unsqueeze(-1), p_l, p_r)
     cos_sw = torch.where(is_l_swing, cos_l, cos_r)
     sin_sw = torch.where(is_l_swing, sin_l, sin_r)
+    cos_st = torch.where(is_l_swing, cos_r, cos_l)
+    sin_st = torch.where(is_l_swing, sin_r, sin_l)
 
     c0 = torch.cos(targets_t.psi0_w)
     s0 = torch.sin(targets_t.psi0_w)
-    e_stance = _rot3d_inv(c0, s0, p_stance - targets_t.p0_w)
-    e_swing = _rot3d_inv(c0, s0, p_swing - targets_t.p1_w)
+    e_stance_raw = _rot3d_inv(c0, s0, p_stance - targets_t.p0_w)
+    e_swing_raw = _rot3d_inv(c0, s0, p_swing - targets_t.p1_w)
+    st_scale = e_stance_raw.new_tensor([1.0 / 0.15, 1.0 / 0.15, 1.0 / 0.05])
+    sw_scale = e_swing_raw.new_tensor([1.0 / 0.35, 1.0 / 0.35, 1.0 / 0.10])
+    e_stance = e_stance_raw * st_scale
+    e_swing = e_swing_raw * sw_scale
 
     c1 = torch.cos(targets_t.psi1_w)
     s1 = torch.sin(targets_t.psi1_w)
-    cos_err = (cos_sw * c1 + sin_sw * s1 - 1.0).unsqueeze(-1)
-    sin_err = (sin_sw * c1 - cos_sw * s1).unsqueeze(-1)
+    sw_cos_err = ((cos_sw * c1 + sin_sw * s1 - 1.0) * 2.0).unsqueeze(-1)
+    sw_sin_err = ((sin_sw * c1 - cos_sw * s1) * 2.0).unsqueeze(-1)
 
     v_w_xy = state[..., 36:38]
     v_com_xy = _rot2d_inv(c0, s0, v_w_xy)
 
     omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
     xi_dcm_xy = state[..., 0:2] + v_w_xy / omega_0
-    p_cap_xy = compute_target_capture_point_xy(
+    p_cap_end_xy = compute_target_capture_point_xy(
         targets_t.mode,
         targets_t.p0_w,
         targets_t.p1_w,
@@ -456,10 +557,97 @@ def compute_e_step_priv(
         targets_t.stop_flag_2,
         targets_t.t2_dur,
         omega_0,
+        stop_flag_1=targets_t.stop_flag_1,
     )
-    e_dcm_xy = _rot2d_inv(c0, s0, xi_dcm_xy - p_cap_xy)
+    xi_tgt_xy = compute_phase_interpolated_dcm_xy(
+        targets_t.mode,
+        targets_t.p0_w,
+        targets_t.p1_w,
+        targets_t.phi,
+        p_cap_end_xy,
+        omega_0,
+        t1_dur=targets_t.t1_dur,
+    )
+    e_dcm_xy = _rot2d_inv(c0, s0, xi_dcm_xy - xi_tgt_xy) * (1.0 / 0.30)
 
-    return torch.cat([e_stance, e_swing, cos_err, sin_err, v_com_xy, e_dcm_xy], dim=-1)
+    zeros_1 = torch.zeros((*lead, 1), dtype=dtype, device=dev)
+    ds_hold_rem = (
+        zeros_1
+        if targets_t.ds_hold_rem is None
+        else (targets_t.ds_hold_rem.to(device=dev, dtype=dtype) * (1.0 / 1.30)).unsqueeze(-1)
+    )
+    stop_flag_1 = (
+        (targets_t.mode == MODE_DS_STOP).to(dtype=dtype).unsqueeze(-1)
+        if targets_t.stop_flag_1 is None
+        else targets_t.stop_flag_1.to(device=dev, dtype=dtype).unsqueeze(-1)
+    )
+    t2_dur_n = (targets_t.t2_dur.to(device=dev, dtype=dtype) * (1.0 / 0.55)).unsqueeze(-1)
+    retarget_done = (
+        zeros_1
+        if targets_t.retarget_done is None
+        else targets_t.retarget_done.to(device=dev, dtype=dtype).unsqueeze(-1)
+    )
+
+    st_cos_err = ((cos_st * c0 + sin_st * s0 - 1.0) * 2.0).unsqueeze(-1)
+    st_sin_err = ((sin_st * c0 - cos_st * s0) * 2.0).unsqueeze(-1)
+
+    if ankle_lin_vels is None:
+        v_feet = torch.zeros((*lead, 6), dtype=dtype, device=dev)
+    else:
+        if isinstance(ankle_lin_vels, torch.Tensor):
+            v_l_w = ankle_lin_vels[..., 0, :].to(device=dev, dtype=dtype)
+            v_r_w = ankle_lin_vels[..., 1, :].to(device=dev, dtype=dtype)
+        else:
+            v_l_w = ankle_lin_vels[0].to(device=dev, dtype=dtype)
+            v_r_w = ankle_lin_vels[1].to(device=dev, dtype=dtype)
+        v_l_loc = _rot3d_inv(c0, s0, v_l_w)
+        v_r_loc = _rot3d_inv(c0, s0, v_r_w)
+        vf_scale = v_l_loc.new_tensor([1.0 / 1.5, 1.0 / 1.5, 1.0])
+        v_feet = torch.cat([v_l_loc * vf_scale, v_r_loc * vf_scale], dim=-1)
+
+    if roughness_amp is None:
+        r_amp: torch.Tensor | float = 0.0
+    elif isinstance(roughness_amp, torch.Tensor):
+        r_amp = roughness_amp.to(device=dev, dtype=dtype).reshape(lead)
+    else:
+        r_amp = float(roughness_amp)
+    c_soft_l = torch.sigmoid((0.020 + r_amp - p_l[..., 2]) / 0.005)
+    c_soft_r = torch.sigmoid((0.020 + r_amp - p_r[..., 2]) / 0.005)
+    c_soft = torch.stack([c_soft_l, c_soft_r], dim=-1)
+
+    a_prev = (
+        torch.zeros((*lead, 29), dtype=dtype, device=dev)
+        if prev_action is None
+        else prev_action.to(device=dev, dtype=dtype)
+    )
+    a_prev_prev = (
+        torch.zeros((*lead, 29), dtype=dtype, device=dev)
+        if prev_prev_action is None
+        else prev_prev_action.to(device=dev, dtype=dtype)
+    )
+
+    raw = torch.cat(
+        [
+            e_stance,       # 3  [0:3]
+            e_swing,        # 3  [3:6]
+            sw_cos_err,     # 1  [6:7]
+            sw_sin_err,     # 1  [7:8]
+            v_com_xy,       # 2  [8:10]
+            e_dcm_xy,       # 2  [10:12]
+            ds_hold_rem,    # 1  [12:13]
+            stop_flag_1,    # 1  [13:14]
+            t2_dur_n,       # 1  [14:15]
+            retarget_done,  # 1  [15:16]
+            st_cos_err,     # 1  [16:17]
+            st_sin_err,     # 1  [17:18]
+            v_feet,         # 6  [18:24]
+            c_soft,         # 2  [24:26]
+            a_prev,         # 29 [26:55]
+            a_prev_prev,    # 29 [55:84]
+        ],
+        dim=-1,
+    )
+    return _soft_clamp_sym(raw, knee=8.0, margin=2.0)
 
 
 # ---------------------------------------------------------------------- Procedural step sampling primitives
@@ -570,6 +758,341 @@ def apply_world_rel_step(
     return p_new, psi_new
 
 
+def sample_gait_bout(
+    n: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample correlated 4-12 step gait bouts (Wave 2 / P1 #1) using pure branchless tensor ops.
+
+    Returns:
+        bout_type: ``(n,)`` int64 in ``0..7``:
+            0=forward cruise (24%), 1=backward cruise (10%), 2=left strafe (10%), 3=right strafe (10%),
+            4=sustained arc turn (16%), 5=in-place turn (10%), 6=accel/decel ramp (10%), 7=mixed random (10%).
+        bout_rem: ``(n,)`` int64 remaining steps in ``[BOUT_STEPS_MIN, BOUT_STEPS_MAX]`` (4..12).
+        bout_cmd: ``(n, 4)`` float ``[dx_base, lat_shift, dpsi_base, dx_slope]`` at full ``step_scale=1.0``.
+    """
+    u = torch.rand(n, device=device, dtype=dtype)
+    bout_type = torch.where(
+        u < 0.24,
+        torch.full((n,), BOUT_FWD_CRUISE, dtype=torch.long, device=device),
+        torch.where(
+            u < 0.34,
+            torch.full((n,), BOUT_BWD_CRUISE, dtype=torch.long, device=device),
+            torch.where(
+                u < 0.44,
+                torch.full((n,), BOUT_STRAFE_LEFT, dtype=torch.long, device=device),
+                torch.where(
+                    u < 0.54,
+                    torch.full((n,), BOUT_STRAFE_RIGHT, dtype=torch.long, device=device),
+                    torch.where(
+                        u < 0.70,
+                        torch.full((n,), BOUT_ARC_TURN, dtype=torch.long, device=device),
+                        torch.where(
+                            u < 0.80,
+                            torch.full((n,), BOUT_INPLACE_TURN, dtype=torch.long, device=device),
+                            torch.where(
+                                u < 0.90,
+                                torch.full((n,), BOUT_ACCEL_DECEL, dtype=torch.long, device=device),
+                                torch.full((n,), BOUT_MIXED_RANDOM, dtype=torch.long, device=device),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    bout_rem = torch.randint(BOUT_STEPS_MIN, BOUT_STEPS_MAX + 1, (n,), dtype=torch.long, device=device)
+
+    zeros = torch.zeros(n, device=device, dtype=dtype)
+    yaw_sign = torch.where(torch.rand(n, device=device) < 0.5, torch.ones_like(zeros), -torch.ones_like(zeros))
+    small_dpsi = (2.0 * torch.rand(n, device=device, dtype=dtype) - 1.0) * 0.03
+
+    # Forward cruise: dx in [0.18, 0.31] m fits cleanly under ||p2-p0|| / T_2 <= V_SWING_MAX=1.10 at T_2 <= 0.55 s.
+    dx_fwd = 0.18 + 0.13 * torch.rand(n, device=device, dtype=dtype)
+    dx_bwd = -0.22 + 0.13 * torch.rand(n, device=device, dtype=dtype)
+    dx_strf = -0.04 + 0.09 * torch.rand(n, device=device, dtype=dtype)
+    lat_strf = 0.05 + 0.06 * torch.rand(n, device=device, dtype=dtype)
+    dx_arc = 0.12 + 0.14 * torch.rand(n, device=device, dtype=dtype)
+    dpsi_arc = yaw_sign * (0.12 + 0.22 * torch.rand(n, device=device, dtype=dtype))
+    dx_inp = (2.0 * torch.rand(n, device=device, dtype=dtype) - 1.0) * 0.03
+    dpsi_inp = yaw_sign * (0.14 + 0.26 * torch.rand(n, device=device, dtype=dtype))
+
+    is_accel = torch.rand(n, device=device) < 0.5
+    dx_r0_a = 0.02 + 0.10 * torch.rand(n, device=device, dtype=dtype)
+    dx_r1_a = 0.24 + 0.14 * torch.rand(n, device=device, dtype=dtype)
+    dx_r0_d = 0.24 + 0.12 * torch.rand(n, device=device, dtype=dtype)
+    dx_r1_d = -0.10 + 0.16 * torch.rand(n, device=device, dtype=dtype)
+    dx_ramp0 = torch.where(is_accel, dx_r0_a, dx_r0_d)
+    dx_ramp1 = torch.where(is_accel, dx_r1_a, dx_r1_d)
+    dx_slope_ramp = (dx_ramp1 - dx_ramp0) / bout_rem.to(dtype=dtype).clamp(min=1.0)
+
+    dx_base = torch.where(
+        bout_type == BOUT_FWD_CRUISE,
+        dx_fwd,
+        torch.where(
+            bout_type == BOUT_BWD_CRUISE,
+            dx_bwd,
+            torch.where(
+                (bout_type == BOUT_STRAFE_LEFT) | (bout_type == BOUT_STRAFE_RIGHT),
+                dx_strf,
+                torch.where(
+                    bout_type == BOUT_ARC_TURN,
+                    dx_arc,
+                    torch.where(
+                        bout_type == BOUT_INPLACE_TURN,
+                        dx_inp,
+                        torch.where(bout_type == BOUT_ACCEL_DECEL, dx_ramp0, zeros),
+                    ),
+                ),
+            ),
+        ),
+    )
+    lat_shift = torch.where(
+        bout_type == BOUT_STRAFE_LEFT,
+        lat_strf,
+        torch.where(bout_type == BOUT_STRAFE_RIGHT, -lat_strf, zeros),
+    )
+    dpsi_base = torch.where(
+        bout_type == BOUT_ARC_TURN,
+        dpsi_arc,
+        torch.where(bout_type == BOUT_INPLACE_TURN, dpsi_inp, small_dpsi),
+    )
+    dx_slope = torch.where(bout_type == BOUT_ACCEL_DECEL, dx_slope_ramp, zeros)
+    bout_cmd = torch.stack([dx_base, lat_shift, dpsi_base, dx_slope], dim=-1)
+    return bout_type, bout_rem, bout_cmd
+
+
+def _advance_bout_state(
+    bout_type: torch.Tensor,
+    bout_rem: torch.Tensor,
+    bout_cmd: torch.Tensor,
+    advance_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Decrement remaining bout step count, step accel/decel ramp, and resample expired bouts branchlessly."""
+    n = bout_type.shape[0]
+    dev = bout_type.device
+    dtype = bout_cmd.dtype
+    rem_dec = bout_rem - 1
+    dx_next = (bout_cmd[:, 0] + bout_cmd[:, 3]).clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    cmd_stepped = torch.stack([dx_next, bout_cmd[:, 1], bout_cmd[:, 2], bout_cmd[:, 3]], dim=-1)
+
+    fresh_type, fresh_rem, fresh_cmd = sample_gait_bout(n, dev, dtype=dtype)
+    expired = rem_dec <= 0
+    bt_upd = torch.where(expired, fresh_type, bout_type)
+    br_upd = torch.where(expired, fresh_rem, rem_dec)
+    bc_upd = torch.where(expired.unsqueeze(-1), fresh_cmd, cmd_stepped)
+
+    return (
+        torch.where(advance_mask, bt_upd, bout_type),
+        torch.where(advance_mask, br_upd, bout_rem),
+        torch.where(advance_mask.unsqueeze(-1), bc_upd, bout_cmd),
+    )
+
+
+def sample_bout_relative_footstep(
+    swing_is_left: torch.Tensor,
+    bout_type: torch.Tensor,
+    bout_cmd: torch.Tensor,
+    *,
+    step_scale: float | torch.Tensor = 1.0,
+    is_closing_stop: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Draw a relative footstep ``(dx, dy, dz, dpsi)`` following the per-env correlated gait bout."""
+    dev = swing_is_left.device
+    n = swing_is_left.shape[0]
+    dtype = bout_cmd.dtype
+    s = _clamp_step_scale(step_scale, dev, dtype)
+    sign_y = torch.where(swing_is_left, torch.ones(n, device=dev, dtype=dtype), -torch.ones(n, device=dev, dtype=dtype))
+
+    # Correlated bout candidate with mild per-step natural jitter
+    dx_jit = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * 0.025
+    lat_jit = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * 0.015
+    dpsi_jit = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * 0.03
+
+    dx_b = ((bout_cmd[:, 0] + dx_jit) * s).clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    # Positive lat_shift = strafe LEFT: left swing opens (+lat_shift), right swing closes (-lat_shift).
+    lat_b = (NOMINAL_STANCE_WIDTH + (sign_y * bout_cmd[:, 1] + lat_jit) * s).clamp(
+        MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH
+    )
+    dy_b = sign_y * lat_b
+    dpsi_raw = (bout_cmd[:, 2] + dpsi_jit) * s
+    dpsi_b = sign_y * (sign_y * dpsi_raw).clamp(min=-0.22, max=STEP_DYAW_MAX)
+
+    # Mixed random bout falls back to the diverse i.i.d. step family mixture
+    dx_r, dy_r, dz_r, dpsi_r = sample_relative_footstep(
+        swing_is_left, step_scale=step_scale, is_closing_stop=is_closing_stop
+    )
+    dx_r, dy_r, dz_r, dpsi_r = dx_r.to(dtype), dy_r.to(dtype), dz_r.to(dtype), dpsi_r.to(dtype)
+    is_mix = bout_type == BOUT_MIXED_RANDOM
+    dx = torch.where(is_mix, dx_r, dx_b)
+    dy = torch.where(is_mix, dy_r, dy_b)
+    dpsi = torch.where(is_mix, dpsi_r, dpsi_b)
+
+    if is_closing_stop is not None:
+        # Reuse the exact closing-stop draw already computed in sample_relative_footstep when is_closing_stop=True.
+        dx = torch.where(is_closing_stop, dx_r, dx)
+        dy = torch.where(is_closing_stop, dy_r, dy)
+        dpsi = torch.where(is_closing_stop, dpsi_r, dpsi)
+
+    return dx, dy, dz_r, dpsi
+
+
+def enforce_step_feasibility(
+    p_prev_w: torch.Tensor,
+    psi_prev_w: torch.Tensor,
+    p_ref_w: torch.Tensor,
+    psi_ref_w: torch.Tensor,
+    dx: torch.Tensor,
+    dy: torch.Tensor,
+    dz: torch.Tensor,
+    dpsi: torch.Tensor,
+    t_dur: torch.Tensor,
+    swing_is_left: torch.Tensor,
+    *,
+    t_prev_dur: torch.Tensor | None = None,
+    is_closing_stop: torch.Tensor | None = None,
+    step_scale: float | torch.Tensor = 1.0,
+    stand_pelvis_z: float = 0.757,
+    enforce_vel_continuity: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Enforce ``||p_new - p_prev||_xy / T <= V_SWING_MAX`` and 3D-LIPM capturability/continuity (SE(2)-invariant).
+
+    ``p_prev_w`` is the swinging foot's starting world position (e.g. ``p0_w`` when planning ``u_2`` from ``p1_w``).
+    First lengthens ``t_dur`` within ``[STEP_T_MIN, STEP_T_MAX]``, then clamps ``(dx, dy)`` inside the feasible
+    stance-relative box intersected with the ``V_SWING_MAX * t_dur`` disk around ``p_prev_w``.
+    """
+    dev = dx.device
+    dtype = dx.dtype
+    n = dx.shape[0]
+    ones = torch.ones(n, device=dev, dtype=dtype)
+    sign_y = torch.where(swing_is_left, ones, -ones)
+    s = _clamp_step_scale(step_scale, dev, dtype)
+    s_stop = s.clamp(min=0.4) if isinstance(s, torch.Tensor) else max(0.4, float(s))
+
+    dx_lo_base = ones * STEP_DX_BACK_MAX
+    dx_hi_base = ones * STEP_DX_FWD_MAX
+    lat_lo_base = ones * MIN_LATERAL_CLEARANCE
+    lat_hi_base = ones * MAX_LATERAL_REACH
+    if is_closing_stop is not None:
+        stop_dx_lim = ones * (0.08 * s_stop)
+        dx_lo = torch.where(is_closing_stop, -stop_dx_lim, dx_lo_base)
+        dx_hi = torch.where(is_closing_stop, stop_dx_lim, dx_hi_base)
+        lat_lo = torch.where(is_closing_stop, ones * 0.22, lat_lo_base)
+        lat_hi = torch.where(is_closing_stop, ones * 0.26, lat_hi_base)
+    else:
+        dx_lo, dx_hi, lat_lo, lat_hi = dx_lo_base, dx_hi_base, lat_lo_base, lat_hi_base
+
+    # Express p_prev_w in F_{p_ref} so all feasibility bounds are strictly SE(2)-invariant.
+    c_ref, s_ref = torch.cos(psi_ref_w), torch.sin(psi_ref_w)
+    prev_in_ref = _rot2d_inv(c_ref, s_ref, p_prev_w[:, :2] - p_ref_w[:, :2])
+    x0 = prev_in_ref[:, 0]
+    y0 = prev_in_ref[:, 1]
+
+    t_out = t_dur.to(device=dev, dtype=dtype).clamp(STEP_T_MIN, STEP_T_MAX)
+    dx_out = torch.maximum(torch.minimum(dx, dx_hi), dx_lo)
+    lat_out = torch.maximum(torch.minimum(sign_y * dy, lat_hi), lat_lo)
+    dy_out = sign_y * lat_out
+
+    # 1. Step-to-step longitudinal velocity continuity (prevents physically uncapturable full-speed reversals).
+    if enforce_vel_continuity and t_prev_dur is not None:
+        t_prev_eff = t_prev_dur.to(device=dev, dtype=dtype).clamp(min=STEP_T_MIN)
+        v1_x = (-x0) / t_prev_eff
+        dx_vmin = (v1_x - STEP_DV_MAX) * t_out
+        dx_vmax = (v1_x + STEP_DV_MAX) * t_out
+        dx_cont = torch.maximum(torch.minimum(dx_out, dx_vmax), dx_vmin)
+        dx_cont = torch.maximum(torch.minimum(dx_cont, dx_hi), dx_lo)
+        if is_closing_stop is not None:
+            dx_out = torch.where(is_closing_stop, dx_out, dx_cont)
+        else:
+            dx_out = dx_cont
+
+    # 2. Lengthen t_dur within [STEP_T_MIN, STEP_T_MAX] for 3D-LIPM DCM offset & swing speed feasibility.
+    omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
+    step_len = torch.sqrt(dx_out * dx_out + dy_out * dy_out + 1.0e-12)
+    end_len = torch.where(is_closing_stop, 0.5 * step_len, step_len) if is_closing_stop is not None else step_len
+    t_dcm_req = torch.log((end_len / DCM_CAP_OFFSET_MAX).clamp(min=1.0)) / omega_0
+
+    v_lim = V_SWING_MAX - 1.0e-4
+    dist_prev = torch.sqrt((dx_out - x0) ** 2 + (dy_out - y0) ** 2 + 1.0e-12)
+    t_sw_req = dist_prev / v_lim
+    t_out = torch.maximum(t_out, torch.maximum(t_dcm_req, t_sw_req)).clamp(STEP_T_MIN, STEP_T_MAX)
+
+    # 3. If dist_prev still exceeds V_SWING_MAX * t_out at t_out == STEP_T_MAX, clamp (dx, dy) inside disk + box.
+    rad = v_lim * t_out
+    over = dist_prev > rad
+    y0_signed = sign_y * y0
+    lat_pull = torch.maximum(torch.minimum(y0_signed, lat_hi), lat_lo)
+    lat_need_pull = (dy_out - y0).abs() > rad
+    lat_fix = torch.where(lat_need_pull, lat_pull, lat_out)
+    dy_fix = sign_y * lat_fix
+    max_ddx = torch.sqrt((rad * rad - (dy_fix - y0) ** 2).clamp(min=0.0))
+    dx_fix = x0 + (dx_out - x0).clamp(-max_ddx, max_ddx)
+    dx_fix = torch.maximum(torch.minimum(dx_fix, dx_hi), dx_lo)
+
+    dx_out = torch.where(over, dx_fix, dx_out)
+    dy_out = torch.where(over, dy_fix, dy_out)
+
+    dpsi_lim_lo = torch.where(is_closing_stop, ones * -0.08, ones * -0.22) if is_closing_stop is not None else ones * -0.22
+    dpsi_lim_hi = torch.where(is_closing_stop, ones * 0.08, ones * STEP_DYAW_MAX) if is_closing_stop is not None else ones * STEP_DYAW_MAX
+    dpsi_out = sign_y * torch.maximum(torch.minimum(sign_y * dpsi, dpsi_lim_hi), dpsi_lim_lo)
+    return dx_out, dy_out, dz, dpsi_out, t_out
+
+
+def sample_next_step(
+    p0_w: torch.Tensor,
+    psi0_w: torch.Tensor,
+    p1_w: torch.Tensor,
+    psi1_w: torch.Tensor,
+    next_swing_is_left: torch.Tensor,
+    *,
+    t1_dur: torch.Tensor | None = None,
+    step_scale: float | torch.Tensor = 1.0,
+    is_closing_stop: torch.Tensor | None = None,
+    bout_type: torch.Tensor | None = None,
+    bout_cmd: torch.Tensor | None = None,
+    stand_pelvis_z: float = 0.757,
+    enforce_vel_continuity: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample a correlated, velocity- & DCM-feasible next footstep ``(dx2, dy2, dz2, dpsi2, t2_dur)`` in ``F_{u1}``."""
+    dev = p1_w.device
+    dtype = p1_w.dtype
+    n = p1_w.shape[0]
+    if bout_type is not None and bout_cmd is not None:
+        dx2, dy2, dz2, dpsi2 = sample_bout_relative_footstep(
+            next_swing_is_left,
+            bout_type,
+            bout_cmd,
+            step_scale=step_scale,
+            is_closing_stop=is_closing_stop,
+        )
+    else:
+        dx2, dy2, dz2, dpsi2 = sample_relative_footstep(
+            next_swing_is_left,
+            step_scale=step_scale,
+            is_closing_stop=is_closing_stop,
+        )
+    dx2, dy2, dz2, dpsi2 = dx2.to(dtype), dy2.to(dtype), dz2.to(dtype), dpsi2.to(dtype)
+    t2_dur = sample_step_duration(n, dev, step_scale=step_scale).to(dtype=dtype)
+    return enforce_step_feasibility(
+        p0_w,
+        psi0_w,
+        p1_w,
+        psi1_w,
+        dx2,
+        dy2,
+        dz2,
+        dpsi2,
+        t2_dur,
+        next_swing_is_left,
+        t_prev_dur=t1_dur,
+        is_closing_stop=is_closing_stop,
+        step_scale=step_scale,
+        stand_pelvis_z=stand_pelvis_z,
+        enforce_vel_continuity=enforce_vel_continuity,
+    )
+
+
 def maybe_retarget_mid_swing(
     mode: torch.Tensor,
     phi: torch.Tensor,
@@ -613,17 +1136,18 @@ def maybe_retarget_mid_swing(
     raw_rad = V_SWING_MAX * (1.0 - phi).clamp(min=0.0) * t1_dur
     if isinstance(step_scale, torch.Tensor):
         step_scale_t = step_scale.to(device=dev, dtype=dtype)
-        max_rad = torch.minimum(raw_rad, 0.14 * step_scale_t.clamp(min=0.3))
+        pert_rad = torch.minimum(raw_rad, 0.14 * step_scale_t.clamp(min=0.3))
     else:
         step_scale_t = None
-        max_rad = raw_rad.clamp(max=0.14 * max(0.3, float(step_scale)))
+        pert_rad = raw_rad.clamp(max=0.14 * max(0.3, float(step_scale)))
+    # Sample perturbation around original target p1_w within pert_rad, then clamp total remaining
+    # distance from current swing foot p_sw_est using raw_rad (NOT pert_rad! Audit §2 P0 #5).
     ang = (2.0 * math.pi) * torch.rand(n, device=dev, dtype=dtype)
-    r_draw = torch.rand(n, device=dev, dtype=dtype) * max_rad
-    cand_xy = p_sw_est[:, :2] + torch.stack([r_draw * torch.cos(ang), r_draw * torch.sin(ang)], dim=-1)
-    # Blend perturbation around existing p1_w while staying strictly inside ||cand - p_sw_est|| <= max_rad
-    delta_from_sw = (p1_w[:, :2] + 0.5 * (cand_xy - p_sw_est[:, :2])) - p_sw_est[:, :2]
+    r_draw = torch.sqrt(torch.rand(n, device=dev, dtype=dtype).clamp(min=1.0e-12)) * pert_rad
+    cand_xy = p1_w[:, :2] + torch.stack([r_draw * torch.cos(ang), r_draw * torch.sin(ang)], dim=-1)
+    delta_from_sw = cand_xy - p_sw_est[:, :2]
     dist = torch.sqrt((delta_from_sw ** 2).sum(-1) + 1.0e-12)
-    scale = torch.minimum(torch.ones_like(dist), max_rad / dist)
+    scale = torch.minimum(torch.ones_like(dist), raw_rad / dist)
     new_xy_w = p_sw_est[:, :2] + delta_from_sw * scale.unsqueeze(-1)
 
     # Project into F_stance (p0_w, psi0_w) to enforce strict no-crossover & kinematic reach bounds
@@ -646,11 +1170,12 @@ def maybe_retarget_mid_swing(
     wx_c, wy_c = _rot2d_fwd(psi0_w, dx_clamped, dy_clamped)
     cand_c_xy = torch.stack([p0_w[:, 0] + wx_c, p0_w[:, 1] + wy_c], dim=-1)
 
-    # Re-verify shrinking reachability radius after box projection (if box projection pushed outside, keep old p1_w)
-    reach_ok = ((cand_c_xy - p_sw_est[:, :2]) ** 2).sum(-1) <= (max_rad + 1.0e-5) ** 2
+    # Re-verify shrinking reachability radius raw_rad after box projection (if outside, keep old p1_w)
+    reach_ok = ((cand_c_xy - p_sw_est[:, :2]) ** 2).sum(-1) <= (raw_rad + 1.0e-5) ** 2
     apply_mask = eligible & reach_ok
 
-    dpsi_pert = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * (0.12 * (1.0 - 0.5 * phi.mean()))
+    # Per-env phase scaling (no phi.mean() cross-env coupling! Audit §4 P2)
+    dpsi_pert = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * (0.12 * (1.0 - 0.5 * phi.clamp(0.0, 1.0)))
     rel_yaw = _wrap_angle(psi1_w - psi0_w + dpsi_pert)
     rel_yaw = sign_y * (sign_y * rel_yaw).clamp(-0.22, STEP_DYAW_MAX)
     if is_stop1 is not None:
@@ -661,16 +1186,30 @@ def maybe_retarget_mid_swing(
     p1_out = torch.where(apply_mask.unsqueeze(-1), p1_cand, p1_w)
     psi1_out = torch.where(apply_mask, psi1_cand, psi1_w)
 
-    # Re-anchor lookahead u_2 consistently relative to updated u_1 so u_2 never crosses over u_1
-    next_swing_left = ~swing_is_left
+    # Smoothly adjust lookahead u_2 from p1_out preserving old relative displacement (clamped to feasible bounds)
+    # instead of i.i.d. teleporting u_2 (Audit §4 P2).
+    next_sign_y = -sign_y
+    c1_old, s1_old = torch.cos(psi1_w), torch.sin(psi1_w)
+    rel2_xy = _rot2d_inv(c1_old, s1_old, p2_w[:, :2] - p1_w[:, :2])
+    dx2 = rel2_xy[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    lat2 = (next_sign_y * rel2_xy[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
+    dpsi2_raw = _wrap_angle(psi2_w - psi1_w)
+    dpsi2 = next_sign_y * (next_sign_y * dpsi2_raw).clamp(-0.22, STEP_DYAW_MAX)
     is_stop2 = stop_flag_2 > 0.5
     if is_stop1 is not None:
         is_stop2 = is_stop2 | is_stop1
-    dx2, dy2, dz2, dpsi2 = sample_relative_footstep(
-        next_swing_left,
-        step_scale=step_scale,
-        is_closing_stop=is_stop2,
-    )
+    if step_scale_t is not None:
+        dx2_stop_lim = 0.08 * step_scale_t.clamp(0.4, 1.0)
+        dx2_stop = torch.maximum(torch.minimum(rel2_xy[:, 0], dx2_stop_lim), -dx2_stop_lim)
+    else:
+        s_eff2 = float(max(0.0, min(1.0, step_scale)))
+        dx2_stop_lim_f = 0.08 * max(0.4, s_eff2)
+        dx2_stop = rel2_xy[:, 0].clamp(-dx2_stop_lim_f, dx2_stop_lim_f)
+    dx2 = torch.where(is_stop2, dx2_stop, dx2)
+    lat2 = torch.where(is_stop2, (next_sign_y * rel2_xy[:, 1]).clamp(0.22, 0.26), lat2)
+    dpsi2 = torch.where(is_stop2, dpsi2_raw.clamp(-0.08, 0.08), dpsi2)
+    dy2 = next_sign_y * lat2
+    dz2 = p2_w[:, 2] - p1_w[:, 2]
     p2_cand, psi2_cand = apply_world_rel_step(p1_out, psi1_out, dx2, dy2, dz2, dpsi2)
     if is_stop1 is not None:
         p2_cand = torch.where(is_stop1.unsqueeze(-1), p0_w, p2_cand)
@@ -707,26 +1246,53 @@ def init_plan_state_from_robot_state(
 
     p0_w = torch.where(is_l_sw.unsqueeze(-1), p_r_gnd, p_l_gnd)
     psi0_w = torch.where(is_l_sw, psi_r, psi_l)
+    p_sw_gnd = torch.where(is_l_sw.unsqueeze(-1), p_l_gnd, p_r_gnd)
+    psi_sw_gnd = torch.where(is_l_sw, psi_l, psi_r)
 
+    bout_type, bout_rem, bout_cmd = sample_gait_bout(n, dev, dtype=p0_w.dtype)
     stop2 = (~is_ds) & (torch.rand(n, device=dev) < 0.18)
-    dx1, dy1, dz1, dpsi1 = sample_relative_footstep(is_l_sw, step_scale=step_scale)
+    dx1, dy1, dz1, dpsi1, t1_dur = sample_next_step(
+        p_sw_gnd,
+        psi_sw_gnd,
+        p0_w,
+        psi0_w,
+        is_l_sw,
+        step_scale=step_scale,
+        bout_type=bout_type,
+        bout_cmd=bout_cmd,
+        enforce_vel_continuity=False,
+    )
     p1_step, psi1_step = apply_world_rel_step(p0_w, psi0_w, dx1, dy1, dz1, dpsi1)
     p1_w = torch.where(is_ds.unsqueeze(-1), p_r_gnd, p1_step)
     psi1_w = torch.where(is_ds, psi_r, psi1_step)
 
-    dx2, dy2, dz2, dpsi2 = sample_relative_footstep(~is_l_sw, step_scale=step_scale, is_closing_stop=stop2)
+    bt2, br2, bc2 = _advance_bout_state(bout_type, bout_rem, bout_cmd, ~is_ds)
+    dx2, dy2, dz2, dpsi2, t2_dur = sample_next_step(
+        p0_w,
+        psi0_w,
+        p1_w,
+        psi1_w,
+        ~is_l_sw,
+        t1_dur=t1_dur,
+        step_scale=step_scale,
+        is_closing_stop=stop2,
+        bout_type=bt2,
+        bout_cmd=bc2,
+    )
     p2_step, psi2_step = apply_world_rel_step(p1_w, psi1_w, dx2, dy2, dz2, dpsi2)
     wx_ds, wy_ds = _rot2d_fwd(psi1_w, torch.zeros_like(psi1_w), torch.full_like(psi1_w, NOMINAL_STANCE_WIDTH))
     p2_ds = torch.stack([p1_w[:, 0] + wx_ds, p1_w[:, 1] + wy_ds, p1_w[:, 2]], dim=-1)
     p2_w = torch.where(is_ds.unsqueeze(-1), p2_ds, p2_step)
     psi2_w = torch.where(is_ds, psi1_w, psi2_step)
 
-    t1_dur = sample_step_duration(n, dev, step_scale=step_scale)
-    t2_dur = sample_step_duration(n, dev, step_scale=step_scale)
-    phi = torch.where(is_ds, torch.ones(n, device=dev), torch.zeros(n, device=dev))
-    ds_hold_rem = torch.where(is_ds, 0.40 + 0.80 * torch.rand(n, device=dev), torch.zeros(n, device=dev))
-    stop_flag_1 = is_ds.to(torch.float32)
-    stop_flag_2 = (is_ds | stop2).to(torch.float32)
+    phi = torch.where(is_ds, torch.ones(n, device=dev, dtype=p0_w.dtype), torch.zeros(n, device=dev, dtype=p0_w.dtype))
+    ds_hold_rem = torch.where(
+        is_ds,
+        0.40 + 0.80 * torch.rand(n, device=dev, dtype=p0_w.dtype),
+        torch.zeros(n, device=dev, dtype=p0_w.dtype),
+    )
+    stop_flag_1 = is_ds.to(p0_w.dtype)
+    stop_flag_2 = (is_ds | stop2).to(p0_w.dtype)
     retarget_done = torch.zeros(n, dtype=torch.bool, device=dev)
 
     return dict(
@@ -744,6 +1310,9 @@ def init_plan_state_from_robot_state(
         stop_flag_2=stop_flag_2,
         ds_hold_rem=ds_hold_rem,
         retarget_done=retarget_done,
+        bout_type=bt2,
+        bout_rem=br2,
+        bout_cmd=bc2,
     )
 
 
@@ -821,6 +1390,16 @@ def _advance_plan_one_tick(
     dev = p0_w.device
     dtype = p0_w.dtype
     n = p0_w.shape[0]
+    if "bout_type" in plan and "bout_rem" in plan and "bout_cmd" in plan:
+        bout_type = plan["bout_type"].to(device=dev, dtype=torch.long)
+        bout_rem = plan["bout_rem"].to(device=dev, dtype=torch.long)
+        bout_cmd = plan["bout_cmd"].to(device=dev, dtype=dtype)
+    else:
+        # Backward compatibility for legacy plan dicts omitting bout keys: deterministic zero-rem -> sampled on transition.
+        bout_type = torch.full((n,), BOUT_MIXED_RANDOM, dtype=torch.long, device=dev)
+        bout_rem = torch.zeros((n,), dtype=torch.long, device=dev)
+        bout_cmd = torch.zeros((n, 4), dtype=dtype, device=dev)
+
     if isinstance(dt, torch.Tensor):
         if _dt_pos is not None:
             dt_step = dt
@@ -844,6 +1423,9 @@ def _advance_plan_one_tick(
                 stop_flag_2=stop_flag_2,
                 ds_hold_rem=ds_hold_rem,
                 retarget_done=retarget_done,
+                bout_type=bout_type,
+                bout_rem=bout_rem,
+                bout_cmd=bout_cmd,
             )
             if dt_pos is not None
             else None
@@ -866,6 +1448,9 @@ def _advance_plan_one_tick(
                 stop_flag_2=stop_flag_2,
                 ds_hold_rem=ds_hold_rem,
                 retarget_done=retarget_done,
+                bout_type=bout_type,
+                bout_rem=bout_rem,
+                bout_cmd=bout_cmd,
             )
         dt_step = dt_f
         dt_pos = None
@@ -884,24 +1469,33 @@ def _advance_plan_one_tick(
     is_step = ~is_ds
 
     # 1. Advance phase on active swing steps; decrement hold timer on DS-stop
-    phi_next = phi + dt_step / t1_dur.clamp(min=STEP_T_MIN)
+    dphi = dt_step / t1_dur.clamp(min=STEP_T_MIN)
+    phi_next = phi + dphi
     phi = torch.where(is_step, phi_next, torch.ones_like(phi))
     ds_hold_rem = torch.where(is_ds, ds_hold_rem - dt_step, ds_hold_rem)
 
     # 2. Optional mid-swing re-targeting strictly for phi <= 0.65 (NEVER when phi > 0.70!)
+    # Exact discrete uniform hazard over [0.20, RETARGET_PHI_MAX]: total per-step probability == retarget_prob,
+    # conditional trigger phase uniformly distributed across all ticks in the window (Audit §4 P2).
     do_retarget = (
         bool(_use_retarget)
         if _use_retarget is not None
         else (True if isinstance(retarget_prob, torch.Tensor) else float(retarget_prob) > 0.0)
     )
     if do_retarget:
-        rp_thresh = (
-            retarget_prob.to(device=dev, dtype=phi.dtype) * 0.20
+        rp = (
+            retarget_prob.to(device=dev, dtype=phi.dtype).clamp(0.0, 1.0)
             if isinstance(retarget_prob, torch.Tensor)
-            else float(retarget_prob) * 0.20
+            else max(0.0, min(1.0, float(retarget_prob)))
         )
-        in_win = is_step & (~retarget_done) & (phi >= 0.20) & (phi <= RETARGET_PHI_MAX)
-        trig = in_win & (torch.rand(n, device=dev) < rp_thresh)
+        dphi_safe = dphi.clamp(min=1.0e-6)
+        phi_lo_win = 0.20 - 1.0e-6
+        k_done = torch.floor(((phi - phi_lo_win) / dphi_safe).clamp(min=0.0))
+        k_rem = torch.floor(((RETARGET_PHI_MAX - phi) / dphi_safe).clamp(min=0.0)) + 1.0
+        k_tot = (k_done + k_rem).clamp(min=1.0)
+        rp_thresh = (rp / (k_tot - rp * k_done).clamp(min=1.0e-6)).clamp(0.0, 1.0)
+        in_win = is_step & (~retarget_done) & (phi >= phi_lo_win) & (phi <= RETARGET_PHI_MAX)
+        trig = in_win & (torch.rand(n, device=dev, dtype=phi.dtype) < rp_thresh)
         p1_w, psi1_w, p2_w, psi2_w = maybe_retarget_mid_swing(
             mode=mode,
             phi=phi,
@@ -927,7 +1521,8 @@ def _advance_plan_one_tick(
     enter_ds = landed & (stop_flag_1 > 0.5)
     cont_step = landed & (~enter_ds)
 
-    # Case 3a: Step 1 was the closing step into DS-stop -> canonicalize (L = F_0, R = F_1)
+    # Case 3a: Step 1 was the closing step into DS-stop -> canonicalize (L = F_0, R = F_1).
+    # Anchor BOTH feet to their live planted poses (matching spawn) so neither foot is dragged (Audit §2 P0 #6).
     p_l_land = torch.where(was_l_sw.unsqueeze(-1), p1_w, p0_w)
     psi_l_land = torch.where(was_l_sw, psi1_w, psi0_w)
     p_r_land = torch.where(was_l_sw.unsqueeze(-1), p0_w, p1_w)
@@ -935,7 +1530,8 @@ def _advance_plan_one_tick(
     if has_live_soles:
         p_l_ds = torch.stack([p_l_live[:, 0], p_l_live[:, 1], p_l_land[:, 2]], dim=-1)
         psi_l_ds = psi_l_live
-        p_r_ds, psi_r_ds = _reanchor_se2_pose(p_r_land, psi_r_land, p_l_land, psi_l_land, p_l_ds, psi_l_ds)
+        p_r_ds = torch.stack([p_r_live[:, 0], p_r_live[:, 1], p_r_land[:, 2]], dim=-1)
+        psi_r_ds = psi_r_live
     else:
         p_l_ds, psi_l_ds = p_l_land, psi_l_land
         p_r_ds, psi_r_ds = p_r_land, psi_r_land
@@ -953,11 +1549,11 @@ def _advance_plan_one_tick(
     phi_after_ds = torch.where(enter_ds, torch.ones_like(phi), phi)
     sf1_after_ds = torch.where(enter_ds, torch.ones_like(stop_flag_1), stop_flag_1)
     sf2_after_ds = torch.where(enter_ds, torch.ones_like(stop_flag_2), stop_flag_2)
-    ds_hold_rem = torch.where(enter_ds, 0.45 + 0.85 * torch.rand(n, device=dev), ds_hold_rem)
+    ds_hold_rem = torch.where(enter_ds, 0.45 + 0.85 * torch.rand(n, device=dev, dtype=dtype), ds_hold_rem)
     ret_after_ds = torch.where(enter_ds, torch.zeros_like(retarget_done), retarget_done)
 
     # Case 3b: Continue stepping -> new stance F_0 <- old u_1 (re-anchored if live soles given),
-    # new u_1 <- old u_2 (rigidly SE(2)-transformed), sample fresh u_2 (or hold stance on closing stop).
+    # new u_1 <- old u_2 (rigidly SE(2)-transformed), sample correlated feasible fresh u_2.
     new_mode = torch.where(was_l_sw, torch.full_like(mode, MODE_RIGHT_SWING), torch.full_like(mode, MODE_LEFT_SWING))
     new_l_sw = new_mode == MODE_LEFT_SWING
     if has_live_soles:
@@ -970,25 +1566,40 @@ def _advance_plan_one_tick(
         p0_cont, psi0_cont = p1_w, psi1_w
         p1_cont, psi1_cont = p2_w, psi2_w
 
+    # Concentrate DS-stop transitions at bout ends so 4-12 step correlated bouts stay intact
+    # while keeping stop_trans_prob == 0 strictly zero-stop and preserving healthy overall stop rate.
+    at_bout_end = bout_rem <= 1
     new_stop1 = stop_flag_2 > 0.5
-    stp = (
-        stop_trans_prob.to(device=dev, dtype=phi.dtype)
-        if isinstance(stop_trans_prob, torch.Tensor)
-        else float(stop_trans_prob)
-    )
-    new_stop2 = new_stop1 | (torch.rand(n, device=dev) < stp)
-    dx3, dy3, dz3, dpsi3 = sample_relative_footstep(
+    if isinstance(stop_trans_prob, torch.Tensor):
+        stp_base = stop_trans_prob.to(device=dev, dtype=phi.dtype).clamp(0.0, 1.0)
+        stp_end = (stp_base * 3.0).clamp(max=0.65)
+        stp_mid = stp_base * 0.25
+    else:
+        stp_f = max(0.0, min(1.0, float(stop_trans_prob)))
+        stp_end = torch.full((n,), min(0.65, stp_f * 3.0), device=dev, dtype=phi.dtype)
+        stp_mid = torch.full((n,), stp_f * 0.25, device=dev, dtype=phi.dtype)
+    stp_eff = torch.where(at_bout_end, stp_end, stp_mid)
+    new_stop2 = new_stop1 | (torch.rand(n, device=dev, dtype=phi.dtype) < stp_eff)
+
+    bt_cont, br_cont, bc_cont = _advance_bout_state(bout_type, bout_rem, bout_cmd, cont_step)
+    dx3, dy3, dz3, dpsi3, t3_dur = sample_next_step(
+        p0_cont,
+        psi0_cont,
+        p1_cont,
+        psi1_cont,
         ~new_l_sw,
+        t1_dur=t2_dur,
         step_scale=step_scale,
         is_closing_stop=new_stop2,
+        bout_type=bt_cont,
+        bout_cmd=bc_cont,
     )
     p3_step, psi3_step = apply_world_rel_step(p1_cont, psi1_cont, dx3, dy3, dz3, dpsi3)
     # When executing a closing stop (new_stop1 == True), set canonical stop lookahead p2 to the planted stance foot
-    # (matching deploy closing-snap close_s2 and yielding exact terminal DS midpoint in capture point).
+    # (compute_target_capture_point_xy uses stop_flag_1 > 0.5 directly -> exact DS midpoint, zero 7.92 cm jump).
     p2_cont = torch.where(new_stop1.unsqueeze(-1), p0_cont, p3_step)
     psi2_cont = torch.where(new_stop1, psi0_cont, psi3_step)
-    t3_dur = sample_step_duration(n, dev, step_scale=step_scale).to(dtype=t2_dur.dtype)
-    t3_dur = torch.where(new_stop1, torch.full_like(t3_dur, STEP_T_MIN), t3_dur)
+    t3_dur = torch.where(new_stop1, torch.full_like(t3_dur, STEP_T_MIN), t3_dur).to(dtype=t2_dur.dtype)
 
     mode = torch.where(cont_step, new_mode, mode_after_ds)
     p0_w = torch.where(cont_step.unsqueeze(-1), p0_cont, p0_after_ds)
@@ -1003,6 +1614,7 @@ def _advance_plan_one_tick(
     stop_flag_1 = torch.where(cont_step, new_stop1.to(stop_flag_1.dtype), sf1_after_ds)
     stop_flag_2 = torch.where(cont_step, new_stop2.to(stop_flag_2.dtype), sf2_after_ds)
     retarget_done = torch.where(cont_step, torch.zeros_like(ret_after_ds), ret_after_ds)
+    bout_type, bout_rem, bout_cmd = bt_cont, br_cont, bc_cont
 
     # 4. Handle transitions OUT of DS-stop when hold timer expires (branchless, zero CPU sync)
     exit_ds = is_ds & (ds_hold_rem <= 0.0)
@@ -1010,19 +1622,50 @@ def _advance_plan_one_tick(
     new_mode_ex = torch.where(pick_l_sw, torch.full_like(mode, MODE_LEFT_SWING), torch.full_like(mode, MODE_RIGHT_SWING))
     st_p_plan = torch.where(pick_l_sw.unsqueeze(-1), p1_w, p0_w)  # R* if L swings, else L*
     st_psi_plan = torch.where(pick_l_sw, psi1_w, psi0_w)
+    sw_p_plan = torch.where(pick_l_sw.unsqueeze(-1), p0_w, p1_w)
+    sw_psi_plan = torch.where(pick_l_sw, psi0_w, psi1_w)
     if has_live_soles:
         live_ex_p = torch.where(pick_l_sw.unsqueeze(-1), p_r_live, p_l_live)
         live_ex_psi = torch.where(pick_l_sw, psi_r_live, psi_l_live)
+        live_sw_p = torch.where(pick_l_sw.unsqueeze(-1), p_l_live, p_r_live)
+        live_sw_psi = torch.where(pick_l_sw, psi_l_live, psi_r_live)
         st_p = torch.stack([live_ex_p[:, 0], live_ex_p[:, 1], st_p_plan[:, 2]], dim=-1)
         st_psi = live_ex_psi
+        sw_p0 = torch.stack([live_sw_p[:, 0], live_sw_p[:, 1], sw_p_plan[:, 2]], dim=-1)
+        sw_psi0 = live_sw_psi
     else:
         st_p = st_p_plan
         st_psi = st_psi_plan
+        sw_p0 = sw_p_plan
+        sw_psi0 = sw_psi_plan
 
-    dx1, dy1, dz1, dpsi1 = sample_relative_footstep(pick_l_sw, step_scale=step_scale)
+    ex_bt, ex_br, ex_bc = sample_gait_bout(n, dev, dtype=dtype)
+    dx1, dy1, dz1, dpsi1, t1_ex = sample_next_step(
+        sw_p0,
+        sw_psi0,
+        st_p,
+        st_psi,
+        pick_l_sw,
+        step_scale=step_scale,
+        bout_type=ex_bt,
+        bout_cmd=ex_bc,
+        enforce_vel_continuity=False,
+    )
     u1_p, u1_psi = apply_world_rel_step(st_p, st_psi, dx1, dy1, dz1, dpsi1)
-    new_stop2_ex = torch.rand(n, device=dev) < 0.15
-    dx2, dy2, dz2, dpsi2 = sample_relative_footstep(~pick_l_sw, step_scale=step_scale, is_closing_stop=new_stop2_ex)
+    new_stop2_ex = torch.rand(n, device=dev) < 0.10
+    ex_bt2, ex_br2, ex_bc2 = _advance_bout_state(ex_bt, ex_br, ex_bc, exit_ds)
+    dx2, dy2, dz2, dpsi2, t2_ex = sample_next_step(
+        st_p,
+        st_psi,
+        u1_p,
+        u1_psi,
+        ~pick_l_sw,
+        t1_dur=t1_ex,
+        step_scale=step_scale,
+        is_closing_stop=new_stop2_ex,
+        bout_type=ex_bt2,
+        bout_cmd=ex_bc2,
+    )
     u2_p, u2_psi = apply_world_rel_step(u1_p, u1_psi, dx2, dy2, dz2, dpsi2)
 
     mode = torch.where(exit_ds, new_mode_ex, mode)
@@ -1033,11 +1676,14 @@ def _advance_plan_one_tick(
     p2_w = torch.where(exit_ds.unsqueeze(-1), u2_p, p2_w)
     psi2_w = torch.where(exit_ds, u2_psi, psi2_w)
     phi = torch.where(exit_ds, torch.zeros_like(phi), phi)
-    t1_dur = torch.where(exit_ds, sample_step_duration(n, dev, step_scale=step_scale).to(dtype=t1_dur.dtype), t1_dur)
-    t2_dur = torch.where(exit_ds, sample_step_duration(n, dev, step_scale=step_scale).to(dtype=t2_dur.dtype), t2_dur)
+    t1_dur = torch.where(exit_ds, t1_ex.to(dtype=t1_dur.dtype), t1_dur)
+    t2_dur = torch.where(exit_ds, t2_ex.to(dtype=t2_dur.dtype), t2_dur)
     stop_flag_1 = torch.where(exit_ds, torch.zeros_like(stop_flag_1), stop_flag_1)
     stop_flag_2 = torch.where(exit_ds, new_stop2_ex.to(stop_flag_2.dtype), stop_flag_2)
     retarget_done = torch.where(exit_ds, torch.zeros_like(retarget_done), retarget_done)
+    bout_type = torch.where(exit_ds, ex_bt2, bout_type)
+    bout_rem = torch.where(exit_ds, ex_br2, bout_rem)
+    bout_cmd = torch.where(exit_ds.unsqueeze(-1), ex_bc2, bout_cmd)
 
     out = dict(
         mode=mode,
@@ -1054,6 +1700,9 @@ def _advance_plan_one_tick(
         stop_flag_2=stop_flag_2,
         ds_hold_rem=ds_hold_rem,
         retarget_done=retarget_done,
+        bout_type=bout_type,
+        bout_rem=bout_rem,
+        bout_cmd=bout_cmd,
     )
     if dt_pos is not None and orig_plan is not None:
         return {
@@ -1063,10 +1712,13 @@ def _advance_plan_one_tick(
     return out
 
 
-def _plan_dict_to_step_targets(plan: dict[str, torch.Tensor]) -> FootstepStepTargets:
+def footstep_plan_to_targets(plan: dict[str, torch.Tensor]) -> FootstepStepTargets:
+    """Convert a batched footstep ``plan`` dict into a 15-field :class:`FootstepStepTargets` (pure tensor ops)."""
     is_ds = plan["mode"] == MODE_DS_STOP
     phi = torch.where(is_ds, torch.ones_like(plan["phi"]), plan["phi"].clamp(0.0, 1.0))
     t_rem = torch.where(is_ds, torch.zeros_like(phi), (1.0 - phi) * plan["t1_dur"])
+    sf1_raw = plan.get("stop_flag_1")
+    sf1 = is_ds.to(dtype=plan["stop_flag_2"].dtype) if sf1_raw is None else sf1_raw
     return FootstepStepTargets(
         mode=plan["mode"],
         p0_w=plan["p0_w"],
@@ -1079,7 +1731,342 @@ def _plan_dict_to_step_targets(plan: dict[str, torch.Tensor]) -> FootstepStepTar
         psi2_w=plan["psi2_w"],
         stop_flag_2=plan["stop_flag_2"],
         t2_dur=plan["t2_dur"],
+        stop_flag_1=sf1,
+        t1_dur=plan["t1_dur"],
+        ds_hold_rem=plan.get("ds_hold_rem"),
+        retarget_done=plan.get("retarget_done"),
     )
+
+
+_plan_dict_to_step_targets = footstep_plan_to_targets
+
+
+@torch.no_grad()
+def init_footstep_plan_state(
+    state: torch.Tensor,
+    synth_state: dict[str, torch.Tensor] | None,
+    fk: G1Kinematics | None = None,
+    *,
+    ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    step_scale: float = 1.0,
+) -> dict[str, torch.Tensor]:
+    """Initialize a complete batched footstep ``plan`` dict from replay ``synth_state`` (or synthesize via FK)."""
+    dev = state.device
+    dtype = state.dtype
+    n = state.shape[0]
+    required = {"mode", "p0_w", "psi0_w", "p1_w", "psi1_w", "p2_w", "psi2_w", "phi", "t1_dur", "t2_dur", "stop_flag_2"}
+    if synth_state is not None and required <= set(synth_state.keys()):
+        if "bout_type" in synth_state and "bout_rem" in synth_state and "bout_cmd" in synth_state:
+            bout_type = synth_state["bout_type"].to(device=dev, dtype=torch.long)
+            bout_rem = synth_state["bout_rem"].to(device=dev, dtype=torch.long)
+            bout_cmd = synth_state["bout_cmd"].to(device=dev, dtype=dtype)
+        else:
+            bout_type, bout_rem, bout_cmd = sample_gait_bout(n, dev, dtype=dtype)
+        mode_t = synth_state["mode"].to(device=dev, dtype=torch.long)
+        return {
+            "mode": mode_t,
+            "p0_w": synth_state["p0_w"].to(device=dev, dtype=dtype),
+            "psi0_w": synth_state["psi0_w"].to(device=dev, dtype=dtype),
+            "p1_w": synth_state["p1_w"].to(device=dev, dtype=dtype),
+            "psi1_w": synth_state["psi1_w"].to(device=dev, dtype=dtype),
+            "p2_w": synth_state["p2_w"].to(device=dev, dtype=dtype),
+            "psi2_w": synth_state["psi2_w"].to(device=dev, dtype=dtype),
+            "phi": synth_state["phi"].to(device=dev, dtype=dtype),
+            "t1_dur": synth_state["t1_dur"].to(device=dev, dtype=dtype),
+            "t2_dur": synth_state["t2_dur"].to(device=dev, dtype=dtype),
+            "stop_flag_1": (
+                synth_state["stop_flag_1"].to(device=dev, dtype=dtype)
+                if "stop_flag_1" in synth_state
+                else (mode_t == MODE_DS_STOP).to(dtype=dtype)
+            ),
+            "stop_flag_2": synth_state["stop_flag_2"].to(device=dev, dtype=dtype),
+            "ds_hold_rem": (
+                synth_state["ds_hold_rem"].to(device=dev, dtype=dtype)
+                if "ds_hold_rem" in synth_state
+                else torch.full((n,), 0.5, device=dev, dtype=dtype)
+            ),
+            "retarget_done": (
+                synth_state["retarget_done"].to(device=dev, dtype=torch.bool)
+                if "retarget_done" in synth_state
+                else torch.zeros(n, dtype=torch.bool, device=dev)
+            ),
+            "bout_type": bout_type,
+            "bout_rem": bout_rem,
+            "bout_cmd": bout_cmd,
+        }
+    return init_plan_state_from_robot_state(state, fk, step_scale=step_scale, ankle_poses=ankle_poses)
+
+
+def step_footstep_plan_closed_loop(
+    plan: dict[str, torch.Tensor],
+    dt: float | torch.Tensor,
+    p_l: torch.Tensor,
+    psi_l: torch.Tensor,
+    p_r: torch.Tensor,
+    psi_r: torch.Tensor,
+    *,
+    step_scale: float | torch.Tensor = 1.0,
+    retarget_prob: float | torch.Tensor = 0.0,
+    stop_trans_prob: float | torch.Tensor = 0.18,
+    _use_retarget: bool | None = None,
+) -> dict[str, torch.Tensor]:
+    """Advance ``plan`` by one tick using **detached** live sole poses for real-time SE(2) reanchoring (Audit §2 P0 #1).
+
+    Pure branchless tensor ops (no ``.item()``, ``torch.compile``-friendly). Always detaches live sole poses so
+    actor BPTT gradients cannot tamper with planned targets while preserving landing reward gradients.
+    """
+    p_l_d = p_l.detach()
+    psi_l_d = psi_l.detach()
+    p_r_d = p_r.detach()
+    psi_r_d = psi_r.detach()
+    p_sw_d = torch.where((plan["mode"] == MODE_LEFT_SWING).unsqueeze(-1), p_l_d, p_r_d)
+    return _advance_plan_one_tick(
+        plan,
+        dt,
+        step_scale=step_scale,
+        retarget_prob=retarget_prob,
+        stop_trans_prob=stop_trans_prob,
+        p_swing_curr_w=p_sw_d,
+        p_l_curr_w=p_l_d,
+        psi_l_curr_w=psi_l_d,
+        p_r_curr_w=p_r_d,
+        psi_r_curr_w=psi_r_d,
+        _use_retarget=_use_retarget,
+        _mask_inactive=isinstance(dt, torch.Tensor),
+    )
+
+
+def replan_footstep_plan_on_push(
+    plan: dict[str, torch.Tensor],
+    push_mask: torch.Tensor,
+    state: torch.Tensor,
+    p_l: torch.Tensor,
+    psi_l: torch.Tensor,
+    p_r: torch.Tensor,
+    psi_r: torch.Tensor,
+    *,
+    stand_pelvis_z: float = 0.757,
+    step_scale: float | torch.Tensor = 1.0,
+    ds_exit_vel_deadband: float = 0.12,
+    ds_exit_dcm_deadband: float = 0.06,
+) -> dict[str, torch.Tensor]:
+    """Synchronous 3D-LIPM capture-point replanning on external velocity impulses (Audit §3.1 P1 #3).
+
+    Pure branchless tensor ops (``torch.compile``-friendly, detaches all robot state/sole inputs):
+      * In ``DS-stop`` (when speed > ``ds_exit_vel_deadband`` or DCM error > ``ds_exit_dcm_deadband``):
+        exits ``DS-stop`` into an outward recovery swing step (left swings if pushed left, right if pushed right,
+        never crossing legs!) aimed at the extrapolated touchdown capture point, clamped to feasible bounds and
+        ``V_SWING_MAX * t_rec``.
+      * In swing: shifts ``p1_w`` toward the extrapolated touchdown capture point ``xi_td`` clamped to stance-relative
+        feasible bounds ``(dx, dy, dpsi)`` and remaining reachability ``V_SWING_MAX * t_rem``; releases a closing
+        stop if pushed outside the terminal stance box; updates ``p2_w`` smoothly relative to ``p1_new``.
+    """
+    mode = plan["mode"]
+    p0_w = plan["p0_w"]
+    psi0_w = plan["psi0_w"]
+    p1_w = plan["p1_w"]
+    psi1_w = plan["psi1_w"]
+    p2_w = plan["p2_w"]
+    psi2_w = plan["psi2_w"]
+    phi = plan["phi"]
+    t1_dur = plan["t1_dur"]
+    t2_dur = plan["t2_dur"]
+    stop_flag_2 = plan["stop_flag_2"]
+    stop_flag_1 = plan.get("stop_flag_1", (mode == MODE_DS_STOP).to(dtype=stop_flag_2.dtype))
+    ds_hold_rem = plan["ds_hold_rem"]
+    retarget_done = plan["retarget_done"]
+
+    dev = p0_w.device
+    dtype = p0_w.dtype
+    n = p0_w.shape[0]
+    pm = push_mask.to(device=dev, dtype=torch.bool)
+    if pm.dim() > 1:
+        pm = pm.squeeze(-1)
+
+    p_l_d = p_l.detach().to(device=dev, dtype=dtype)
+    psi_l_d = psi_l.detach().to(device=dev, dtype=dtype)
+    p_r_d = p_r.detach().to(device=dev, dtype=dtype)
+    psi_r_d = psi_r.detach().to(device=dev, dtype=dtype)
+    root_xy = state[:, 0:2].detach().to(device=dev, dtype=dtype)
+    vel_xy = state[:, 36:38].detach().to(device=dev, dtype=dtype)
+
+    omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
+    xi_0 = root_xy + vel_xy / omega_0
+    speed_xy = torch.sqrt((vel_xy ** 2).sum(-1) + 1.0e-12)
+
+    is_ds = mode == MODE_DS_STOP
+    is_sw = ~is_ds
+    ones = torch.ones(n, device=dev, dtype=dtype)
+
+    # ---- Branch A: Exit DS-stop into an outward recovery swing step ----
+    p_mid = 0.5 * (p_l_d[:, :2] + p_r_d[:, :2])
+    dcm_err_ds = torch.sqrt(((xi_0 - p_mid) ** 2).sum(-1) + 1.0e-12)
+    push_ds_exit = pm & is_ds & ((speed_xy > float(ds_exit_vel_deadband)) | (dcm_err_ds > float(ds_exit_dcm_deadband)))
+
+    cm_raw = torch.cos(psi_l_d) + torch.cos(psi_r_d)
+    sm_raw = torch.sin(psi_l_d) + torch.sin(psi_r_d)
+    inv_cm = torch.rsqrt(cm_raw * cm_raw + sm_raw * sm_raw + 1.0e-8)
+    c_mid, s_mid = cm_raw * inv_cm, sm_raw * inv_cm
+    drift_xy = xi_0 - p_mid
+    drift_y_body = -s_mid * drift_xy[:, 0] + c_mid * drift_xy[:, 1]
+    # Push toward robot LEFT (+Y) -> Left foot swings outward; push toward RIGHT (-Y) -> Right foot swings outward.
+    rec_l_sw = drift_y_body >= 0.0
+    rec_sign_y = torch.where(rec_l_sw, ones, -ones)
+    rec_mode = torch.where(rec_l_sw, torch.full_like(mode, MODE_LEFT_SWING), torch.full_like(mode, MODE_RIGHT_SWING))
+
+    rec_p0_xy = torch.where(rec_l_sw.unsqueeze(-1), p_r_d[:, :2], p_l_d[:, :2])
+    rec_p0_z = torch.where(rec_l_sw, p1_w[:, 2], p0_w[:, 2])
+    rec_p0 = torch.cat([rec_p0_xy, rec_p0_z.unsqueeze(-1)], dim=-1)
+    rec_psi0 = torch.where(rec_l_sw, psi_r_d, psi_l_d)
+    rec_sw_xy = torch.where(rec_l_sw.unsqueeze(-1), p_l_d[:, :2], p_r_d[:, :2])
+
+    t1_rec = torch.full((n,), 0.36, device=dev, dtype=dtype).clamp(STEP_T_MIN, STEP_T_MAX)
+    t2_rec = torch.full((n,), 0.40, device=dev, dtype=dtype).clamp(STEP_T_MIN, STEP_T_MAX)
+    xi_td_ds = rec_p0_xy + torch.exp(omega_0 * t1_rec).clamp(max=8.0).unsqueeze(-1) * (xi_0 - rec_p0_xy)
+
+    c0_r, s0_r = torch.cos(rec_psi0), torch.sin(rec_psi0)
+    rel_ds = _rot2d_inv(c0_r, s0_r, xi_td_ds - rec_p0_xy)
+    dx_ds = rel_ds[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    lat_ds = (rec_sign_y * rel_ds[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
+    dy_ds = rec_sign_y * lat_ds
+    wx_r1, wy_r1 = _rot2d_fwd(rec_psi0, dx_ds, dy_ds)
+    cand_ds_xy = torch.stack([rec_p0_xy[:, 0] + wx_r1, rec_p0_xy[:, 1] + wy_r1], dim=-1)
+    rad_ds = V_SWING_MAX * t1_rec
+    d_sw_ds = cand_ds_xy - rec_sw_xy
+    dist_ds = torch.sqrt((d_sw_ds ** 2).sum(-1) + 1.0e-12)
+    cand_ds_xy = rec_sw_xy + d_sw_ds * torch.minimum(ones, rad_ds / dist_ds).unsqueeze(-1)
+    # Re-project inside stance-relative no-crossover box
+    rel_ds2 = _rot2d_inv(c0_r, s0_r, cand_ds_xy - rec_p0_xy)
+    dx_ds2 = rel_ds2[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    dy_ds2 = rec_sign_y * (rec_sign_y * rel_ds2[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
+    rec_p1, rec_psi1 = apply_world_rel_step(rec_p0, rec_psi0, dx_ds2, dy_ds2, torch.zeros_like(dx_ds2), torch.zeros_like(dx_ds2))
+    # Smooth closing step u_2 beside recovery u_1
+    rec_p2, rec_psi2 = apply_world_rel_step(
+        rec_p1,
+        rec_psi1,
+        torch.zeros_like(dx_ds2),
+        -rec_sign_y * NOMINAL_STANCE_WIDTH,
+        torch.zeros_like(dx_ds2),
+        torch.zeros_like(dx_ds2),
+    )
+
+    # ---- Branch B: Mid-swing DCM capture-point replanning ----
+    sw_is_l = mode == MODE_LEFT_SWING
+    sw_sign_y = torch.where(sw_is_l, ones, -ones)
+    p_sw_live = torch.where(sw_is_l.unsqueeze(-1), p_l_d, p_r_d)
+    t_rem = ((1.0 - phi.clamp(0.0, 1.0)) * t1_dur.clamp(min=STEP_T_MIN)).clamp(min=0.0)
+    raw_rad = V_SWING_MAX * t_rem
+
+    xi_td_sw = p0_w[:, :2] + torch.exp(omega_0 * t_rem).clamp(max=8.0).unsqueeze(-1) * (xi_0 - p0_w[:, :2])
+    c0_s, s0_s = torch.cos(psi0_w), torch.sin(psi0_w)
+    rel_xi = _rot2d_inv(c0_s, s0_s, xi_td_sw - p0_w[:, :2])
+
+    was_stop1 = stop_flag_1 > 0.5
+    s_eff = _clamp_step_scale(step_scale, dev, dtype)
+    s_stop = s_eff.clamp(min=0.4) if isinstance(s_eff, torch.Tensor) else max(0.4, float(s_eff))
+    dx_stop_lim = ones * (0.08 * s_stop)
+    # Release closing-stop if push knocked capture point outside terminal stance tolerance
+    release_stop1 = was_stop1 & ((rel_xi[:, 0].abs() > (dx_stop_lim + 0.04)) | ((sw_sign_y * rel_xi[:, 1] - NOMINAL_STANCE_WIDTH).abs() > 0.05))
+    keep_stop1 = was_stop1 & (~release_stop1)
+
+    dx_sw = rel_xi[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    lat_sw = (sw_sign_y * rel_xi[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
+    dx_sw = torch.where(keep_stop1, torch.maximum(torch.minimum(rel_xi[:, 0], dx_stop_lim), -dx_stop_lim), dx_sw)
+    lat_sw = torch.where(keep_stop1, (sw_sign_y * rel_xi[:, 1]).clamp(0.22, 0.26), lat_sw)
+    wx_s1, wy_s1 = _rot2d_fwd(psi0_w, dx_sw, sw_sign_y * lat_sw)
+    des_sw_xy = torch.stack([p0_w[:, 0] + wx_s1, p0_w[:, 1] + wy_s1], dim=-1)
+
+    d_from_sw = des_sw_xy - p_sw_live[:, :2]
+    dist_sw = torch.sqrt((d_from_sw ** 2).sum(-1) + 1.0e-12)
+    clamped_sw_xy = p_sw_live[:, :2] + d_from_sw * torch.minimum(ones, raw_rad / dist_sw).unsqueeze(-1)
+    rel_sw2 = _rot2d_inv(c0_s, s0_s, clamped_sw_xy - p0_w[:, :2])
+    dx_sw2 = rel_sw2[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
+    lat_sw2 = (sw_sign_y * rel_sw2[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
+    dx_sw2 = torch.where(keep_stop1, torch.maximum(torch.minimum(rel_sw2[:, 0], dx_stop_lim), -dx_stop_lim), dx_sw2)
+    lat_sw2 = torch.where(keep_stop1, (sw_sign_y * rel_sw2[:, 1]).clamp(0.22, 0.26), lat_sw2)
+    wx_s2, wy_s2 = _rot2d_fwd(psi0_w, dx_sw2, sw_sign_y * lat_sw2)
+    cand_sw_xy = torch.stack([p0_w[:, 0] + wx_s2, p0_w[:, 1] + wy_s2], dim=-1)
+
+    reach_ok = ((cand_sw_xy - p_sw_live[:, :2]) ** 2).sum(-1) <= (raw_rad + 1.0e-5) ** 2
+    push_sw = pm & is_sw & (t_rem > 0.02) & reach_ok
+
+    p1_sw_new = torch.cat([cand_sw_xy, p1_w[:, 2:3]], dim=-1)
+    rel_yaw_sw = _wrap_angle(psi1_w - psi0_w)
+    rel_yaw_sw = sw_sign_y * (sw_sign_y * rel_yaw_sw).clamp(-0.22, STEP_DYAW_MAX)
+    rel_yaw_sw = torch.where(keep_stop1, rel_yaw_sw.clamp(-0.08, 0.08), rel_yaw_sw)
+    psi1_sw_new = _wrap_angle(psi0_w + rel_yaw_sw)
+
+    # Smoothly adjust u_2 relative to updated u_1 (preserving relative displacement, clamped + feasible)
+    next_sign_y = -sw_sign_y
+    c1_old, s1_old = torch.cos(psi1_w), torch.sin(psi1_w)
+    rel2 = _rot2d_inv(c1_old, s1_old, p2_w[:, :2] - p1_w[:, :2])
+    dpsi2_old = _wrap_angle(psi2_w - psi1_w)
+    # If closing stop was released, place recovery u_2 neatly beside p1_sw_new as a closing step
+    dx2_in = torch.where(release_stop1, torch.zeros_like(rel2[:, 0]), rel2[:, 0])
+    dy2_in = torch.where(release_stop1, next_sign_y * NOMINAL_STANCE_WIDTH, rel2[:, 1])
+    dpsi2_in = torch.where(release_stop1, torch.zeros_like(dpsi2_old), dpsi2_old)
+    sf2_sw_bool = (stop_flag_2 > 0.5) | release_stop1 | keep_stop1
+    dx2_f, dy2_f, dz2_f, dpsi2_f, t2_sw_new = enforce_step_feasibility(
+        p0_w,
+        psi0_w,
+        p1_sw_new,
+        psi1_sw_new,
+        dx2_in,
+        dy2_in,
+        p2_w[:, 2] - p1_w[:, 2],
+        dpsi2_in,
+        t2_dur,
+        ~sw_is_l,
+        t_prev_dur=t1_dur,
+        is_closing_stop=sf2_sw_bool,
+        step_scale=step_scale,
+        stand_pelvis_z=stand_pelvis_z,
+        enforce_vel_continuity=False,
+    )
+    p2_sw_cand, psi2_sw_cand = apply_world_rel_step(p1_sw_new, psi1_sw_new, dx2_f, dy2_f, dz2_f, dpsi2_f)
+    p2_sw_new = torch.where(keep_stop1.unsqueeze(-1), p0_w, p2_sw_cand)
+    psi2_sw_new = torch.where(keep_stop1, psi0_w, psi2_sw_cand)
+    sf1_sw_new = keep_stop1.to(dtype=stop_flag_1.dtype)
+    sf2_sw_new = sf2_sw_bool.to(dtype=stop_flag_2.dtype)
+
+    # Combine Branch B (swing replan) and Branch A (DS-stop exit)
+    out_mode = torch.where(push_ds_exit, rec_mode, mode)
+    out_p0 = torch.where(push_ds_exit.unsqueeze(-1), rec_p0, p0_w)
+    out_psi0 = torch.where(push_ds_exit, rec_psi0, psi0_w)
+    out_p1 = torch.where(push_ds_exit.unsqueeze(-1), rec_p1, torch.where(push_sw.unsqueeze(-1), p1_sw_new, p1_w))
+    out_psi1 = torch.where(push_ds_exit, rec_psi1, torch.where(push_sw, psi1_sw_new, psi1_w))
+    out_p2 = torch.where(push_ds_exit.unsqueeze(-1), rec_p2, torch.where(push_sw.unsqueeze(-1), p2_sw_new, p2_w))
+    out_psi2 = torch.where(push_ds_exit, rec_psi2, torch.where(push_sw, psi2_sw_new, psi2_w))
+    out_phi = torch.where(push_ds_exit, torch.zeros_like(phi), phi)
+    out_t1 = torch.where(push_ds_exit, t1_rec.to(dtype=t1_dur.dtype), t1_dur)
+    out_t2 = torch.where(
+        push_ds_exit,
+        t2_rec.to(dtype=t2_dur.dtype),
+        torch.where(push_sw, t2_sw_new.to(dtype=t2_dur.dtype), t2_dur),
+    )
+    out_sf1 = torch.where(push_ds_exit, torch.zeros_like(stop_flag_1), torch.where(push_sw, sf1_sw_new, stop_flag_1))
+    out_sf2 = torch.where(push_ds_exit, torch.ones_like(stop_flag_2), torch.where(push_sw, sf2_sw_new, stop_flag_2))
+    out_ds_rem = torch.where(push_ds_exit, torch.zeros_like(ds_hold_rem), ds_hold_rem)
+    out_ret = torch.where(push_ds_exit, torch.zeros_like(retarget_done), retarget_done | push_sw)
+
+    out = dict(plan)
+    out.update(
+        mode=out_mode,
+        p0_w=out_p0,
+        psi0_w=out_psi0,
+        p1_w=out_p1,
+        psi1_w=out_psi1,
+        p2_w=out_p2,
+        psi2_w=out_psi2,
+        phi=out_phi,
+        t1_dur=out_t1,
+        t2_dur=out_t2,
+        stop_flag_1=out_sf1,
+        stop_flag_2=out_sf2,
+        ds_hold_rem=out_ds_rem,
+        retarget_done=out_ret,
+    )
+    return out
 
 
 def _make_open_loop_step_fn(use_retarget: bool):
@@ -1100,6 +2087,9 @@ def _make_open_loop_step_fn(use_retarget: bool):
         stop_flag_2: torch.Tensor,
         ds_hold_rem: torch.Tensor,
         retarget_done: torch.Tensor,
+        bout_type: torch.Tensor,
+        bout_rem: torch.Tensor,
+        bout_cmd: torch.Tensor,
         dt_t: torch.Tensor,
         step_scale_t: torch.Tensor,
         retarget_prob_t: torch.Tensor,
@@ -1120,6 +2110,9 @@ def _make_open_loop_step_fn(use_retarget: bool):
                 "stop_flag_2": stop_flag_2,
                 "ds_hold_rem": ds_hold_rem,
                 "retarget_done": retarget_done,
+                "bout_type": bout_type,
+                "bout_rem": bout_rem,
+                "bout_cmd": bout_cmd,
             },
             dt_t,
             step_scale=step_scale_t,
@@ -1131,22 +2124,25 @@ def _make_open_loop_step_fn(use_retarget: bool):
         phi_tgt = torch.where(is_ds, torch.ones_like(nxt["phi"]), nxt["phi"].clamp(0.0, 1.0))
         t_rem = torch.where(is_ds, torch.zeros_like(phi_tgt), (1.0 - phi_tgt) * nxt["t1_dur"])
         return (
-            nxt["mode"],
-            nxt["p0_w"],
-            nxt["psi0_w"],
-            nxt["p1_w"],
-            nxt["psi1_w"],
-            nxt["p2_w"],
-            nxt["psi2_w"],
-            nxt["phi"],
-            nxt["t1_dur"],
-            nxt["t2_dur"],
-            nxt["stop_flag_1"],
-            nxt["stop_flag_2"],
-            nxt["ds_hold_rem"],
-            nxt["retarget_done"],
-            phi_tgt,
-            t_rem,
+            nxt["mode"],          # 0
+            nxt["p0_w"],          # 1
+            nxt["psi0_w"],        # 2
+            nxt["p1_w"],          # 3
+            nxt["psi1_w"],        # 4
+            nxt["p2_w"],          # 5
+            nxt["psi2_w"],        # 6
+            nxt["phi"],           # 7
+            nxt["t1_dur"],        # 8
+            nxt["t2_dur"],        # 9
+            nxt["stop_flag_1"],   # 10
+            nxt["stop_flag_2"],   # 11
+            nxt["ds_hold_rem"],   # 12
+            nxt["retarget_done"], # 13
+            nxt["bout_type"],     # 14
+            nxt["bout_rem"],      # 15
+            nxt["bout_cmd"],      # 16
+            phi_tgt,              # 17
+            t_rem,                # 18
         )
 
     return _open_loop_step
@@ -1202,42 +2198,11 @@ def rollout_footstep_horizon(
     staying eager on CPU. Pass ``compile_mode="default"`` to opt into compilation explicitly or ``None`` for eager.
     """
     dev = start_state.device
-    dtype = start_state.dtype
-    n = start_state.shape[0]
-    required = {"mode", "p0_w", "psi0_w", "p1_w", "psi1_w", "p2_w", "psi2_w", "phi", "t1_dur", "t2_dur", "stop_flag_2"}
-    if synth_state is not None and required <= set(synth_state.keys()):
-        plan = {
-            "mode": synth_state["mode"].to(device=dev, dtype=torch.long),
-            "p0_w": synth_state["p0_w"].to(device=dev, dtype=dtype),
-            "psi0_w": synth_state["psi0_w"].to(device=dev, dtype=dtype),
-            "p1_w": synth_state["p1_w"].to(device=dev, dtype=dtype),
-            "psi1_w": synth_state["psi1_w"].to(device=dev, dtype=dtype),
-            "p2_w": synth_state["p2_w"].to(device=dev, dtype=dtype),
-            "psi2_w": synth_state["psi2_w"].to(device=dev, dtype=dtype),
-            "phi": synth_state["phi"].to(device=dev, dtype=dtype),
-            "t1_dur": synth_state["t1_dur"].to(device=dev, dtype=dtype),
-            "t2_dur": synth_state["t2_dur"].to(device=dev, dtype=dtype),
-            "stop_flag_1": (
-                synth_state["stop_flag_1"].to(device=dev, dtype=dtype)
-                if "stop_flag_1" in synth_state
-                else torch.zeros(n, device=dev, dtype=dtype)
-            ),
-            "stop_flag_2": synth_state["stop_flag_2"].to(device=dev, dtype=dtype),
-            "ds_hold_rem": (
-                synth_state["ds_hold_rem"].to(device=dev, dtype=dtype)
-                if "ds_hold_rem" in synth_state
-                else torch.full((n,), 0.5, device=dev, dtype=dtype)
-            ),
-            "retarget_done": (
-                synth_state["retarget_done"].to(device=dev, dtype=torch.bool)
-                if "retarget_done" in synth_state
-                else torch.zeros(n, dtype=torch.bool, device=dev)
-            ),
-        }
-    else:
-        plan = init_plan_state_from_robot_state(start_state, fk, step_scale=step_scale, ankle_poses=ankle_poses)
+    plan = init_footstep_plan_state(
+        start_state, synth_state, fk, ankle_poses=ankle_poses, step_scale=step_scale
+    )
 
-    st0 = _plan_dict_to_step_targets(plan)
+    st0 = footstep_plan_to_targets(plan)
     steps = [st0]
     dt_f = float(dt)
     if horizon > 0 and not (dt_f > 0.0):
@@ -1265,6 +2230,9 @@ def rollout_footstep_horizon(
                 plan["stop_flag_2"],
                 plan["ds_hold_rem"],
                 plan["retarget_done"],
+                plan["bout_type"],
+                plan["bout_rem"],
+                plan["bout_cmd"],
             )
             for _ in range(horizon):
                 try:
@@ -1276,7 +2244,7 @@ def rollout_footstep_horizon(
                         _COMPILED_OPEN_LOOP_STEP_CACHE[cache_key] = eager_fn
                     step_fn = eager_fn
                     step_out = step_fn(*state_tuple, dt_t, step_scale_t, retarget_prob_t)
-                state_tuple = step_out[:14]
+                state_tuple = step_out[:17]
                 steps.append(
                     FootstepStepTargets(
                         mode=step_out[0],
@@ -1284,12 +2252,16 @@ def rollout_footstep_horizon(
                         psi0_w=step_out[2],
                         p1_w=step_out[3],
                         psi1_w=step_out[4],
-                        phi=step_out[14],
-                        t_rem=step_out[15],
+                        phi=step_out[17],
+                        t_rem=step_out[18],
                         p2_w=step_out[5],
                         psi2_w=step_out[6],
                         stop_flag_2=step_out[11],
                         t2_dur=step_out[9],
+                        stop_flag_1=step_out[10],
+                        t1_dur=step_out[8],
+                        ds_hold_rem=step_out[12],
+                        retarget_done=step_out[13],
                     )
                 )
         else:
@@ -1301,7 +2273,7 @@ def rollout_footstep_horizon(
                     retarget_prob=retarget_prob,
                     _mask_inactive=False,
                 )
-                steps.append(_plan_dict_to_step_targets(plan))
+                steps.append(footstep_plan_to_targets(plan))
 
     return FootstepHorizonTargets(
         mode=torch.stack([st.mode for st in steps], dim=0),
@@ -1315,6 +2287,10 @@ def rollout_footstep_horizon(
         psi2_w=torch.stack([st.psi2_w for st in steps], dim=0),
         stop_flag_2=torch.stack([st.stop_flag_2 for st in steps], dim=0),
         t2_dur=torch.stack([st.t2_dur for st in steps], dim=0),
+        stop_flag_1=torch.stack([st.stop_flag_1 for st in steps if st.stop_flag_1 is not None], dim=0),
+        t1_dur=torch.stack([st.t1_dur for st in steps if st.t1_dur is not None], dim=0),
+        ds_hold_rem=torch.stack([st.ds_hold_rem for st in steps if st.ds_hold_rem is not None], dim=0),
+        retarget_done=torch.stack([st.retarget_done for st in steps if st.retarget_done is not None], dim=0),
     )
 
 
@@ -1402,7 +2378,16 @@ class FootstepWalkCommand(CommandTerm):
             stop_flag_2=torch.ones((n,), dtype=torch.float32, device=dev),
             ds_hold_rem=torch.full((n,), 0.50, dtype=torch.float32, device=dev),
             retarget_done=torch.zeros((n,), dtype=torch.bool, device=dev),
+            bout_type=torch.full((n,), BOUT_MIXED_RANDOM, dtype=torch.long, device=dev),
+            bout_rem=torch.zeros((n,), dtype=torch.long, device=dev),
+            bout_cmd=torch.zeros((n, 4), dtype=torch.float32, device=dev),
         )
+
+        # Shared per-env reset sole XY cache for SpatialFootTribology step-0 accuracy before sim.forward().
+        self._reset_foot_xy_l = torch.zeros((n, 2), dtype=torch.float32, device=dev)
+        self._reset_foot_xy_r = torch.zeros((n, 2), dtype=torch.float32, device=dev)
+        self._reset_foot_step = torch.full((n,), -1, dtype=torch.long, device=dev)
+        env._sm_reset_foot_xy_local = (self._reset_foot_xy_l, self._reset_foot_xy_r, self._reset_foot_step)
 
         for k in ("error_foot_xy", "error_foot_yaw", "error_td_xy", "error_td_yaw", "error_td_valid", "step_scale"):
             self.metrics[k] = torch.zeros(n, dtype=torch.float32, device=dev)
@@ -1415,8 +2400,78 @@ class FootstepWalkCommand(CommandTerm):
         self.retarget_prob = float(max(0.0, min(0.5, retarget_prob)))
         self.metrics["step_scale"][:] = self.step_scale
 
+    @torch.no_grad()
+    def replan_on_push(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        root_lin_vel_w: torch.Tensor | None = None,
+    ) -> None:
+        """Synchronously trigger 3D-LIPM DCM replanning (and exit ``DS-stop`` if needed) on pushed ``env_ids``."""
+        if self.forced_g_step is not None:
+            return
+        ids = env_ids.to(device=self.device, dtype=torch.long).reshape(-1)
+        m = ids.numel()
+        if m == 0:
+            return
+        self._clear_step_caches()
+
+        origins = self._env.scene.env_origins[ids]
+        pos_w = self.robot.data.body_link_pos_w[ids]
+        quat_w = self.robot.data.body_link_quat_w[ids]
+        p_l, _, _, psi_l = sole_center_and_heading_from_ankle(
+            pos_w[:, self.left_ankle_idx, :] - origins,
+            quat_w[:, self.left_ankle_idx, :],
+        )
+        p_r, _, _, psi_r = sole_center_and_heading_from_ankle(
+            pos_w[:, self.right_ankle_idx, :] - origins,
+            quat_w[:, self.right_ankle_idx, :],
+        )
+
+        # Build minimal (m, 71) state carrying fresh post-push root XY and horizontal velocity.
+        has_mj_q = (
+            hasattr(self.robot, "indexing")
+            and hasattr(self.robot.data, "data")
+            and hasattr(self.robot.data.data, "qpos")
+            and hasattr(self.robot.data.data, "qvel")
+        )
+        if has_mj_q:
+            q_adr = self.robot.indexing.free_joint_q_adr
+            root_pos_loc = self.robot.data.data.qpos[:][ids][:, q_adr[0:3]] - origins
+            if root_lin_vel_w is None:
+                v_adr = self.robot.indexing.free_joint_v_adr
+                vel_w = self.robot.data.data.qvel[:][ids][:, v_adr[0:3]]
+            else:
+                vel_w = root_lin_vel_w.to(device=self.device, dtype=root_pos_loc.dtype)
+        else:
+            root_pos_loc = self.robot.data.root_link_pos_w[ids] - origins
+            vel_w = (
+                self.robot.data.root_link_lin_vel_w[ids]
+                if root_lin_vel_w is None
+                else root_lin_vel_w.to(device=self.device, dtype=root_pos_loc.dtype)
+            )
+        state_min = torch.zeros((m, 71), device=self.device, dtype=self.plan["p0_w"].dtype)
+        state_min[:, 0:3] = root_pos_loc.to(dtype=state_min.dtype)
+        state_min[:, 36:39] = vel_w[:, 0:3].to(dtype=state_min.dtype)
+
+        sub = {k: v[ids] for k, v in self.plan.items()}
+        upd = replan_footstep_plan_on_push(
+            sub,
+            torch.ones(m, dtype=torch.bool, device=self.device),
+            state_min,
+            p_l,
+            psi_l,
+            p_r,
+            psi_r,
+            stand_pelvis_z=self.stand_pelvis_z,
+            step_scale=self.step_scale,
+        )
+        for k, v in upd.items():
+            if k in self.plan:
+                self.plan[k][ids] = v
+
     def current_step_targets(self) -> FootstepStepTargets:
-        return _plan_dict_to_step_targets(self.plan)
+        return footstep_plan_to_targets(self.plan)
 
     def imagination_state(self) -> dict[str, torch.Tensor]:
         return {k: v.clone() for k, v in self.plan.items()}
@@ -1536,6 +2591,7 @@ class FootstepWalkCommand(CommandTerm):
         p_st = torch.where(is_l_sw.unsqueeze(-1), p_r, p_l)
         c_st = torch.where(is_l_sw, cos_r, cos_l)
         s_st = torch.where(is_l_sw, sin_r, sin_l)
+        dz1_ov = (st.p1_w[..., 2] - st.p0_w[..., 2]) if getattr(self.cfg, "use_target_dz", True) else None
         return encode_g_step_torch(
             mode=st.mode,
             p_stance_w=p_st,
@@ -1549,6 +2605,7 @@ class FootstepWalkCommand(CommandTerm):
             stop_flag_2=st.stop_flag_2,
             cos_stance=c_st,
             sin_stance=s_st,
+            dz1_override=dz1_ov,
         )
 
     @property
@@ -1653,16 +2710,23 @@ class FootstepWalkCommand(CommandTerm):
         if hi > lo:
             joint_pos = joint_pos + sample_uniform(lo, hi, joint_pos.shape, device=dev)
 
-        joint_pos_29 = self._write_state_to_sim(
-            env_ids, root_pos, root_ori, root_lin_vel, root_ang_vel, joint_pos, joint_vel
-        )
+        # Clip to soft joint limits and guard spawn foot distance >= MIN_LATERAL_CLEARANCE (0.15 m) & floor clearance
+        # before writing to sim once (eliminates 5% reset foot overlap & flat penetration, Audit §4 P2).
+        if self._locked:
+            jp_chk = joint_pos[:, self._slots]
+            limits = self.robot.data.soft_joint_pos_limits[env_ids]
+            jp_chk = torch.clip(jp_chk, limits[:, :, 0], limits[:, :, 1])
+            joint_pos_pre = torch.zeros((m, 29), dtype=joint_pos.dtype, device=dev)
+            joint_pos_pre[:, self._slots] = jp_chk
+        else:
+            limits = self.robot.data.soft_joint_pos_limits[env_ids]
+            joint_pos_pre = torch.clip(joint_pos, limits[:, :, 0], limits[:, :, 1])
 
-        # Initialize footstep plan via direct FK on the freshly written state (sim.forward() runs AFTER _reset_idx()).
         qpos_local = torch.cat(
             [
                 (root_pos - origins).to(dtype=self._fk.dtype),
                 root_ori.to(dtype=self._fk.dtype),
-                joint_pos_29.to(dtype=self._fk.dtype),
+                joint_pos_pre.to(dtype=self._fk.dtype),
             ],
             dim=-1,
         )
@@ -1673,22 +2737,95 @@ class FootstepWalkCommand(CommandTerm):
                 left_body_idx=self._fk_left_ankle_idx,
                 right_body_idx=self._fk_right_ankle_idx,
             )
+            foot_sep = torch.norm(p_l[:, :2] - p_r[:, :2], dim=-1)
+            too_close = foot_sep < MIN_LATERAL_CLEARANCE
+            if hi > lo:
+                # Reset leg roll/yaw joints (1=L_hip_roll, 2=L_hip_yaw, 5=L_ankle_roll, 7/8/11=R) back to stand_ref
+                # on rows where random joint noise squeezed feet closer than MIN_LATERAL_CLEARANCE (branchless!).
+                ref_j = self._stand_ref_71[7:36].unsqueeze(0).expand(m, 29)
+                for jid in (1, 2, 5, 7, 8, 11):
+                    joint_pos[:, jid] = torch.where(too_close, ref_j[:, jid], joint_pos[:, jid])
+                    joint_pos_pre[:, jid] = torch.where(too_close, ref_j[:, jid], joint_pos_pre[:, jid])
+                qpos_local2 = torch.cat(
+                    [
+                        (root_pos - origins).to(dtype=self._fk.dtype),
+                        root_ori.to(dtype=self._fk.dtype),
+                        joint_pos_pre.to(dtype=self._fk.dtype),
+                    ],
+                    dim=-1,
+                )
+                p_l2, psi_l2, p_r2, psi_r2 = fk_sole_centers_and_yaw(
+                    qpos_local2,
+                    self._fk,
+                    left_body_idx=self._fk_left_ankle_idx,
+                    right_body_idx=self._fk_right_ankle_idx,
+                )
+                p_l = torch.where(too_close.unsqueeze(-1), p_l2, p_l)
+                psi_l = torch.where(too_close, psi_l2, psi_l)
+                p_r = torch.where(too_close.unsqueeze(-1), p_r2, p_r)
+                psi_r = torch.where(too_close, psi_r2, psi_r)
+            min_sole_z = torch.minimum(p_l[:, 2], p_r[:, 2])
+            z_lift = (float(self.cfg.reset_z_offset) - min_sole_z).clamp(min=0.0)
+            # Only lift rows where sole penetrated below 0.0 (avoid shifting rows already above floor).
+            root_pos[:, 2] = root_pos[:, 2] + torch.where(min_sole_z < 0.0, (-min_sole_z).clamp(max=0.08), torch.zeros_like(z_lift))
+
+        self._write_state_to_sim(
+            env_ids, root_pos, root_ori, root_lin_vel, root_ang_vel, joint_pos, joint_vel
+        )
+        p_l = p_l.to(dtype=torch.float32)
+        p_r = p_r.to(dtype=torch.float32)
+        psi_l = psi_l.to(dtype=torch.float32)
+        psi_r = psi_r.to(dtype=torch.float32)
         p_l[:, 2] = 0.0
         p_r[:, 2] = 0.0
+
+        # Publish exact post-reset sole XY for SpatialFootTribology.reset() (runs before sim.forward()).
+        if hasattr(self, "_reset_foot_xy_l"):
+            self._reset_foot_xy_l[env_ids] = p_l[:, :2]
+            self._reset_foot_xy_r[env_ids] = p_r[:, :2]
+            cur_step = getattr(self._env, "_sim_step_counter", None)
+            self._reset_foot_step[env_ids] = -1 if cur_step is None else int(cur_step)
 
         is_ds = torch.rand(m, device=dev) < float(self.cfg.ds_spawn_prob)
         is_l_sw = (~is_ds) & (torch.rand(m, device=dev) < 0.5)
         mode = torch.where(is_ds, MODE_DS_STOP, torch.where(is_l_sw, MODE_LEFT_SWING, MODE_RIGHT_SWING)).to(torch.long)
         p0_w = torch.where(is_l_sw.unsqueeze(-1), p_r, p_l)
         psi0_w = torch.where(is_l_sw, psi_r, psi_l)
+        p_sw0 = torch.where(is_l_sw.unsqueeze(-1), p_l, p_r)
+        psi_sw0 = torch.where(is_l_sw, psi_l, psi_r)
 
-        stop2 = (~is_ds) & (torch.rand(m, device=dev) < 0.18)
-        dx1, dy1, dz1, dpsi1 = sample_relative_footstep(is_l_sw, step_scale=self.step_scale)
+        bout_type, bout_rem, bout_cmd = sample_gait_bout(m, dev, dtype=torch.float32)
+        stop2 = (~is_ds) & (torch.rand(m, device=dev) < 0.12)
+        dx1, dy1, dz1, dpsi1, t1_dur = sample_next_step(
+            p_sw0,
+            psi_sw0,
+            p0_w,
+            psi0_w,
+            is_l_sw,
+            step_scale=self.step_scale,
+            bout_type=bout_type,
+            bout_cmd=bout_cmd,
+            stand_pelvis_z=self.stand_pelvis_z,
+            enforce_vel_continuity=False,
+        )
         p1_step, psi1_step = apply_world_rel_step(p0_w, psi0_w, dx1, dy1, dz1, dpsi1)
         p1_w = torch.where(is_ds.unsqueeze(-1), p_r, p1_step)
         psi1_w = torch.where(is_ds, psi_r, psi1_step)
 
-        dx2, dy2, dz2, dpsi2 = sample_relative_footstep(~is_l_sw, step_scale=self.step_scale, is_closing_stop=stop2)
+        bt2, br2, bc2 = _advance_bout_state(bout_type, bout_rem, bout_cmd, ~is_ds)
+        dx2, dy2, dz2, dpsi2, t2_dur = sample_next_step(
+            p0_w,
+            psi0_w,
+            p1_w,
+            psi1_w,
+            ~is_l_sw,
+            t1_dur=t1_dur,
+            step_scale=self.step_scale,
+            is_closing_stop=stop2,
+            bout_type=bt2,
+            bout_cmd=bc2,
+            stand_pelvis_z=self.stand_pelvis_z,
+        )
         p2_step, psi2_step = apply_world_rel_step(p1_w, psi1_w, dx2, dy2, dz2, dpsi2)
         wx_ds, wy_ds = _rot2d_fwd(psi1_w, torch.zeros_like(psi1_w), torch.full_like(psi1_w, NOMINAL_STANCE_WIDTH))
         p2_ds = torch.stack([p1_w[:, 0] + wx_ds, p1_w[:, 1] + wy_ds, p1_w[:, 2]], dim=-1)
@@ -1703,12 +2840,15 @@ class FootstepWalkCommand(CommandTerm):
         self.plan["p2_w"][env_ids] = p2_w
         self.plan["psi2_w"][env_ids] = psi2_w
         self.plan["phi"][env_ids] = torch.where(is_ds, torch.ones(m, device=dev), torch.zeros(m, device=dev))
-        self.plan["t1_dur"][env_ids] = sample_step_duration(m, dev, step_scale=self.step_scale)
-        self.plan["t2_dur"][env_ids] = sample_step_duration(m, dev, step_scale=self.step_scale)
+        self.plan["t1_dur"][env_ids] = t1_dur
+        self.plan["t2_dur"][env_ids] = t2_dur
         self.plan["stop_flag_1"][env_ids] = is_ds.to(torch.float32)
         self.plan["stop_flag_2"][env_ids] = (is_ds | stop2).to(torch.float32)
         self.plan["ds_hold_rem"][env_ids] = torch.where(is_ds, 0.35 + 0.65 * torch.rand(m, device=dev), torch.zeros(m, device=dev))
         self.plan["retarget_done"][env_ids] = False
+        self.plan["bout_type"][env_ids] = bt2
+        self.plan["bout_rem"][env_ids] = br2
+        self.plan["bout_cmd"][env_ids] = bc2
 
         self.metrics["error_td_xy"][env_ids] = 0.0
         self.metrics["error_td_yaw"][env_ids] = 0.0
@@ -1883,6 +3023,7 @@ class FootstepWalkCommandCfg(CommandTermCfg):
     initial_step_scale: float = 0.50
     initial_retarget_prob: float = 0.0
     stand_pelvis_z: float | None = 0.757
+    use_target_dz: bool = True
     locked_joint_ids: tuple[int, ...] = ()
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
 
