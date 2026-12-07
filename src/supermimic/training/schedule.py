@@ -6,8 +6,25 @@ import math
 from dataclasses import dataclass
 
 
-def cosine_lr(step: int, total_steps: int, base_lr: float, final_ratio: float = 0.03, decay_fraction: float = 250_000 / 320_000) -> float:
+def cosine_lr(
+    step: int,
+    total_steps: int,
+    base_lr: float,
+    final_ratio: float = 0.03,
+    decay_fraction: float = 250_000 / 320_000,
+    warmup_steps: int = 0,
+) -> float:
     decay_steps = max(1, int(total_steps * decay_fraction))
+    w = max(0, int(warmup_steps))
+    if w > 0:
+        eff_w = min(w, decay_steps)
+        if step < eff_w:
+            frac = max(0.0, float(step)) / float(eff_w)
+            return base_lr * (0.05 + 0.95 * frac)
+        if step >= decay_steps:
+            return base_lr * final_ratio
+        cos = 0.5 * (1.0 + math.cos(math.pi * (step - eff_w) / max(1, decay_steps - eff_w)))
+        return base_lr * (final_ratio + (1.0 - final_ratio) * cos)
     if step >= decay_steps:
         return base_lr * final_ratio
     cos = 0.5 * (1.0 + math.cos(math.pi * step / decay_steps))
@@ -112,9 +129,11 @@ def free_walk_curriculum_at(
 class FootstepCurriculumCfg:
     """Iteration-progress driven continuous cosine curriculum for discrete ``footstep_walk``."""
 
+    enable_push: bool = False
     phase1_end: float = 0.25
     phase2_end: float = 0.60
-    w_amp_start: float = 0.80
+    ramp_end: float = 0.72
+    w_amp_start: float = 0.20
     w_amp_end: float = 0.15
     step_scale_start: float = 0.45
     step_scale_mid: float = 0.75
@@ -155,10 +174,11 @@ def footstep_walk_curriculum_at(
     u = min(1.0, max(0.0, float(iteration) / float(max(1, total_iterations))))
     p1 = float(c.phase1_end)
     p2 = float(c.phase2_end)
+    ramp_end = max(p2, min(1.0, float(c.ramp_end)))
 
     s1 = _smooth_cosine(u, 0.0, p1)
     s2 = _smooth_cosine(u, p1, p2)
-    s3 = _smooth_cosine(u, p2, 1.0)
+    s3 = _smooth_cosine(u, p2, ramp_end)
 
     w_amp = c.w_amp_start + (c.w_amp_end - c.w_amp_start) * s2
     step_scale = (
@@ -171,18 +191,31 @@ def footstep_walk_curriculum_at(
         + (c.retarget_prob_mid - c.retarget_prob_start) * s2
         + (c.retarget_prob_end - c.retarget_prob_mid) * s3
     )
-    push_scale = c.push_scale_mid * s2 + (c.push_scale_end - c.push_scale_mid) * s3
-    imag_push_prob = c.imag_push_prob_mid * s2 + (c.imag_push_prob_end - c.imag_push_prob_mid) * s3
+    if c.enable_push:
+        push_scale = c.push_scale_mid * s2 + (c.push_scale_end - c.push_scale_mid) * s3
+        imag_push_prob = c.imag_push_prob_mid * s2 + (c.imag_push_prob_end - c.imag_push_prob_mid) * s3
+    else:
+        push_scale = 0.0
+        imag_push_prob = 0.0
 
     if u < p1:
         phase = 1
-        mu_range = (float(c.mu_range_p1[0]), float(c.mu_range_p1[1]))
     elif u < p2:
         phase = 2
-        mu_range = (float(c.mu_range_p2[0]), float(c.mu_range_p2[1]))
     else:
         phase = 3
-        mu_range = (float(c.mu_range_p3[0]), float(c.mu_range_p3[1]))
+
+    mu_lo = (
+        float(c.mu_range_p1[0])
+        + (float(c.mu_range_p2[0]) - float(c.mu_range_p1[0])) * s2
+        + (float(c.mu_range_p3[0]) - float(c.mu_range_p2[0])) * s3
+    )
+    mu_hi = (
+        float(c.mu_range_p1[1])
+        + (float(c.mu_range_p2[1]) - float(c.mu_range_p1[1])) * s2
+        + (float(c.mu_range_p3[1]) - float(c.mu_range_p2[1])) * s3
+    )
+    mu_range = (float(mu_lo), float(mu_hi))
 
     return FootstepSchedule(
         progress=u,

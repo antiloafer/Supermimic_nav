@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass
 from typing import Callable
@@ -12,8 +13,8 @@ import torch.nn as nn
 from supermimic.data.replay_buffer import StartBatch
 from supermimic.envs.footstep_sampler import (
     FootstepHorizonTargets,
+    FootstepStepTargets,
     build_footstep_goal_tensor,
-    rollout_footstep_horizon,
 )
 from supermimic.envs.imu_model import ImuImagCfg, imu_gravity_step, imu_observation, random_tilt
 from supermimic.envs.mdp.motion_library import MotionLibrary
@@ -23,6 +24,21 @@ from supermimic.imagination.compiled import (
     OMNI_REWARD_TERM_NAMES,
     REWARD_TERM_NAMES,
     ImagStep,
+    call_footstep_error_features,
+)
+
+try:
+    from supermimic.envs.footstep_sampler import (
+        footstep_plan_to_targets,
+        init_footstep_plan_state,
+    )
+except ImportError:
+    footstep_plan_to_targets = None  # type: ignore[assignment]
+    init_footstep_plan_state = None  # type: ignore[assignment]
+
+_INIT_PLAN_HAS_STEP_SCALE: bool = (
+    init_footstep_plan_state is not None
+    and "step_scale" in inspect.signature(init_footstep_plan_state).parameters
 )
 from supermimic.kinematics.rotations import projected_gravity, quat_apply_inverse
 from supermimic.policy.nets import Policy
@@ -47,8 +63,8 @@ class ImagRollout:
     rewards: torch.Tensor  # (H, n)      r_{t+1}
     dhat: torch.Tensor  # (H+1, n)    predicted termination prob of s_t (d_0 = 0)
     survival: torch.Tensor  # (H+1, n)    c_t
-    goals: torch.Tensor  # (H+1, n, 680|692)
-    e_root: torch.Tensor  # (H+1, n, 4|8)
+    goals: torch.Tensor  # (H+1, n, 680|692|3|17)
+    e_root: torch.Tensor  # (H+1, n, 4|8|84)
     frames: torch.Tensor  # (H+1, n)
     reward_terms: dict  # mean of each reward term over the rollout (diagnostics)
     obs_hists: torch.Tensor | None = None  # (H, n, 1395) flattened policy obs histories when omni_walk=True
@@ -253,10 +269,23 @@ def apply_footstep_push_update(
     dv_x = d_s[..., 36]
     dv_y = d_s[..., 37]
     dv_rot = torch.stack([c0 * dv_x + s0 * dv_y, -s0 * dv_x + c0 * dv_y], dim=-1)
-    e_pushed = torch.cat(
-        [e_sp[..., :8], e_sp[..., 8:10] + dv_rot, e_sp[..., 10:12] + dv_rot * float(inv_omega_0)],
-        dim=-1,
-    )
+    if e_sp.shape[-1] == 12:
+        e_pushed = torch.cat(
+            [e_sp[..., :8], e_sp[..., 8:10] + dv_rot, e_sp[..., 10:12] + dv_rot * float(inv_omega_0)],
+            dim=-1,
+        )
+    else:
+        # 84-D normalized e_step_priv: v_com_xy at [8:10] (/1.0), e_dcm_xy at [10:12] (/0.30).
+        # Closed-loop rollout with push replanning recomputes e_sp directly with exact shifted ankle_lin_vels.
+        e_pushed = torch.cat(
+            [
+                e_sp[..., :8],
+                e_sp[..., 8:10] + dv_rot,
+                e_sp[..., 10:12] + dv_rot * (float(inv_omega_0) / 0.30),
+                e_sp[..., 12:],
+            ],
+            dim=-1,
+        )
     return s_pushed, obs_pushed, g_next, e_pushed
 
 
@@ -288,6 +317,7 @@ def imagine(
     push_dw_max: tuple[float, float, float] = (1.2, 1.2, 1.5),
     step_scale: float = 1.0,
     retarget_prob: float = 0.0,
+    imag_reward_min: float | None = None,
 ) -> ImagRollout:
     device = start.state.device
     n = start.state.shape[0]
@@ -308,6 +338,7 @@ def imagine(
         free_walk=is_free,
         footstep_walk=is_footstep,
         stand_pelvis_z=stand_pelvis_z,
+        imag_reward_min=imag_reward_min,
     )
     noise_half = OBS_NOISE_HALF.to(device)
     if wm.spec.locked_joints:
@@ -354,7 +385,7 @@ def imagine(
     dhats, survivals = [torch.zeros(n, device=device)], [c]
 
     if is_footstep:
-        # ---- footstep_walk=True discrete 17-D footstep rollout + 12-D DCM Critic + differentiable AMP ----
+        # ---- footstep_walk=True discrete 17-D closed-loop footstep rollout + 84-D Critic (+ optional AMP) ----
         al, ar = int(wm.heads.ankle_indices[0]), int(wm.heads.ankle_indices[1])
         b0 = wm.heads.robot_bodies(s)
         ankle_poses_0 = (
@@ -363,31 +394,46 @@ def imagine(
             b0["pos"][..., ar, :],
             b0["quat"][..., ar, :],
         )
-        if goal_rollout_fn is not None:
-            fs_targets = goal_rollout_fn(start, horizon)
-            assert isinstance(fs_targets, FootstepHorizonTargets), type(fs_targets)
-        else:
-            fs_targets = rollout_footstep_horizon(
-                start.state,
-                start.synth_state,
-                horizon,
-                wm.spec.dt,
-                wm.heads.fk,
-                step_scale=step_scale,
-                retarget_prob=retarget_prob,
-                ankle_poses=ankle_poses_0 if start.state is s else None,
-            )
-
         xi_traj = _sample_split_mu_xi(start.xi, horizon, split_mu_prob)
         xi_norms_all = wm.spec.normalize_xi(xi_traj)
         a_prev_prev = start.prev_prev_action if start.prev_prev_action is not None else torch.zeros_like(a_prev)
 
-        st_cur = fs_targets.at(0)
+        use_closed_loop = goal_rollout_fn is None
+        if use_closed_loop:
+            if init_footstep_plan_state is None or footstep_plan_to_targets is None:
+                raise RuntimeError(
+                    "Closed-loop footstep imagination requires init_footstep_plan_state and "
+                    "footstep_plan_to_targets in supermimic.envs.footstep_sampler"
+                )
+            with torch.no_grad():
+                init_kw = {"ankle_poses": ankle_poses_0}
+                if _INIT_PLAN_HAS_STEP_SCALE:
+                    init_kw["step_scale"] = step_scale
+                plan = init_footstep_plan_state(start.state, start.synth_state, wm.heads.fk, **init_kw)
+                st_cur = footstep_plan_to_targets(plan)
+            fs_targets = None
+            dt_t = torch.full((), float(wm.spec.dt), device=device, dtype=s.dtype)
+            step_scale_t = torch.full((), float(step_scale), device=device, dtype=s.dtype)
+            retarget_prob_t = torch.full((), float(retarget_prob), device=device, dtype=s.dtype)
+        else:
+            fs_targets = goal_rollout_fn(start, horizon)
+            assert isinstance(fs_targets, FootstepHorizonTargets), type(fs_targets)
+            plan = None
+            st_cur = fs_targets.at(0)
+
         g_t = build_footstep_goal_tensor(s, st_cur, wm.heads.fk, ankle_poses=ankle_poses_0)
         goals_list = [g_t]
         e_step_privs = [
-            wm.heads.footstep_error_features(
-                s, st_cur, stand_pelvis_z=stand_pelvis_z, bodies=b0, ankle_poses=ankle_poses_0
+            call_footstep_error_features(
+                wm.heads,
+                s,
+                st_cur,
+                stand_pelvis_z=stand_pelvis_z,
+                bodies=b0,
+                ankle_poses=ankle_poses_0,
+                prev_action=a_prev,
+                prev_prev_action=a_prev_prev,
+                roughness_amp=xi_traj[0, :, 5],
             )
         ]
         obs_hists = []
@@ -433,22 +479,59 @@ def imagine(
             obs_flat = flatten_history_term_major(torch.stack(hist, 0))
             obs_hists.append(obs_flat)
             a = policy(obs_flat, g_t)
-            st_next = fs_targets.at(t + 1)
-            s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next = step_fn(
-                s,
-                a,
-                a_prev,
-                xi_traj[t],
-                a_prev_prev=a_prev_prev,
-                step_targets_t=st_cur,
-                step_targets_next=st_next,
-            )
-            if has_push and push_t_lo <= t < push_t_hi:
-                mask_t = (do_push & (t_push == t)).unsqueeze(-1)
-                d_s = torch.where(mask_t, push_delta, zero_delta)
-                s_next, obs_clean, g_next, e_sp = apply_footstep_push_update(
-                    s_next, obs_clean, g_next, e_sp, d_s, st_next, inv_omega_0
+            if use_closed_loop:
+                if has_push and push_t_lo <= t < push_t_hi:
+                    is_push_t = do_push & (t_push == t)
+                    s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next, plan = (
+                        step_fn.step_footstep_closed_loop(
+                            s,
+                            a,
+                            a_prev,
+                            a_prev_prev,
+                            xi_traj[t],
+                            xi_traj[t + 1],
+                            plan,
+                            dt_t,
+                            step_scale_t,
+                            retarget_prob_t,
+                            push_mask=is_push_t,
+                            push_delta=push_delta,
+                        )
+                    )
+                else:
+                    s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next, plan = (
+                        step_fn.step_footstep_closed_loop(
+                            s,
+                            a,
+                            a_prev,
+                            a_prev_prev,
+                            xi_traj[t],
+                            xi_traj[t + 1],
+                            plan,
+                            dt_t,
+                            step_scale_t,
+                            retarget_prob_t,
+                        )
+                    )
+            else:
+                st_next = fs_targets.at(t + 1)
+                s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next = step_fn(
+                    s,
+                    a,
+                    a_prev,
+                    xi_traj[t],
+                    a_prev_prev=a_prev_prev,
+                    step_targets_t=st_cur,
+                    step_targets_next=st_next,
+                    xi_next=xi_traj[t + 1],
                 )
+                if has_push and push_t_lo <= t < push_t_hi:
+                    mask_t = (do_push & (t_push == t)).unsqueeze(-1)
+                    d_s = torch.where(mask_t, push_delta, zero_delta)
+                    s_next, obs_clean, g_next, e_sp = apply_footstep_push_update(
+                        s_next, obs_clean, g_next, e_sp, d_s, st_next, inv_omega_0
+                    )
+                st_cur = st_next
             if use_amp:
                 phi_next = fn_amp(s_next, ankle_z_next, q0)
                 r_amp = (wm.spec.dt * float(w_amp)) * amp_disc.reward(phi_prev, phi_next)
@@ -466,7 +549,6 @@ def imagine(
             a_prev = a
             s = s_next
             g_t = g_next
-            st_cur = st_next
             states.append(s)
             actions.append(a)
             rewards.append(r)

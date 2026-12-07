@@ -52,13 +52,14 @@ class EnvCfg:
     omni_walk: bool = False
     # V2 Free-Walk: pure 3D velocity command + lower-body AMP + dual impulse (default off).
     free_walk: bool = False
-    # Discrete 17-D Footstep-Walk: stance-relative discrete footsteps + 12-D DCM Critic (default off).
+    # Discrete 17-D Footstep-Walk: stance-relative discrete footsteps + 84-D DCM Critic (default off).
     footstep_walk: bool = False
     free_flight_weight: float = TrackingRewardCfg.w_free_flight
     free_alternate_support_weight: float = TrackingRewardCfg.w_free_alternate_support
     free_support_lag_steps: int = TrackingRewardCfg.free_support_lag_steps
     free_push_enabled: bool = True
     free_push_dv_xy: float = 1.2
+    footstep_push_dv_xy: float = 0.45  # capturable push limit when footstep_curriculum.enable_push=True
     free_push_dw: tuple[float, float, float] = (1.2, 1.2, 1.5)
     elbow_soft_upper: float = 1.30
     stand_pelvis_z: float = 0.757
@@ -160,7 +161,13 @@ class ScheduleCfg:
     policy_updates_per_wm_update: int = 1
     warmup_iterations: int = 40  # env steps before the first update (fills k-step windows)
     lr_final_ratio: float = 0.03
+    wm_lr_final_ratio: float | None = None  # defaults to lr_final_ratio when None
     lr_decay_fraction: float = 250_000 / 320_000
+    lr_warmup_updates: int = 0
+    critic_warmup_updates: int = 0
+    wm_backbone_warmup_iters: int = 0
+    wm_backbone_warmup_scale: float = 1.0
+    action_noise_final: float | None = None
     log_interval: int = 50  # iterations
     checkpoint_interval: int = 4000  # iterations
     max_hours: float | None = None
@@ -366,11 +373,28 @@ class TrainConfig:
             self.env.joint_torque_weight = -0.02
         if self.env.joint_vel_hinge_weight == 0.0:
             self.env.joint_vel_hinge_weight = -0.05
+        # External push adaptation toggle (defaults to OFF for footstep_walk).
+        push_on = bool(self.footstep_curriculum.enable_push)
+        self.env.free_push_enabled = push_on
+        if push_on:
+            self.env.free_push_dv_xy = min(float(self.env.free_push_dv_xy), float(self.env.footstep_push_dv_xy))
         self.env.__post_init__()
 
-        # Shared task-agnostic 170-D WorldModel (41-D SimContext + prev_action).
+        # Shared task-agnostic 170-D WorldModel (41-D SimContext + prev_action) + Wave 1/2 stabilizers.
         self.world_model.omni_walk = True
+        if hasattr(self.world_model.state_spec, "soft_clamp_vel"):
+            self.world_model.state_spec.soft_clamp_vel = True
+        if hasattr(self.world_model, "fk_foot_loss_weight") and self.world_model.fk_foot_loss_weight == 0.0:
+            self.world_model.fk_foot_loss_weight = 2.0
+        if hasattr(self.world_model, "use_contact_head"):
+            self.world_model.use_contact_head = True
+        if hasattr(self.world_model, "contact_loss_weight") and self.world_model.contact_loss_weight == 0.0:
+            self.world_model.contact_loss_weight = 0.5
         self.world_model.__post_init__()
+        if self.wm_trainer.window == 8:
+            self.wm_trainer.window = 12
+        if self.wm_trainer.weight_decay == 0.0:
+            self.wm_trainer.weight_decay = 1e-4
 
         self.policy.footstep_walk = True
         self.policy.history = self.env.obs_history
@@ -382,14 +406,36 @@ class TrainConfig:
         self.policy_trainer.footstep_walk = True
         self.policy_trainer.history = self.env.obs_history
         self.policy_trainer.stand_pelvis_z = self.env.stand_pelvis_z
-        self.policy_trainer.push_dv_xy_max = self.env.free_push_dv_xy
+        self.policy_trainer.push_dv_xy_max = float(self.env.free_push_dv_xy) if push_on else 0.0
         self.policy_trainer.push_dw_max = self.env.free_push_dw
         if self.policy_trainer.horizon == 32:
             self.policy_trainer.horizon = 36
         if self.policy_trainer.batch_size == 4096:
             self.policy_trainer.batch_size = 2048
+        if self.policy_trainer.critic_loss_type == "mse":
+            self.policy_trainer.critic_loss_type = "smooth_l1"
+        if self.policy_trainer.weight_decay == 0.0:
+            self.policy_trainer.weight_decay = 5e-4
+        if self.policy_trainer.imag_reward_min is None:
+            self.policy_trainer.imag_reward_min = -0.25
         self.policy_trainer.__post_init__()
 
+        if self.schedule.lr_decay_fraction == 250_000 / 320_000:
+            self.schedule.lr_decay_fraction = 0.95
+        if self.schedule.lr_final_ratio == 0.03:
+            self.schedule.lr_final_ratio = 0.10
+        if self.schedule.wm_lr_final_ratio is None:
+            self.schedule.wm_lr_final_ratio = 0.15
+        if self.schedule.lr_warmup_updates == 0:
+            self.schedule.lr_warmup_updates = 300
+        if self.schedule.critic_warmup_updates == 0:
+            self.schedule.critic_warmup_updates = 30
+        if self.schedule.wm_backbone_warmup_iters == 0:
+            self.schedule.wm_backbone_warmup_iters = 750
+        if self.schedule.wm_backbone_warmup_scale == 1.0:
+            self.schedule.wm_backbone_warmup_scale = 0.25
+        if self.schedule.action_noise_final is None:
+            self.schedule.action_noise_final = 0.03
         if self.schedule.total_iterations == 320_000:
             self.schedule.total_iterations = 60_000
 
