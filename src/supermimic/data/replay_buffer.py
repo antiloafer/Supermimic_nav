@@ -28,6 +28,7 @@ class WindowBatch:
     xi_seq: torch.Tensor | None = None  # (k, n, X) per-step context when omni_walk=True
     ref_root_pos: torch.Tensor | None = None  # (k, n, 3) logged reference root pos when omni_walk=True
     ref_root_quat: torch.Tensor | None = None  # (k, n, 4) logged reference root quat when omni_walk=True
+    contacts: torch.Tensor | None = None  # (k, n, 2) optional foot contact labels [c_L, c_R] of states 1..k
 
 
 @dataclass
@@ -85,6 +86,7 @@ class ReplayBuffer:
         self.total_rows = 0
         self._env_ar = torch.arange(E, device=self.device)
         self._has_ref_root = False
+        self.contacts: torch.Tensor | None = None
         self.extra_state: dict[str, torch.Tensor] = {}
         if self.free_walk:
             if support_lag_steps < 1:
@@ -124,6 +126,7 @@ class ReplayBuffer:
         extra_state: dict[str, torch.Tensor] | None = None,
         pushed: torch.Tensor | None = None,
         support_diff: torch.Tensor | None = None,
+        contacts: torch.Tensor | None = None,
     ) -> None:
         p = self.ptr[env_ids]
         self.s[env_ids, p] = s
@@ -144,6 +147,12 @@ class ReplayBuffer:
             self.pushed[env_ids, p] = pushed.to(device=self.device, dtype=torch.bool)
         else:
             self.pushed[env_ids, p] = False
+        if contacts is not None:
+            if self.contacts is None:
+                self.contacts = torch.zeros(self.E, self.T, contacts.shape[-1], dtype=self.s.dtype, device=self.device)
+            self.contacts[env_ids, p] = contacts.to(device=self.device, dtype=self.contacts.dtype)
+        elif self.contacts is not None:
+            self.contacts[env_ids, p] = 0.0
         if self.omni_walk:
             if ema_vel_err is not None:
                 self.ema_vel_err[env_ids, p] = ema_vel_err
@@ -210,7 +219,12 @@ class ReplayBuffer:
         tt = (t[None, :] + offs[:, None]) % self.T  # (k+1, n)
         ee = e[None, :].expand(k + 1, n)
         tprev = (t - 1) % self.T
-        prev_ok = (self.ep_id[e, tprev] == self.ep_id[e, t]) & self.valid[e, tprev] & ~self.ep_start[e, t]
+        prev_ok = (
+            (self.ep_id[e, tprev] == self.ep_id[e, t])
+            & self.valid[e, tprev]
+            & ~self.ep_start[e, t]
+            & (t != self.ptr[e])
+        )
         a_exec_prev = torch.where(prev_ok[..., None], self.a_exec[e, tprev], torch.zeros_like(self.a_exec[e, tprev]))
         return WindowBatch(
             states=self.s[ee, tt],
@@ -224,6 +238,7 @@ class ReplayBuffer:
             xi_seq=self.xi[ee[:-1], tt[:-1]] if self.omni_walk else None,
             ref_root_pos=self.ref_root_pos[ee[:-1], tt[:-1]] if (self.omni_walk and self._has_ref_root) else None,
             ref_root_quat=self.ref_root_quat[ee[:-1], tt[:-1]] if (self.omni_walk and self._has_ref_root) else None,
+            contacts=self.contacts[ee[1:], tt[1:]] if self.contacts is not None else None,
         )
 
     @torch.no_grad()
