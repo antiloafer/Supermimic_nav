@@ -21,6 +21,7 @@ import numpy as np
 from supermimic.planner.types import (
     FOOT_LEFT,
     FOOT_RIGHT,
+    G1_DS_MAX_STAGGER_X,
     G1_FOOT_COLLISION_RADIUS,
     G1_MIN_ANTI_CROSSOVER_Y,
     G1_UPPER_BODY_RADIUS,
@@ -208,12 +209,41 @@ def dual_foot_zmp_margin(
     cop_xy: np.ndarray,
 ) -> float:
     """Signed inward distance [m] of ``cop_xy`` inside the 8-corner dual-sole convex hull."""
-    rL = rot2d_np(psi_left)
-    rR = rot2d_np(psi_right)
-    cL = np.asarray(p_left_xy, dtype=np.float64)[:2] + SOLE_RECT_CORNERS_LOCAL @ rL.T
-    cR = np.asarray(p_right_xy, dtype=np.float64)[:2] + SOLE_RECT_CORNERS_LOCAL @ rR.T
-    hull = _convex_hull_2d_ccw(np.vstack([cL, cR]))
-    k = hull.shape[0]
+    lx, ly = float(p_left_xy[0]), float(p_left_xy[1])
+    rx, ry = float(p_right_xy[0]), float(p_right_xy[1])
+    pts: list[tuple[float, float]] = []
+    for px, py, psi in ((lx, ly, float(psi_left)), (rx, ry, float(psi_right))):
+        co = math.cos(psi)
+        si = math.sin(psi)
+        hlx, hly = co * 0.08, si * 0.08
+        hwx, hwy = -si * 0.035, co * 0.035
+        pts.append((px - hlx - hwx, py - hly - hwy))
+        pts.append((px - hlx + hwx, py - hly + hwy))
+        pts.append((px + hlx + hwx, py + hly + hwy))
+        pts.append((px + hlx - hwx, py + hly - hwy))
+    pts.sort()
+    lower: list[tuple[float, float]] = []
+    for px, py in pts:
+        while len(lower) >= 2:
+            ox, oy = lower[-2]
+            ax, ay = lower[-1]
+            if (ax - ox) * (py - oy) - (ay - oy) * (px - ox) <= 1e-12:
+                lower.pop()
+            else:
+                break
+        lower.append((px, py))
+    upper: list[tuple[float, float]] = []
+    for px, py in reversed(pts):
+        while len(upper) >= 2:
+            ox, oy = upper[-2]
+            ax, ay = upper[-1]
+            if (ax - ox) * (py - oy) - (ay - oy) * (px - ox) <= 1e-12:
+                upper.pop()
+            else:
+                break
+        upper.append((px, py))
+    hull = lower[:-1] + upper[:-1]
+    k = len(hull)
     if k < 3:
         return -1.0
 
@@ -221,16 +251,16 @@ def dual_foot_zmp_margin(
     cy = float(cop_xy[1])
     min_inward = float("inf")
     for i in range(k):
-        x1, y1 = float(hull[i, 0]), float(hull[i, 1])
-        x2, y2 = float(hull[(i + 1) % k, 0]), float(hull[(i + 1) % k, 1])
+        x1, y1 = hull[i]
+        x2, y2 = hull[(i + 1) % k]
         ex = x2 - x1
         ey = y2 - y1
         elen = math.hypot(ex, ey)
         if elen <= 1e-12:
             continue
-        # For CCW hull, inward unit normal is (-ey / elen, +ex / elen)
-        inward_d = (-(ey) * (cx - x1) + ex * (cy - y1)) / elen
-        min_inward = min(min_inward, inward_d)
+        inward_d = (-ey * (cx - x1) + ex * (cy - y1)) / elen
+        if inward_d < min_inward:
+            min_inward = inward_d
     return min_inward
 
 
@@ -253,7 +283,7 @@ def compute_manipulation_terminal_stance(
     """Compute optimal staggered dual-foot manipulation stance ``(p_L*, psi_L*, p_R*, psi_R*)``.
 
     Enforces:
-      * Longitudinal stagger clamped to ``[0.06, 0.10] m`` (widening ZMP pitch wrench polygon);
+      * Longitudinal stagger clamped to ``[0.06, 0.08] m`` (aligned with training ``DS-stop`` ``<= 0.08 m``);
       * Lateral foot separation clamped to ``[0.22, 0.26] m`` (anti-crossover & hip-roll comfort);
       * G1 diamond waist coupling ``|roll| + 1.4|pitch| <= 0.95`` (with thermal safety margin);
       * Positive ZMP stability margin under extended manipulation load;
@@ -262,7 +292,7 @@ def compute_manipulation_terminal_stance(
     obj_xy = np.asarray(obj_pos_xy, dtype=np.float64)[:2].copy()
     psi_obj = float(wrap_to_pi_np(obj_yaw))
 
-    stagger = float(np.clip(stagger_x, 0.06, 0.10))
+    stagger = float(np.clip(stagger_x, 0.06, G1_DS_MAX_STAGGER_X))
     width = float(np.clip(stance_width, 0.22, 0.26))
     d_nom = float(np.clip(standoff_nominal, 0.36, 0.54))
     if lock_waist:
@@ -302,28 +332,41 @@ def compute_manipulation_terminal_stance(
     best_score = -1e18
     best_result: ManipulationTerminalStance | None = None
 
-    for d_cand in standoff_candidates:
-        for d_ang in angle_offsets:
-            psi_base = float(wrap_to_pi_np(psi_center + d_ang))
-            cb = math.cos(psi_base)
-            sb = math.sin(psi_base)
-            mid_x = float(obj_xy[0]) - d_cand * cb
-            mid_y = float(obj_xy[1]) - d_cand * sb
+    # Precompute obstacle geometry at t_eval and SE(2)-invariant hip-roll/ZMP checks outside inner loop
+    ox0 = float(obj_xy[0])
+    oy0 = float(obj_xy[1])
+    ax0 = float(app_xy[0])
+    ay0 = float(app_xy[1])
+    total_mass = max(1.0, robot_mass_kg + payload_mass_kg)
+    w_payload = payload_mass_kg / total_mass
+    obs_pre: list[tuple[float, float, float, float, bool]] = []
+    if obstacles:
+        for obs in obstacles:
+            dto = max(0.0, float(t_eval) - obs.t0)
+            cx_o = float(obs.pos_xy[0]) + float(obs.vel_xy[0]) * dto
+            cy_o = float(obs.pos_xy[1]) + float(obs.vel_xy[1]) * dto
+            r_o = obs.radius + obs.sigma_v * dto
+            obs_pre.append((cx_o, cy_o, r_o + G1_FOOT_COLLISION_RADIUS, r_o + G1_UPPER_BODY_RADIUS, obs.height > 0.20))
 
-            # Object in mid-stance frame: dp_obj = R_z(-psi_base) @ (obj_xy - p_mid_xy) = (d_cand, 0)
-            reach_x = cb * (float(obj_xy[0]) - mid_x) + sb * (float(obj_xy[1]) - mid_y)
-            reach_y = -sb * (float(obj_xy[0]) - mid_x) + cb * (float(obj_xy[1]) - mid_y)
-            if not (0.30 <= reach_x <= 0.60 and abs(reach_y) <= 0.25):
+    hip_roll_ok = check_hip_roll_stance_feasible(
+        np.array([0.0, 0.5 * width], dtype=np.float64),
+        0.0,
+        np.array([0.0, -0.5 * width], dtype=np.float64),
+        0.0,
+    )
+    if hip_roll_ok:
+        for d_cand in standoff_candidates:
+            # Object in mid-stance frame is strictly (d_cand, 0.0)
+            if not (0.30 <= d_cand <= 0.60):
                 continue
-
             if lock_waist:
                 pitch_req = 0.0
                 roll_req = 0.0
-                if reach_x > 0.47 or abs(reach_y) > 0.16:
+                if d_cand > 0.47:
                     continue
             else:
-                pitch_req = max(0.0, (reach_x - 0.38) * 1.15)
-                roll_req = abs(reach_y) * 0.45
+                pitch_req = max(0.0, (d_cand - 0.38) * 1.15)
+                roll_req = 0.0
 
             waist_ok, diamond_val = check_waist_diamond_feasible(
                 roll_req,
@@ -334,85 +377,88 @@ def compute_manipulation_terminal_stance(
             if not waist_ok:
                 continue
 
-            p_mid_xy = np.array([mid_x, mid_y], dtype=np.float64)
+            # ZMP margin depends only on (d_cand, lead, stagger, width, masses) — SE(2) invariant!
+            lead_zmp: list[tuple[int, float, float, float, float, float]] = []
+            cop_loc_x = w_payload * d_cand
             for lead in lead_candidates:
                 sgn_L = +0.5 if lead == FOOT_LEFT else -0.5
-                sgn_R = -sgn_L
                 lx_loc, ly_loc = sgn_L * stagger, +0.5 * width
-                rx_loc, ry_loc = sgn_R * stagger, -0.5 * width
-
-                pL_w = np.array(
-                    [mid_x + cb * lx_loc - sb * ly_loc, mid_y + sb * lx_loc + cb * ly_loc, ground_z],
-                    dtype=np.float64,
+                rx_loc, ry_loc = -sgn_L * stagger, -0.5 * width
+                zm = dual_foot_zmp_margin(
+                    (lx_loc, ly_loc),  # type: ignore[arg-type]
+                    0.0,
+                    (rx_loc, ry_loc),  # type: ignore[arg-type]
+                    0.0,
+                    (cop_loc_x, 0.0),  # type: ignore[arg-type]
                 )
-                pR_w = np.array(
-                    [mid_x + cb * rx_loc - sb * ry_loc, mid_y + sb * rx_loc + cb * ry_loc, ground_z],
-                    dtype=np.float64,
-                )
-                psiL_w = psi_base
-                psiR_w = psi_base
+                if zm > 0.015:
+                    lead_zmp.append((lead, lx_loc, ly_loc, rx_loc, ry_loc, zm))
+            if not lead_zmp:
+                continue
 
-                if not check_hip_roll_stance_feasible(pL_w[:2], psiL_w, pR_w[:2], psiR_w):
-                    continue
+            for d_ang in angle_offsets:
+                raw_pb = psi_center + d_ang
+                psi_base = math.atan2(math.sin(raw_pb), math.cos(raw_pb))
+                cb = math.cos(psi_base)
+                sb = math.sin(psi_base)
+                mid_x = ox0 - d_cand * cb
+                mid_y = oy0 - d_cand * sb
+                travel_dist = math.hypot(mid_x - ax0, mid_y - ay0)
+                raw_ae = psi_base - psi_approach
+                ang_err = abs(math.atan2(math.sin(raw_ae), math.cos(raw_ae)))
 
-                # Loaded static CoP under extended payload wrench
-                total_mass = max(1.0, robot_mass_kg + payload_mass_kg)
-                cop_xy = (robot_mass_kg * p_mid_xy + payload_mass_kg * obj_xy) / total_mass
-                zmp_margin = dual_foot_zmp_margin(pL_w[:2], psiL_w, pR_w[:2], psiR_w, cop_xy)
-                if zmp_margin <= 0.015:
-                    continue
+                for lead, lx_loc, ly_loc, rx_loc, ry_loc, zmp_margin in lead_zmp:
+                    pLx = mid_x + cb * lx_loc - sb * ly_loc
+                    pLy = mid_y + sb * lx_loc + cb * ly_loc
+                    pRx = mid_x + cb * rx_loc - sb * ry_loc
+                    pRy = mid_y + sb * rx_loc + cb * ry_loc
 
-                obs_penalty = 0.0
-                obs_collision = False
-                if obstacles:
-                    for obs in obstacles:
-                        d_L = obs.signed_distance(pL_w[:2], t_eval, clearance=G1_FOOT_COLLISION_RADIUS)
-                        d_R = obs.signed_distance(pR_w[:2], t_eval, clearance=G1_FOOT_COLLISION_RADIUS)
-                        d_B = (
-                            obs.signed_distance(p_mid_xy, t_eval, clearance=G1_UPPER_BODY_RADIUS)
-                            if obs.height > 0.20
-                            else min(d_L, d_R)
-                        )
-                        min_d = min(d_L, d_R, d_B)
-                        if min_d < 0.0:
-                            obs_collision = True
-                            break
-                        if min_d < 0.25:
-                            obs_penalty += 4.0 * (0.25 - min_d) ** 2
-                if obs_collision:
-                    continue
+                    obs_penalty = 0.0
+                    obs_collision = False
+                    if obs_pre:
+                        for cx_o, cy_o, rf_o, rb_o, is_tall in obs_pre:
+                            d_L = math.hypot(pLx - cx_o, pLy - cy_o) - rf_o
+                            d_R = math.hypot(pRx - cx_o, pRy - cy_o) - rf_o
+                            d_B = (math.hypot(mid_x - cx_o, mid_y - cy_o) - rb_o) if is_tall else (d_L if d_L < d_R else d_R)
+                            min_d = d_L if d_L < d_R else d_R
+                            if d_B < min_d:
+                                min_d = d_B
+                            if min_d < 0.0:
+                                obs_collision = True
+                                break
+                            if min_d < 0.25:
+                                obs_penalty += 4.0 * (0.25 - min_d) ** 2
+                    if obs_collision:
+                        continue
 
-                travel_dist = float(math.hypot(float(p_mid_xy[0] - app_xy[0]), float(p_mid_xy[1] - app_xy[1])))
-                ang_err = abs(float(wrap_to_pi_np(psi_base - psi_approach)))
-                lead_pref_bonus = 0.02 if lead == lead_candidates[0] else 0.0
-
-                score = (
-                    3.0 * zmp_margin
-                    - 0.8 * diamond_val
-                    - 0.35 * ang_err
-                    - 0.10 * travel_dist
-                    - 1.5 * abs(d_cand - d_nom)
-                    - obs_penalty
-                    + lead_pref_bonus
-                )
-                if score > best_score:
-                    best_score = score
-                    best_result = ManipulationTerminalStance(
-                        p_left=pL_w,
-                        psi_left=float(psiL_w),
-                        p_right=pR_w,
-                        psi_right=float(psiR_w),
-                        p_mid=np.array([p_mid_xy[0], p_mid_xy[1], ground_z], dtype=np.float64),
-                        psi_mid=psi_base,
-                        stagger_x=stagger,
-                        stance_width=width,
-                        standoff_dist=d_cand,
-                        zmp_margin_m=zmp_margin,
-                        waist_roll_req=roll_req,
-                        waist_pitch_req=pitch_req,
-                        waist_diamond_val=diamond_val,
-                        lead_foot=lead,
+                    lead_pref_bonus = 0.02 if lead == lead_candidates[0] else 0.0
+                    score = (
+                        3.0 * zmp_margin
+                        - 0.8 * diamond_val
+                        - 0.35 * ang_err
+                        - 0.10 * travel_dist
+                        - 1.5 * abs(d_cand - d_nom)
+                        - obs_penalty
+                        + lead_pref_bonus
                     )
+                    if score > best_score:
+                        best_score = score
+                        best_result = ManipulationTerminalStance(
+                            p_left=np.array([pLx, pLy, ground_z], dtype=np.float64),
+                            psi_left=float(psi_base),
+                            p_right=np.array([pRx, pRy, ground_z], dtype=np.float64),
+                            psi_right=float(psi_base),
+                            p_mid=np.array([mid_x, mid_y, ground_z], dtype=np.float64),
+                            psi_mid=psi_base,
+                            stagger_x=stagger,
+                            stance_width=width,
+                            standoff_dist=d_cand,
+                            zmp_margin_m=zmp_margin,
+                            waist_roll_req=roll_req,
+                            waist_pitch_req=pitch_req,
+                            waist_diamond_val=diamond_val,
+                            lead_foot=lead,
+                        )
 
     if best_result is not None:
         return best_result
@@ -491,6 +537,10 @@ class HybridGoalAnchor:
         stagger_x: float = 0.08,
         stance_width: float = 0.24,
         lock_waist: bool = False,
+        outlier_gate_m: float = 0.65,
+        drift_gate_per_m: float = 0.08,
+        reloc_confirm_frames: int = 3,
+        reloc_cluster_tol_m: float = 0.20,
     ) -> None:
         self.handoff_dist = float(handoff_dist)
         self.blend_band = float(max(1e-3, blend_band))
@@ -500,14 +550,23 @@ class HybridGoalAnchor:
         self.stagger_x = float(stagger_x)
         self.stance_width = float(stance_width)
         self.lock_waist = bool(lock_waist)
+        self.outlier_gate_m = float(max(0.10, outlier_gate_m))
+        self.drift_gate_per_m = float(max(0.0, drift_gate_per_m))
+        self.reloc_confirm_frames = int(max(2, reloc_confirm_frames))
+        self.reloc_cluster_tol_m = float(max(0.02, reloc_cluster_tol_m))
         self.reset()
 
     def reset(self) -> None:
         self._last_stance_foot: int | None = None
         self._last_stance_pos: np.ndarray | None = None
         self._last_stance_yaw: float = 0.0
-        self._locked_obj_rel_pos: np.ndarray | None = None  # in F_stance
+        self._locked_obj_rel_pos: np.ndarray | None = None  # blended/anchored pose in F_stance
         self._locked_obj_rel_yaw: float = 0.0
+        self._locked_vis_rel_pos: np.ndarray | None = None  # raw D435i pose in F_stance (immune to LIO drift)
+        self._locked_vis_rel_yaw: float = 0.0
+        self._reloc_cand_rel_pos: np.ndarray | None = None  # candidate re-localization cluster in F_stance
+        self._reloc_count: int = 0
+        self._unobserved_travel_m: float = 0.0
         self._locked_stance_rel: tuple[np.ndarray, float, np.ndarray, float] | None = None  # (dpL, dyawL, dpR, dyawR)
         self._blind_frozen: bool = False
         self._initial_approach_xy: np.ndarray | None = None
@@ -568,6 +627,21 @@ class HybridGoalAnchor:
             dp_s,
             dpsi_s,
         )
+        if self._locked_vis_rel_pos is not None:
+            self._locked_vis_rel_pos, self._locked_vis_rel_yaw = world_to_local_pose_np(
+                self._locked_vis_rel_pos,
+                self._locked_vis_rel_yaw,
+                dp_s,
+                dpsi_s,
+            )
+        if self._reloc_cand_rel_pos is not None:
+            self._reloc_cand_rel_pos, _ = world_to_local_pose_np(
+                self._reloc_cand_rel_pos,
+                0.0,
+                dp_s,
+                dpsi_s,
+            )
+        self._unobserved_travel_m += float(math.hypot(float(dp_s[0]), float(dp_s[1])))
         if self._locked_stance_rel is not None:
             dpL, dyawL, dpR, dyawR = self._locked_stance_rel
             n_dpL, n_dyawL = world_to_local_pose_np(dpL, dyawL, dp_s, dpsi_s)
@@ -631,19 +705,78 @@ class HybridGoalAnchor:
                 p_vis_w = np.array([vp[0], vp[1], ps[2]], dtype=np.float64) if vp.shape == (2,) else vp[:3].copy()
                 psi_vis_w = float(wrap_to_pi_np(vw_psi))
 
-        # Reject corrupted single-frame D435i near-field depth spikes once visual tracking is locked
-        if p_vis_w is not None and self._locked_obj_rel_pos is not None:
-            p_prev_lock, _ = local_to_world_pose_np(self._locked_obj_rel_pos, self._locked_obj_rel_yaw, ps, psis)
-            if float(math.hypot(float(p_vis_w[0] - p_prev_lock[0]), float(p_vis_w[1] - p_prev_lock[1]))) > 0.65:
-                is_vis_valid = False
-                p_vis_w = None
+        # Check whether we are already frozen/entering the near-foot D435i blind spot before visual gating
+        pre_dist_foothold = float("inf")
+        if self._locked_stance_rel is not None:
+            dpL_prev, _, dpR_prev, _ = self._locked_stance_rel
+            pre_dist_foothold = min(
+                float(math.hypot(float(dpL_prev[0]), float(dpL_prev[1]))),
+                float(math.hypot(float(dpR_prev[0]), float(dpR_prev[1]))),
+            )
+        pre_dist_obj = float("inf")
+        if self._locked_vis_rel_pos is not None:
+            pre_dist_obj = float(math.hypot(float(self._locked_vis_rel_pos[0]), float(self._locked_vis_rel_pos[1])))
+        elif self._locked_obj_rel_pos is not None:
+            pre_dist_obj = float(math.hypot(float(self._locked_obj_rel_pos[0]), float(self._locked_obj_rel_pos[1])))
+        pre_in_blind = (
+            self._blind_frozen
+            or pre_dist_obj <= self.blind_spot_dist
+            or pre_dist_foothold <= self.blind_spot_dist
+            or (time_to_goal is not None and float(time_to_goal) <= self.blind_spot_time)
+        )
 
-        # Reference distance estimate (prefer locked FK / visual when already inside handoff zone)
-        if self._locked_obj_rel_pos is not None:
+        # Reject single-frame D435i depth spikes against the LAST RAW VISUAL lock (NOT LIO-blended p_anc,
+        # which previously permanently rejected valid D435i frames whenever LIO drift >= 0.65/0.95 = 0.684 m!).
+        # Also allow adaptive drift-gate growth and K-frame mutually-consistent visual re-localization
+        # outside the near-foot blind spot.
+        if p_vis_w is not None and not pre_in_blind and self._locked_vis_rel_pos is not None:
+            p_prev_vis, _ = local_to_world_pose_np(self._locked_vis_rel_pos, self._locked_vis_rel_yaw, ps, psis)
+            jump_m = float(math.hypot(float(p_vis_w[0] - p_prev_vis[0]), float(p_vis_w[1] - p_prev_vis[1])))
+            gate_m = self.outlier_gate_m + self.drift_gate_per_m * self._unobserved_travel_m
+            if jump_m > gate_m:
+                if self._reloc_cand_rel_pos is not None:
+                    p_cand_w, _ = local_to_world_pose_np(self._reloc_cand_rel_pos, 0.0, ps, psis)
+                    if float(math.hypot(float(p_vis_w[0] - p_cand_w[0]), float(p_vis_w[1] - p_cand_w[1]))) <= self.reloc_cluster_tol_m:
+                        self._reloc_count += 1
+                        alpha_c = 1.0 / float(self._reloc_count)
+                        p_avg = (1.0 - alpha_c) * p_cand_w + alpha_c * p_vis_w
+                        self._reloc_cand_rel_pos, _ = world_to_local_pose_np(p_avg, 0.0, ps, psis)
+                    else:
+                        self._reloc_cand_rel_pos, _ = world_to_local_pose_np(p_vis_w, 0.0, ps, psis)
+                        self._reloc_count = 1
+                else:
+                    self._reloc_cand_rel_pos, _ = world_to_local_pose_np(p_vis_w, 0.0, ps, psis)
+                    self._reloc_count = 1
+
+                if self._reloc_count >= self.reloc_confirm_frames:
+                    # Confirmed multi-frame consistent visual re-localization!
+                    self._reloc_cand_rel_pos = None
+                    self._reloc_count = 0
+                    self._unobserved_travel_m = 0.0
+                else:
+                    is_vis_valid = False
+                    p_vis_w = None
+            else:
+                self._reloc_cand_rel_pos = None
+                self._reloc_count = 0
+                self._unobserved_travel_m = 0.0
+        elif p_vis_w is not None and not pre_in_blind:
+            self._reloc_cand_rel_pos = None
+            self._reloc_count = 0
+            self._unobserved_travel_m = 0.0
+
+        # Reference distance estimate (prefer live validated D435i outside blind spot so LIO drift never hides handoff)
+        if self._blind_frozen and self._locked_obj_rel_pos is not None:
             p_prev_fk, _ = local_to_world_pose_np(self._locked_obj_rel_pos, self._locked_obj_rel_yaw, ps, psis)
             dist_obj = float(math.hypot(float(p_prev_fk[0] - ps[0]), float(p_prev_fk[1] - ps[1])))
-        elif p_vis_w is not None:
+        elif p_vis_w is not None and not pre_in_blind:
             dist_obj = float(math.hypot(float(p_vis_w[0] - ps[0]), float(p_vis_w[1] - ps[1])))
+        elif self._locked_vis_rel_pos is not None:
+            p_prev_v, _ = local_to_world_pose_np(self._locked_vis_rel_pos, self._locked_vis_rel_yaw, ps, psis)
+            dist_obj = float(math.hypot(float(p_prev_v[0] - ps[0]), float(p_prev_v[1] - ps[1])))
+        elif self._locked_obj_rel_pos is not None:
+            p_prev_fk, _ = local_to_world_pose_np(self._locked_obj_rel_pos, self._locked_obj_rel_yaw, ps, psis)
+            dist_obj = float(math.hypot(float(p_prev_fk[0] - ps[0]), float(p_prev_fk[1] - ps[1])))
         else:
             dist_obj = float(math.hypot(float(p_lio[0] - ps[0]), float(p_lio[1] - ps[1])))
 
@@ -783,6 +916,10 @@ class HybridGoalAnchor:
 
         # Latch anchored object & terminal stance in current stance-foot frame F_stance for blind-spot FK continuity
         if w_vis > 0.0 or in_blind_spot:
+            if w_vis > 0.0 and p_vis_w is not None:
+                dp_vis_loc, dpsi_vis_loc = world_to_local_pose_np(p_vis_w, psi_vis_w, ps, psis)
+                self._locked_vis_rel_pos = dp_vis_loc
+                self._locked_vis_rel_yaw = float(dpsi_vis_loc)
             dp_obj_loc, dpsi_obj_loc = world_to_local_pose_np(p_anc, psi_anc, ps, psis)
             self._locked_obj_rel_pos = dp_obj_loc
             self._locked_obj_rel_yaw = float(dpsi_obj_loc)

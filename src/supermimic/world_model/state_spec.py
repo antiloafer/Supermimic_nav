@@ -69,6 +69,14 @@ class StateSpecCfg:
     xi_scale: tuple[float, ...] = field(default_factory=lambda: (0.45,) + (0.01,) * 29 + (0.05,) * 3)
     locked_joints: tuple[int, ...] = ()
     omni_walk: bool = False
+    # Piecewise C^1-smooth velocity clamp (exact identity inside knee, tanh asymptote at knee + margin).
+    soft_clamp_vel: bool = False
+    max_lin_vel_knee: float = 8.0
+    max_lin_vel_margin: float = 4.0
+    max_ang_vel_knee: float = 20.0
+    max_ang_vel_margin: float = 10.0
+    max_joint_vel_knee: float = 30.0
+    max_joint_vel_margin: float = 15.0
 
     def __post_init__(self) -> None:
         if self.omni_walk and len(self.xi_offset) == XI_DIM:
@@ -120,7 +128,13 @@ class StateSpec:
 
     # ------------------------------------------------------------------ integration
 
-    def integrate(self, s: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    def integrate(
+        self,
+        s: torch.Tensor,
+        delta: torch.Tensor,
+        *,
+        clamp_vel: bool | None = None,
+    ) -> torch.Tensor:
         """Apply the (unscaled) network output ``delta`` (…, 70) to state ``s`` (…, 71)."""
         d = delta * self.out_scale
         dv_h, dw_b, dqd, dp_h, dth_b, dq = d[..., 0:3], d[..., 3:6], d[..., 6:35], d[..., 35:38], d[..., 38:41], d[..., 41:70]
@@ -130,6 +144,11 @@ class StateSpec:
         v_new = v + quat_apply(hq, dv_h)
         w_new = w + dw_b
         qd_new = qd + dqd
+        do_clamp = self.cfg.soft_clamp_vel if clamp_vel is None else bool(clamp_vel)
+        if do_clamp:
+            v_new = _soft_clamp(v_new, self.cfg.max_lin_vel_knee, self.cfg.max_lin_vel_margin)
+            w_new = _soft_clamp(w_new, self.cfg.max_ang_vel_knee, self.cfg.max_ang_vel_margin)
+            qd_new = _soft_clamp(qd_new, self.cfg.max_joint_vel_knee, self.cfg.max_joint_vel_margin)
         dt = self.dt if self.cfg.explicit_integration else 0.0
         p_new = p + dt * v_new + quat_apply(hq, dp_h)
         q_new = quat_normalize(quat_mul(q, quat_from_rotvec(dt * w_new + dth_b)))
@@ -155,6 +174,15 @@ class StateSpec:
         """Mean over dims of the squared normalised error (the reported 'prediction error')."""
         e = self.error_vector(s_pred, s_true)
         return (e * e).mean(-1)
+
+
+def _soft_clamp(x: torch.Tensor, knee: float, margin: float) -> torch.Tensor:
+    """Piecewise C^1-smooth symmetric clamp: exact identity for ``|x| <= knee``, ``tanh`` asymptote at ``knee + margin``."""
+    if margin <= 0.0:
+        return x.clamp(min=-knee, max=knee)
+    ax = x.abs()
+    excess = (ax - knee).clamp(min=0.0)
+    return torch.where(ax <= knee, x, x.sign() * (knee + margin * torch.tanh(excess / margin)))
 
 
 def quat_apply_inverse_quat(q: torch.Tensor) -> torch.Tensor:

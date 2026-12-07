@@ -42,6 +42,8 @@ OBS_DIM = 93
 OBS_TERMS = (("joint_pos", 29), ("joint_vel", 29), ("base_ang_vel", 3), ("projected_gravity", 3), ("actions", 29))
 
 _REWARD_FN_PARAMS = frozenset(inspect.signature(tracking_reward_terms).parameters)
+_FOOTSTEP_REWARD_FN_PARAMS = frozenset(inspect.signature(footstep_walk_reward_terms).parameters)
+_FOOTSTEP_ERR_FN_PARAMS = frozenset(inspect.signature(compute_e_step_priv).parameters)
 _SOLE_OFFSETS = ((-0.04, 0.0, -0.035), (0.04, 0.0, -0.035), (0.12, 0.0, -0.035))
 
 
@@ -443,12 +445,20 @@ class AnalyticHeads:
         p2_w: torch.Tensor | None = None,
         stop_flag_2: torch.Tensor | None = None,
         t2_dur: torch.Tensor | None = None,
+        stop_flag_1: torch.Tensor | None = None,
+        t1_dur: torch.Tensor | None = None,
         prev_prev_action: torch.Tensor | None = None,
         roughness_amp: torch.Tensor | float | None = None,
+        imag_reward_min: float | None = None,
     ) -> dict[str, torch.Tensor]:
-        """The 20 smooth differentiable footstep-walk rewards and their total for reaching ``s_next``."""
+        """Smooth differentiable footstep-walk rewards and their total for reaching ``s_next``."""
         b = bodies if bodies is not None else self.robot_bodies(s_next)
-        return footstep_walk_reward_terms(
+        extra_kw: dict[str, torch.Tensor] = {}
+        if stop_flag_1 is not None and "stop_flag_1" in _FOOTSTEP_REWARD_FN_PARAMS:
+            extra_kw["stop_flag_1"] = stop_flag_1
+        if t1_dur is not None and "t1_dur" in _FOOTSTEP_REWARD_FN_PARAMS:
+            extra_kw["t1_dur"] = t1_dur
+        out = footstep_walk_reward_terms(
             robot_body_pos_w=b["pos"],
             robot_body_quat_w=b["quat"],
             robot_body_lin_vel_w=b["lin_vel"],
@@ -477,7 +487,11 @@ class AnalyticHeads:
             pd=self.pd,
             prev_prev_action=prev_prev_action,
             roughness_amp=roughness_amp,
+            **extra_kw,
         )
+        if imag_reward_min is not None:
+            out["total"] = out["total"].clamp(min=float(imag_reward_min))
+        return out
 
     def footstep_error_features(
         self,
@@ -486,22 +500,42 @@ class AnalyticHeads:
         stand_pelvis_z: float = 0.757,
         bodies: dict[str, torch.Tensor] | None = None,
         ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        *,
+        ankle_lin_vels: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prev_action: torch.Tensor | None = None,
+        prev_prev_action: torch.Tensor | None = None,
+        roughness_amp: torch.Tensor | float | None = None,
     ) -> torch.Tensor:
-        """Critic-only 12-D privileged footstep & DCM capture residual ``e_step_priv``."""
+        """Critic-only privileged footstep & DCM capture residual ``e_step_priv``."""
+        al, ar = int(self.ankle_indices[0]), int(self.ankle_indices[1])
         if ankle_poses is None and bodies is not None:
-            al, ar = int(self.ankle_indices[0]), int(self.ankle_indices[1])
             ankle_poses = (
                 bodies["pos"][..., al, :],
                 bodies["quat"][..., al, :],
                 bodies["pos"][..., ar, :],
                 bodies["quat"][..., ar, :],
             )
+        if ankle_lin_vels is None and bodies is not None and "lin_vel" in bodies:
+            ankle_lin_vels = (
+                bodies["lin_vel"][..., al, :],
+                bodies["lin_vel"][..., ar, :],
+            )
+        extra_kw: dict[str, object] = {}
+        if ankle_lin_vels is not None and "ankle_lin_vels" in _FOOTSTEP_ERR_FN_PARAMS:
+            extra_kw["ankle_lin_vels"] = ankle_lin_vels
+        if prev_action is not None and "prev_action" in _FOOTSTEP_ERR_FN_PARAMS:
+            extra_kw["prev_action"] = prev_action
+        if prev_prev_action is not None and "prev_prev_action" in _FOOTSTEP_ERR_FN_PARAMS:
+            extra_kw["prev_prev_action"] = prev_prev_action
+        if roughness_amp is not None and "roughness_amp" in _FOOTSTEP_ERR_FN_PARAMS:
+            extra_kw["roughness_amp"] = roughness_amp
         return compute_e_step_priv(
             s,
             targets_t,
             self.fk,
             stand_pelvis_z=stand_pelvis_z,
             ankle_poses=ankle_poses,
+            **extra_kw,
         )
 
     @staticmethod

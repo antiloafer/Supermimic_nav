@@ -35,12 +35,22 @@ class WorldModelTrainer:
         self.wm = wm
         self.lib = lib
         self.cfg = cfg
-        self.opt = torch.optim.Adam(wm.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        backbone_params = list(wm.dynamics.parameters())
+        backbone_ids = {id(p) for p in backbone_params}
+        head_params = [p for p in wm.parameters() if id(p) not in backbone_ids]
+        param_groups: list[dict] = [{"name": "backbone", "params": backbone_params, "lr": cfg.lr}]
+        if head_params:
+            param_groups.append({"name": "heads", "params": head_params, "lr": cfg.lr})
+        opt_cls = torch.optim.AdamW if cfg.weight_decay > 0.0 else torch.optim.Adam
+        self.opt = opt_cls(param_groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
         wm.enable_compile(cfg.compile)
 
-    def set_lr(self, lr: float) -> None:
+    def set_lr(self, lr: float, backbone_scale: float = 1.0) -> None:
+        """Set optimizer LR; scales the ``dynamics`` backbone by ``backbone_scale`` while keeping heads at ``1.0 * lr``."""
+        base_lr = float(lr)
+        bb_scale = float(backbone_scale)
         for g in self.opt.param_groups:
-            g["lr"] = lr
+            g["lr"] = base_lr if g.get("name") == "heads" else base_lr * bb_scale
 
     def loss_on(self, w: WindowBatch):
         k, n = w.frame.shape
@@ -51,7 +61,16 @@ class WorldModelTrainer:
             r = self.lib.ref(w.frame.reshape(-1))
             refs = [ReferenceFrame(None, None, None, None, r.root_pos_w[j * n : (j + 1) * n], r.root_quat_w[j * n : (j + 1) * n]) for j in range(k)]
         xi_in = w.xi_seq if w.xi_seq is not None else w.xi
-        return self.wm.window_loss(w.states, w.a_exec, xi_in, w.done, refs, a_exec_prev=w.a_exec_prev)
+        contacts = getattr(w, "contacts", None)
+        return self.wm.window_loss(
+            w.states,
+            w.a_exec,
+            xi_in,
+            w.done,
+            refs,
+            a_exec_prev=w.a_exec_prev,
+            contacts=contacts,
+        )
 
     def update(self, buffer: ReplayBuffer) -> dict[str, float]:
         agg: dict[str, torch.Tensor] = {}

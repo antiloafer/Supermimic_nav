@@ -1,50 +1,48 @@
 #!/bin/bash
-# Discrete 17-D Footstep-Walk (`footstep_walk`) Training Launcher for Unitree G1 29-DoF.
+# Discrete 17-D Footstep-Walk (`footstep_walk`) v3 Training Launcher for Unitree G1 29-DoF.
 #
-# Default: Tier B full inheritance (`--warmstart-free-ckpt`) from `free_walk_v2`:
-#   - Auto-detects `logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt` (fallback `logs/free_walk_v2_2gpu/ckpt_latest.pt`)
-#   - Copies HistoryAdapter + aux_contact_head + Decoder hidden/output layers + 170-D WorldModel + AMPDiscriminator,
-#     with exact Layer-0 surgery (zeroing `0:17`, copying `3:1414 -> 17:1428` for step-0 standing/balance parity)
-#   - Uses shortened Phase 1 (`--footstep-curriculum.phase1-end 0.15`: 0~9k steps at 60k total, Phase 2 = 9k~36k,
-#     Phase 3 = 36k~60k)
+# Defaults (v3 — see docs/FOOTSTEP_WALK_AUDIT.md §7):
+#   - Tier-A WM-only warm-start from `e11c_0220000` (`downloads/e11c_0220000/ckpt_e11c_0220000.pt`,
+#     133-D -> 170-D surgery with compensated mu_L/mu_R xi_scale ratio; freshly initialized Policy & Twin Critic;
+#     `phase1_end=0.25`, Phase-3 ramp finishes at `ramp_end=0.72` leaving 28% cooldown).
+#   - AMP OFF by default (`AMP_LIBRARY=""` -> `--amp.amp-library None`, skips `amp_trainer` entirely).
+#   - External push adaptation OFF by default (`ENABLE_PUSH=0` -> `--footstep-curriculum.no-enable-push`).
 #
-# Opt back into Tier A (WM-only warm-start from base mimic ckpt) by setting `WARMSTART_FREE_CKPT=""`:
-#   WARMSTART_FREE_CKPT="" WARMSTART_WM_CKPT=logs/lafan1_paper_2gpu/ckpt_latest.pt bash scripts/train/train_footstep_walk.sh
+# Optional toggles:
+#   - Enable external push adaptation (capturable dv_xy <= 0.45 m/s + synchronous DCM replanning):
+#       ENABLE_PUSH=1 bash scripts/train/train_footstep_walk.sh
+#   - Enable optional lower-body AMP (e.g. v4 experiment):
+#       AMP_LIBRARY=data/library/amp_loco_v2.pt bash scripts/train/train_footstep_walk.sh
+#   - Opt into Tier-B full inheritance from a `free_walk_v2` checkpoint (default Phase-1 0.15):
+#       WARMSTART_FREE_CKPT=logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt bash scripts/train/train_footstep_walk.sh
+#   - Resume a run (preserves saved `phase1_end`, `enable_push`, and `warmstart_*` metadata from `config.json` / ckpt
+#     unless `PHASE1_END` or `ENABLE_PUSH` is explicitly set in the environment):
+#       RUN_NAME=footstep_walk_v3_2gpu RESUME_CKPT=logs/footstep_walk_v3_2gpu/ckpt_latest.pt bash scripts/train/train_footstep_walk.sh
 #
 # Usage (from repository root):
-#   RUN_NAME=footstep_walk_v1_2gpu bash scripts/train/train_footstep_walk.sh [extra sm-train flags...]
-#   NPROC=1 RUN_NAME=footstep_walk_v1_1gpu bash scripts/train/train_footstep_walk.sh
+#   bash scripts/train/train_footstep_walk.sh [extra sm-train flags...]
+#   NPROC=1 RUN_NAME=footstep_walk_v3_1gpu bash scripts/train/train_footstep_walk.sh
 
 set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 
 NPROC=${NPROC:-2}
-RUN_NAME=${RUN_NAME:-footstep_walk_v1_2gpu}
-WARMSTART_WM_CKPT=${WARMSTART_WM_CKPT:-logs/lafan1_paper_2gpu/ckpt_latest.pt}
-AMP_LIBRARY=${AMP_LIBRARY:-data/library/amp_loco_v2.pt}
+RUN_NAME=${RUN_NAME:-footstep_walk_v3_2gpu}
+WARMSTART_FREE_CKPT=${WARMSTART_FREE_CKPT:-}
+WARMSTART_WM_CKPT=${WARMSTART_WM_CKPT:-downloads/e11c_0220000/ckpt_e11c_0220000.pt}
+AMP_LIBRARY=${AMP_LIBRARY:-}
 TOTAL_ITERS=${TOTAL_ITERS:-60000}
 HORIZON=${HORIZON:-36}
 
-# Auto-detect Tier B `free_walk_v2` checkpoint unless WARMSTART_FREE_CKPT was explicitly set (including "")
-if [ "${WARMSTART_FREE_CKPT+x}" != "x" ]; then
-  if [ -f "logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt" ]; then
-    WARMSTART_FREE_CKPT="logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt"
-  elif [ -f "logs/free_walk_v2_2gpu/ckpt_latest.pt" ]; then
-    WARMSTART_FREE_CKPT="logs/free_walk_v2_2gpu/ckpt_latest.pt"
-  else
-    WARMSTART_FREE_CKPT=""
-  fi
+_enable_push_explicit=0
+if [ "${ENABLE_PUSH+x}" = "x" ]; then
+  _enable_push_explicit=1
 fi
-
-if [ ! -f "$AMP_LIBRARY" ]; then
-  echo "[train_footstep_walk] Building lower-body AMP dataset -> $AMP_LIBRARY"
-  uv run python scripts/data/prepare_amp_loco.py --out "$AMP_LIBRARY"
-fi
+ENABLE_PUSH=${ENABLE_PUSH:-0}
 
 args=(
   --footstep-walk
   --run-name "$RUN_NAME"
-  --amp.amp-library "$AMP_LIBRARY"
   --env.num-envs "${NUM_ENVS:-4096}"
   --policy-trainer.horizon "$HORIZON"
   --policy-trainer.batch-size "${POLICY_BATCH:-2048}"
@@ -53,21 +51,51 @@ args=(
   --schedule.log-interval 50
 )
 
+if [ -n "$AMP_LIBRARY" ] && [ "${AMP_LIBRARY,,}" != "none" ]; then
+  if [ ! -f "$AMP_LIBRARY" ]; then
+    echo "[train_footstep_walk] Building lower-body AMP dataset -> $AMP_LIBRARY"
+    uv run python scripts/data/prepare_amp_loco.py --out "$AMP_LIBRARY"
+  fi
+  args+=(--amp.amp-library "$AMP_LIBRARY")
+else
+  args+=(--amp.amp-library None)
+fi
+
 if [ -n "${RESUME_CKPT:-}" ]; then
   args+=(--resume "$RESUME_CKPT")
-elif [ -n "$WARMSTART_FREE_CKPT" ]; then
-  [ -f "$WARMSTART_FREE_CKPT" ] || { echo "missing WARMSTART_FREE_CKPT: $WARMSTART_FREE_CKPT" >&2; exit 1; }
-  args+=(
-    --warmstart-free-ckpt "$WARMSTART_FREE_CKPT"
-    --footstep-curriculum.phase1-end "${PHASE1_END:-0.15}"
-  )
-elif [ -f "$WARMSTART_WM_CKPT" ]; then
-  args+=(--warmstart-wm-ckpt "$WARMSTART_WM_CKPT")
   if [ -n "${PHASE1_END:-}" ]; then
     args+=(--footstep-curriculum.phase1-end "$PHASE1_END")
   fi
+  if [ "$_enable_push_explicit" -eq 1 ]; then
+    if [ "$ENABLE_PUSH" = "1" ] || [ "${ENABLE_PUSH,,}" = "true" ]; then
+      args+=(--footstep-curriculum.enable-push)
+    else
+      args+=(--footstep-curriculum.no-enable-push)
+    fi
+  fi
 else
-  echo "[train_footstep_walk] WARN: neither WARMSTART_FREE_CKPT nor $WARMSTART_WM_CKPT found; training from scratch" >&2
+  if [ "$ENABLE_PUSH" = "1" ] || [ "${ENABLE_PUSH,,}" = "true" ]; then
+    args+=(--footstep-curriculum.enable-push)
+  else
+    args+=(--footstep-curriculum.no-enable-push)
+  fi
+  if [ -n "$WARMSTART_FREE_CKPT" ]; then
+    [ -f "$WARMSTART_FREE_CKPT" ] || { echo "missing WARMSTART_FREE_CKPT: $WARMSTART_FREE_CKPT" >&2; exit 1; }
+    args+=(
+      --warmstart-free-ckpt "$WARMSTART_FREE_CKPT"
+      --footstep-curriculum.phase1-end "${PHASE1_END:-0.15}"
+    )
+  elif [ -n "$WARMSTART_WM_CKPT" ] && [ -f "$WARMSTART_WM_CKPT" ]; then
+    args+=(--warmstart-wm-ckpt "$WARMSTART_WM_CKPT")
+    if [ -n "${PHASE1_END:-}" ]; then
+      args+=(--footstep-curriculum.phase1-end "$PHASE1_END")
+    fi
+  else
+    echo "[train_footstep_walk] WARN: neither WARMSTART_FREE_CKPT nor $WARMSTART_WM_CKPT found; training from scratch" >&2
+    if [ -n "${PHASE1_END:-}" ]; then
+      args+=(--footstep-curriculum.phase1-end "$PHASE1_END")
+    fi
+  fi
 fi
 
 if [ -n "${MAX_HOURS:-}" ]; then

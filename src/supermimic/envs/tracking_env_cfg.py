@@ -174,6 +174,12 @@ class SuperMimicEnvCfgArgs:
     # Discrete Footstep-Walk mode (default off -> 100% backward compatible):
     footstep_walk: bool = False
     footstep_walk_reward_cfg: sm_rew.TrackingRewardCfg | None = None
+    footstep_push_dv_xy: float = 0.45
+    footstep_root_tilt_threshold: float = 0.36  # 1 - cos(50.2 deg), tightened from 0.8 (78.5 deg)
+    footstep_td_miss_threshold: float = 0.30  # [m] touchdown XY miss termination (<= 0 disables)
+    footstep_td_miss_consecutive: int = 1
+    footstep_body_contact_min_height: float = 0.12  # [m] knee/hand/elbow/torso low-height termination (<= 0 disables)
+    footstep_stagger_episode_length: bool = True
     extra_command_kwargs: dict = field(default_factory=dict)
 
 
@@ -375,13 +381,17 @@ def make_default_footstep_walk_reward_cfg(
         free_walk=False,
         omni_walk=False,
         stand_pelvis_z=float(a.stand_pelvis_z),
-        w_footstep_xy=1.0,
-        w_footstep_zyaw=1.0,
+        w_footstep_xy=1.5,
+        w_footstep_zyaw=1.5,
         w_footstep_stance=1.0,
-        w_footstep_clear=-12.0,
+        w_footstep_clear=-250.0,
         w_footstep_touchdown=-2.5,
         w_footstep_slip=-0.8,
         w_footstep_ds_stand=-1.2,
+        w_footstep_flight=-2.0,
+        w_footstep_pelvis_yaw=-0.35,
+        w_footstep_leg_posture=-0.15,
+        footstep_ds_land_scale=0.12,
         w_world_upright=1.0,
         w_torso_ang_vel_xy=-0.35,
         w_waist_posture=-0.8,
@@ -637,14 +647,30 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             func=sm_rew.reset_footstep_walk_reward_tracker,
             params={},
         )
+        events["footstep_term_stats"] = EventTermCfg(
+            mode="step",
+            func=sm_ev.FootstepTerminationStats,
+            params={},
+        )
+        if a.footstep_stagger_episode_length and a.reset_noise:
+            events["footstep_stagger_episode_length"] = EventTermCfg(
+                mode="step",
+                func=sm_ev.StaggerInitialEpisodeLength,
+                params={"min_envs": 8},
+            )
         if a.free_push_enabled:
+            fs_dv_cap = max(0.0, float(a.footstep_push_dv_xy))
             events["random_velocity_impulse"] = EventTermCfg(
                 mode="step",
                 func=sm_ev.RandomVelocityImpulse,
                 params={
-                    "dv_xy_max": float(a.free_push_dv_xy),
+                    "dv_xy_max": min(float(a.free_push_dv_xy), fs_dv_cap),
+                    "dv_xy_clamp": fs_dv_cap,
                     "dw_max": tuple(float(x) for x in a.free_push_dw),
                     "entity_name": "robot",
+                    "command_name": "motion",
+                    "replan_on_push": True,
+                    "enabled": True,
                 },
             )
 
@@ -735,6 +761,11 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
         }
 
     # ---------------------------------------------------------------- terminations
+    tilt_thr = (
+        float(a.footstep_root_tilt_threshold)
+        if (a.footstep_walk and a.root_tilt_threshold == 0.8)
+        else float(a.root_tilt_threshold)
+    )
     terminations = {
         "time_out": TerminationTermCfg(func=base_mdp.time_out, time_out=True),
         "clip_end": TerminationTermCfg(
@@ -743,8 +774,27 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             time_out=True,
         ),
         "root_height": TerminationTermCfg(func=sm_term.bad_root_height, params={"command_name": "motion", "threshold": a.root_height_threshold}),
-        "root_tilt": TerminationTermCfg(func=sm_term.bad_root_tilt, params={"command_name": "motion", "threshold": a.root_tilt_threshold}),
+        "root_tilt": TerminationTermCfg(func=sm_term.bad_root_tilt, params={"command_name": "motion", "threshold": tilt_thr}),
     }
+    if a.footstep_walk:
+        if a.footstep_td_miss_threshold > 0.0:
+            terminations["footstep_td_miss"] = TerminationTermCfg(
+                func=sm_term.footstep_touchdown_miss,
+                params={
+                    "command_name": "motion",
+                    "threshold": float(a.footstep_td_miss_threshold),
+                    "max_consecutive": int(a.footstep_td_miss_consecutive),
+                },
+            )
+        if a.footstep_body_contact_min_height > 0.0:
+            terminations["undesirable_body_contact"] = TerminationTermCfg(
+                func=sm_term.undesirable_body_contact,
+                params={
+                    "body_names": sm_term.FOOTSTEP_UNDESIRABLE_CONTACT_BODIES,
+                    "min_height": float(a.footstep_body_contact_min_height),
+                    "entity_name": "robot",
+                },
+            )
 
     recorders = {}
     if a.record_transitions:

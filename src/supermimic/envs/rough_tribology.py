@@ -210,14 +210,9 @@ class SpatialFootTribology:
         fr[ids[:, None], self.left_geom_ids[None, :]] = left_vec[:, None, :]
         fr[ids[:, None], self.right_geom_ids[None, :]] = right_vec[:, None, :]
 
-    def _update_from_foot_poses(self, ids: torch.Tensor) -> None:
+    def _update_from_xy_local(self, ids: torch.Tensor, xy_l: torch.Tensor, xy_r: torch.Tensor) -> None:
         if ids.numel() == 0:
             return
-        origins_xy = self.env.scene.env_origins[ids, :2]
-        pos_w = self.robot.data.body_link_pos_w[ids]
-        xy_l = pos_w[:, self.left_ankle_idx, :2] - origins_xy
-        xy_r = pos_w[:, self.right_ankle_idx, :2] - origins_xy
-
         mu_l = self.evaluate_mu_at_local_xy(xy_l, ids)
         mu_r = self.evaluate_mu_at_local_xy(xy_r, ids)
         self.mu_slide_L[ids] = mu_l
@@ -225,6 +220,54 @@ class SpatialFootTribology:
         self.mu_torsion_L[ids] = self.r_eff_L[ids] * mu_l
         self.mu_torsion_R[ids] = self.r_eff_R[ids] * mu_r
         self._write_to_sim(ids)
+
+    def _reset_foot_xy_local(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute post-reset foot XY without relying on stale pre-``sim.forward()`` ``body_link_pos_w``."""
+        origins_xy = self.env.scene.env_origins[ids, :2]
+        # Start from freshly written free-joint qpos when available (valid immediately after command_manager.reset(),
+        # before ManagerBasedRlEnv calls sim.forward()), otherwise fall back to body_link_pos_w for lightweight mocks.
+        if (
+            hasattr(self.robot, "indexing")
+            and hasattr(self.robot.data, "data")
+            and hasattr(self.robot.data.data, "qpos")
+        ):
+            q_adr = self.robot.indexing.free_joint_q_adr
+            qpos_root = self.robot.data.data.qpos[:][ids][:, q_adr]
+            root_xy = qpos_root[:, 0:2] - origins_xy
+            q = qpos_root[:, 3:7]
+            w, x, y, z = q.unbind(-1)
+            s = 2.0 * (w * z + x * y)
+            c = 1.0 - 2.0 * (y * y + z * z)
+            inv_n = torch.rsqrt(c * c + s * s + 1.0e-8)
+            cy, sy = c * inv_n, s * inv_n
+            # Nominal standing ankle lateral offset in pelvis heading frame: (+0.12 m L, -0.12 m R).
+            off_y = 0.12
+            xy_l = torch.stack([root_xy[:, 0] - sy * off_y, root_xy[:, 1] + cy * off_y], dim=-1)
+            xy_r = torch.stack([root_xy[:, 0] + sy * off_y, root_xy[:, 1] - cy * off_y], dim=-1)
+        else:
+            pos_w = self.robot.data.body_link_pos_w[ids]
+            xy_l = pos_w[:, self.left_ankle_idx, :2] - origins_xy
+            xy_r = pos_w[:, self.right_ankle_idx, :2] - origins_xy
+
+        # If FootstepWalkCommand._resample_command just computed exact FK reset sole XY on this step, prefer it.
+        cached = getattr(self.env, "_sm_reset_foot_xy_local", None)
+        if cached is not None:
+            xy_l_all, xy_r_all, step_tags = cached
+            cur_step = getattr(self.env, "_sim_step_counter", None)
+            if cur_step is not None:
+                fresh = (step_tags[ids] == int(cur_step)).unsqueeze(-1)
+                xy_l = torch.where(fresh, xy_l_all[ids].to(device=xy_l.device, dtype=xy_l.dtype), xy_l)
+                xy_r = torch.where(fresh, xy_r_all[ids].to(device=xy_r.device, dtype=xy_r.dtype), xy_r)
+        return xy_l, xy_r
+
+    def _update_from_foot_poses(self, ids: torch.Tensor) -> None:
+        if ids.numel() == 0:
+            return
+        origins_xy = self.env.scene.env_origins[ids, :2]
+        pos_w = self.robot.data.body_link_pos_w[ids]
+        xy_l = pos_w[:, self.left_ankle_idx, :2] - origins_xy
+        xy_r = pos_w[:, self.right_ankle_idx, :2] - origins_xy
+        self._update_from_xy_local(ids, xy_l, xy_r)
 
     def reset(self, env_ids: torch.Tensor | None = None) -> None:
         dev = self.env.device
@@ -252,7 +295,12 @@ class SpatialFootTribology:
         # half place an arbitrary oriented seam 0.10..0.80 m ahead of spawn for mid-stride transition.
         ang = torch.rand(m, device=dev) * (2.0 * math.pi)
         lateral = torch.rand(m, device=dev) < 0.5
-        ang = torch.where(lateral, torch.full_like(ang, 0.5 * math.pi), ang)
+        lat_ang = torch.where(
+            torch.rand(m, device=dev) < 0.5,
+            torch.full_like(ang, 0.5 * math.pi),
+            torch.full_like(ang, -0.5 * math.pi),
+        )
+        ang = torch.where(lateral, lat_ang, ang)
         self.split_normal[ids, 0] = torch.cos(ang)
         self.split_normal[ids, 1] = torch.sin(ang)
         self.split_offset[ids] = torch.where(
@@ -270,7 +318,8 @@ class SpatialFootTribology:
         self.mu_roll_R[ids] = mr_lo + (mr_hi - mr_lo) * torch.rand(m, device=dev)
 
         self.roughness_amp = self._init_terrain_roughness_amp()
-        self._update_from_foot_poses(ids)
+        xy_l, xy_r = self._reset_foot_xy_local(ids)
+        self._update_from_xy_local(ids, xy_l, xy_r)
 
     def __call__(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor | None = None, **_) -> None:
         dev = env.device

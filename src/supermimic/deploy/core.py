@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,10 +44,12 @@ from supermimic.deploy.stance_estimator import (
 )
 from supermimic.planner.types import (
     G1_NOMINAL_STANCE_WIDTH,
+    G1_V_SWING_MAX,
     DynamicObstacleTube,
     FootstepPlan,
     FootstepTarget,
     MidSwingTargetLock,
+    clamp_g_step_u1_bounds_np,
     decode_g_step_np,
     encode_g_step_local_np,
     encode_g_step_np,
@@ -613,13 +616,16 @@ class FootstepGoalSource:
         enable_mid_swing_lock: bool = True,
         phi_retarget_max: float = 0.65,
         phi_freeze_hard: float = 0.70,
-        v_swing_max: float = 1.80,
+        v_swing_max: float = G1_V_SWING_MAX,
         default_step_duration: float = 0.42,
         initial_stance_foot: int = FOOT_LEFT,
         initial_stance_pos_xy: tuple[float, float] = (0.0, 0.12),
         initial_stance_yaw: float = 0.0,
         require_contact_for_switch: bool = True,
         max_late_touchdown_s: float = 0.12,
+        clamp_dz: bool = True,
+        async_astar: bool = False,
+        ds_dwell_min_s: float = 0.15,
         name: str = "footstep_walk",
     ):
         self.cfg = cfg
@@ -645,6 +651,9 @@ class FootstepGoalSource:
         self.initial_stance_yaw = float(initial_stance_yaw)
         self.require_contact_for_switch = bool(require_contact_for_switch)
         self.max_late_touchdown_s = float(max(0.0, max_late_touchdown_s))
+        self.clamp_dz = bool(clamp_dz)
+        self.async_astar = bool(async_astar)
+        self.ds_dwell_min_s = float(max(0.0, ds_dwell_min_s))
 
         self.target_lock = MidSwingTargetLock(
             phi_retarget_max=self.phi_retarget_max,
@@ -671,8 +680,46 @@ class FootstepGoalSource:
                 v_swing_max=self.v_swing_max,
                 pos_stop_tol=0.035,
                 yaw_stop_tol=math.radians(4.0),
+                async_astar=self.async_astar,
             )
         return self.planner
+
+    def stop(self) -> None:
+        """Stop any background A* planning worker thread cleanly."""
+        if self.planner is not None and hasattr(self.planner, "stop"):
+            self.planner.stop()
+
+    def close(self) -> None:
+        """Alias for ``stop()`` for deterministic teardown."""
+        self.stop()
+
+    def __enter__(self) -> "FootstepGoalSource":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _finalize_g_step(self, g: np.ndarray) -> np.ndarray:
+        """Optionally zero ``dz1`` (``g[5]``) and ``dz2`` (``g[13]``) for flat/micro-rough safety."""
+        out = np.asarray(g, dtype=np.float64).reshape(FOOTSTEP_GOAL_DIM).copy()
+        if self.clamp_dz:
+            out[5] = 0.0
+            out[13] = 0.0
+        self.last_g_step = out
+        return out.astype(np.float32)
+
+    @staticmethod
+    def _rel_right_in_left(est: StanceEstimate) -> tuple[np.ndarray, float]:
+        """Express Right sole pose in canonical ``MODE_DS_STOP`` Left stance frame ``F_L``."""
+        if est.stance_foot == FOOT_LEFT:
+            return est.swing_pos_in_stance.copy(), float(est.swing_yaw_in_stance)
+        dp, dpsi = world_to_local_pose_np(
+            est.right_sole_pos_odom,
+            est.right_yaw_odom,
+            est.left_sole_pos_odom,
+            est.left_yaw_odom,
+        )
+        return dp, float(dpsi)
 
     @property
     def num_frames(self) -> int:
@@ -707,6 +754,7 @@ class FootstepGoalSource:
         self.current_step_dur: float = self.default_step_duration
         self.current_ds_dur: float = 0.05
         self._ds_rem: float = 0.0
+        self._ds_dwell_active: bool = False
         self._late_td_wait_s: float = 0.0
         self._pending_next_mode: int | None = None
         self.step_id: int = 0
@@ -745,7 +793,8 @@ class FootstepGoalSource:
                 self._external_g_step: np.ndarray | None = None
                 self._external_in_touchdown_frame: bool = True
             if self.planner is not None:
-                self.planner.target_lock.reset()
+                if hasattr(self.planner, "target_lock"):
+                    self.planner.target_lock.reset()
                 self.planner._cached_astar_steps = []
                 self.planner._last_astar_time = -1e9
                 self.planner._last_stance_foot = None
@@ -865,6 +914,7 @@ class FootstepGoalSource:
     ) -> StanceEstimate:
         """Explicit 500 Hz / 50 Hz estimator update; records stance-switch FK deltas for blind-spot anchoring."""
         dt_eff = self.cfg.control_dt if dt is None else float(dt)
+        t_now_eff = time.monotonic() if t_now is None else float(t_now)
         quat_eff = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64) if quat_wxyz is None else np.asarray(quat_wxyz, dtype=np.float64)
         gyro_eff = np.zeros(3, dtype=np.float64) if gyro_b is None else np.asarray(gyro_b, dtype=np.float64)
         acc_eff = self._default_pelvis_acc(quat_eff) if acc_b is None else np.asarray(acc_b, dtype=np.float64)
@@ -887,7 +937,7 @@ class FootstepGoalSource:
             gyro_b=gyro_eff,
             acc_b=acc_eff,
             dt=dt_eff,
-            t_now=t_now,
+            t_now=t_now_eff,
             mode=mode_eff,
             phi=phi_eff,
             q_target=q_target,
@@ -1033,18 +1083,21 @@ class FootstepGoalSource:
         if phi_c <= self.phi_freeze_hard:
             if self.enable_slip_compensation and apply_full_slip and abs(dpsi_slip) > 0.0:
                 out = compensate_u1_slip(out, dpsi_slip)
+                out = clamp_g_step_u1_bounds_np(out, mode)
             self._u1_hard_lock = out[3:8].copy()
         else:
             if self.enable_mid_swing_lock:
                 if self._u1_hard_lock is None:
                     if self.enable_slip_compensation and apply_full_slip and abs(dpsi_slip) > 0.0:
                         out = compensate_u1_slip(out, dpsi_slip)
+                        out = clamp_g_step_u1_bounds_np(out, mode)
                     self._u1_hard_lock = out[3:8].copy()
                 else:
                     # Hardware-level strict freeze of u_1 for phi > 0.70 (only timing [8:11] & u_2 [11:17] update).
                     out[3:8] = self._u1_hard_lock.copy()
             elif self.enable_slip_compensation and apply_full_slip and abs(dpsi_slip) > 0.0:
                 out = compensate_u1_slip(out, dpsi_slip)
+                out = clamp_g_step_u1_bounds_np(out, mode)
 
         return out
 
@@ -1082,17 +1135,24 @@ class FootstepGoalSource:
                 step_duration=self.current_step_dur,
                 ds_duration=0.40,
             )
+        # Extrapolate touchdown DCM xi_td1 = p0 + exp(omega_0 * t_rem) * (xi_0 - p0) instead of raw xi_0!
+        omega_0 = float(self.estimator.omega_0)
+        t1_dur = float(np.clip(self.current_step_dur, 0.30, 0.55))
+        t_rem = max(0.0, (1.0 - float(np.clip(self.phi, 0.0, 1.0))) * t1_dur)
+        xi_0 = np.asarray(est.xi_dcm_odom, dtype=np.float64)[:2]
+        xi_td1 = ps[:2] + math.exp(omega_0 * t_rem) * (xi_0 - ps[:2])
         fb_steps, _ = compute_capture_stop_fallback(
             st_foot,
             ps,
             psis,
-            est.xi_dcm_odom,
+            xi_td1,
             obstacles=getattr(planner, "_obstacles", None),
             t_now=self.t_now,
             phi=self.phi,
             locked_step1=locked_s1,
             v_swing_max=self.v_swing_max,
             p_swing_cur=p_sw,
+            omega_0=omega_0,
         )
         s1, s2 = fb_steps[0], fb_steps[1]
         pL_stop, psiL_stop = (s1.pos, s1.yaw) if s1.foot == FOOT_LEFT else (s2.pos, s2.yaw)
@@ -1121,9 +1181,11 @@ class FootstepGoalSource:
         vis_valid: bool | None = None,
         fk_step_delta: tuple[np.ndarray, float] | None = None,
         obstacles: list[DynamicObstacleTube] | None = None,
+        t_now: float | None = None,
     ) -> np.ndarray:
         """Advance estimator + footstep planner/queue and return canonical ``g_step (17,)`` fp32."""
         dt = float(self.cfg.control_dt)
+        est_t_now = time.monotonic() if t_now is None else float(t_now)
         ext_g = g_step if g_step is not None else self._external_g_step
         q_arr = self.stand_joint_pos if q is None else np.asarray(q, dtype=np.float64)
         dq_arr = np.zeros(NUM_JOINTS, dtype=np.float64) if dq is None else np.asarray(dq, dtype=np.float64)
@@ -1135,9 +1197,8 @@ class FootstepGoalSource:
             raw = np.asarray(ext_g, dtype=np.float64).reshape(-1)
             if raw.size != FOOTSTEP_GOAL_DIM or not np.all(np.isfinite(raw)):
                 out_ds = self._canonical_ds_stop_g_step()
-                self.last_g_step = out_ds
                 self._estimator_updated_this_tick = False
-                return out_ds.astype(np.float32)
+                return self._finalize_g_step(out_ds)
 
             dec = decode_g_step_np(raw)
             ext_mode = int(dec["mode"])
@@ -1161,6 +1222,7 @@ class FootstepGoalSource:
                     gyro_b=gyro_arr,
                     acc_b=acc_b,
                     dt=dt,
+                    t_now=est_t_now,
                     mode=ext_mode,
                     phi=ext_phi,
                     q_target=q_target_prev,
@@ -1173,11 +1235,9 @@ class FootstepGoalSource:
             self._estimator_updated_this_tick = False
 
             if not advance:
-                rel_r_in_l = est.swing_pos_in_stance if est.stance_foot == FOOT_LEFT else None
-                rel_yaw = est.swing_yaw_in_stance if est.stance_foot == FOOT_LEFT else 0.0
+                rel_r_in_l, rel_yaw = self._rel_right_in_left(est)
                 out_hold = self._canonical_ds_stop_g_step(rel_r_in_l, rel_yaw)
-                self.last_g_step = out_hold
-                return out_hold.astype(np.float32)
+                return self._finalize_g_step(out_hold)
 
             self._ext_prev_mode = ext_mode
             self._ext_prev_phi = ext_phi
@@ -1200,8 +1260,7 @@ class FootstepGoalSource:
             else:
                 self._ds_hold_steps = 0
             self.t_now += dt
-            self.last_g_step = g_out
-            return g_out.astype(np.float32)
+            return self._finalize_g_step(g_out)
 
         # ------------------------------------------------------------------ 2. Standby / No Goal Mode
         if not advance or (not self._has_finite_goal and not self._stop_requested and not self._scripted_queue):
@@ -1214,6 +1273,7 @@ class FootstepGoalSource:
                     gyro_b=gyro_arr,
                     acc_b=acc_b,
                     dt=dt,
+                    t_now=est_t_now,
                     mode=MODE_DS_STOP,
                     phi=1.0,
                     q_target=q_target_prev,
@@ -1228,11 +1288,9 @@ class FootstepGoalSource:
             self.phi = 1.0
             if advance and self._stop_requested:
                 self._ds_hold_steps += 1
-            rel_r_in_l = est.swing_pos_in_stance if est.stance_foot == FOOT_LEFT else None
-            rel_yaw = est.swing_yaw_in_stance if est.stance_foot == FOOT_LEFT else 0.0
+            rel_r_in_l, rel_yaw = self._rel_right_in_left(est)
             out_ds = self._canonical_ds_stop_g_step(rel_r_in_l, rel_yaw)
-            self.last_g_step = out_ds
-            return out_ds.astype(np.float32)
+            return self._finalize_g_step(out_ds)
 
         # ------------------------------------------------------------------ 3. Phase Transition & Stance Handoff
         allow_switch = False
@@ -1240,10 +1298,20 @@ class FootstepGoalSource:
         est_query_phi = self.phi
 
         if self._pending_next_mode is not None:
-            # Waiting for double-support dwell or load-bearing touchdown confirmation
-            est_query_mode = self._pending_next_mode
-            est_query_phi = 0.0
-            allow_switch = True
+            # Never switch stance foot prematurely on tick 1 of _ds_rem (eliminates 0.38 s frame desync!).
+            if self._ds_rem <= 1e-6 and self._pending_next_mode != MODE_DS_STOP:
+                est_query_mode = self._pending_next_mode
+                est_query_phi = 0.0
+                allow_switch = True
+            elif self._ds_rem > 1e-6 and self._ds_dwell_active:
+                est_query_mode = MODE_DS_STOP
+                est_query_phi = 1.0
+                allow_switch = False
+            else:
+                # Waiting for load-bearing touchdown confirmation: keep late-swing prior (< 1.0)
+                est_query_mode = self.active_mode
+                est_query_phi = min(float(self.phi), 0.98)
+                allow_switch = False
 
         if not self._estimator_updated_this_tick:
             est = self.update_estimator(
@@ -1254,6 +1322,7 @@ class FootstepGoalSource:
                 gyro_b=gyro_arr,
                 acc_b=acc_b,
                 dt=dt,
+                t_now=est_t_now,
                 mode=est_query_mode,
                 phi=est_query_phi,
                 q_target=q_target_prev,
@@ -1274,14 +1343,24 @@ class FootstepGoalSource:
                 or (self._late_td_wait_s >= self.max_late_touchdown_s)
             )
             if not contact_confirmed:
-                # Hold phi = 1.0 on the current swing step until load-bearing touchdown confirms contact!
+                # Hold in late-swing (phi <= 0.98, NOT OOD phi = 1.0!) until touchdown confirms contact.
                 self._late_td_wait_s += dt
-                self.phi = 1.0
+                self.phi = 0.98
             elif self._ds_rem > 1e-6:
+                # Active double-support dwell (e.g. dynamic-obstacle yielding T_DS >= 0.15 s):
+                # emit canonical MODE_DS_STOP (never OOD swing e_mode + phi=1.0), keep stance foot anchored
+                # until dwell completes, and keep _ds_hold_steps = 0 so stop_done does not trigger mid-walk!
                 self._ds_rem = max(0.0, self._ds_rem - dt)
+                self._ds_dwell_active = True
                 self.phi = 1.0
+                self._ds_hold_steps = 0
+                rel_r_in_l, rel_yaw = self._rel_right_in_left(est)
+                g_dwell = self._canonical_ds_stop_g_step(rel_r_in_l, rel_yaw)
+                self.t_now += dt
+                return self._finalize_g_step(g_dwell)
             else:
-                # Complete transition to next step (or DS-stop)
+                # Complete transition to next step (or terminal DS-stop)
+                self._ds_dwell_active = False
                 if self._scripted_queue:
                     self._scripted_queue.pop(0)
                 if self._pending_next_mode == MODE_DS_STOP:
@@ -1292,11 +1371,20 @@ class FootstepGoalSource:
                     self.phi = 0.0
                     self.step_id += 1
                     self._u1_hard_lock = None
-                    self._slip_at_planner_lock = est.dpsi_slip
-                    # Ensure estimator switched onto the supporting foot when contact wait timed out
+                    # Ensure estimator switches cleanly onto the supporting foot (incl. late-touchdown timeout)
                     req_st = FOOT_RIGHT if self.active_mode == MODE_L_SWING else FOOT_LEFT
                     if est.stance_foot != req_st:
-                        self.estimator._contact_state[req_st] = True
+                        prev_pos = self.estimator.stance_pos_odom.copy()
+                        prev_yaw = float(self.estimator.stance_yaw_odom)
+                        if not bool(est.contact_state[req_st]):
+                            self.estimator.force_stance_foot(req_st)
+                            dp_loc, dpsi_loc = world_to_local_pose_np(
+                                self.estimator.stance_pos_odom,
+                                self.estimator.stance_yaw_odom,
+                                prev_pos,
+                                prev_yaw,
+                            )
+                            self._last_fk_step_delta = (dp_loc, float(dpsi_loc))
                         est = self.update_estimator(
                             q_arr,
                             dq_arr,
@@ -1305,12 +1393,14 @@ class FootstepGoalSource:
                             gyro_b=gyro_arr,
                             acc_b=acc_b,
                             dt=1e-4,
+                            t_now=est_t_now,
                             mode=self.active_mode,
                             phi=0.0,
                             q_target=q_target_prev,
                             allow_stance_switch=True,
                         )
                         self._estimator_updated_this_tick = False
+                    self._slip_at_planner_lock = est.dpsi_slip
                 self._pending_next_mode = None
                 self._late_td_wait_s = 0.0
 
@@ -1333,8 +1423,11 @@ class FootstepGoalSource:
             self._plan_emergency_stop_goal(est)
             self._stop_capture_planned = True
 
-        # Reconstruct pinned touchdown stance frame (excluding intra-step yaw slip dpsi_slip) for planner/queue,
-        # then apply real-time dorsal-IMU counter-rotation u_1 <- R_z(-dpsi_slip) u_1 directly on g_step!
+        # Reconstruct pinned touchdown stance frame (excluding intra-step yaw slip dpsi_slip) for
+        # planner/queue so discrete A* primitives (dpsi=0) do not drift with a slipping stance sole;
+        # then apply real-time dorsal-IMU counter-rotation u_1 <- R_z(-dpsi_slip) u_1 and IMMEDIATELY
+        # re-apply anti-crossing & training-aligned bound clamping so +0.15 rad slip cannot rotate
+        # dy=0.15 m into crossed legs (< 0.15 m)!
         psi_td = float(self.estimator.stance_yaw_odom)
         p_td = self.estimator.stance_pos_odom.copy()
         c_td, s_td = math.cos(psi_td), math.sin(psi_td)
@@ -1342,13 +1435,14 @@ class FootstepGoalSource:
         sw_pos_td = p_td + r_z_td @ est.swing_pos_in_stance
         sw_yaw_td = float(wrap_to_pi_np(psi_td + est.swing_yaw_in_stance))
         if est.stance_foot == FOOT_LEFT:
-            l_pos_plan, l_yaw_plan = p_td, psi_td
-            r_pos_plan, r_yaw_plan = sw_pos_td, sw_yaw_td
+            l_pos_td, l_yaw_td = p_td, psi_td
+            r_pos_td, r_yaw_td = sw_pos_td, sw_yaw_td
         else:
-            r_pos_plan, r_yaw_plan = p_td, psi_td
-            l_pos_plan, l_yaw_plan = sw_pos_td, sw_yaw_td
+            r_pos_td, r_yaw_td = p_td, psi_td
+            l_pos_td, l_yaw_td = sw_pos_td, sw_yaw_td
 
-        # Express CoM DCM capture point & ego-centric D435i observation consistently in local odom (incorporating live slip)
+        l_pos_plan, l_yaw_plan = l_pos_td, l_yaw_td
+        r_pos_plan, r_yaw_plan = r_pos_td, r_yaw_td
         vis_rel_for_plan = vis_obj_rel_stance
         if vis_obj_rel_stance is not None and abs(est.dpsi_slip) > 0.0:
             vp, vpsi = vis_obj_rel_stance
@@ -1363,8 +1457,8 @@ class FootstepGoalSource:
             self.current_step_dur = float(np.clip(s1.step_duration, 0.30, 0.55))
             self.current_ds_dur = float(max(0.0, s1.ds_duration))
             st_foot = FOOT_RIGHT if self.active_mode == MODE_L_SWING else FOOT_LEFT
-            ps = r_pos_plan if st_foot == FOOT_RIGHT else l_pos_plan
-            psis = r_yaw_plan if st_foot == FOOT_RIGHT else l_yaw_plan
+            ps = r_pos_td if st_foot == FOOT_RIGHT else l_pos_td
+            psis = r_yaw_td if st_foot == FOOT_RIGHT else l_yaw_td
 
             if len(self._scripted_queue) >= 2:
                 s2 = self._scripted_queue[1]
@@ -1374,21 +1468,25 @@ class FootstepGoalSource:
                 p_u2, psi_u2 = None, None
                 stop2 = 1.0
 
+            phi_emit = min(float(self.phi), 0.98) if self._pending_next_mode is not None else float(self.phi)
             g_raw = encode_g_step_np(
                 self.active_mode,
                 ps,
                 psis,
                 s1.pos,
                 s1.yaw,
-                phi=self.phi,
+                phi=phi_emit,
                 T_1=self.current_step_dur,
                 p_u2=p_u2,
                 psi_u2=psi_u2,
                 stop_flag_2=stop2,
             )
-            # Apply slip counter-rotation directly (scripted steps do not retarget mid-swing)
+            # Apply slip counter-rotation then enforce anti-crossover & training bounds
             if self.phi <= self.phi_freeze_hard:
-                g_out = compensate_u1_slip(g_raw, est.dpsi_slip) if (self.enable_slip_compensation and abs(est.dpsi_slip) > 0.0) else g_raw
+                if self.enable_slip_compensation and abs(est.dpsi_slip) > 0.0:
+                    g_out = clamp_g_step_u1_bounds_np(compensate_u1_slip(g_raw, est.dpsi_slip), self.active_mode)
+                else:
+                    g_out = g_raw
                 self._u1_hard_lock = g_out[3:8].copy()
             else:
                 g_out = g_raw.copy()
@@ -1403,13 +1501,17 @@ class FootstepGoalSource:
                         else (MODE_L_SWING if self._scripted_queue[1].foot == FOOT_LEFT else MODE_R_SWING)
                     )
                     self._pending_next_mode = next_m
-                    self._ds_rem = max(0.0, self.current_ds_dur - dt)
+                    if self.current_ds_dur >= self.ds_dwell_min_s:
+                        self._ds_rem = float(self.current_ds_dur)
+                        self._ds_dwell_active = True
+                    else:
+                        self._ds_rem = max(0.0, self.current_ds_dur - dt)
+                        self._ds_dwell_active = self._ds_rem > 1e-6
                 else:
                     self.phi = phi_next
             self._ds_hold_steps = 0
             self.t_now += dt
-            self.last_g_step = g_out
-            return g_out.astype(np.float32)
+            return self._finalize_g_step(g_out)
 
         # ------------------------------------------------------------------ 5. Closed-Loop HierarchicalFootstepPlanner Mode
         planner = self._ensure_planner()
@@ -1423,13 +1525,14 @@ class FootstepGoalSource:
             fk_delta_use = self._last_fk_step_delta
         self._last_fk_step_delta = None
 
+        phi_plan = min(float(self.phi), 0.98) if (self._pending_next_mode is not None and self.active_mode != MODE_DS_STOP) else float(self.phi)
         plan: FootstepPlan = planner.plan_step(
             self.active_mode,
             l_pos_plan,
             l_yaw_plan,
             r_pos_plan,
             r_yaw_plan,
-            phi=self.phi,
+            phi=phi_plan,
             xi_dcm=est.xi_dcm_odom,
             t_now=self.t_now,
             p_swing_est=p_sw_plan,
@@ -1447,22 +1550,24 @@ class FootstepGoalSource:
             self.active_mode = MODE_DS_STOP
             self.phi = 1.0
             self._pending_next_mode = None
+            self._ds_rem = 0.0
+            self._ds_dwell_active = False
             self._u1_hard_lock = None
             self._ds_hold_steps += 1
             self.t_now += dt
-            self.last_g_step = plan.g_step.copy()
-            return self.last_g_step.astype(np.float32)
+            return self._finalize_g_step(plan.g_step)
 
         s1 = plan.steps[0]
         self.current_step_dur = float(np.clip(s1.step_duration, 0.30, 0.55))
         self.current_ds_dur = float(max(0.0, s1.ds_duration))
 
-        # Apply real-time dorsal-IMU stance yaw-slip counter-rotation u_1 <- R_z(-dpsi_slip) u_1 (phi <= 0.70)
-        # and strict hardware target freeze for phi > 0.70!
+        # Apply real-time dorsal-IMU yaw-slip counter-rotation u_1 <- R_z(-dpsi_slip) u_1 (phi <= 0.70)
+        # followed immediately by anti-crossing & training-bound projection so yaw slip can never cross legs!
         g_out = plan.g_step.copy()
         if self.phi <= self.phi_freeze_hard:
             if self.enable_slip_compensation and abs(est.dpsi_slip) > 0.0:
                 g_out = compensate_u1_slip(g_out, est.dpsi_slip)
+            g_out = clamp_g_step_u1_bounds_np(g_out, self.active_mode)
             self._u1_hard_lock = g_out[3:8].copy()
         elif self.enable_mid_swing_lock and self._u1_hard_lock is not None:
             g_out[3:8] = self._u1_hard_lock.copy()
@@ -1472,14 +1577,19 @@ class FootstepGoalSource:
             if phi_next >= 1.0 - 1e-9:
                 next_swing = MODE_R_SWING if self.active_mode == MODE_L_SWING else MODE_L_SWING
                 self._pending_next_mode = next_swing
-                self._ds_rem = 0.0
+                # Preserve current_ds_dur; emit MODE_DS_STOP dwell when T_DS >= 0.15 s!
+                if self.current_ds_dur >= self.ds_dwell_min_s:
+                    self._ds_rem = float(self.current_ds_dur)
+                    self._ds_dwell_active = True
+                else:
+                    self._ds_rem = 0.0
+                    self._ds_dwell_active = False
             else:
                 self.phi = phi_next
 
         self._ds_hold_steps = 0
         self.t_now += dt
-        self.last_g_step = g_out
-        return g_out.astype(np.float32)
+        return self._finalize_g_step(g_out)
 
 
 @dataclass
@@ -1713,6 +1823,11 @@ class DeployCore:
         self.frame = int(np.clip(frame, 0, max(clip.num_frames - 1, 0)))
         self._yaw_div_steps = 0
 
+    def close(self) -> None:
+        """Stop any background worker owned by the active goal source (e.g. async A*)."""
+        if hasattr(self.clip, "close"):
+            self.clip.close()
+
     def step(
         self,
         q,
@@ -1731,6 +1846,7 @@ class DeployCore:
         vis_obj_world: tuple[np.ndarray, float] | None = None,
         vis_valid: bool | None = None,
         obstacles: list[DynamicObstacleTube] | None = None,
+        t_now: float | None = None,
     ) -> StepResult:
         """advance=False keeps the reference fixed (standby on a static/zero-vel/DS-stop reference); done stays False."""
         q, dq, gyro = np.asarray(q, float), np.asarray(dq, float), np.asarray(gyro, float)
@@ -1755,6 +1871,7 @@ class DeployCore:
                 vis_obj_world=vis_obj_world,
                 vis_valid=vis_valid,
                 obstacles=obstacles,
+                t_now=t_now,
             )
             active_cmd = None
             active_g_step = self.clip.last_g_step.copy()

@@ -41,7 +41,7 @@ FOOTSTEP_CMD_SCALE: tuple[float, ...] = (
     1.0,
     1.0,
 )
-FOOTSTEP_ERR_DIM = 12
+FOOTSTEP_ERR_DIM = 84
 LATENT_DIM = 32
 ACT_DIM = 29
 
@@ -104,25 +104,52 @@ class CriticCfg:
     footstep_walk: bool = False
     err_dim: int = 4
     xi_dim: int = 33
+    twin: bool | None = None
+    use_layernorm: bool | None = None
+    ema_tau: float | None = None
 
     def __post_init__(self) -> None:
         n_modes = int(bool(self.omni_walk)) + int(bool(self.free_walk)) + int(bool(self.footstep_walk))
         if n_modes > 1:
             raise ValueError("CriticCfg allows at most one of omni_walk, free_walk, footstep_walk")
+        twin_is_default = self.twin is None or getattr(self, "_twin_defaulted", False)
+        ln_is_default = self.use_layernorm is None or getattr(self, "_ln_defaulted", False)
+        ema_is_default = self.ema_tau is None or getattr(self, "_ema_defaulted", False)
         if self.footstep_walk:
             if self.hidden == (256, 128):
-                self.hidden = (512, 256)
+                self.hidden = (1024, 512, 256)
             if self.err_dim == 4:
                 self.err_dim = FOOTSTEP_ERR_DIM
             if self.xi_dim == 33:
                 self.xi_dim = 41
-        elif self.omni_walk or self.free_walk:
-            if self.hidden == (256, 128):
-                self.hidden = (512, 256)
-            if self.err_dim == 4:
-                self.err_dim = 8
-            if self.xi_dim == 33:
-                self.xi_dim = 41
+            if twin_is_default:
+                self.twin = True
+            if ln_is_default:
+                self.use_layernorm = True
+            if ema_is_default:
+                self.ema_tau = 0.01
+            self._twin_defaulted = False
+            self._ln_defaulted = False
+            self._ema_defaulted = False
+        else:
+            if self.omni_walk or self.free_walk:
+                if self.hidden == (256, 128):
+                    self.hidden = (512, 256)
+                if self.err_dim == 4:
+                    self.err_dim = 8
+                if self.xi_dim == 33:
+                    self.xi_dim = 41
+            self._twin_defaulted = self.twin is None
+            self._ln_defaulted = self.use_layernorm is None
+            self._ema_defaulted = self.ema_tau is None
+            if self.twin is None:
+                self.twin = False
+            if self.use_layernorm is None:
+                self.use_layernorm = False
+            if self.ema_tau is None:
+                self.ema_tau = 0.0
+        if not 0.0 <= float(self.ema_tau) <= 1.0:
+            raise ValueError(f"CriticCfg.ema_tau must be in [0, 1], got {self.ema_tau}")
 
 
 def _obs_scale_vector(cfg: PolicyCfg) -> torch.Tensor:
@@ -285,8 +312,36 @@ class FootstepWalkPolicy(Policy):
         super().__init__(cfg)
 
 
+class _LayerNormMLP(nn.Module):
+    """MLP with LayerNorm on every hidden layer (mirrors ``MLP.net`` attribute layout)."""
+
+    def __init__(self, in_dim: int, hidden: tuple[int, ...], out_dim: int, act=nn.SiLU):
+        super().__init__()
+        layers: list[nn.Module] = []
+        d = in_dim
+        for h in hidden:
+            layers += [nn.Linear(d, h), nn.LayerNorm(h), act()]
+            d = h
+        layers.append(nn.Linear(d, out_dim))
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def _build_critic_mlp(in_dim: int, hidden: tuple[int, ...], use_layernorm: bool) -> nn.Module:
+    if use_layernorm:
+        return _LayerNormMLP(in_dim, hidden, 1)
+    return MLP(in_dim, hidden, 1)
+
+
 class Critic(nn.Module):
-    """V(canonical state 71, goal 680|692|3|17, xi 33|41, error 4|8|12) -> scalar."""
+    """V(canonical state 71, goal 680|692|3|17, xi 33|41, error 4|8|84) -> scalar.
+
+    When ``cfg.twin=True``, instantiates two independent value heads (``self.mlp`` and ``self.mlp2``);
+    ``forward()`` returns ``torch.minimum(v1, v2)`` and ``forward_both()`` returns ``(v1, v2)``.
+    Keeping ``self.mlp`` as the first head preserves 100% legacy single-critic checkpoint compatibility.
+    """
 
     def __init__(
         self,
@@ -298,15 +353,38 @@ class Critic(nn.Module):
         pcfg: PolicyCfg | None = None,
     ):
         super().__init__()
+        self.cfg = cfg
         pcfg = pcfg or PolicyCfg(omni_walk=cfg.omni_walk, free_walk=cfg.free_walk, footstep_walk=cfg.footstep_walk)
         goal_dim = goal_dim if goal_dim is not None else pcfg.goal_dim
         xi_dim = xi_dim if xi_dim is not None else cfg.xi_dim
         err_dim = err_dim if err_dim is not None else cfg.err_dim
-        self.mlp = MLP(feat_dim + goal_dim + xi_dim + err_dim, cfg.hidden, 1)
+        in_dim = feat_dim + goal_dim + xi_dim + err_dim
+        self.is_twin = bool(cfg.twin)
+        self.use_layernorm = bool(cfg.use_layernorm)
+        self.mlp = _build_critic_mlp(in_dim, tuple(cfg.hidden), self.use_layernorm)
+        self.mlp2 = _build_critic_mlp(in_dim, tuple(cfg.hidden), self.use_layernorm) if self.is_twin else None
         self.register_buffer("goal_scale", _goal_scale_vector(pcfg, goal_dim))
 
+    def _cat_inputs(
+        self, feat: torch.Tensor, goal: torch.Tensor, xi_norm: torch.Tensor, e_root: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.cat([feat, goal * self.goal_scale, xi_norm, e_root], dim=-1)
+
+    def forward_both(
+        self, feat: torch.Tensor, goal: torch.Tensor, xi_norm: torch.Tensor, e_root: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self._cat_inputs(feat, goal, xi_norm, e_root)
+        v1 = self.mlp(x).squeeze(-1)
+        if self.mlp2 is None:
+            return v1, v1
+        v2 = self.mlp2(x).squeeze(-1)
+        return v1, v2
+
     def forward(self, feat: torch.Tensor, goal: torch.Tensor, xi_norm: torch.Tensor, e_root: torch.Tensor) -> torch.Tensor:
-        return self.mlp(torch.cat([feat, goal * self.goal_scale, xi_norm, e_root], dim=-1)).squeeze(-1)
+        v1, v2 = self.forward_both(feat, goal, xi_norm, e_root)
+        if self.mlp2 is None:
+            return v1
+        return torch.minimum(v1, v2)
 
 
 @torch.no_grad()
@@ -351,8 +429,11 @@ def warmstart_wm_from_mimic_ckpt(
         wm_w_new[:, 71:100].copy_(wm_w_old[:, 71:100])
         # xi mapping: old [foot_friction(1), encoder_bias(29), torso_com(3)] at 100:133
         # -> new [mu_L, mu_R, mu_tor_L, mu_tor_R, solref_tc, rough_amp, kp, delay, bias(29), com(3), mass(1)] at 129:170.
-        wm_w_new[:, 129].copy_(0.5 * wm_w_old[:, 100])
-        wm_w_new[:, 130].copy_(0.5 * wm_w_old[:, 100])
+        # Compensate xi_scale change: old foot_friction scale=0.45 -> new mu_L/mu_R scale=0.50 (both offset 0.75).
+        # (mu - 0.75) / 0.45 = (0.50 / 0.45) * (mu - 0.75) / 0.50, split 50/50 across mu_L and mu_R.
+        scale_ratio = 0.5 * (0.50 / 0.45)
+        wm_w_new[:, 129].copy_(scale_ratio * wm_w_old[:, 100])
+        wm_w_new[:, 130].copy_(scale_ratio * wm_w_old[:, 100])
         wm_w_new[:, 129 + 8 : 129 + 37].copy_(wm_w_old[:, 101:130])
         wm_w_new[:, 129 + 37 : 129 + 40].copy_(wm_w_old[:, 130:133])
     else:

@@ -63,6 +63,7 @@ class ReplayRecorder(RecorderTerm):
         self.prev_frame = torch.zeros(n, dtype=torch.long, device=env.device)
         self.prev_clip = torch.zeros(n, dtype=torch.long, device=env.device)
         self.ep_start = torch.ones(n, dtype=torch.bool, device=env.device)
+        self.prev_contacts: torch.Tensor | None = None
         if self.free_walk:
             self.prev_support_diff = torch.zeros(n, device=env.device)
         if self._use_vel_ctx:
@@ -101,6 +102,13 @@ class ReplayRecorder(RecorderTerm):
         fr, cl = self._read_cmd_frame_clip(ids)
         self.prev_frame[ids] = fr
         self.prev_clip[ids] = cl
+        fc = getattr(self._env, "_sm_foot_contacts", None)
+        if fc is not None:
+            prev_c = getattr(self, "prev_contacts", None)
+            if prev_c is None:
+                prev_c = torch.zeros(self.prev_s.shape[0], fc.shape[-1], dtype=self.prev_s.dtype, device=self.prev_s.device)
+                self.prev_contacts = prev_c
+            prev_c[ids] = fc[ids].to(device=prev_c.device, dtype=prev_c.dtype)
         if self.free_walk:
             # Store the support measured by RewardManager for this reached state.
             # The command may already have been resampled by the post-step hook.
@@ -144,7 +152,7 @@ class ReplayRecorder(RecorderTerm):
         self._remember(env_ids)
         self.ep_start[env_ids] = True
 
-    def _write_rows(self, ids: torch.Tensor, done_next: torch.Tensor) -> None:
+    def _write_rows(self, ids: torch.Tensor, done: torch.Tensor) -> None:
         env = self._env
         omni_kw = {}
         if self._use_vel_ctx:
@@ -158,6 +166,8 @@ class ReplayRecorder(RecorderTerm):
             )
         push_mask = getattr(env, "_sm_push_step_mask", None)
         pushed = push_mask[ids] if push_mask is not None else None
+        prev_c = getattr(self, "prev_contacts", None)
+        contacts = prev_c[ids] if prev_c is not None else None
         self.buffer.add(
             ids,
             s=self.prev_s[ids],
@@ -165,13 +175,14 @@ class ReplayRecorder(RecorderTerm):
             a_exec=self.action_term.executed_raw[ids],
             xi=self.prev_xi[ids],
             r=env.reward_buf[ids],
-            done=done_next,
+            done=done,
             frame=self.prev_frame[ids],
             clip=self.prev_clip[ids],
-            terminal=torch.zeros_like(done_next, dtype=torch.bool),
+            terminal=torch.zeros_like(done, dtype=torch.bool),
             ep_start=self.ep_start[ids],
             pushed=pushed,
             support_diff=self.prev_support_diff[ids] if self.free_walk else None,
+            contacts=contacts,
             **omni_kw,
         )
         self.ep_start[ids] = False
@@ -181,7 +192,10 @@ class ReplayRecorder(RecorderTerm):
             return
         env = self._env
         terminated = env.reset_terminated[env_ids].float()
-        self._write_rows(env_ids, terminated)
+        # Row T holds the *surviving* pre-terminal state s_T; ReplayBuffer.sample_windows
+        # indexes done[1:] as the termination label of target states s_{t+1..t+k}, so only
+        # the terminal row s_{T+1} below carries terminated (fixes 66.7% / 100% push FP).
+        self._write_rows(env_ids, torch.zeros_like(terminated))
         # Terminal row: the state reached by the last action (no transition out of it).
         cmd = self.command
         s_next = self.state_io.read()[env_ids]
@@ -196,6 +210,8 @@ class ReplayRecorder(RecorderTerm):
             if rp is not None and rq is not None:
                 omni_term_kw["ref_root_pos"] = rp[env_ids] - self.state_io.origins[env_ids]
                 omni_term_kw["ref_root_quat"] = rq[env_ids]
+        fc_next = getattr(env, "_sm_foot_contacts", None)
+        contacts_next = fc_next[env_ids] if fc_next is not None else None
         self.buffer.add(
             env_ids,
             s=s_next,
@@ -209,6 +225,7 @@ class ReplayRecorder(RecorderTerm):
             terminal=torch.ones(env_ids.numel(), dtype=torch.bool, device=env.device),
             ep_start=torch.zeros(env_ids.numel(), dtype=torch.bool, device=env.device),
             pushed=None,
+            contacts=contacts_next,
             **omni_term_kw,
         )
 

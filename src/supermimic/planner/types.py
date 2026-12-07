@@ -46,6 +46,17 @@ G1_MIN_ANTI_CROSSOVER_Y: float = 0.14
 G1_UPPER_BODY_RADIUS: float = 0.32
 G1_FOOT_COLLISION_RADIUS: float = 0.10
 
+# Training-aligned discrete footstep bounds (matching envs/footstep_sampler.py)
+G1_MIN_LATERAL_Y: float = 0.15
+G1_MAX_LATERAL_Y: float = 0.36
+G1_MAX_DX_FWD: float = 0.38
+G1_MAX_DX_BWD: float = 0.22
+G1_MAX_DPSI_INWARD: float = 0.22   # signed inward limit: sign_y * dpsi >= -0.22 rad
+G1_MAX_DPSI_OUTWARD: float = 0.45  # signed outward limit: sign_y * dpsi <= +0.45 rad
+G1_V_SWING_MAX: float = 1.10
+G1_RETARGET_PERT_CAP: float = 0.14
+G1_DS_MAX_STAGGER_X: float = 0.08
+
 DS_CANONICAL_U2: tuple[float, float, float, float, float, float] = (
     0.0,
     0.24,
@@ -95,6 +106,9 @@ def parse_foot(foot: int | str) -> int:
 
 def wrap_to_pi_np(angle: float | np.ndarray) -> float | np.ndarray:
     """Wrap angle(s) in radians into ``[-pi, pi]`` via ``atan2(sin, cos)``."""
+    if isinstance(angle, (float, int, np.floating, np.integer)):
+        a = float(angle)
+        return math.atan2(math.sin(a), math.cos(a))
     if np.ndim(angle) == 0:
         a = float(angle)
         return math.atan2(math.sin(a), math.cos(a))
@@ -157,6 +171,21 @@ def world_to_local_pose_np(
     ``dp = R_z(-psi_ref) @ (p_w - p_ref)``
     ``dpsi = atan2(sin(psi_w - psi_ref), cos(psi_w - psi_ref))``
     """
+    if (
+        isinstance(p_w, np.ndarray) and p_w.ndim == 1
+        and isinstance(p_ref, np.ndarray) and p_ref.ndim == 1
+        and isinstance(psi_ref, (float, int, np.floating, np.integer))
+        and isinstance(psi_w, (float, int, np.floating, np.integer))
+    ):
+        dx_w = float(p_w[0]) - float(p_ref[0])
+        dy_w = float(p_w[1]) - float(p_ref[1])
+        dz_w = (float(p_w[2]) if p_w.shape[0] == 3 else 0.0) - (float(p_ref[2]) if p_ref.shape[0] == 3 else 0.0)
+        pr_f = float(psi_ref)
+        c = math.cos(pr_f)
+        s = math.sin(pr_f)
+        raw_d = float(psi_w) - pr_f
+        return np.array([c * dx_w + s * dy_w, -s * dx_w + c * dy_w, dz_w], dtype=np.float64), math.atan2(math.sin(raw_d), math.cos(raw_d))
+
     pw = _as_3d_pos(p_w)
     pr = _as_3d_pos(p_ref)
     diff = pw - pr
@@ -185,6 +214,21 @@ def local_to_world_pose_np(
     psi_ref: float | np.ndarray,
 ) -> tuple[np.ndarray, float | np.ndarray]:
     """Transform local pose ``(dp, dpsi)`` from gravity-leveled frame ``(p_ref, psi_ref)`` to world."""
+    if (
+        isinstance(dp, np.ndarray) and dp.ndim == 1
+        and isinstance(p_ref, np.ndarray) and p_ref.ndim == 1
+        and isinstance(psi_ref, (float, int, np.floating, np.integer))
+        and isinstance(dpsi, (float, int, np.floating, np.integer))
+    ):
+        lx = float(dp[0]); ly = float(dp[1])
+        lz = float(dp[2]) if dp.shape[0] == 3 else 0.0
+        pr_f = float(psi_ref)
+        c = math.cos(pr_f)
+        s = math.sin(pr_f)
+        raw_p = pr_f + float(dpsi)
+        rz = float(p_ref[2]) if p_ref.shape[0] == 3 else 0.0
+        return np.array([float(p_ref[0]) + c * lx - s * ly, float(p_ref[1]) + s * lx + c * ly, rz + lz], dtype=np.float64), math.atan2(math.sin(raw_p), math.cos(raw_p))
+
     loc = _as_3d_pos(dp)
     pr = _as_3d_pos(p_ref)
     psi_r = np.asarray(psi_ref, dtype=np.float64)
@@ -216,6 +260,34 @@ def compensate_u1_yaw_slip_np(u1: np.ndarray, dpsi_slip: float) -> np.ndarray:
     u[..., 3] = c * cd + s * sd
     u[..., 4] = -s * cd + c * sd
     return u
+
+
+def clamp_u1_local_np(mode: int | str, u1_pos: np.ndarray, u1_yaw: float) -> tuple[np.ndarray, float]:
+    """Clamp local swing target ``(u1_pos, u1_yaw)`` in ``F_stance`` into training-aligned G1 bounds."""
+    m = parse_mode(mode)
+    pos = _as_3d_pos(u1_pos).reshape(3).copy()
+    yaw = float(wrap_to_pi_np(u1_yaw))
+    if m == MODE_DS_STOP:
+        return pos, yaw
+    sign_y = 1.0 if m == MODE_LEFT_SWING else -1.0
+    pos[0] = float(np.clip(pos[0], -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
+    pos[1] = sign_y * float(np.clip(sign_y * pos[1], G1_MIN_LATERAL_Y, G1_MAX_LATERAL_Y))
+    yaw = sign_y * float(np.clip(sign_y * yaw, -G1_MAX_DPSI_INWARD, G1_MAX_DPSI_OUTWARD))
+    return pos, yaw
+
+
+def clamp_g_step_u1_bounds_np(g_step: np.ndarray, mode: int | None = None) -> np.ndarray:
+    """Enforce training-aligned ``dx``, anti-crossover ``|dy|``, and asymmetric ``dpsi`` on ``g_step[3:8]``."""
+    out = np.asarray(g_step, dtype=np.float64).copy()
+    m = int(np.argmax(out[:3])) if mode is None else parse_mode(mode)
+    if m == MODE_DS_STOP:
+        return out
+    yaw_in = math.atan2(float(out[7]), float(out[6]))
+    pos_c, yaw_c = clamp_u1_local_np(m, out[3:6], yaw_in)
+    out[3:6] = pos_c
+    out[6] = math.cos(yaw_c)
+    out[7] = math.sin(yaw_c)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -731,19 +803,22 @@ class MidSwingTargetLock:
         self,
         phi_retarget_max: float = 0.65,
         phi_freeze_hard: float = 0.70,
-        v_swing_max: float = 1.80,
+        v_swing_max: float = G1_V_SWING_MAX,
         wz_swing_max: float = 3.50,
+        max_retarget_pert: float = G1_RETARGET_PERT_CAP,
     ) -> None:
         self.phi_retarget_max = float(phi_retarget_max)
         self.phi_freeze_hard = float(phi_freeze_hard)
         self.v_swing_max = float(v_swing_max)
         self.wz_swing_max = float(wz_swing_max)
+        self.max_retarget_pert = float(max(0.0, max_retarget_pert))
         self.reset()
 
     def reset(self) -> None:
         self._active_mode: int | None = None
         self._active_step_id: int | None = None
         self._last_phi: float = 0.0
+        self._initial_u1_local: np.ndarray | None = None  # original locked p1 for perturbation cap
         self._locked_u1_local: np.ndarray | None = None  # [dx, dy, dz] in F_stance
         self._locked_u1_yaw: float = 0.0
         self._locked_t1: float = 0.42
@@ -753,6 +828,10 @@ class MidSwingTargetLock:
     @property
     def is_frozen(self) -> bool:
         return self._is_frozen
+
+    @property
+    def initial_u1_local(self) -> np.ndarray | None:
+        return None if self._initial_u1_local is None else self._initial_u1_local.copy()
 
     @property
     def locked_u1_local(self) -> np.ndarray | None:
@@ -823,6 +902,7 @@ class MidSwingTargetLock:
             else:
                 lat = G1_NOMINAL_STANCE_WIDTH if m == MODE_LEFT_SWING else -G1_NOMINAL_STANCE_WIDTH
                 self._swing_start_local = np.array([0.0, lat, 0.0], dtype=np.float64)
+            self._initial_u1_local = u1_cand.copy()
             self._locked_u1_local = u1_cand.copy()
             self._locked_u1_yaw = yaw_cand
             self._locked_t1 = t1_cand
@@ -837,37 +917,50 @@ class MidSwingTargetLock:
             self._is_frozen = True
             return self._locked_u1_local.copy(), self._locked_u1_yaw, self._locked_t1, True
 
-        # Online re-targeting for phi <= 0.65 inside shrinking reachability disk/box
+        # Online re-targeting for phi <= 0.65:
+        #   * Keep T_1 fixed at the step's initial locked duration;
+        #   * Cap perturbation around original locked target p1 to max_retarget_pert (0.14 m);
+        #   * Clamp total distance from live swing foot to remaining reachability v_swing_max * t_rem;
+        #   * Enforce training-aligned dx, |dy| in [0.15, 0.36], and asymmetric dpsi bounds.
         self._is_frozen = False
-        t_eff = t1_cand
-        p_sw = (
-            _as_3d_pos(p_swing_local).reshape(3)
-            if p_swing_local is not None
-            else self.estimate_swing_pos_local(phi_c)
-        )
-        r_max = max(0.0, self.v_swing_max * (1.0 - phi_c) * t_eff)
-
-        delta_xy = u1_cand[:2] - p_sw[:2]
-        dist_xy = float(math.hypot(float(delta_xy[0]), float(delta_xy[1])))
+        t_eff = self._locked_t1
         clamped_u1 = u1_cand.copy()
-        if dist_xy > r_max and dist_xy > 1e-12:
-            scale = r_max / dist_xy
-            clamped_u1[0] = p_sw[0] + delta_xy[0] * scale
-            clamped_u1[1] = p_sw[1] + delta_xy[1] * scale
+        if self._initial_u1_local is not None and self.max_retarget_pert > 0.0:
+            pert_x = float(clamped_u1[0] - self._initial_u1_local[0])
+            pert_y = float(clamped_u1[1] - self._initial_u1_local[1])
+            pert_dist = math.hypot(pert_x, pert_y)
+            if pert_dist > self.max_retarget_pert and pert_dist > 1e-12:
+                sc_p = self.max_retarget_pert / pert_dist
+                clamped_u1[0] = float(self._initial_u1_local[0]) + pert_x * sc_p
+                clamped_u1[1] = float(self._initial_u1_local[1]) + pert_y * sc_p
 
-        # Enforce strict anti-crossover after clamping
-        if m == MODE_LEFT_SWING:
-            clamped_u1[1] = max(clamped_u1[1], G1_MIN_ANTI_CROSSOVER_Y + 0.005)
-        elif m == MODE_RIGHT_SWING:
-            clamped_u1[1] = min(clamped_u1[1], -(G1_MIN_ANTI_CROSSOVER_Y + 0.005))
+        is_retargeted = (
+            float(np.max(np.abs(u1_cand[:2] - self._locked_u1_local[:2]))) > 1e-9
+            or abs(float(wrap_to_pi_np(yaw_cand - self._locked_u1_yaw))) > 1e-9
+        )
+        if p_swing_local is not None or is_retargeted:
+            p_sw = (
+                _as_3d_pos(p_swing_local).reshape(3)
+                if p_swing_local is not None
+                else self.estimate_swing_pos_local(phi_c)
+            )
+            r_max = max(0.0, self.v_swing_max * (1.0 - phi_c) * t_eff)
+            delta_xy = clamped_u1[:2] - p_sw[:2]
+            dist_xy = float(math.hypot(float(delta_xy[0]), float(delta_xy[1])))
+            if dist_xy > r_max and dist_xy > 1e-12:
+                scale = r_max / dist_xy
+                clamped_u1[0] = p_sw[0] + delta_xy[0] * scale
+                clamped_u1[1] = p_sw[1] + delta_xy[1] * scale
 
         max_dyaw = max(0.0, self.wz_swing_max * (1.0 - phi_c) * t_eff)
         dyaw = float(wrap_to_pi_np(yaw_cand - self._locked_u1_yaw))
         clamped_yaw = float(wrap_to_pi_np(self._locked_u1_yaw + float(np.clip(dyaw, -max_dyaw, max_dyaw))))
 
+        # Enforce training-aligned reachability, strict anti-crossover |dy| in [0.15, 0.36], & asymmetric dpsi
+        clamped_u1, clamped_yaw = clamp_u1_local_np(m, clamped_u1, clamped_yaw)
+
         self._locked_u1_local = clamped_u1.copy()
         self._locked_u1_yaw = clamped_yaw
-        self._locked_t1 = t_eff
         return self._locked_u1_local.copy(), self._locked_u1_yaw, self._locked_t1, False
 
     def update_world(
