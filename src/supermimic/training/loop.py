@@ -199,12 +199,16 @@ def _log_footstep_term_reasons(writer: SummaryWriter, env, extras: dict | None, 
     for attr in ("footstep_term_counts", "_sm_term_counts", "termination_counts"):
         counts = getattr(env, attr, None)
         if isinstance(counts, dict) and counts:
-            total = sum(float(v.item() if isinstance(v, torch.Tensor) else v) for v in counts.values())
-            for k, v in counts.items():
-                val = float(v.item() if isinstance(v, torch.Tensor) else v)
+            summary_keys = ("total_terminated", "total_timeout")
+            reason_vals = {
+                k: float(v.item() if isinstance(v, torch.Tensor) else v)
+                for k, v in counts.items()
+            }
+            total = sum(val for k, val in reason_vals.items() if k not in summary_keys and math.isfinite(val))
+            for k, val in reason_vals.items():
                 if math.isfinite(val):
                     writer.add_scalar(f"footstep/term_{k}", val, step)
-                    if total > 0.0:
+                    if total > 0.0 and k not in summary_keys:
                         writer.add_scalar(f"footstep/term_frac_{k}", val / total, step)
                     logged.add(str(k))
             break
@@ -315,6 +319,8 @@ class Trainer:
             env_extra["free_push_enabled"] = cfg.env.free_push_enabled
         if "free_push_dv_xy" in _ENV_CFG_FIELDS:
             env_extra["free_push_dv_xy"] = cfg.env.free_push_dv_xy
+        if "footstep_push_dv_xy" in _ENV_CFG_FIELDS:
+            env_extra["footstep_push_dv_xy"] = cfg.env.footstep_push_dv_xy
         if "free_push_dw" in _ENV_CFG_FIELDS:
             env_extra["free_push_dw"] = cfg.env.free_push_dw
         if "elbow_soft_upper" in _ENV_CFG_FIELDS:
@@ -766,11 +772,14 @@ class Trainer:
             elif hasattr(self.amp_trainer, "state_dict"):
                 amp_dict["amp_opt"] = self.amp_trainer.state_dict()
         extra_dict: dict = {}
-        if self.policy_trainer.target_critic is not None:
-            extra_dict["target_critic"] = self.policy_trainer.target_critic.state_dict()
+        target_critic = getattr(self.policy_trainer, "target_critic", None)
+        if target_critic is not None:
+            extra_dict["target_critic"] = target_critic.state_dict()
         if self.cfg.footstep_walk:
             extra_dict["footstep_curriculum"] = asdict(self.cfg.footstep_curriculum)
-        extra_dict["reward_cfg"] = asdict(self.reward_cfg)
+        reward_cfg = getattr(self, "reward_cfg", None)
+        if reward_cfg is not None:
+            extra_dict["reward_cfg"] = asdict(reward_cfg)
         torch.save(
             {
                 "iteration": self.iteration,
@@ -797,11 +806,12 @@ class Trainer:
         self.wm_trainer.opt.load_state_dict(ck["wm_opt"])
         self.policy_trainer.opt.load_state_dict(ck["policy_opt"])
         self.policy_trainer.critic_opt.load_state_dict(ck["critic_opt"])
-        if self.policy_trainer.target_critic is not None:
+        target_critic = getattr(self.policy_trainer, "target_critic", None)
+        if target_critic is not None:
             if "target_critic" in ck:
-                self.policy_trainer.target_critic.load_state_dict(ck["target_critic"])
-                self.policy_trainer.target_critic.eval()
-                self.policy_trainer.target_critic.requires_grad_(False)
+                target_critic.load_state_dict(ck["target_critic"])
+                target_critic.eval()
+                target_critic.requires_grad_(False)
             else:
                 self.policy_trainer.sync_target_critic()
         ck_prior: dict = {}
@@ -812,7 +822,8 @@ class Trainer:
         if ck_prior:
             extra_restored = _restore_resume_metadata(self.cfg, ck_prior)
             if extra_restored:
-                self._restored_resume_fields.extend(extra_restored)
+                if hasattr(self, "_restored_resume_fields"):
+                    self._restored_resume_fields.extend(extra_restored)
                 if self.cfg.footstep_walk:
                     push_on = bool(self.cfg.footstep_curriculum.enable_push)
                     self.cfg.env.free_push_enabled = push_on

@@ -474,15 +474,13 @@ def test_lafan1_wm_133_to_170_warmstart_exact_parity():
     xi_133 = torch.cat([mu, enc_bias, com], dim=-1)
     assert xi_133.shape == (B, 33)
 
-    # Construct equivalent 41-D xi matching normalized mu (133 scale 0.45 vs 170 scale 0.50), bias, com;
+    # Construct equivalent 41-D xi with the SAME physical friction mu (warmstart_wm_from_mimic_ckpt
+    # compensates 133 scale 0.45 -> 170 scale 0.50 via 0.5 * (0.50 / 0.45) on mu_L and mu_R), bias, com;
     # new channels sit at xi_offset (0 after normalize_xi).
-    spec_133 = wm_133.spec
     spec_170 = wm_170.spec
     xi_170 = spec_170.xi_offset[None].expand(B, -1).clone()
-    mu_norm = (mu - spec_133.xi_offset[0]) / spec_133.xi_scale[0]
-    mu_170 = spec_170.xi_offset[0] + mu_norm * spec_170.xi_scale[0]
-    xi_170[:, 0:1] = mu_170
-    xi_170[:, 1:2] = mu_170
+    xi_170[:, 0:1] = mu
+    xi_170[:, 1:2] = mu
     xi_170[:, 8:37] = enc_bias
     xi_170[:, 37:40] = com
     assert xi_170.shape == (B, 41)

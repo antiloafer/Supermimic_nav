@@ -40,7 +40,7 @@ _INIT_PLAN_HAS_STEP_SCALE: bool = (
     init_footstep_plan_state is not None
     and "step_scale" in inspect.signature(init_footstep_plan_state).parameters
 )
-from supermimic.kinematics.rotations import projected_gravity, quat_apply_inverse
+from supermimic.kinematics.rotations import projected_gravity, quat_apply, quat_apply_inverse, quat_normalize
 from supermimic.policy.nets import Policy
 from supermimic.world_model.heads import ReferenceFrame, analytic_observation, anchor_relative_obs, flatten_history_term_major
 from supermimic.world_model.wm_trainer import reference_at
@@ -251,13 +251,16 @@ def apply_footstep_push_update(
     d_s: torch.Tensor,
     st_next: FootstepStepTargets,
     inv_omega_0: float,
+    *,
+    ankle_pos: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact O(n) update of ``(s_next, obs_clean, g_next, e_sp)`` under velocity impulse ``d_s`` (zero FK calls).
 
     ``d_s`` modifies ONLY ``root_lin_vel_w[..., 36:38]`` and ``root_ang_vel_b[..., 39:42]`` (``qpos[..., 0:36]`` is 0),
     so ``g_next`` and ``e_sp[..., :8]`` are strictly invariant, ``obs_clean`` shifts only in ``base_ang_vel``
-    ``[..., 58:61]``, and ``e_sp[..., 8:12]`` (``v_com_xy`` & ``e_dcm_xy``) shifts linearly by
-    ``R_z(-psi0_w) d_s[..., 36:38]``.
+    ``[..., 58:61]``, ``e_sp[..., 8:12]`` (``v_com_xy`` & ``e_dcm_xy``) shifts linearly by
+    ``R_z(-psi0_w) d_s[..., 36:38]``, and (when ``ankle_pos=(pos_l, pos_r)`` is provided for 84-D ``e_sp``)
+    ``e_sp[..., 18:24]`` (``v_feet``) shifts by the exact rigid-body impulse ``dv_w + dw_w x (p_ankle - p_root)``.
     """
     s_pushed = s_next + d_s
     obs_pushed = torch.cat(
@@ -275,14 +278,35 @@ def apply_footstep_push_update(
             dim=-1,
         )
     else:
-        # 84-D normalized e_step_priv: v_com_xy at [8:10] (/1.0), e_dcm_xy at [10:12] (/0.30).
+        # 84-D normalized e_step_priv: v_com_xy at [8:10] (/1.0), e_dcm_xy at [10:12] (/0.30),
+        # v_feet at [18:24] (/ [1.5, 1.5, 1.0, 1.5, 1.5, 1.0]).
         # Closed-loop rollout with push replanning recomputes e_sp directly with exact shifted ankle_lin_vels.
+        if ankle_pos is not None and e_sp.shape[-1] >= 24:
+            pos_l, pos_r = ankle_pos
+            dv_w = d_s[..., 36:39]
+            dw_w = quat_apply(quat_normalize(s_next[..., 3:7]), d_s[..., 39:42])
+            p_root = s_next[..., 0:3]
+            dv_l_w = dv_w + torch.cross(dw_w, pos_l - p_root, dim=-1)
+            dv_r_w = dv_w + torch.cross(dw_w, pos_r - p_root, dim=-1)
+            dv_l_loc = torch.stack(
+                [c0 * dv_l_w[..., 0] + s0 * dv_l_w[..., 1], -s0 * dv_l_w[..., 0] + c0 * dv_l_w[..., 1], dv_l_w[..., 2]],
+                dim=-1,
+            )
+            dv_r_loc = torch.stack(
+                [c0 * dv_r_w[..., 0] + s0 * dv_r_w[..., 1], -s0 * dv_r_w[..., 0] + c0 * dv_r_w[..., 1], dv_r_w[..., 2]],
+                dim=-1,
+            )
+            vf_scale = e_sp.new_tensor([1.0 / 1.5, 1.0 / 1.5, 1.0])
+            v_feet_pushed = e_sp[..., 18:24] + torch.cat([dv_l_loc * vf_scale, dv_r_loc * vf_scale], dim=-1)
+            tail = [e_sp[..., 12:18], v_feet_pushed, e_sp[..., 24:]]
+        else:
+            tail = [e_sp[..., 12:]]
         e_pushed = torch.cat(
             [
                 e_sp[..., :8],
                 e_sp[..., 8:10] + dv_rot,
                 e_sp[..., 10:12] + dv_rot * (float(inv_omega_0) / 0.30),
-                e_sp[..., 12:],
+                *tail,
             ],
             dim=-1,
         )

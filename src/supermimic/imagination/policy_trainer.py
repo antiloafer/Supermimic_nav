@@ -159,8 +159,12 @@ class PolicyTrainer:
         self.retarget_prob = float(retarget_prob)
 
     def set_lr(self, lr: float) -> None:
-        base_lr = float(self.cfg.lr)
-        critic_ratio = float(self.cfg.critic_lr) / max(base_lr, 1e-12) if base_lr > 0.0 else 1.0
+        cfg = getattr(self, "cfg", None)
+        if cfg is not None:
+            base_lr = float(cfg.lr)
+            critic_ratio = float(cfg.critic_lr) / max(base_lr, 1e-12) if base_lr > 0.0 else 1.0
+        else:
+            critic_ratio = 1.0
         critic_lr_eff = float(lr) * critic_ratio
         for g in self.opt.param_groups:
             g["lr"] = float(lr)

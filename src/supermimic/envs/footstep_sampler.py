@@ -515,6 +515,18 @@ def compute_e_step_priv(
       26..55 ``prev_action``    (29) (zeros if ``None``)
       55..84 ``prev_prev_act``  (29) (zeros if ``None``)
     """
+    if ankle_poses is None and ankle_lin_vels is None and fk is not None:
+        l_idx = fk.body_index("left_ankle_roll_link") if left_body_idx is None else int(left_body_idx)
+        r_idx = fk.body_index("right_ankle_roll_link") if right_body_idx is None else int(right_body_idx)
+        out = fk(state[..., :36], state[..., 36:])
+        ankle_poses = (
+            out["pos"][..., l_idx, :],
+            out["quat"][..., l_idx, :],
+            out["pos"][..., r_idx, :],
+            out["quat"][..., r_idx, :],
+        )
+        if "lin_vel" in out:
+            ankle_lin_vels = (out["lin_vel"][..., l_idx, :], out["lin_vel"][..., r_idx, :])
     p_l, cos_l, sin_l, p_r, cos_r, sin_r = _fk_sole_centers_cos_sin(
         state, fk, left_body_idx, right_body_idx, ankle_poses=ankle_poses
     )

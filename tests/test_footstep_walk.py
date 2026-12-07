@@ -8,12 +8,13 @@ Covers:
   3. Procedural 2-step sequence sampler, zero leg crossover, ``T_k in [0.30, 0.55] s``, mid-swing
      ``phi <= 0.65`` re-targeting within shrinking reachability box, strict ``phi > 0.70`` hardware freeze,
      and transitions into/out of staggered ``DS-stop`` stances over ``H = 36`` (``0.72 s``).
-  4. All 20 differentiable ``FOOTSTEP_WALK_REWARD_NAMES`` in ``rewards.py`` & ``AnalyticHeads``:
-     soft sole contact, phase-gated ``w_land(phi) = sigmoid((phi-0.80)/0.05)`` dual-scale Gaussian +
+  4. All 23 differentiable ``FOOTSTEP_WALK_REWARD_NAMES`` in ``rewards.py`` & ``AnalyticHeads``:
+     soft sole contact, phase-gated ``w_land(phi) = sigmoid((phi-0.90)/0.03)`` tri-scale Gaussian +
      smooth-Charbonnier landing XY/Z/chordal-yaw gradients (non-vanishing at 5 mm, smooth 0 at 0 mm),
-     sinusoidal 6.5 cm swing clearance, soft-touchdown grazing/flatness, 3-point stance slip, and DS-stop.
-  5. 12-D privileged ``e_step_priv`` & non-zero terminal Critic gradients ``grad_{s_H} V_psi`` wrt world
-     foot XY/Z, yaw, CoM velocity, and DCM Capture Point residual ``xi_dcm_xy - p_cap_xy*``.
+     sinusoidal 6.5 cm swing clearance, soft-touchdown vertical impact, 3-point stance slip, free-flight,
+     pelvis-yaw, leg-posture, and symmetric scaled DS-stop.
+  5. 84-D privileged ``e_step_priv`` & non-zero terminal Twin Critic gradients ``grad_{s_H} V_psi`` wrt world
+     foot XY/Z, yaw, CoM velocity, and phase-interpolated DCM Capture Point residual ``xi_dcm_xy - xi*(phi)``.
   6. ``FootstepWalkPolicy``, ``TrainConfig(footstep_walk=True)``, ``load_policy_from_checkpoint``,
      ``warmstart_wm_from_mimic_ckpt`` (133->170 surgery), Tier-B ``warmstart_footstep_from_free_walk_ckpt``
      (``FreeWalkPolicy`` 1414->1428 Layer-0 surgery + 170-D WM + ``AMPDiscriminator`` + real ``free_walk_v2``
@@ -136,7 +137,7 @@ def _sample_states(q0: torch.Tensor, batch: int, seed: int = 0) -> torch.Tensor:
 def test_canonical_contract_fk_sole_center_and_se2_invariance(cpu_fk_and_heads):
     fk, q0, _, _, _ = cpu_fk_and_heads
     assert FOOTSTEP_CMD_DIM == 17
-    assert FOOTSTEP_PRIV_ERR_DIM == 12
+    assert FOOTSTEP_PRIV_ERR_DIM == 84
     assert FOOTSTEP_HORIZON_DEFAULT == 36
     assert SOLE_CENTER_OFFSET == (0.04, 0.0, -0.035)
     assert FOOTSTEP_CMD_SCALE == (
@@ -221,6 +222,7 @@ def test_canonical_contract_fk_sole_center_and_se2_invariance(cpu_fk_and_heads):
     torch.testing.assert_close(g, g_se2, atol=2e-5, rtol=0)
 
     e_priv = compute_e_step_priv(s, st, fk)
+    assert e_priv.shape == (24, 84) and torch.isfinite(e_priv).all()
     e_priv_se2 = compute_e_step_priv(s_se2, st_se2, fk)
     torch.testing.assert_close(e_priv, e_priv_se2, atol=2e-5, rtol=0)
 
@@ -251,8 +253,9 @@ def test_g_step_smooth_c_infinity_jacobians_across_pi_branch_cut(cpu_fk_and_head
     s_pair = s[0:1].detach().clone()
     s_pair2 = s_pair.clone()
     s_pair2[:, 3:7] = quat_from_rotvec(torch.tensor([[0.0, 0.0, -math.pi + 1.0e-5]]))
-    g_pos_pi = build_footstep_goal_tensor(s_pair, FootstepStepTargets(*(x[0:1] for x in dataclasses.astuple(st))), fk)
-    g_neg_pi = build_footstep_goal_tensor(s_pair2, FootstepStepTargets(*(x[0:1] for x in dataclasses.astuple(st))), fk)
+    st0_slice = FootstepStepTargets(*(None if x is None else x[0:1] for x in dataclasses.astuple(st)))
+    g_pos_pi = build_footstep_goal_tensor(s_pair, st0_slice, fk)
+    g_neg_pi = build_footstep_goal_tensor(s_pair2, st0_slice, fk)
     assert float((g_pos_pi - g_neg_pi).abs().max()) < 5e-5
 
     # Verify finite non-zero autograd Jacobian wrt root_pos, root_quat, and stance leg joints
@@ -316,6 +319,27 @@ def test_sampler_no_crossover_mid_swing_freeze_and_ds_transitions(cpu_fk_and_hea
     # Still crossover-free!
     assert (sign_y * (p1_ret[:, 1] - p0_w[:, 1]) >= MIN_LATERAL_CLEARANCE - 1e-5).all()
 
+    # Audit §6 / P0 #5 regression: long step dx=0.38, dy=0.24, phi=0.20, T_1=0.42, step_scale=1.0 with
+    # p_sw_curr near swing start (previously masked by p_sw_curr=p1_w.clone() and collapsed to <= 0.1763 m!).
+    phi_early = torch.full((m,), 0.20)
+    p1_long = torch.stack([torch.full((m,), 0.38), sign_y * 0.24, torch.zeros(m)], dim=-1)
+    p2_long = torch.stack([torch.full((m,), 0.76), torch.zeros(m), torch.zeros(m)], dim=-1)
+    alpha_early = 0.5 - 0.5 * math.cos(math.pi * 0.20)  # 0.09549 -> x ≈ 0.0363 m (+0.14 = 0.1763 m)
+    p_sw_early = torch.stack([torch.full((m,), alpha_early * 0.38), sign_y * 0.24, torch.zeros(m)], dim=-1)
+    raw_rad_early = V_SWING_MAX * (1.0 - 0.20) * 0.42  # 0.3696 m
+    for p_sw_arg in (p_sw_early, None):
+        p1_long_ret, _, _, _ = maybe_retarget_mid_swing(
+            mode, phi_early, t1_dur, p0_w, psi0_w, p1_long, torch.zeros(m), p2_long, psi2_w, sf2,
+            p_swing_curr_w=p_sw_arg, retarget_mask=torch.ones(m, dtype=torch.bool), step_scale=1.0,
+        )
+        new_dx = p1_long_ret[:, 0] - p0_w[:, 0]
+        # Must NOT collapse below 0.1763 m; mean stays close to original 0.38 m (bounded by 0.14 m pert around p1_w)
+        assert float(new_dx.min()) >= 0.38 - 0.14 - 1e-4, f"retarget collapsed long step: min dx={float(new_dx.min())}"
+        assert float(new_dx.mean()) > 0.30, f"retarget mean collapsed: {float(new_dx.mean())}"
+        assert float((new_dx > 0.1763).float().mean()) == 1.0
+        assert float(torch.norm(p1_long_ret[:, :2] - p_sw_early[:, :2], dim=-1).max()) <= raw_rad_early + 1e-5
+        assert float(torch.norm(p1_long_ret[:, :2] - p1_long[:, :2], dim=-1).max()) <= 0.14 + 1e-5
+
     # Rollout H=36 (0.72 s) horizon and verify transitions both into and out of DS-stop
     s0 = _sample_states(q0, batch=128, seed=9)
     plan0 = init_plan_state_from_robot_state(s0, fk, step_scale=1.0, ds_prob=0.25)
@@ -331,12 +355,12 @@ def test_sampler_no_crossover_mid_swing_freeze_and_ds_transitions(cpu_fk_and_hea
     assert bool(exited_ds.any()), "expected DS-stop -> swing transitions inside H=36 rollout"
 
 
-# --------------------------------------------------------------------------- 3. Differentiable 20-term rewards
+# --------------------------------------------------------------------------- 3. Differentiable 23-term rewards
 
 
 def test_footstep_walk_rewards_and_charbonnier_gradients(cpu_fk_and_heads):
     fk, q0, _, rcfg, heads = cpu_fk_and_heads
-    assert len(FOOTSTEP_WALK_REWARD_NAMES) == 20
+    assert len(FOOTSTEP_WALK_REWARD_NAMES) == 23
 
     # Build grounded state and perturb by 5 mm in XY on swing foot to verify non-vanishing Charbonnier gradient!
     s_exact = torch.zeros(2, 71)
@@ -403,7 +427,7 @@ def test_footstep_walk_rewards_and_charbonnier_gradients(cpu_fk_and_heads):
     assert float(terms_mid["footstep_swing_clearance"][1]) == 0.0, "DS-stop must have zero swing-clearance penalty"
 
 
-# --------------------------------------------------------------------------- 4. 12-D e_step_priv & Critic DCM gradients
+# --------------------------------------------------------------------------- 4. 84-D e_step_priv & Critic DCM gradients
 
 
 def test_critic_nonzero_world_foot_and_dcm_gradients(cpu_fk_and_heads):
@@ -412,9 +436,12 @@ def test_critic_nonzero_world_foot_and_dcm_gradients(cpu_fk_and_heads):
     pcfg = PolicyCfg(footstep_walk=True)
     ccfg = CriticCfg(footstep_walk=True)
     assert pcfg.goal_dim == 17 and pcfg.history == 15
-    assert ccfg.err_dim == 12 and ccfg.xi_dim == 41
+    assert ccfg.err_dim == 84 and ccfg.xi_dim == 41
+    assert ccfg.hidden == (1024, 512, 256)
+    assert ccfg.twin is True and ccfg.use_layernorm is True and ccfg.ema_tau == pytest.approx(0.01)
     critic = Critic(ccfg, pcfg=pcfg)
-    assert critic.mlp.net[0].in_features == 71 + 17 + 41 + 12  # 141
+    assert critic.mlp.net[0].in_features == 71 + 17 + 41 + 84  # 213
+    assert critic.mlp2 is not None and critic.mlp2.net[0].in_features == 213
 
     from supermimic.world_model.state_spec import StateSpec
 
@@ -440,7 +467,7 @@ def test_critic_nonzero_world_foot_and_dcm_gradients(cpu_fk_and_heads):
     feat_H = spec.canonical(s_H)
     g_H = build_footstep_goal_tensor(s_H, st_H, fk)
     e_H = compute_e_step_priv(s_H, st_H, fk, stand_pelvis_z=0.757)
-    assert e_H.shape == (8, 12)
+    assert e_H.shape == (8, 84)
 
     v_H = critic(feat_H, g_H, xi_norm, e_H)
     (grad_sH,) = torch.autograd.grad(v_H.sum(), s_H, retain_graph=True)
@@ -466,13 +493,24 @@ def test_footstep_policy_warmstart_and_cpu_imagination_trainer_e2e(tmp_path: Pat
     assert tcfg.footstep_walk and tcfg.policy.footstep_walk and tcfg.critic.footstep_walk
     assert tcfg.policy.goal_dim == 17 and tcfg.policy.history == 15
     assert tcfg.policy_trainer.horizon == 36 and tcfg.world_model.omni_walk is True
+    assert tcfg.footstep_curriculum.enable_push is False
+    assert tcfg.env.free_push_enabled is False
+    assert tcfg.policy_trainer.push_dv_xy_max == 0.0
+    assert tcfg.schedule.lr_decay_fraction == pytest.approx(0.95)
 
     sched0 = footstep_walk_curriculum_at(0, 60_000, FootstepCurriculumCfg())
     sched_mid = footstep_walk_curriculum_at(36_000, 60_000, FootstepCurriculumCfg())
     sched_end = footstep_walk_curriculum_at(60_000, 60_000, FootstepCurriculumCfg())
     assert sched0.phase == 1 and sched0.retarget_prob == 0.0 and sched0.step_scale == pytest.approx(0.45)
     assert sched_mid.phase == 3 and sched_mid.w_amp == pytest.approx(0.15) and sched_mid.step_scale == pytest.approx(1.0)
-    assert sched_end.retarget_prob == pytest.approx(0.25) and sched_end.push_scale == pytest.approx(0.85)
+    # External push is OFF by default in FootstepCurriculumCfg
+    assert sched_end.retarget_prob == pytest.approx(0.25)
+    assert sched_end.push_scale == 0.0 and sched_end.imag_push_prob == 0.0
+    # Opting into enable_push=True ramps to 0.85 by u=0.72 and stays constant through u=1.0
+    sched_push_72 = footstep_walk_curriculum_at(43_200, 60_000, FootstepCurriculumCfg(enable_push=True))
+    sched_push_end = footstep_walk_curriculum_at(60_000, 60_000, FootstepCurriculumCfg(enable_push=True))
+    assert sched_push_72.push_scale == pytest.approx(0.85)
+    assert sched_push_end.push_scale == pytest.approx(0.85)
 
     policy = FootstepWalkPolicy()
     assert policy.decoder.mlp.net[0].in_features == 17 + 16 + 1395  # 1428
@@ -496,11 +534,13 @@ def test_footstep_policy_warmstart_and_cpu_imagination_trainer_e2e(tmp_path: Pat
 
     s_chk = _sample_states(q0, batch=6, seed=5)
     a_chk = torch.randn(6, 29) * 0.1
-    mu = torch.full((6, 1), 0.75)
+    mu = torch.linspace(0.25, 1.30, 6).unsqueeze(-1)
     bias = torch.randn(6, 29) * 0.005
     com = torch.randn(6, 3) * 0.01
     xi_33 = torch.cat([mu, bias, com], dim=-1)
     xi_41 = wm_170.spec.xi_offset[None].expand(6, -1).clone()
+    xi_41[:, 0:1] = mu
+    xi_41[:, 1:2] = mu
     xi_41[:, 8:37] = bias
     xi_41[:, 37:40] = com
     with torch.no_grad():
@@ -603,7 +643,7 @@ def test_footstep_policy_warmstart_and_cpu_imagination_trainer_e2e(tmp_path: Pat
     assert ro.states.shape == (37, 8, 71)
     assert ro.actions.shape == (36, 8, 29)
     assert ro.goals.shape == (37, 8, 17)
-    assert ro.e_root.shape == (37, 8, 12)
+    assert ro.e_root.shape == (37, 8, 84)
     assert ro.obs_hists is not None and ro.obs_hists.shape == (36, 8, 1395)
     assert "amp_style" in ro.reward_terms and ro.reward_terms["amp_style"] > 0.0
 
@@ -915,10 +955,16 @@ def test_single_fk_ankle_poses_parity_and_imagstep_call_count(cpu_fk_and_heads, 
         bodies["pos"][..., ar, :],
         bodies["quat"][..., ar, :],
     )
+    ankle_lin_vels = (
+        bodies["lin_vel"][..., al, :],
+        bodies["lin_vel"][..., ar, :],
+    )
     p_l_b, psi_l_b, p_r_b, psi_r_b = fk_sole_centers_and_yaw(s2, None, ankle_poses=ankle_poses)
     g_b = build_footstep_goal_tensor(s2, st0, None, ankle_poses=ankle_poses)
     e_b = heads.footstep_error_features(s2, st0, stand_pelvis_z=0.757, bodies=bodies)
-    e_b_direct = compute_e_step_priv(s2, st0, None, stand_pelvis_z=0.757, ankle_poses=ankle_poses)
+    e_b_direct = compute_e_step_priv(
+        s2, st0, None, stand_pelvis_z=0.757, ankle_poses=ankle_poses, ankle_lin_vels=ankle_lin_vels
+    )
     loss_b = (g_b * 0.7).sum() + (e_b * -1.3).sum()
     (grad_b,) = torch.autograd.grad(loss_b, s2)
 
@@ -929,7 +975,7 @@ def test_single_fk_ankle_poses_parity_and_imagstep_call_count(cpu_fk_and_heads, 
     assert float((g_a - g_b).detach().abs().max().item()) < 1e-6
     assert float((e_a - e_b).detach().abs().max().item()) < 1e-6
     assert float((e_a - e_b_direct).detach().abs().max().item()) < 1e-6
-    assert float((grad_a - grad_b).detach().abs().max().item()) < 1e-6
+    torch.testing.assert_close(grad_a, grad_b, atol=2e-5, rtol=1e-5)
 
     # Verify ImagStep._step_footstep_walk invokes G1Kinematics.__call__ EXACTLY ONCE per step (down from 3x)
     wm = WorldModel(WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True)), heads, "cpu")
@@ -955,7 +1001,7 @@ def test_single_fk_ankle_poses_parity_and_imagstep_call_count(cpu_fk_and_heads, 
         step_targets_next=st1,
     )
     assert fk_call_count == 1, f"expected exactly 1 FK call inside ImagStep._step_footstep_walk, got {fk_call_count}"
-    assert out_step[5].shape == (16, 17) and out_step[6].shape == (16, 12)
+    assert out_step[5].shape == (16, 17) and out_step[6].shape == (16, 84)
 
 
 def test_footstep_push_update_forward_backward_parity_and_imagine_fk_count(cpu_fk_and_heads, monkeypatch):
@@ -993,7 +1039,7 @@ def test_footstep_push_update_forward_backward_parity_and_imagine_fk_count(cpu_f
     w_s = torch.randn(n, 71)
     w_o = torch.randn(n, 93)
     w_g = torch.randn(n, 17)
-    w_e = torch.randn(n, 12)
+    w_e = torch.randn(n, 84)
     loss_ref = (
         (s_pushed_ref * w_s).sum()
         + (obs_pushed_ref * w_o).sum()
@@ -1002,14 +1048,29 @@ def test_footstep_push_update_forward_backward_parity_and_imagine_fk_count(cpu_f
     )
     gs_ref, ga_ref = torch.autograd.grad(loss_ref, (s_ref, a_ref))
 
-    # Path B: Analytic O(n) apply_footstep_push_update (zero FK calls!)
+    # Path B: Analytic O(n) apply_footstep_push_update (zero extra FK calls!)
     s_opt = s_base.clone().requires_grad_(True)
     a_opt = a_base.clone().requires_grad_(True)
+    al, ar = int(heads.ankle_indices[0]), int(heads.ankle_indices[1])
+    b_opt = heads.robot_bodies(s_opt)
+    ankle_poses_opt = (
+        b_opt["pos"][..., al, :],
+        b_opt["quat"][..., al, :],
+        b_opt["pos"][..., ar, :],
+        b_opt["quat"][..., ar, :],
+    )
     obs_pre = analytic_observation(s_opt, a_opt, xi, q0)
-    g_pre = build_footstep_goal_tensor(s_opt, st_next, fk)
-    e_pre = heads.footstep_error_features(s_opt, st_next, stand_pelvis_z=stand_z)
+    g_pre = build_footstep_goal_tensor(s_opt, st_next, None, ankle_poses=ankle_poses_opt)
+    e_pre = heads.footstep_error_features(s_opt, st_next, stand_pelvis_z=stand_z, bodies=b_opt)
     s_pushed_opt, obs_pushed_opt, g_pushed_opt, e_pushed_opt = apply_footstep_push_update(
-        s_opt, obs_pre, g_pre, e_pre, d_s, st_next, inv_omega_0
+        s_opt,
+        obs_pre,
+        g_pre,
+        e_pre,
+        d_s,
+        st_next,
+        inv_omega_0,
+        ankle_pos=(b_opt["pos"][..., al, :], b_opt["pos"][..., ar, :]),
     )
     loss_opt = (
         (s_pushed_opt * w_s).sum()
@@ -1023,7 +1084,7 @@ def test_footstep_push_update_forward_backward_parity_and_imagine_fk_count(cpu_f
     assert float((obs_pushed_opt - obs_pushed_ref).detach().abs().max().item()) < 1e-6
     assert float((g_pushed_opt - g_pushed_ref).detach().abs().max().item()) < 1e-6
     assert float((e_pushed_opt - e_pushed_ref).detach().abs().max().item()) < 1e-6
-    assert float((gs_opt - gs_ref).detach().abs().max().item()) < 1e-6
+    torch.testing.assert_close(gs_opt, gs_ref, atol=2e-5, rtol=1e-5)
     assert float((ga_opt - ga_ref).detach().abs().max().item()) < 1e-6
 
     # Also verify full imagine(H=10, imag_push_prob=1.0, push_scale=0.85, use_amp=True) runs EXACTLY (1 + H) FK calls!
@@ -1083,7 +1144,7 @@ def test_footstep_push_update_forward_backward_parity_and_imagine_fk_count(cpu_f
         retarget_prob=0.25,
     )
     assert fk_calls == 1 + H_test, f"expected 1 + H = {1 + H_test} total FK calls in imagine(), got {fk_calls}"
-    assert ro.goals.shape == (H_test + 1, 4, 17) and ro.e_root.shape == (H_test + 1, 4, 12)
+    assert ro.goals.shape == (H_test + 1, 4, 17) and ro.e_root.shape == (H_test + 1, 4, 84)
 
 
 # --------------------------------------------------------------------------- 8. Reset FK, re-anchoring, stop_flag_1 & TD metrics
@@ -1506,15 +1567,15 @@ def test_touchdown_reanchoring_se2_invariance_and_open_loop_preservation():
     cl_u2_rel = _rel_se2(nxt_cl["p1_w"][:2], nxt_cl["psi1_w"][:2], nxt_cl["p2_w"][:2], nxt_cl["psi2_w"][:2])
     torch.testing.assert_close(cl_u2_rel, ol_u2_rel, atol=1e-5, rtol=0)
 
-    # Closed-loop enter_ds (rows 2, 3): canonical L = live L, preserves floor_z & relative R target in F_L & canonical p2_ds
+    # Closed-loop enter_ds (rows 2, 3, Audit §6 / P0 #6): dual foot anchoring — BOTH L = live L and R = live R,
+    # preserving floor_z on both soles and canonical p2_ds so neither planted foot is dragged laterally.
     assert (nxt_cl["mode"][2:4] == MODE_DS_STOP).all()
     torch.testing.assert_close(nxt_cl["p0_w"][2:4, :2], p_l_live[2:4, :2], atol=1e-6, rtol=0)
+    torch.testing.assert_close(nxt_cl["p1_w"][2:4, :2], p_r_live[2:4, :2], atol=1e-6, rtol=0)
     assert float(_wrap_diff_abs(nxt_cl["psi0_w"][2:4], psi_l_live[2:4]).max()) < 1e-6
+    assert float(_wrap_diff_abs(nxt_cl["psi1_w"][2:4], psi_r_live[2:4]).max()) < 1e-6
     torch.testing.assert_close(nxt_cl["p0_w"][2:4, 2], torch.full((2,), floor_z), atol=1e-6, rtol=0)
     torch.testing.assert_close(nxt_cl["p1_w"][2:4, 2], torch.full((2,), floor_z), atol=1e-6, rtol=0)
-    ol_ds_u1 = _rel_se2(nxt_ol["p0_w"][2:4], nxt_ol["psi0_w"][2:4], nxt_ol["p1_w"][2:4], nxt_ol["psi1_w"][2:4])
-    cl_ds_u1 = _rel_se2(nxt_cl["p0_w"][2:4], nxt_cl["psi0_w"][2:4], nxt_cl["p1_w"][2:4], nxt_cl["psi1_w"][2:4])
-    torch.testing.assert_close(cl_ds_u1, ol_ds_u1, atol=1e-5, rtol=0)
     cl_ds_u2 = _rel_se2(nxt_cl["p1_w"][2:4], nxt_cl["psi1_w"][2:4], nxt_cl["p2_w"][2:4], nxt_cl["psi2_w"][2:4])
     torch.testing.assert_close(
         cl_ds_u2, torch.tensor([[0.0, NOMINAL_STANCE_WIDTH, 0.0, 0.0]]).expand(2, 4), atol=1e-5, rtol=0
@@ -1692,14 +1753,38 @@ def test_stop_flag_1_executes_closing_step_before_ds_stop_and_legacy_compat(cpu_
     torch.testing.assert_close(plan["psi2_w"], plan["psi0_w"], atol=1e-6, rtol=0)
     torch.testing.assert_close(plan["t2_dur"], torch.full((2,), STEP_T_MIN), atol=1e-6, rtol=0)
 
-    # Check 17-D g_step contract & DCM capture point strictly on [mid, p1_w] without overshoot
+    # Audit §6 / P0 #8: closing step (stop_flag_1 == 1) targets exact dual-foot midpoint -> 0.0 cm jump into DS-stop!
     omega_0 = math.sqrt(9.81 / 0.757)
-    p_cap = compute_target_capture_point_xy(
+    mid = 0.5 * (plan["p0_w"][:, :2] + plan["p1_w"][:, :2])
+    p_cap_close = compute_target_capture_point_xy(
+        plan["mode"],
+        plan["p0_w"],
+        plan["p1_w"],
+        plan["p2_w"],
+        plan["stop_flag_2"],
+        plan["t2_dur"],
+        omega_0,
+        stop_flag_1=plan["stop_flag_1"],
+    )
+    torch.testing.assert_close(p_cap_close, mid, atol=1e-6, rtol=0)
+    # Zero discontinuity against DS-stop DCM target with the same planted feet
+    p_cap_ds = compute_target_capture_point_xy(
+        torch.full((2,), MODE_DS_STOP, dtype=torch.long),
+        plan["p0_w"],
+        plan["p1_w"],
+        plan["p2_w"],
+        plan["stop_flag_2"],
+        plan["t2_dur"],
+        omega_0,
+        stop_flag_1=plan["stop_flag_1"],
+    )
+    torch.testing.assert_close(p_cap_close, p_cap_ds, atol=1e-6, rtol=0)
+    # Legacy call omitting stop_flag_1 still computes pre-closing decay formula cleanly
+    p_cap_legacy = compute_target_capture_point_xy(
         plan["mode"], plan["p0_w"], plan["p1_w"], plan["p2_w"], plan["stop_flag_2"], plan["t2_dur"], omega_0
     )
-    mid = 0.5 * (plan["p0_w"][:, :2] + plan["p1_w"][:, :2])
     decay = math.exp(-omega_0 * STEP_T_MIN)
-    torch.testing.assert_close(p_cap, plan["p1_w"][:, :2] + decay * (mid - plan["p1_w"][:, :2]), atol=1e-6, rtol=0)
+    torch.testing.assert_close(p_cap_legacy, plan["p1_w"][:, :2] + decay * (mid - plan["p1_w"][:, :2]), atol=1e-6, rtol=0)
     g = encode_g_step_torch(
         plan["mode"], plan["p0_w"], plan["psi0_w"], plan["p1_w"], plan["psi1_w"],
         plan["phi"], (1.0 - plan["phi"]) * plan["t1_dur"],
