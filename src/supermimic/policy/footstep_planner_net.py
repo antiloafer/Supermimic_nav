@@ -722,6 +722,8 @@ def project_steps_kinematics_torch(
     dy_out = torch.where(viol_rev, dy_f, dy_out)
 
     # 2. Coupled reachability ellipsoid shrink toward neutral stance (0, sign_y * 0.24, 0).
+    #    Trigger at ell_target = ell_lim * (1 - eps)^2 so boundary points near ell_lim - 1e-8
+    #    retain ample margin under float32 rounding and cos/sin -> atan2 roundtrip.
     dx_lim = torch.where(
         dx_c >= 0.0,
         torch.full_like(dx_c, G1_MAX_DX_FWD),
@@ -729,9 +731,10 @@ def project_steps_kinematics_torch(
     )
     dy_off = dy_out - G1_NOMINAL_STANCE_WIDTH
     ell = (dx_c / dx_lim) ** 2 + (dy_off / 0.16) ** 2 + (yaw / 0.52) ** 2
-    over_ell = ell > ell_lim
-    safe_ell = torch.where(over_ell, ell, torch.full_like(ell, ell_lim))
-    scale = torch.sqrt(ell_lim / safe_ell) * (1.0 - eps)
+    ell_target = ell_lim * (1.0 - eps) * (1.0 - eps)
+    over_ell = ell > ell_target
+    safe_ell = torch.where(over_ell, ell, torch.full_like(ell, max(ell_target, 1.0e-12)))
+    scale = torch.sqrt(ell_target / safe_ell)
     dx_c = torch.where(over_ell, dx_c * scale, dx_c)
     dy_out = torch.where(over_ell, G1_NOMINAL_STANCE_WIDTH + dy_off * scale, dy_out)
     yaw = torch.where(over_ell, yaw * scale, yaw)
