@@ -31,7 +31,7 @@
 | **Clip Mimic**（基座动作跟踪） | 默认 / `train_lean35kfs_e24.sh` | `obs [1, 930]` (10 帧)<br>`goal [1, 680]` → `[1, 29]` | 133-D 世界模型 + 10 帧未来参考动作跟踪 | [docs/METHOD.md](docs/METHOD.md) | 上游 Sim2Real 已验证 |
 | **Omni-Walk V1**（全向行走 V1） | `--omni-walk`<br>`train_omni_walk_v1.sh` | `obs [1, 1395]` (15 帧)<br>`goal [1, 692]` → `[1, 29]`（IR 9） | 170-D 世界模型 + `HybridPolicy` + 动作合成器 + 粗糙平地接触摩擦随机化 | [docs/LOCOMOTION.md](docs/LOCOMOTION.md) | 训练 / 导出 / Sim2Sim / 真机 `--mode vel` 已集成 |
 | **Free-Walk V2**（全向行走 V2） | `--free-walk`<br>`train_free_walk_v2.sh` | `obs [1, 1395]` (15 帧)<br>`goal [1, 3]` → `[1, 29]`（IR 9） | 去除动作合成器，纯 3D 速度指令 `(vx*, vy*, wz*)` + 36-D 下肢 AMP + 双脉冲抗推课程 | [docs/LOCOMOTION.md](docs/LOCOMOTION.md) | 训练 / 导出 / Sim2Sim 已集成；真机 runner 待接入 |
-| **Footstep-Walk**（离散步态规划） | `--footstep-walk`<br>`train_footstep_walk.sh` | `obs [1, 1395]` (15 帧)<br>`goal [1, 17]` → `[1, 29]`（IR 9） | 无机体速度变量的 17-D `g_step` + 纯 NumPy/SciPy 分层规划器（A* / DCM-DCBF-QP / 末端站姿）+ 双模支撑脚估计器 | [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | **开发中**：训练/导出/规划器/估计器/CPU 闭环单测已就绪；`sim2sim.py` 与真机 runner CLI 待接入 |
+| **Footstep-Walk**（离散步态规划） | `--footstep-walk`<br>`train_footstep_walk.sh` | `obs [1, 1395]` (15 帧)<br>`goal [1, 17]` → `[1, 29]`（IR 9） | 无机体速度变量的 17-D `g_step` + 纯 NumPy/SciPy 分层规划器（A* / DCM-DCBF-QP / 末端站姿）+ 双模支撑脚估计器 | [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) / [训练设计](docs/FOOTSTEP_PLANNER_TRAINING_DESIGN.md) | **开发中**：训练/导出/规划器/估计器、`sim2sim.py --cmd footstep` 与 `render_imagination.py` 已集成（82 用例全通过）；真机 runner 待接入 |
 
 > 单步本体观测固定为 **93-D**：`joint_pos (29) + joint_vel (29) + base_ang_vel (3) + projected_gravity (3) + actions (29)`。
 
@@ -49,7 +49,7 @@
 | **Omni-Walk V1** (`omni_walk_v1_93k`) | Unitree 29-DoF MJCF 1 kHz Sim2Sim，`flat` / `none`，开启 IMU + 腰部耦合 `(1.4, 0.95)` + roll `±0.7` | 144 trials (9×16) | **100%**（0 fall / 0 abort） | 线速度 RMSE `0.0352 m/s`（p95 `0.0555`），偏航 RMSE `0.0615 rad/s`，最大倾角 `8.17°`（max `13.07°`） |
 | **Omni-Walk V1** (`omni_walk_v1_93k`) | 同上，`uniform_8mm` 微粗糙 + `split_025_120` 对抗分界摩擦 | 144 trials (9×16) | **100%**（0 fall / 0 abort） | 线速度 RMSE `0.0476 m/s`（p95 `0.0722`），偏航 RMSE `0.0871 rad/s`，最大倾角 `8.15°`（max `12.78°`） |
 | **Free-Walk V2** (`ckpt_0060000`) | Unitree 29-DoF MJCF 1 kHz Sim2Sim，`flat` / `none` 标称冒烟 | 9 trials (9×1) | **100%**（0 fall / 0 abort） | 线速度 RMSE `0.0642 m/s`，偏航 RMSE `0.1028 rad/s`，最大倾角 `6.29°`（max `7.15°`），最大肘角 `1.07 rad`（无过伸） |
-| **Footstep-Walk** (`footstep_walk_v1_2gpu`) | 17-D `g_step` 离散落脚点策略（Tier B 热启动） | — | 训练中 | 待训练完成后补充 1 kHz Sim2Sim 与抗推定量报告 |
+| **Footstep-Walk** (`footstep_walk_v3_2gpu`) | 17-D `g_step` 离散落脚点策略（默认 Tier-A `e11c_0220000` 仅 WM 热启动） | — | 待训练 | 待训练完成后补充 1 kHz Sim2Sim（`--cmd footstep`）与抗推定量报告 |
 
 - 各 profile 拆解与说明见 [docs/LOCOMOTION.md](docs/LOCOMOTION.md#4-本地-sim2sim-评测记录)；上述 JSON 报告及本地渲染 `.mp4` 位于 `.gitignore` 忽略的 `deploy_artifacts/reports/` 与 `logs/videos/`。
 - **演示视频/GIF 占位**：建议后续从 `logs/videos/` 中截取 `omni_walk_v1`、`free_walk_v2` 及 `footstep_walk` 闭环避障视频转换为 GIF 嵌入此处。
@@ -75,7 +75,7 @@
 部署包 deploy_artifacts/<name>/{policy.onnx, deploy_config.json} (+ clips/*.npz / loco_v1_deploy_table.npz)
   │  CPU MuJoCo + onnxruntime（共用 supermimic.deploy.core.DeployCore，零 torch 依赖）
   ▼
-Sim2Sim 门控 (sim2sim.py: g1/g2/g3/standby/vel | gate_*.sh | CPU 步态闭环单测)
+Sim2Sim 门控 (sim2sim.py: g1/g2/g3/standby/vel/footstep | gate_*.sh | 步态闭环单测)
   │  拷贝部署包至部署 PC 或 G1 机载 PC2 (Orin NX)，编译 C++ g1_bridge
   ▼
 DDS 仿真 E2E (run_sim_e2e_bridge.sh, domain 1/lo) ──► 只读检查 (ro_bridge_check.py)
@@ -118,7 +118,7 @@ uv run python scripts/data/prepare_omni_loco_v1.py \
   --out-lib data/library/loco_v1_compact.pt \
   --out-deploy deploy_artifacts/loco_v1_deploy_table.npz
 
-# 3. （可选）构建 Free-Walk V2 / Footstep-Walk 下肢 AMP 专家库（对应训练脚本缺失时会自动执行）
+# 3. （可选）构建 Free-Walk V2 下肢 AMP 专家库（Footstep-Walk 默认关闭 AMP，仅在显式设置 AMP_LIBRARY 时需要）
 uv run python scripts/data/prepare_amp_loco.py \
   --lafan-npz-dir data/npz/lafan1 --out data/library/amp_loco_v2.pt
 ```
@@ -144,9 +144,14 @@ RUN_NAME=free_walk_v2_alternate_2gpu \
 WARMSTART_WM_CKPT=logs/lafan1_paper_2gpu/ckpt_latest.pt \
   bash scripts/train/train_free_walk_v2.sh
 
-# D. Footstep-Walk（开发中；默认 Tier B 从 free_walk_v2 全量继承，horizon=36，60k 迭代）
-RUN_NAME=footstep_walk_v1_2gpu bash scripts/train/train_footstep_walk.sh
-# 若改用 Tier A（仅热启动 WM）：WARMSTART_FREE_CKPT="" WARMSTART_WM_CKPT=... bash scripts/train/train_footstep_walk.sh
+# D. Footstep-Walk v3（默认 Tier-A 仅 WM 热启动自 e11c_0220000，自动探测 downloads/ 或 deploy_artifacts/；
+#    AMP 与推力默认关闭，horizon=36，phase1_end=0.25，ramp_end=0.72，60k 迭代）
+RUN_NAME=footstep_walk_v3_2gpu bash scripts/train/train_footstep_walk.sh
+# 可选环境变量：
+#   ENABLE_PUSH=1                                                           # 开启外部推力适应课程
+#   WARMSTART_WM_CKPT=deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt    # Tier-A 改用 e13i_0291000 基座
+#   WARMSTART_FREE_CKPT=logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt     # Tier-B 全量继承 free_walk_v2（默认 phase1_end=0.15）
+#   AMP_LIBRARY=data/library/amp_loco_v2.pt                                 # 可选开启下肢 AMP
 ```
 
 > 断点续训统一传入 `RESUME_CKPT=logs/<run>/ckpt_latest.pt`。算法与课程细节见 [docs/LOCOMOTION.md](docs/LOCOMOTION.md) 与 [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md)。
@@ -163,7 +168,7 @@ uv run python scripts/play.py --ckpt <ckpt.pt> --clips dance1_subject1
 # 无头 EGL 渲染策略 vs 参考视频
 MUJOCO_GL=egl uv run --with imageio --with imageio-ffmpeg python scripts/render_video.py \
   --ckpt <ckpt.pt> --clips dance1_subject1 --seconds 30 --tag demo
-# 无头 EGL 渲染世界模型想象 rollout（mode: compare | pure；支持 legacy / omni_walk / free_walk）
+# 无头 EGL 渲染世界模型想象 rollout（mode: compare | pure；支持 legacy / omni_walk / free_walk / footstep_walk；footstep_walk 建议 --reanchor-steps 36）
 MUJOCO_GL=egl uv run --with imageio --with imageio-ffmpeg python scripts/render_imagination.py \
   --ckpt <ckpt.pt> --mode compare --reanchor-steps 32 --seconds 8 --tag wm_h32
 # 根位姿漂移诊断
@@ -193,8 +198,19 @@ python scripts/deploy/sim2sim.py --cmd vel --ckpt <deploy_name> --tag vel_eval \
   --roughness uniform_8mm --friction-patches split_025_120 \
   --workers 16 --record-dir deploy_artifacts/reports/videos
 
-# 5. [Footstep-Walk + Planner] 纯 CPU 闭环与 ONNX 对齐单测（零 GPU，尚未接入 sim2sim.py CLI）
-uv run pytest tests/test_local_planner.py tests/test_stance_estimator.py tests/test_footstep_deploy_e2e.py -q
+# 5. [Footstep-Walk + Planner] 1 kHz Sim2Sim 门控（10 个默认 profile；可选 --footstep-dorsal-imu 开启 Mode B，--record-dir 录 mp4）
+python scripts/deploy/sim2sim.py --cmd footstep --ckpt <deploy_name> --tag fs_eval \
+  --footstep-feedback estimator --workers 4 --record-dir deploy_artifacts/reports/videos
+
+# 6. [Footstep-Walk + Planner] 完整 6 文件回归与隔离单测（共 82 用例全通过，未设 MUJOCO_GL 时自动启用 EGL；
+#    纯 CPU 子集：test_local_planner.py + test_stance_estimator.py + test_footstep_deploy_e2e.py）
+uv run pytest \
+  tests/test_footstep_walk.py \
+  tests/test_local_planner.py \
+  tests/test_footstep_deploy_e2e.py \
+  tests/test_stance_estimator.py \
+  tests/test_footstep_eval_cli.py \
+  tests/test_footstep_v3_integration.py -q
 ```
 
 ### 真机部署（Sim2Real）
@@ -230,7 +246,8 @@ python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --stag
 | 文档 | 说明 |
 |---|---|
 | [docs/LOCOMOTION.md](docs/LOCOMOTION.md) | **[新增]** Omni-Walk V1 与 Free-Walk V2（AMP）架构、课程、奖励与 Sim2Sim 详情 |
-| [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | **[新增]** 17-D `g_step` 协议、A* / DCM-DCBF-QP 规划器、`StanceStateEstimator` 与足背 IMU UDP 报文 |
+| [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | **[新增]** 17-D `g_step` 协议、A* / DCM-DCBF-QP 规划器、`StanceStateEstimator` 与足背 IMU v2 环形缓冲协议 |
+| [docs/FOOTSTEP_PLANNER_TRAINING_DESIGN.md](docs/FOOTSTEP_PLANNER_TRAINING_DESIGN.md) | **[新增]** 落脚点规划与采样器训练改造设计文档（Spec v1.1）：基线审计、Tier-A 热启动路线与 M0–M4 里程碑 |
 | [docs/METHOD.md](docs/METHOD.md) | 基座 SuperMimic 实现细节、论文差异与 BONES-SEED 数据筛选 |
 | [docs/SIM2SIM.md](docs/SIM2SIM.md) | 模型导出、Sim2Sim 门控定义、扰动网格与通过标准 |
 | [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | G1 真机操作手册：环境、安全检查、状态机、温控与排障 |
@@ -255,7 +272,8 @@ Supermimic_nav/                            # 仓库根目录（本地沿用上�
 ├── pyproject.toml / uv.lock               # uv 依赖与 `sm-train` 入口
 ├── docs/                                  # 技术文档与上游 README 归档
 │   ├── LOCOMOTION.md                      # [新增] V1 / V2 全向行走设计文档
-│   ├── FOOTSTEP_PLANNER.md                # [新增] 离散步态规划器与足背 IMU 协议文档
+│   ├── FOOTSTEP_PLANNER.md                # [新增] 离散步态规划器与足背 IMU v2 协议文档
+│   ├── FOOTSTEP_PLANNER_TRAINING_DESIGN.md # [新增] 落脚点采样器训练改造设计文档（v1.1）
 │   ├── SUPERMIMIC_README.md               # [归档] 原基座中文 README
 │   ├── SUPERMIMIC_README_EN.md            # [归档] 原基座英文 README
 │   ├── METHOD.md / SIM2SIM.md / DEPLOY_G1.md / CUSTOM_MOTIONS.md / VIDEO_TO_MOTION.md
@@ -321,9 +339,9 @@ Supermimic_nav/                            # 仓库根目录（本地沿用上�
 - [x] **基座复现**：完成 LAFAN1 双卡训练与 `SuperMimic-Repro-Sim2Real`（`v1.1`）基座验证
 - [x] **Omni-Walk V1**：170-D 世界模型、`HybridPolicy`、动作合成器、粗糙平地接触摩擦建模、144-trial Sim2Sim（平地 & 粗糙/分界摩擦均 100% 存活）及 `g1_runner_bridge --mode vel` 集成
 - [x] **Free-Walk V2**：纯 3D 速度指令、36-D 下肢 AMP 判别器、双脉冲抗推课程、ONNX IR 9 导出与 `sim2sim.py --cmd vel` 集成
-- [x] **离散步态规划核心组件**：17-D `g_step` 采样器、纯 NumPy/SciPy `supermimic.planner`（A* / DCM-DCBF-QP / 末端站姿）、双模 `StanceStateEstimator`、`FootstepGoalSource`、`g1_bridge --foot-imu-port` 及 CPU 闭环单测
+- [x] **离散步态规划核心组件与 Sim2Sim CLI**：17-D `g_step` 采样器、纯 NumPy/SciPy `supermimic.planner`（A* / DCM-DCBF-QP / 末端站姿）、双模 `StanceStateEstimator`、`FootstepGoalSource`、`g1_bridge` v2 64 槽足背 IMU 环形缓冲、`sim2sim.py --cmd footstep`、`render_imagination.py` 离散落脚点渲染及 6 文件 82 项回归单测
 - [ ] **Free-Walk V2 完整验证与上机接入**：补齐 16-trial DR + 粗糙/分界摩擦 + 真实硬件选项 Sim2Sim 门控，并在 `g1_runner_bridge.py` 中接入 `FreeVelGoalSource`
-- [ ] **Footstep-Walk 训练与 Sim2Sim 门控**：完成 60k 迭代训练，在 `sim2sim.py` 中新增 `footstep` 门控与闭环避障脚本
+- [ ] **Footstep-Walk 训练与 Sim2Sim 门控报告**：完成 v3（默认 Tier-A `e11c_0220000`）60k 迭代训练，补充 `sim2sim.py --cmd footstep` 1 kHz 定量门控与抗推报告
 - [ ] **Footstep-Walk 真机闭环**：将 `FootstepGoalSource` + `HierarchicalFootstepPlanner` 接入 `g1_runner_bridge.py`，完成 Mode A（无外设）与 Mode B（1 kHz 双足背 IMU UDP）真机分阶段测试
 - [ ] **感知-规划-操作联调**：对接 `FAST-LIO2` 里程计与 D435i 近距视觉锚点，在真实 G1 上验证导航到操作终端双脚站姿切换
 
