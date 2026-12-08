@@ -17,6 +17,7 @@ experiments/**/outputs/
 # Deploy bundles, robot logs, videos (published as release assets, not tracked)
 deploy_artifacts/
 deploy_logs/
+downloads/
 videos*/
 *.mp4
 # macOS metadata
