@@ -13,6 +13,7 @@ Hook usage (see ``mjlab/managers/recorder_manager.py``):
 from __future__ import annotations
 
 import inspect
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -20,15 +21,31 @@ import torch
 from mjlab.managers.recorder_manager import RecorderTerm, RecorderTermCfg
 
 from supermimic.data.replay_buffer import ReplayBuffer
+from supermimic.data.step_outcome_buffer import (
+    DEFAULT_STEP_OUTCOME_CAPACITY,
+    DEFAULT_STEP_OUTCOME_THRESHOLDS,
+    StepOutcomeAccumulator,
+    StepOutcomeBatch,
+    StepOutcomeBuffer,
+    StepOutcomeThresholds,
+    compute_step_feasible,
+    sole_kinematics_from_ankles,
+)
 from supermimic.envs.mdp.rewards import TrackingRewardCfg
 from supermimic.envs.sim_context import XI_DIM, SimContext
 from supermimic.envs.state_io import STATE_DIM, StateIO
+from supermimic.planner.types import G1_GRAVITY, G1_OMEGA_0, G1_RETARGET_PHI_MAX
 from supermimic.world_model.state_spec import OMNI_XI_DIM
 
 if TYPE_CHECKING:
     from mjlab.envs import ManagerBasedRlEnv
 
 _SIM_CTX_PARAMS = frozenset(inspect.signature(SimContext.__init__).parameters)
+_REQUIRED_FOOTSTEP_PLAN_KEYS: tuple[str, ...] = ("mode", "p0_w", "p1_w", "psi1_w", "phi", "t1_dur")
+
+
+def _has_footstep_plan(plan: dict[str, torch.Tensor] | None) -> bool:
+    return isinstance(plan, dict) and all(k in plan for k in _REQUIRED_FOOTSTEP_PLAN_KEYS)
 
 
 class ReplayRecorder(RecorderTerm):
@@ -74,6 +91,42 @@ class ReplayRecorder(RecorderTerm):
             self.prev_ref_root_quat = torch.zeros(n, 4, device=env.device)
             self.prev_ref_root_quat[:, 0] = 1.0
             self.prev_extra: dict[str, torch.Tensor] = {}
+        step_outcome_cap = int(p.get("step_outcome_capacity", 0))
+        record_step_outcomes = bool(p.get("record_step_outcomes", False)) or (step_outcome_cap > 0)
+        self.step_outcomes: StepOutcomeBuffer | None = None
+        self.step_accumulator: StepOutcomeAccumulator | None = None
+        self._torque_ctrl_ids: torch.Tensor | None = None
+        if self.footstep_walk and record_step_outcomes:
+            from supermimic.envs.footstep_sampler import (
+                compute_target_capture_point_xy as _fs_capture_point_xy,
+            )
+
+            cap = step_outcome_cap if step_outcome_cap > 0 else DEFAULT_STEP_OUTCOME_CAPACITY
+            thresholds = p.get("step_outcome_thresholds", DEFAULT_STEP_OUTCOME_THRESHOLDS)
+            policy_ckpt_sha = str(p.get("policy_ckpt_sha", ""))
+            dt = float(p.get("step_outcome_dt", getattr(env, "step_dt", 0.02)))
+            if "step_outcome_omega_0" in p:
+                omega_0 = float(p["step_outcome_omega_0"])
+            elif "stand_pelvis_z" in p:
+                omega_0 = math.sqrt(G1_GRAVITY / max(float(p["stand_pelvis_z"]), 0.20))
+            else:
+                omega_0 = G1_OMEGA_0
+            mid_phi_max = float(p.get("step_outcome_mid_swing_phi_max", G1_RETARGET_PHI_MAX))
+            self.step_outcomes = StepOutcomeBuffer(
+                cap,
+                env.device,
+                policy_ckpt_sha=policy_ckpt_sha,
+                thresholds=thresholds,
+            )
+            self.step_accumulator = StepOutcomeAccumulator(
+                n,
+                self.step_outcomes,
+                dt=dt,
+                omega_0=omega_0,
+                mid_swing_phi_max=mid_phi_max,
+                capture_point_fn=_fs_capture_point_xy,
+            )
+            self._torque_ctrl_ids = self._resolve_torque_ctrl_ids(env)
         self.enabled = True
 
     @property
@@ -83,6 +136,165 @@ class ReplayRecorder(RecorderTerm):
     @property
     def action_term(self):
         return self._env.action_manager.get_term(self.action_name)
+
+    @staticmethod
+    def _resolve_torque_ctrl_ids(env: ManagerBasedRlEnv) -> torch.Tensor | None:
+        sim = getattr(env, "sim", None)
+        sim_data = getattr(sim, "data", None)
+        sim_model = getattr(sim, "model", None)
+        if getattr(sim_data, "actuator_force", None) is None or getattr(sim_model, "actuator_forcerange", None) is None:
+            return None
+        scene = getattr(env, "scene", None)
+        if scene is None:
+            return None
+        try:
+            robot = scene["robot"]
+        except (KeyError, TypeError, AttributeError):
+            return None
+        indexing = getattr(robot, "indexing", None)
+        ctrl_ids = getattr(indexing, "ctrl_ids", None)
+        if ctrl_ids is None:
+            return None
+        ids = torch.as_tensor(ctrl_ids, dtype=torch.long, device=env.device).reshape(-1)
+        return ids if ids.shape[0] > 0 else None
+
+    @staticmethod
+    def _get_cmd_extra_state_view(cmd) -> dict[str, torch.Tensor] | None:
+        """Prefer read-only view (avoids full-batch clones); callers must copy/slice before storing."""
+        state_fn = getattr(cmd, "imagination_state_view", None)
+        if not callable(state_fn):
+            state_fn = getattr(cmd, "imagination_state", getattr(cmd, "get_imagination_state", None))
+        if not callable(state_fn):
+            return None
+        st = state_fn()
+        return st if isinstance(st, dict) else None
+
+    def _read_cmd_extra_state(self, cmd, ids: torch.Tensor) -> dict[str, torch.Tensor] | None:
+        """Read live command ``extra_state`` sliced by ``ids``, falling back to ``self.prev_extra``."""
+        prev_extra = getattr(self, "prev_extra", None)
+        live = self._get_cmd_extra_state_view(cmd)
+        if live is not None:
+            out = {k: v[ids] for k, v in live.items()}
+            if prev_extra:
+                for k, v in prev_extra.items():
+                    if k not in out:
+                        out[k] = v[ids]
+            return out if out else None
+        if prev_extra:
+            return {k: v[ids] for k, v in prev_extra.items()}
+        return None
+
+    def _read_torque_ratio(self, env_ids: torch.Tensor | None = None) -> torch.Tensor | None:
+        """Zero-sync ``max_j(|tau_j| / tau_limit_j)`` from live ``sim.data.actuator_force`` and ``actuator_forcerange``."""
+        ctrl_ids = getattr(self, "_torque_ctrl_ids", None)
+        if ctrl_ids is None:
+            return None
+        sim = getattr(self._env, "sim", None)
+        sim_data = getattr(sim, "data", None)
+        sim_model = getattr(sim, "model", None)
+        af_raw = getattr(sim_data, "actuator_force", None)
+        fr_raw = getattr(sim_model, "actuator_forcerange", None)
+        if af_raw is None or fr_raw is None:
+            return None
+        af = af_raw[:]
+        fr = fr_raw[:]
+        tau = af[:, ctrl_ids] if env_ids is None else af[env_ids][:, ctrl_ids]
+        if fr.ndim == 2:
+            lim = fr[ctrl_ids].abs().amax(dim=-1)
+        elif fr.ndim == 3 and fr.shape[0] == 1:
+            lim = fr[0, ctrl_ids].abs().amax(dim=-1)
+        elif fr.ndim == 3:
+            fr_sel = fr if env_ids is None else fr[env_ids]
+            lim = fr_sel[:, ctrl_ids].abs().amax(dim=-1)
+        else:
+            return None
+        lim = lim.to(device=tau.device, dtype=tau.dtype)
+        ratios = torch.where(lim > 1.0e-6, tau.abs() / lim.clamp_min(1.0e-6), torch.zeros_like(tau))
+        return ratios.amax(dim=-1).to(dtype=torch.float32)
+
+    def _read_sole_kinematics(
+        self,
+        cmd,
+        state: torch.Tensor,
+        env_ids: torch.Tensor | None,
+        *,
+        prefer_fk: bool,
+        need_vel: bool,
+    ) -> tuple[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor],
+    ] | None:
+        """Origin-free world sole poses and (optional) lever-arm transported linear velocities (zero sync).
+
+        Uses FK on ``state`` when ``prefer_fk=True`` (e.g. ``record_pre_reset``, before ``sim.forward()``
+        refreshes derived body kinematics) and live ``robot.data.body_link_*`` otherwise.
+        """
+        fk = getattr(cmd, "_fk", None)
+        fk_l = getattr(cmd, "_fk_left_ankle_idx", None)
+        fk_r = getattr(cmd, "_fk_right_ankle_idx", None)
+
+        def _from_fk():
+            if fk is None or fk_l is None or fk_r is None:
+                return None
+            qpos = state[:, :36].to(device=fk.device, dtype=fk.dtype)
+            qvel = state[:, 36 : 36 + fk.nv].to(device=fk.device, dtype=fk.dtype) if (need_vel and state.shape[-1] >= 36 + fk.nv) else None
+            out = fk(qpos, qvel)
+            pos_l = out["pos"][:, int(fk_l), :]
+            quat_l = out["quat"][:, int(fk_l), :]
+            pos_r = out["pos"][:, int(fk_r), :]
+            quat_r = out["quat"][:, int(fk_r), :]
+            lin_l = out["lin_vel"][:, int(fk_l), :] if (need_vel and "lin_vel" in out) else None
+            ang_l = out["ang_vel"][:, int(fk_l), :] if (need_vel and "ang_vel" in out) else None
+            lin_r = out["lin_vel"][:, int(fk_r), :] if (need_vel and "lin_vel" in out) else None
+            ang_r = out["ang_vel"][:, int(fk_r), :] if (need_vel and "ang_vel" in out) else None
+            return sole_kinematics_from_ankles(pos_l, quat_l, pos_r, quat_r, lin_l, ang_l, lin_r, ang_r)
+
+        def _from_robot():
+            robot = getattr(cmd, "robot", None)
+            rdata = getattr(robot, "data", None)
+            pos_w = getattr(rdata, "body_link_pos_w", None)
+            quat_w = getattr(rdata, "body_link_quat_w", None)
+            l_idx = getattr(cmd, "left_ankle_idx", None)
+            r_idx = getattr(cmd, "right_ankle_idx", None)
+            if pos_w is None or quat_w is None or l_idx is None or r_idx is None:
+                return None
+            li, ri = int(l_idx), int(r_idx)
+            origins = self.state_io.origins if env_ids is None else self.state_io.origins[env_ids]
+            if env_ids is None:
+                pos_l = pos_w[:, li, :] - origins
+                quat_l = quat_w[:, li, :]
+                pos_r = pos_w[:, ri, :] - origins
+                quat_r = quat_w[:, ri, :]
+            else:
+                pos_sub = pos_w[env_ids]
+                quat_sub = quat_w[env_ids]
+                pos_l = pos_sub[:, li, :] - origins
+                quat_l = quat_sub[:, li, :]
+                pos_r = pos_sub[:, ri, :] - origins
+                quat_r = quat_sub[:, ri, :]
+            lin_l = ang_l = lin_r = ang_r = None
+            if need_vel:
+                lin_w = getattr(rdata, "body_link_lin_vel_w", None)
+                ang_w = getattr(rdata, "body_link_ang_vel_w", None)
+                if lin_w is not None:
+                    if env_ids is None:
+                        lin_l, lin_r = lin_w[:, li, :], lin_w[:, ri, :]
+                    else:
+                        lin_sub = lin_w[env_ids]
+                        lin_l, lin_r = lin_sub[:, li, :], lin_sub[:, ri, :]
+                    if ang_w is not None:
+                        if env_ids is None:
+                            ang_l, ang_r = ang_w[:, li, :], ang_w[:, ri, :]
+                        else:
+                            ang_sub = ang_w[env_ids]
+                            ang_l, ang_r = ang_sub[:, li, :], ang_sub[:, ri, :]
+            return sole_kinematics_from_ankles(pos_l, quat_l, pos_r, quat_r, lin_l, ang_l, lin_r, ang_r)
+
+        if prefer_fk:
+            res = _from_fk()
+            return res if res is not None else _from_robot()
+        res = _from_robot()
+        return res if res is not None else _from_fk()
 
     def _read_cmd_frame_clip(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         cmd = self.command
@@ -134,23 +346,48 @@ class ReplayRecorder(RecorderTerm):
                 self.prev_ref_root_pos[ids] = rp[ids] - self.state_io.origins[ids]
                 self.prev_ref_root_quat[ids] = rq[ids]
             # Prefer read-only view (avoids full-batch clones); rows are copied immediately into prev_extra[k][ids].
-            state_fn = getattr(cmd, "imagination_state_view", None)
-            if not callable(state_fn):
-                state_fn = getattr(cmd, "imagination_state", getattr(cmd, "get_imagination_state", None))
-            if callable(state_fn):
-                st = state_fn()
+            st = self._get_cmd_extra_state_view(cmd)
+            if st is not None:
                 for k, v in st.items():
                     if k not in self.prev_extra:
                         self.prev_extra[k] = torch.zeros_like(v)
                     self.prev_extra[k][ids] = v[ids]
 
     def record_post_reset(self, env_ids: torch.Tensor) -> None:
-        if not self.enabled:
+        if not self.enabled or env_ids.numel() == 0:
             return
         # An explicit partial env.reset() has no pre-reset hook or terminal row.
         self.buffer.end_episode(env_ids[~self.ep_start[env_ids]])
         self._remember(env_ids)
         self.ep_start[env_ids] = True
+        acc = getattr(self, "step_accumulator", None)
+        if acc is not None:
+            cmd = self.command
+            if getattr(cmd, "forced_g_step", None) is not None:
+                acc.clear(env_ids)
+                return
+            plan_all = self._get_cmd_extra_state_view(cmd)
+            if not _has_footstep_plan(plan_all):
+                acc.clear(env_ids)
+                return
+            assert plan_all is not None
+            s_sub = self.prev_s[env_ids]
+            kin = self._read_sole_kinematics(cmd, s_sub, env_ids, prefer_fk=False, need_vel=True)
+            if kin is None:
+                acc.clear(env_ids)
+                return
+            sole_poses, sole_vels = kin
+            plan_sub = {k: v[env_ids] for k, v in plan_all.items()}
+            fc = getattr(self._env, "_sm_foot_contacts", None)
+            acc.reset(
+                env_ids,
+                s_sub,
+                plan_sub,
+                sole_poses=sole_poses,
+                sole_vels=sole_vels,
+                xi=self.prev_xi[env_ids],
+                foot_contacts=None if fc is None else fc[env_ids],
+            )
 
     def _write_rows(self, ids: torch.Tensor, done: torch.Tensor) -> None:
         env = self._env
@@ -221,14 +458,40 @@ class ReplayRecorder(RecorderTerm):
         zeros_a = torch.zeros(env_ids.numel(), 29, device=env.device)
         fr, cl = self._read_cmd_frame_clip(env_ids)
         omni_term_kw = {}
+        extra_term: dict[str, torch.Tensor] | None = None
         if self.free_walk:
             omni_term_kw["support_diff"] = env._sm_free_walk_reward_tracker.support_diff[env_ids]
         if self._use_vel_ctx:
+            ema = getattr(cmd, "ema_vel_err", None)
+            prev_ema = getattr(self, "prev_ema_vel_err", None)
+            if ema is not None:
+                omni_term_kw["ema_vel_err"] = ema[env_ids]
+            elif prev_ema is not None:
+                omni_term_kw["ema_vel_err"] = prev_ema[env_ids]
+            c_raw = (
+                getattr(cmd, "cmd_vel", getattr(cmd, "cmd_raw", None))
+                if self.free_walk
+                else getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
+            )
+            prev_c_raw = getattr(self, "prev_cmd_raw", None)
+            if c_raw is not None:
+                omni_term_kw["cmd_raw"] = c_raw[env_ids]
+            elif prev_c_raw is not None:
+                omni_term_kw["cmd_raw"] = prev_c_raw[env_ids]
+            if self.omni_walk:
+                c_cmd = getattr(cmd, "c_cmd", None)
+                prev_c_cmd = getattr(self, "prev_c_cmd", None)
+                if c_cmd is not None:
+                    omni_term_kw["c_cmd"] = c_cmd[env_ids]
+                elif prev_c_cmd is not None:
+                    omni_term_kw["c_cmd"] = prev_c_cmd[env_ids]
             rp = getattr(cmd, "root_pos_w", None)
             rq = getattr(cmd, "root_quat_w", None)
             if rp is not None and rq is not None:
                 omni_term_kw["ref_root_pos"] = rp[env_ids] - self.state_io.origins[env_ids]
                 omni_term_kw["ref_root_quat"] = rq[env_ids]
+            extra_term = self._read_cmd_extra_state(cmd, env_ids)
+            omni_term_kw["extra_state"] = extra_term
         fc_next = getattr(env, "_sm_foot_contacts", None)
         contacts_next = fc_next[env_ids] if fc_next is not None else None
         self.buffer.add(
@@ -248,6 +511,29 @@ class ReplayRecorder(RecorderTerm):
             term_base=term_base,
             **omni_term_kw,
         )
+        acc = getattr(self, "step_accumulator", None)
+        if acc is not None:
+            if getattr(cmd, "forced_g_step", None) is not None:
+                acc.clear(env_ids)
+                return
+            kin = self._read_sole_kinematics(cmd, s_next, env_ids, prefer_fk=True, need_vel=False)
+            if kin is None:
+                acc.clear(env_ids)
+                return
+            sole_poses, _ = kin
+            push_mask = getattr(env, "_sm_push_step_mask", None)
+            pushed_sub = push_mask[env_ids] if push_mask is not None else None
+            plan_live = extra_term if _has_footstep_plan(extra_term) else None
+            acc.pre_reset(
+                env_ids,
+                s_next,
+                env.reset_terminated[env_ids],
+                sole_poses=sole_poses,
+                plan_live=plan_live,
+                foot_contacts=contacts_next,
+                pushed=pushed_sub,
+                torque_ratio=self._read_torque_ratio(env_ids),
+            )
 
     def record_post_step(self) -> None:
         if not self.enabled:
@@ -259,9 +545,48 @@ class ReplayRecorder(RecorderTerm):
             return
         self._write_rows(ids, torch.zeros(ids.numel(), device=env.device))
         self._remember(ids)
+        acc = getattr(self, "step_accumulator", None)
+        if acc is not None:
+            cmd = self.command
+            if getattr(cmd, "forced_g_step", None) is not None:
+                acc.clear(ids)
+                return
+            plan_all = self._get_cmd_extra_state_view(cmd)
+            if not _has_footstep_plan(plan_all):
+                return
+            assert plan_all is not None
+            kin = self._read_sole_kinematics(cmd, self.prev_s, None, prefer_fk=False, need_vel=True)
+            if kin is None:
+                return
+            sole_poses, sole_vels = kin
+            fc = getattr(env, "_sm_foot_contacts", None)
+            push_mask = getattr(env, "_sm_push_step_mask", None)
+            acc.step(
+                self.prev_s,
+                plan_all,
+                sole_poses=sole_poses,
+                sole_vels=sole_vels,
+                survive_mask=mask,
+                xi=self.prev_xi,
+                foot_contacts=fc,
+                pushed=push_mask,
+                torque_ratio=self._read_torque_ratio(None),
+            )
 
 
 @dataclass
 class ReplayRecorderCfg(RecorderTermCfg):
     func: type = ReplayRecorder
     params: dict = field(default_factory=lambda: {"capacity": 1000, "foot_geom_regex": r"^(left|right)_foot[1-7]_collision$"})
+
+
+__all__ = [
+    "DEFAULT_STEP_OUTCOME_THRESHOLDS",
+    "ReplayRecorder",
+    "ReplayRecorderCfg",
+    "StepOutcomeAccumulator",
+    "StepOutcomeBatch",
+    "StepOutcomeBuffer",
+    "StepOutcomeThresholds",
+    "compute_step_feasible",
+]

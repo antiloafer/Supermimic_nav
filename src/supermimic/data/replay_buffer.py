@@ -30,6 +30,7 @@ class WindowBatch:
     ref_root_quat: torch.Tensor | None = None  # (k, n, 4) logged reference root quat when omni_walk=True
     contacts: torch.Tensor | None = None  # (k, n, 2) optional foot contact labels [c_L, c_R] of states 1..k
     term_base: torch.Tensor | None = None  # (k, n) optional pure (root_height | root_tilt) label of states 1..k
+    extra_state: dict[str, torch.Tensor] | None = None  # (k+1, n, ...) optional per-row extra_state aligned with states
 
 
 @dataclass
@@ -177,7 +178,15 @@ class ReplayBuffer:
                 for k, v in extra_state.items():
                     if k not in self.extra_state:
                         self.extra_state[k] = torch.zeros(self.E, self.T, *v.shape[1:], dtype=v.dtype, device=self.device)
-                    self.extra_state[k][env_ids, p] = v
+                    buf_k = self.extra_state[k]
+                    buf_k[env_ids, p] = v.to(device=self.device, dtype=buf_k.dtype)
+                if len(extra_state) < len(self.extra_state):
+                    for k, buf_k in self.extra_state.items():
+                        if k not in extra_state:
+                            buf_k[env_ids, p] = buf_k.new_zeros(())
+            elif self.extra_state:
+                for buf_k in self.extra_state.values():
+                    buf_k[env_ids, p] = buf_k.new_zeros(())
         self.ptr[env_ids] = (p + 1) % self.T
         self.total_rows += int(env_ids.numel())
 
@@ -222,7 +231,7 @@ class ReplayBuffer:
         return idx // self.T, idx % self.T
 
     @torch.no_grad()
-    def sample_windows(self, n: int, k: int) -> WindowBatch:
+    def sample_windows(self, n: int, k: int, *, include_extra_state: bool = False) -> WindowBatch:
         e, t = self._sample_from_mask(self.window_mask(k), n)
         offs = torch.arange(k + 1, device=self.device)
         tt = (t[None, :] + offs[:, None]) % self.T  # (k+1, n)
@@ -235,6 +244,11 @@ class ReplayBuffer:
             & (t != self.ptr[e])
         )
         a_exec_prev = torch.where(prev_ok[..., None], self.a_exec[e, tprev], torch.zeros_like(self.a_exec[e, tprev]))
+        extra_state = (
+            {key: val[ee, tt] for key, val in self.extra_state.items()}
+            if (include_extra_state and self.omni_walk and self.extra_state)
+            else None
+        )
         return WindowBatch(
             states=self.s[ee, tt],
             a_exec=self.a_exec[ee[:-1], tt[:-1]],
@@ -249,6 +263,7 @@ class ReplayBuffer:
             ref_root_quat=self.ref_root_quat[ee[:-1], tt[:-1]] if (self.omni_walk and self._has_ref_root) else None,
             contacts=self.contacts[ee[1:], tt[1:]] if self.contacts is not None else None,
             term_base=self.term_base[ee[1:], tt[1:]] if self.term_base is not None else None,
+            extra_state=extra_state,
         )
 
     @torch.no_grad()
