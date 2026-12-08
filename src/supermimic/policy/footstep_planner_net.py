@@ -1814,21 +1814,52 @@ def _make_verification_inputs(
     batch_size: int,
     seed: int,
     *,
+    obs_mean: np.ndarray | torch.Tensor | None = None,
+    obs_std: np.ndarray | torch.Tensor | None = None,
     include_nonfinite_invalid_slots: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build deterministic ``(obs, path, tubes)`` covering valid, mixed, and dirty invalid slots."""
+    """Build deterministic ``(obs, path, tubes)`` covering valid, mixed, and dirty invalid slots.
+
+    Samples ``obs`` in-distribution around ``obs_mean + obs_std * N(0, 0.5)`` (defaulting to
+    ``model.obs_mean`` / ``model.obs_std``) so fitted models with tight near-constant unit-vector
+    columns (e.g. ``proj_grav_z`` or ``cos_psi_pel`` with ``std ~ 1e-3``) stay well-scaled in
+    standardized space instead of hitting extreme sigma outliers. When ``obs_mean == 0`` and
+    ``obs_std == 1`` across all dims, populates realistic one-hot ``e_mode`` and unit-circle
+    ``timing`` on ``[0:6]``.
+    """
     bsz = max(1, int(batch_size))
     rng = np.random.default_rng(int(seed))
-    obs = (rng.standard_normal((bsz, model.obs_dim)) * 0.5).astype(np.float32)
-    # Realistic one-hot e_mode and unit-circle timing
-    obs[:, :3] = 0.0
-    for i in range(bsz):
-        m_i = i % 3
-        obs[i, m_i] = 1.0
-        phi_i = 1.0 if m_i == MODE_DS_STOP else float(rng.uniform(0.0, 0.95))
-        obs[i, 3] = math.sin(math.pi * phi_i)
-        obs[i, 4] = math.cos(math.pi * phi_i)
-        obs[i, 5] = 0.0 if m_i == MODE_DS_STOP else (1.0 - phi_i) * 0.42
+    raw_mean = model.obs_mean if obs_mean is None else obs_mean
+    raw_std = model.obs_std if obs_std is None else obs_std
+    mean_np = (
+        raw_mean.detach().cpu().numpy().astype(np.float64, copy=False)
+        if isinstance(raw_mean, torch.Tensor)
+        else np.asarray(raw_mean, dtype=np.float64)
+    )
+    std_np = (
+        raw_std.detach().cpu().numpy().astype(np.float64, copy=False)
+        if isinstance(raw_std, torch.Tensor)
+        else np.asarray(raw_std, dtype=np.float64)
+    )
+    if mean_np.shape != (model.obs_dim,) or std_np.shape != (model.obs_dim,):
+        raise ValueError(
+            f"Expected obs_mean/obs_std shape ({model.obs_dim},), "
+            f"got {mean_np.shape} and {std_np.shape}."
+        )
+    std_safe = np.maximum(std_np, 1.0e-6)
+    z_obs = rng.standard_normal((bsz, model.obs_dim)) * 0.5
+    obs = (mean_np[None, :] + std_safe[None, :] * z_obs).astype(np.float32)
+
+    if bool(np.all(mean_np == 0.0) and np.all(std_safe == 1.0)):
+        # Realistic one-hot e_mode and unit-circle timing for default unfitted 0/1 normalizer.
+        obs[:, :3] = 0.0
+        for i in range(bsz):
+            m_i = i % 3
+            obs[i, m_i] = 1.0
+            phi_i = 1.0 if m_i == MODE_DS_STOP else float(rng.uniform(0.0, 0.95))
+            obs[i, 3] = math.sin(math.pi * phi_i)
+            obs[i, 4] = math.cos(math.pi * phi_i)
+            obs[i, 5] = 0.0 if m_i == MODE_DS_STOP else (1.0 - phi_i) * 0.42
 
     path = (rng.standard_normal((bsz, model.num_waypoints, SAMPLER_WAYPOINT_DIM)) * 0.6).astype(
         np.float32
@@ -2049,7 +2080,12 @@ def export_footstep_sampler_onnx(
         batch_sizes = sorted({1, 3, max(8, int(n_verify))})
         for idx, bsz in enumerate(batch_sizes):
             obs_v, path_v, tubes_v = _make_verification_inputs(
-                cpu_model, bsz, seed=int(seed) + idx, include_nonfinite_invalid_slots=True
+                cpu_model,
+                bsz,
+                seed=int(seed) + idx,
+                obs_mean=cpu_model.obs_mean,
+                obs_std=cpu_model.obs_std,
+                include_nonfinite_invalid_slots=True,
             )
             with torch.no_grad():
                 ref = cpu_model.forward_raw(
@@ -2110,7 +2146,12 @@ def export_footstep_sampler_numpy(
     if verify:
         for idx, bsz in enumerate((1, 3, max(16, int(n_verify)))):
             obs_v, path_v, tubes_v = _make_verification_inputs(
-                cpu_model, bsz, seed=int(seed) + idx, include_nonfinite_invalid_slots=True
+                cpu_model,
+                bsz,
+                seed=int(seed) + idx,
+                obs_mean=cpu_model.obs_mean,
+                obs_std=cpu_model.obs_std,
+                include_nonfinite_invalid_slots=True,
             )
             with torch.no_grad():
                 ref = cpu_model.forward_raw(
