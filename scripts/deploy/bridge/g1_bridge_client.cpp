@@ -139,4 +139,28 @@ void g1b_foot_imu_counts(const void* p, unsigned long long* out_ok_bad) {
   out_ok_bad[1] = __atomic_load_n(&s->foot_imu_rx_bad, __ATOMIC_ACQUIRE);
 }
 
+// v2: 64-slot per-foot 1 kHz dorsal-foot IMU ring buffer drain + 3-counter stats (rx_ok, rx_bad, rx_ooo).
+int g1b_foot_imu_ring_capacity() {
+  return G1B_FOOT_IMU_RING;
+}
+
+int g1b_read_foot_imu_ring(
+    const void* p, int foot, unsigned long long* next_idx, void* out, int max_out, unsigned long long* n_lost) {
+  if (!p || !next_idx || !out || max_out <= 0) return 0;
+  uint64_t f = static_cast<uint64_t>(*next_idx);
+  uint64_t l = n_lost ? static_cast<uint64_t>(*n_lost) : 0ull;
+  int n = g1b_foot_imu_ring_read(
+      static_cast<const G1BShm*>(p), foot, &f, static_cast<G1BFootImu*>(out), max_out, n_lost ? &l : nullptr);
+  *next_idx = static_cast<unsigned long long>(f);
+  if (n_lost) *n_lost = static_cast<unsigned long long>(l);
+  return n;
+}
+
+void g1b_foot_imu_counts_v2(const void* p, unsigned long long* out_ok_bad_ooo) {
+  const G1BShm* s = static_cast<const G1BShm*>(p);
+  out_ok_bad_ooo[0] = __atomic_load_n(&s->foot_imu_rx_ok, __ATOMIC_ACQUIRE);
+  out_ok_bad_ooo[1] = __atomic_load_n(&s->foot_imu_rx_bad, __ATOMIC_ACQUIRE);
+  out_ok_bad_ooo[2] = __atomic_load_n(&s->foot_imu_rx_ooo, __ATOMIC_ACQUIRE);
+}
+
 }

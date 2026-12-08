@@ -27,6 +27,7 @@ import g1_common as gc
 NM = 35
 RING = 256
 NUM_FEET = 2
+FOOT_IMU_RING = 64
 _TREE_BRIDGE_DIR = Path(__file__).resolve().parents[2] / "bridge"
 BRIDGE_DIR = Path(os.environ.get("SM_BRIDGE_HOME") or (_TREE_BRIDGE_DIR if _TREE_BRIDGE_DIR.is_dir() else Path(__file__).resolve().parent))
 
@@ -133,6 +134,22 @@ def _load_client(path: Path):
         lib.g1b_read_both_foot_imu.restype = ctypes.c_int
         lib.g1b_read_both_foot_imu.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         lib.g1b_foot_imu_counts.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    if hasattr(lib, "g1b_foot_imu_ring_capacity"):
+        lib.g1b_foot_imu_ring_capacity.restype = ctypes.c_int
+        lib.g1b_foot_imu_ring_capacity.argtypes = []
+    if hasattr(lib, "g1b_read_foot_imu_ring"):
+        lib.g1b_read_foot_imu_ring.restype = ctypes.c_int
+        lib.g1b_read_foot_imu_ring.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+    if hasattr(lib, "g1b_foot_imu_counts_v2"):
+        lib.g1b_foot_imu_counts_v2.restype = None
+        lib.g1b_foot_imu_counts_v2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
 
     sz = np.zeros(5, np.int64)
     lib.g1b_sizes(sz.ctypes.data)
@@ -157,6 +174,10 @@ def _load_client(path: Path):
         py = [FOOT_IMU_DTYPE.fields[k][1] for k in FOOT_IMU_DTYPE.names]
         if off[:n].tolist() != py:
             raise SystemExit(f"bridge foot_imu offset mismatch: C offsets {off[:n].tolist()} vs Python {py}")
+    if hasattr(lib, "g1b_foot_imu_ring_capacity"):
+        c_cap = int(lib.g1b_foot_imu_ring_capacity())
+        if c_cap != FOOT_IMU_RING:
+            raise SystemExit(f"bridge foot_imu ring capacity mismatch: C {c_cap} vs Python {FOOT_IMU_RING}")
     return lib
 
 
@@ -248,6 +269,43 @@ class Bridge:
         cnt = np.zeros(2, dtype=np.uint64)
         self.lib.g1b_foot_imu_counts(self.shm, cnt.ctypes.data)
         return int(cnt[0]), int(cnt[1])
+
+    @property
+    def has_foot_imu_ring(self) -> bool:
+        """True when loaded ``libg1bridge_client.so`` exposes v2 64-slot foot-IMU ring drain symbols."""
+        return hasattr(self.lib, "g1b_read_foot_imu_ring")
+
+    def read_foot_imu_ring(self, foot: int, cur: np.ndarray, out: np.ndarray) -> int:
+        """Drain per-foot v2 64-slot dorsal-foot IMU ring buffer for ``foot`` (0=left, 1=right).
+
+        ``cur`` must be a C-contiguous ``np.uint64`` array of length >= 2 holding
+        ``[next_idx, dropped_count]`` (updated in place with latest cursor and cumulative lost count).
+        ``out`` must be a C-contiguous ``FOOT_IMU_DTYPE`` array (e.g. ``np.zeros(FOOT_IMU_RING, FOOT_IMU_DTYPE)``).
+        Returns the number of samples written to ``out[:n]``.
+        """
+        if not hasattr(self.lib, "g1b_read_foot_imu_ring"):
+            raise RuntimeError(
+                "Loaded libg1bridge_client.so lacks v2 symbol g1b_read_foot_imu_ring; "
+                "rebuild bridge binaries with scripts/deploy/bridge/build.sh."
+            )
+        if cur.dtype != np.uint64 or cur.size < 2 or not cur.flags["C_CONTIGUOUS"]:
+            raise ValueError("cur must be a C-contiguous uint64 array of length >= 2 ([next_idx, dropped_count])")
+        if out.dtype != FOOT_IMU_DTYPE or not out.flags["C_CONTIGUOUS"]:
+            raise ValueError("out must be a C-contiguous FOOT_IMU_DTYPE array")
+        return int(
+            self.lib.g1b_read_foot_imu_ring(
+                self.shm, int(foot), cur.ctypes.data, out.ctypes.data, len(out), cur[1:].ctypes.data
+            )
+        )
+
+    def foot_imu_counts_v2(self) -> tuple[int, int, int]:
+        """Return ``(rx_ok, rx_bad, rx_ooo)`` UDP packet counters (falls back to ``rx_ooo=0`` on older ``.so``)."""
+        if not hasattr(self.lib, "g1b_foot_imu_counts_v2"):
+            ok, bad = self.foot_imu_counts()
+            return ok, bad, 0
+        cnt = np.zeros(3, dtype=np.uint64)
+        self.lib.g1b_foot_imu_counts_v2(self.shm, cnt.ctypes.data)
+        return int(cnt[0]), int(cnt[1]), int(cnt[2])
 
     def alive(self) -> bool:
         return self.p.poll() is None

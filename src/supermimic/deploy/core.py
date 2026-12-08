@@ -1293,6 +1293,10 @@ class FootstepGoalSource:
             return self._finalize_g_step(out_ds)
 
         # ------------------------------------------------------------------ 3. Phase Transition & Stance Handoff
+        pre_st_foot = int(self.estimator.stance_foot)
+        pre_p_td = self.estimator.stance_pos_odom.copy()
+        pre_psi_td = float(self.estimator.stance_yaw_odom)
+        pre_dpsi_slip = float(self.estimator.dpsi_slip)
         allow_switch = False
         est_query_mode = self.active_mode
         est_query_phi = self.phi
@@ -1344,6 +1348,7 @@ class FootstepGoalSource:
             )
             if not contact_confirmed:
                 # Hold in late-swing (phi <= 0.98, NOT OOD phi = 1.0!) until touchdown confirms contact.
+                self._ds_dwell_active = False
                 self._late_td_wait_s += dt
                 self.phi = 0.98
             elif self._ds_rem > 1e-6:
@@ -1444,12 +1449,17 @@ class FootstepGoalSource:
         l_pos_plan, l_yaw_plan = l_pos_td, l_yaw_td
         r_pos_plan, r_yaw_plan = r_pos_td, r_yaw_td
         vis_rel_for_plan = vis_obj_rel_stance
-        if vis_obj_rel_stance is not None and abs(est.dpsi_slip) > 0.0:
+        if vis_obj_rel_stance is not None:
             vp, vpsi = vis_obj_rel_stance
             vp_arr = np.asarray(vp, dtype=np.float64)
             vp3 = np.array([vp_arr[0], vp_arr[1], 0.0], dtype=np.float64) if vp_arr.size == 2 else vp_arr[:3]
-            vp_rot, vpsi_rot = local_to_world_pose_np(vp3, float(vpsi), np.zeros(3), est.dpsi_slip)
-            vis_rel_for_plan = (vp_rot, float(vpsi_rot))
+            if est.stance_foot != pre_st_foot:
+                # Re-express vis_obj_rel_stance from the pre-step live stance frame into the new touchdown frame.
+                vo_w, vo_psi = local_to_world_pose_np(vp3, float(vpsi), pre_p_td, pre_psi_td + pre_dpsi_slip)
+                vis_rel_for_plan = world_to_local_pose_np(vo_w, float(vo_psi), p_td, psi_td)
+            elif abs(est.dpsi_slip) > 0.0:
+                vp_rot, vpsi_rot = local_to_world_pose_np(vp3, float(vpsi), np.zeros(3), est.dpsi_slip)
+                vis_rel_for_plan = (vp_rot, float(vpsi_rot))
 
         # ------------------------------------------------------------------ 4. Scripted Queue Mode
         if self._scripted_queue:
@@ -1483,15 +1493,17 @@ class FootstepGoalSource:
             )
             # Apply slip counter-rotation then enforce anti-crossover & training bounds
             if self.phi <= self.phi_freeze_hard:
+                g_out = g_raw
                 if self.enable_slip_compensation and abs(est.dpsi_slip) > 0.0:
-                    g_out = clamp_g_step_u1_bounds_np(compensate_u1_slip(g_raw, est.dpsi_slip), self.active_mode)
-                else:
-                    g_out = g_raw
+                    g_out = compensate_u1_slip(g_out, est.dpsi_slip)
+                g_out = clamp_g_step_u1_bounds_np(g_out, self.active_mode)
                 self._u1_hard_lock = g_out[3:8].copy()
             else:
                 g_out = g_raw.copy()
                 if self.enable_mid_swing_lock and self._u1_hard_lock is not None:
                     g_out[3:8] = self._u1_hard_lock.copy()
+                else:
+                    g_out = clamp_g_step_u1_bounds_np(g_out, self.active_mode)
             if self._pending_next_mode is None:
                 phi_next = self.phi + dt / self.current_step_dur
                 if phi_next >= 1.0 - 1e-9:
@@ -1501,12 +1513,9 @@ class FootstepGoalSource:
                         else (MODE_L_SWING if self._scripted_queue[1].foot == FOOT_LEFT else MODE_R_SWING)
                     )
                     self._pending_next_mode = next_m
-                    if self.current_ds_dur >= self.ds_dwell_min_s:
-                        self._ds_rem = float(self.current_ds_dur)
-                        self._ds_dwell_active = True
-                    else:
-                        self._ds_rem = max(0.0, self.current_ds_dur - dt)
-                        self._ds_dwell_active = self._ds_rem > 1e-6
+                    # Arm DS dwell only for T_DS >= ds_dwell_min_s; defer _ds_dwell_active until touchdown confirms contact.
+                    self._ds_rem = float(self.current_ds_dur) if self.current_ds_dur >= self.ds_dwell_min_s else 0.0
+                    self._ds_dwell_active = False
                 else:
                     self.phi = phi_next
             self._ds_hold_steps = 0
@@ -1577,13 +1586,9 @@ class FootstepGoalSource:
             if phi_next >= 1.0 - 1e-9:
                 next_swing = MODE_R_SWING if self.active_mode == MODE_L_SWING else MODE_L_SWING
                 self._pending_next_mode = next_swing
-                # Preserve current_ds_dur; emit MODE_DS_STOP dwell when T_DS >= 0.15 s!
-                if self.current_ds_dur >= self.ds_dwell_min_s:
-                    self._ds_rem = float(self.current_ds_dur)
-                    self._ds_dwell_active = True
-                else:
-                    self._ds_rem = 0.0
-                    self._ds_dwell_active = False
+                # Arm DS dwell only for T_DS >= ds_dwell_min_s; defer _ds_dwell_active until touchdown confirms contact.
+                self._ds_rem = float(self.current_ds_dur) if self.current_ds_dur >= self.ds_dwell_min_s else 0.0
+                self._ds_dwell_active = False
             else:
                 self.phi = phi_next
 

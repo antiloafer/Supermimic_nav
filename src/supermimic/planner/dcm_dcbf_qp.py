@@ -44,7 +44,6 @@ from supermimic.planner.types import (
     G1_MAX_DX_BWD,
     G1_MAX_DX_FWD,
     G1_MAX_LATERAL_Y,
-    G1_MIN_ANTI_CROSSOVER_Y,
     G1_MIN_LATERAL_Y,
     G1_NOMINAL_STANCE_WIDTH,
     G1_OMEGA_0,
@@ -690,7 +689,7 @@ class DCMFootstepQP:
             if abs(math.atan2(math.sin(dp_a), math.cos(dp_a))) > 1e-3:
                 cc = math.cos(psi_cur)
                 sc = math.sin(psi_cur)
-                rev_lim = -(G1_MIN_ANTI_CROSSOVER_Y + 0.003)
+                rev_lim = -y_min
                 if k == 0:
                     off_r1 = sc * p0x - cc * p0y
                     if feet[k] == FOOT_LEFT:
@@ -1600,7 +1599,7 @@ class HierarchicalFootstepPlanner:
                 obs.signed_distance(goal_swing[0][:2], t_now + dt_rem_c, clearance=G1_FOOT_COLLISION_RADIUS) >= 0.0
                 for obs in self._obstacles
             )
-            if zmp_td >= -0.02 and obs_ok:
+            if zmp_td >= 0.0 and obs_ok:
                 close_s1 = FootstepTarget(
                     foot=1 - stance_foot,
                     pos=goal_swing[0].copy(),

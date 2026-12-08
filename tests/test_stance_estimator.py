@@ -58,11 +58,12 @@ def _signed_quat_max_err(q: np.ndarray, q_ref: np.ndarray) -> float:
 
 
 def test_zero_torch_or_mjlab_imports_in_stance_estimator():
-    """Verify stance_estimator imports cleanly with zero torch/mjlab loaded (PC2 Orin NX requirement)."""
+    """Verify stance_estimator imports cleanly with zero torch/mjlab/mujoco loaded (PC2 Orin NX requirement)."""
     code = (
         "import sys; "
         "import supermimic.deploy.stance_estimator as se; "
-        "bad = [m for m in sys.modules if m == 'torch' or m.startswith('torch.') or m == 'mjlab' or m.startswith('mjlab.')]; "
+        "bad = [m for m in sys.modules if m in ('torch', 'mjlab', 'mujoco') "
+        "or m.startswith(('torch.', 'mjlab.', 'mujoco.'))]; "
         "assert not bad, f'Forbidden imports loaded: {bad}'; "
         "assert se.SOLE_CENTER_OFFSET.shape == (3,)"
     )
@@ -660,6 +661,114 @@ def test_c_bridge_v2_ring_buffer_retains_burst(tmp_path: Path):
     )
     subprocess.run([gpp, "-O2", "-std=c++17", "-Wall", f"-I{BRIDGE_SRC_DIR}", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_c_bridge_client_v2_ring_and_counts_python_wrapper(tmp_path: Path):
+    """H4: verify g1_bridge_client.cpp + g1_bridge_io.Bridge drain v2 64-slot ring & 3-counter (ok, bad, ooo)."""
+    import ctypes  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    gpp = shutil.which("g++")
+    if gpp is None:
+        pytest.skip("g++ not installed")
+
+    client_so = tmp_path / "libg1bridge_client.so"
+    subprocess.run(
+        [
+            gpp, "-O2", "-std=c++17", "-Wall", "-Wextra", "-shared", "-fPIC",
+            str(BRIDGE_SRC_DIR / "g1_bridge_client.cpp"), "-o", str(client_so), "-lrt",
+        ],
+        check=True,
+    )
+
+    # Small C++ fixture writing into a heap-allocated G1BShm (no unitree_sdk2 or /dev/shm required)
+    writer_cpp = tmp_path / "shm_writer.cpp"
+    writer_so = tmp_path / "libshm_writer.so"
+    writer_cpp.write_text(
+        '#include <stdlib.h>\n'
+        '#include <string.h>\n'
+        '#include "g1_bridge_shm.h"\n'
+        'extern "C" {\n'
+        'void* make_shm() {\n'
+        '  G1BShm* s = static_cast<G1BShm*>(calloc(1, sizeof(G1BShm)));\n'
+        '  s->magic = G1B_MAGIC; s->version = G1B_VERSION;\n'
+        '  for (int f = 0; f < G1B_NUM_FEET; ++f)\n'
+        '    for (int i = 0; i < G1B_FOOT_IMU_RING; ++i) s->foot_imu_ring[f][i].idx = ~0ull;\n'
+        '  return s;\n'
+        '}\n'
+        'void free_shm(void* p) { free(p); }\n'
+        'void push_sample(void* p, int foot, unsigned long long seq, double t_rx, double gz) {\n'
+        '  G1BFootImu sm{};\n'
+        '  sm.seq = seq; sm.timestamp_ns = seq * 1000000ull; sm.t_rx = t_rx;\n'
+        '  sm.gyro[2] = gz; sm.acc[2] = 9.81; sm.valid = 1u;\n'
+        '  g1b_foot_imu_write(static_cast<G1BShm*>(p), foot, &sm);\n'
+        '}\n'
+        'void set_counts(void* p, unsigned long long ok, unsigned long long bad, unsigned long long ooo) {\n'
+        '  G1BShm* s = static_cast<G1BShm*>(p);\n'
+        '  s->foot_imu_rx_ok = ok; s->foot_imu_rx_bad = bad; s->foot_imu_rx_ooo = ooo;\n'
+        '}\n'
+        '}\n'
+    )
+    subprocess.run(
+        [gpp, "-O2", "-std=c++17", "-Wall", "-shared", "-fPIC", f"-I{BRIDGE_SRC_DIR}", str(writer_cpp), "-o", str(writer_so)],
+        check=True,
+    )
+
+    wlib = ctypes.CDLL(str(writer_so))
+    wlib.make_shm.restype = ctypes.c_void_p
+    wlib.free_shm.argtypes = [ctypes.c_void_p]
+    wlib.push_sample.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ulonglong, ctypes.c_double, ctypes.c_double]
+    wlib.set_counts.argtypes = [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.c_ulonglong]
+
+    sys.path.insert(0, str(BRIDGE_SRC_DIR.parent))
+    sys.path.insert(0, str(BRIDGE_SRC_DIR))
+    import g1_bridge_io as gb  # noqa: PLC0415
+
+    lib = gb._load_client(client_so)
+    shm_ptr = wlib.make_shm()
+    try:
+        br = gb.Bridge.__new__(gb.Bridge)
+        br.lib = lib
+        br.shm = shm_ptr
+        assert br.has_foot_imu_ring is True
+
+        # 1. 20-sample 1 kHz burst on left foot (1 full 50 Hz tick) -> zero loss
+        for k in range(1, 21):
+            wlib.push_sample(shm_ptr, 0, 100 + k, 1.0 + 0.001 * k, 0.01 * k)
+        wlib.set_counts(shm_ptr, 20, 5, 3)
+
+        cur_l = np.zeros(2, dtype=np.uint64)
+        out = np.zeros(gb.FOOT_IMU_RING, dtype=gb.FOOT_IMU_DTYPE)
+        n = br.read_foot_imu_ring(0, cur_l, out)
+        assert n == 20 and int(cur_l[0]) == 20 and int(cur_l[1]) == 0
+        assert out["seq"][:n].tolist() == list(range(101, 121))
+        assert br.read_foot_imu_ring(0, cur_l, out) == 0
+
+        # 2. Backward-compatible single-slot seqlock + 2-counter and new 3-counter stats
+        ok_slot, slot = br.read_foot_imu(0)
+        assert ok_slot and int(slot[0]["seq"]) == 120
+        assert br.foot_imu_counts() == (20, 5)
+        assert br.foot_imu_counts_v2() == (20, 5, 3)
+
+        # 3. Overflow burst (80 samples into 64-slot ring) -> 16 dropped, newest 64 returned
+        for k in range(1, 81):
+            wlib.push_sample(shm_ptr, 1, 200 + k, 2.0 + 0.001 * k, -0.02 * k)
+        cur_r = np.zeros(2, dtype=np.uint64)
+        n_r = br.read_foot_imu_ring(1, cur_r, out)
+        assert n_r == gb.FOOT_IMU_RING == 64
+        assert int(cur_r[0]) == 80 and int(cur_r[1]) == 16
+        assert out["seq"][:n_r].tolist() == list(range(217, 281))
+
+        # 4. Graceful legacy v1 .so fallback (no v2 symbols)
+        br_old = gb.Bridge.__new__(gb.Bridge)
+        br_old.shm = shm_ptr
+        br_old.lib = types.SimpleNamespace(g1b_foot_imu_counts=lib.g1b_foot_imu_counts)
+        assert br_old.has_foot_imu_ring is False
+        assert br_old.foot_imu_counts_v2() == (20, 5, 0)
+        with pytest.raises(RuntimeError, match="g1b_read_foot_imu_ring"):
+            br_old.read_foot_imu_ring(0, cur_l, out)
+    finally:
+        wlib.free_shm(shm_ptr)
 
 
 def test_force_stance_foot_survives_subsequent_update():

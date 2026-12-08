@@ -4,7 +4,7 @@ Pure NumPy / Python standard-library implementation (zero PyTorch / mjlab / MuJo
   * Discrete step durations ``T_k in {0.32, 0.42, 0.52} s`` and double-support dwell
     ``T_DS in {0.05, 0.40} s`` enabling dash, cruise, lateral detour, and wait-and-yield
     maneuvers without introducing continuous body-velocity commands;
-  * Strict anti-crossover (``y_L_in_R > 0.14 m``, ``y_R_in_L < -0.14 m``) in both stance
+  * Strict anti-crossover (``y_L_in_R >= 0.15 m``, ``y_R_in_L <= -0.15 m``) in both stance
     and landing heading frames plus G1 asymmetric hip-roll / leg reachability bounds;
   * 1-2 step 3D-LIPM / DCM capturability pruning (``omega_0 = sqrt(9.81 / 0.757)``);
   * Dual-envelope spatiotemporal moving-obstacle collision checking (ground foot + swing
@@ -23,13 +23,13 @@ import numpy as np
 from supermimic.planner.types import (
     FOOT_LEFT,
     FOOT_RIGHT,
+    G1_ELLIPSOID_LIMIT,
     G1_FOOT_COLLISION_RADIUS,
     G1_MAX_DPSI_INWARD,
     G1_MAX_DPSI_OUTWARD,
     G1_MAX_DX_BWD,
     G1_MAX_DX_FWD,
     G1_MAX_LATERAL_Y,
-    G1_MIN_ANTI_CROSSOVER_Y,
     G1_MIN_LATERAL_Y,
     G1_NOMINAL_STANCE_WIDTH,
     G1_OMEGA_0,
@@ -146,17 +146,17 @@ def check_step_kinematics(
     c_l = math.cos(psi_land)
     s_l = math.sin(psi_land)
     dy_stance_in_land = -s_l * (-rx) + c_l * (-ry)
-    rev_min = min(G1_MIN_ANTI_CROSSOVER_Y, min_anti_crossover_y)
+    rev_min = min_anti_crossover_y
     if foot_land == FOOT_LEFT:
-        if dy_stance_in_land >= -rev_min:
+        if dy_stance_in_land > -rev_min + 1e-6:
             return False
     else:
-        if dy_stance_in_land <= rev_min:
+        if dy_stance_in_land < rev_min - 1e-6:
             return False
 
     dx_lim = max_dx_fwd if dx >= 0.0 else max_dx_bwd
     ell = (dx / dx_lim) ** 2 + ((abs(dy) - G1_NOMINAL_STANCE_WIDTH) / 0.16) ** 2 + (dpsi / 0.52) ** 2
-    return ell <= 1.35
+    return ell <= G1_ELLIPSOID_LIMIT
 
 
 def _dual_sole_hull_ccw_scalar(

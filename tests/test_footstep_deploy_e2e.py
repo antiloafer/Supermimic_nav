@@ -1203,3 +1203,104 @@ def test_deploy_core_p0_p1_regressions() -> None:
             assert bool(src_lt.estimator.last_estimate.contact_state[FOOT_RIGHT])
             break
     assert switched, "Late-touchdown timeout never transitioned to next swing step"
+
+
+def test_m15_ds_dwell_contact_gate_short_tds_and_scripted_clamp() -> None:
+    """M15: (a) late-swing prior reachable before TD contact on long T_DS, (b) short T_DS=0.05 cleared, (c) zero-slip scripted clamp."""
+    dcfg = _make_dummy_deploy_config()
+    q0 = dcfg.default_joint_pos.copy()
+    dq0 = np.zeros(29)
+    gyro0 = np.zeros(3)
+    quat0 = np.array([1.0, 0.0, 0.0, 0.0])
+    tau_l_only = compute_static_leg_torque_np(q0[:12], np.array([0.0, 0.0, 327.0]), np.zeros(3))
+    tau_both = compute_static_leg_torque_np(q0[:12], np.array([0.0, 0.0, 163.5]), np.array([0.0, 0.0, 163.5]))
+
+    # (a) Long T_DS=0.30 >= 0.15 with unconfirmed TD contact: _ds_dwell_active stays False and estimator
+    #     receives late-swing (MODE_R_SWING, phi <= 0.98) — NOT MODE_DS_STOP — until contact confirms!
+    src_a = FootstepGoalSource(
+        dcfg,
+        initial_stance_foot=FOOT_LEFT,
+        initial_stance_pos_xy=(0.0, 0.12),
+        require_contact_for_switch=True,
+        max_late_touchdown_s=0.40,
+    )
+    src_a.set_footstep_queue(
+        [
+            FootstepTarget(FOOT_RIGHT, np.array([0.20, -0.12, 0.0]), 0.0, step_duration=0.30, ds_duration=0.30),
+            FootstepTarget(FOOT_LEFT, np.array([0.40, 0.12, 0.0]), 0.0, step_duration=0.30, ds_duration=0.0, is_stop=True),
+        ]
+    )
+    seen_queries: list[tuple[int, float]] = []
+    orig_update = src_a.update_estimator
+
+    def _spy_update(*args, **kwargs):
+        if src_a._pending_next_mode is not None:
+            seen_queries.append((int(kwargs["mode"]), float(kwargs["phi"])))
+        return orig_update(*args, **kwargs)
+
+    src_a.update_estimator = _spy_update  # type: ignore[method-assign]
+    # Drive past end of 0.30 s swing (15 ticks) + 3 airborne late-TD ticks with zero load on Right foot
+    for _ in range(18):
+        g = src_a.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, tau_est=tau_l_only, advance=True)
+    assert src_a._pending_next_mode == MODE_L_SWING
+    assert src_a._ds_rem == pytest.approx(0.30)
+    assert src_a._ds_dwell_active is False
+    assert len(seen_queries) >= 2
+    assert all(m == MODE_R_SWING and p <= 0.98 + 1e-9 for m, p in seen_queries), seen_queries
+    assert int(np.argmax(g[:3])) == MODE_R_SWING
+
+    # Now apply dual-foot load -> contact confirms -> enters MODE_DS_STOP dwell and sets _ds_dwell_active=True
+    entered_ds = False
+    for _ in range(20):
+        g = src_a.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, tau_est=tau_both, advance=True)
+        if int(np.argmax(g[:3])) == MODE_DS_STOP:
+            entered_ds = True
+            assert src_a._ds_dwell_active is True
+            break
+    assert entered_ds, "Never entered MODE_DS_STOP dwell after touchdown contact confirmed"
+    # On the next dwell tick, estimator receives MODE_DS_STOP, phi=1.0
+    prev_len = len(seen_queries)
+    src_a.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, tau_est=tau_both, advance=True)
+    assert seen_queries[prev_len] == (MODE_DS_STOP, 1.0)
+
+    # (b) Short T_DS=0.05 < ds_dwell_min_s (0.15) in scripted-queue mode emits ZERO intermediate MODE_DS_STOP ticks
+    src_b = FootstepGoalSource(
+        dcfg,
+        initial_stance_foot=FOOT_LEFT,
+        initial_stance_pos_xy=(0.0, 0.12),
+        require_contact_for_switch=False,
+    )
+    src_b.set_footstep_queue(
+        [
+            FootstepTarget(FOOT_RIGHT, np.array([0.20, -0.12, 0.0]), 0.0, step_duration=0.30, ds_duration=0.05),
+            FootstepTarget(FOOT_LEFT, np.array([0.40, 0.12, 0.0]), 0.0, step_duration=0.30, ds_duration=0.05, is_stop=True),
+        ]
+    )
+    modes_b: list[int] = []
+    for _ in range(25):
+        gb = src_b.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, advance=True)
+        modes_b.append(int(np.argmax(gb[:3])))
+        if modes_b[-1] == MODE_L_SWING:
+            break
+    assert MODE_L_SWING in modes_b and MODE_DS_STOP not in modes_b, modes_b
+
+    # (c) Scripted-queue mode ALWAYS clamps OOD u1 even when dpsi_slip == 0.0
+    src_c = FootstepGoalSource(
+        dcfg,
+        initial_stance_foot=FOOT_RIGHT,
+        initial_stance_pos_xy=(0.0, -0.12),
+        require_contact_for_switch=False,
+    )
+    src_c.estimator.dpsi_slip = 0.0
+    # Left swing with OOD inward yaw -0.35 (< -0.22) and OOD dx=0.50 (> 0.38)
+    src_c.set_footstep_queue(
+        [
+            FootstepTarget(FOOT_LEFT, np.array([0.50, 0.03, 0.0]), -0.35, step_duration=0.42, ds_duration=0.05, is_stop=True),
+        ]
+    )
+    gc_out = src_c.step_goal(q=q0, dq=dq0, gyro=gyro0, quat_wxyz=quat0, advance=True)
+    yaw_out = math.atan2(float(gc_out[7]), float(gc_out[6]))
+    assert gc_out[3] <= 0.38 + 1e-6
+    assert gc_out[4] >= 0.15 - 1e-6
+    assert yaw_out >= -0.22 - 1e-6, f"OOD scripted inward yaw not clamped at dpsi_slip=0: {yaw_out}"
+

@@ -928,3 +928,83 @@ def test_hybrid_goal_anchor_recovers_after_large_lio_drift() -> None:
     np.testing.assert_allclose(sr_ok.obj_pos[:2], reloc_target[:2], atol=1e-6)
     _ = (ps4, shifted_obj)
 
+
+def test_m9_single_source_constants_exports_and_clamp_u1_local() -> None:
+    """M9: planner/__init__.py exports all G1_* & clamp_*; unified 0.15 reverse anti-cross; full clamp_u1_local_np."""
+    import supermimic.planner as planner_pkg
+
+    expected_exports = (
+        "G1_GRAVITY",
+        "G1_COM_HEIGHT",
+        "G1_OMEGA_0",
+        "G1_NOMINAL_STANCE_WIDTH",
+        "G1_MIN_ANTI_CROSSOVER_Y",
+        "G1_MIN_LATERAL_Y",
+        "G1_MAX_LATERAL_Y",
+        "G1_MAX_DX_FWD",
+        "G1_MAX_DX_BWD",
+        "G1_MAX_DPSI_INWARD",
+        "G1_MAX_DPSI_OUTWARD",
+        "G1_V_SWING_MAX",
+        "G1_RETARGET_PERT_CAP",
+        "G1_DS_MAX_STAGGER_X",
+        "G1_STEP_T_MIN",
+        "G1_STEP_T_MAX",
+        "G1_RETARGET_PHI_MAX",
+        "G1_FREEZE_PHI_LOCK",
+        "G1_ELLIPSOID_LIMIT",
+        "clamp_u1_local_np",
+        "clamp_g_step_u1_bounds_np",
+    )
+    for name in expected_exports:
+        assert hasattr(planner_pkg, name), f"Missing export {name}"
+        assert name in planner_pkg.__all__, f"{name} missing from __all__"
+
+    assert planner_pkg.G1_MIN_ANTI_CROSSOVER_Y == planner_pkg.G1_MIN_LATERAL_Y == 0.15
+    assert planner_pkg.G1_STEP_T_MIN == 0.30 and planner_pkg.G1_STEP_T_MAX == 0.55
+    assert planner_pkg.G1_RETARGET_PHI_MAX == 0.65 and planner_pkg.G1_FREEZE_PHI_LOCK == 0.70
+    assert planner_pkg.G1_ELLIPSOID_LIMIT == 1.35
+    assert planner_pkg.G1_OMEGA_0 == pytest.approx(3.599867897179927, rel=1e-12)
+
+    # Unified 0.15 reverse F_land anti-crossover: reject 0.145 reverse separation, accept exact 0.15 boundary
+    assert check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.0, 0.15, 0.0, FOOT_LEFT)
+    assert check_step_kinematics(0.0, 0.0, 0.0, FOOT_LEFT, 0.0, -0.15, 0.0, FOOT_RIGHT)
+    # Forward dy_out = 0.20 >= 0.15, but dpsi=+0.30 and dx=+0.175 -> cos(0.3)*0.20 - sin(0.3)*0.175 = 0.1454 < 0.15!
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_RIGHT, 0.175, 0.20, 0.30, FOOT_LEFT)
+    assert not check_step_kinematics(0.0, 0.0, 0.0, FOOT_LEFT, 0.175, -0.20, -0.30, FOOT_RIGHT)
+
+    # Neutral stance preserved exactly for both swing modes
+    for mode, sign_y in ((MODE_LEFT_SWING, 1.0), (MODE_RIGHT_SWING, -1.0)):
+        p_neu, y_neu = planner_pkg.clamp_u1_local_np(mode, np.array([0.0, sign_y * 0.24, 0.0]), 0.0)
+        np.testing.assert_allclose(p_neu, [0.0, sign_y * 0.24, 0.0], atol=1e-12)
+        assert y_neu == 0.0
+
+    # Randomized stress test: EVERY clamped output must pass box, asymmetric yaw, reverse F_land >= 0.15, & ellipsoid <= 1.35
+    rng = np.random.default_rng(123)
+    for mode, foot_st, foot_sw, sign_y in (
+        (MODE_LEFT_SWING, FOOT_RIGHT, FOOT_LEFT, 1.0),
+        (MODE_RIGHT_SWING, FOOT_LEFT, FOOT_RIGHT, -1.0),
+    ):
+        extremes = [
+            (0.38, sign_y * 0.15, sign_y * 0.45),
+            (0.38, sign_y * 0.36, sign_y * 0.45),
+            (-0.22, sign_y * 0.15, -sign_y * 0.22),
+            (-0.22, sign_y * 0.36, -sign_y * 0.22),
+            (0.90, -sign_y * 0.50, -sign_y * 1.20),
+            (-0.80, sign_y * 0.80, sign_y * 1.50),
+        ]
+        samples = extremes + [
+            (float(rng.uniform(-0.6, 0.6)), float(rng.uniform(-0.6, 0.6)), float(rng.uniform(-math.pi, math.pi)))
+            for _ in range(300)
+        ]
+        for dx_i, dy_i, yaw_i in samples:
+            p_c, y_c = planner_pkg.clamp_u1_local_np(mode, np.array([dx_i, dy_i, 0.01]), yaw_i)
+            assert p_c[2] == pytest.approx(0.01)
+            lat_rev = sign_y * (math.cos(y_c) * p_c[1] - math.sin(y_c) * p_c[0])
+            assert lat_rev >= 0.15 - 1e-12, (mode, dx_i, dy_i, yaw_i, p_c, y_c, lat_rev)
+            dx_lim = 0.38 if p_c[0] >= 0.0 else 0.22
+            ell = (p_c[0] / dx_lim) ** 2 + ((abs(p_c[1]) - 0.24) / 0.16) ** 2 + (y_c / 0.52) ** 2
+            assert ell <= 1.35 + 1e-12, (mode, dx_i, dy_i, yaw_i, p_c, y_c, ell)
+            assert check_step_kinematics(0.0, 0.0, 0.0, foot_st, float(p_c[0]), float(p_c[1]), y_c, foot_sw)
+
+

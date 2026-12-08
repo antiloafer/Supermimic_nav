@@ -39,15 +39,15 @@ MODE_DS_STOP: int = 2      # [0, 0, 1] -> Double-support stop, Left is reference
 
 G1_GRAVITY: float = 9.81
 G1_COM_HEIGHT: float = 0.757
-G1_OMEGA_0: float = math.sqrt(G1_GRAVITY / G1_COM_HEIGHT)  # ~3.6000018 rad/s
+G1_OMEGA_0: float = math.sqrt(G1_GRAVITY / G1_COM_HEIGHT)  # ~3.59986790 rad/s
 
 G1_NOMINAL_STANCE_WIDTH: float = 0.24
-G1_MIN_ANTI_CROSSOVER_Y: float = 0.14
 G1_UPPER_BODY_RADIUS: float = 0.32
 G1_FOOT_COLLISION_RADIUS: float = 0.10
 
-# Training-aligned discrete footstep bounds (matching envs/footstep_sampler.py)
+# Training-aligned discrete footstep bounds (single source of truth for planner, deploy & envs)
 G1_MIN_LATERAL_Y: float = 0.15
+G1_MIN_ANTI_CROSSOVER_Y: float = G1_MIN_LATERAL_Y
 G1_MAX_LATERAL_Y: float = 0.36
 G1_MAX_DX_FWD: float = 0.38
 G1_MAX_DX_BWD: float = 0.22
@@ -56,6 +56,11 @@ G1_MAX_DPSI_OUTWARD: float = 0.45  # signed outward limit: sign_y * dpsi <= +0.4
 G1_V_SWING_MAX: float = 1.10
 G1_RETARGET_PERT_CAP: float = 0.14
 G1_DS_MAX_STAGGER_X: float = 0.08
+G1_STEP_T_MIN: float = 0.30
+G1_STEP_T_MAX: float = 0.55
+G1_RETARGET_PHI_MAX: float = 0.65
+G1_FREEZE_PHI_LOCK: float = 0.70
+G1_ELLIPSOID_LIMIT: float = 1.35
 
 DS_CANONICAL_U2: tuple[float, float, float, float, float, float] = (
     0.0,
@@ -263,16 +268,73 @@ def compensate_u1_yaw_slip_np(u1: np.ndarray, dpsi_slip: float) -> np.ndarray:
 
 
 def clamp_u1_local_np(mode: int | str, u1_pos: np.ndarray, u1_yaw: float) -> tuple[np.ndarray, float]:
-    """Clamp local swing target ``(u1_pos, u1_yaw)`` in ``F_stance`` into training-aligned G1 bounds."""
+    """Clamp local swing target ``(u1_pos, u1_yaw)`` in ``F_stance`` into training-aligned G1 bounds.
+
+    Enforces:
+      1. Stance-frame box: ``dx in [-0.22, +0.38]``, ``sign_y * dy in [0.15, 0.36]``,
+         and asymmetric yaw ``sign_y * dpsi in [-0.22, +0.45]``.
+      2. Reverse landing-frame anti-crossover:
+         ``-sign_y * dy_stance_in_land = cos(dpsi) * (sign_y * dy) - sign_y * sin(dpsi) * dx >= 0.15``.
+      3. Coupled reachability ellipsoid around neutral stance ``(0, sign_y * 0.24, 0)``:
+         ``(dx / dx_lim)^2 + ((|dy| - 0.24) / 0.16)^2 + (dpsi / 0.52)^2 <= G1_ELLIPSOID_LIMIT``.
+    """
     m = parse_mode(mode)
     pos = _as_3d_pos(u1_pos).reshape(3).copy()
     yaw = float(wrap_to_pi_np(u1_yaw))
     if m == MODE_DS_STOP:
         return pos, yaw
     sign_y = 1.0 if m == MODE_LEFT_SWING else -1.0
-    pos[0] = float(np.clip(pos[0], -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
-    pos[1] = sign_y * float(np.clip(sign_y * pos[1], G1_MIN_LATERAL_Y, G1_MAX_LATERAL_Y))
+    dx = float(np.clip(pos[0], -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
+    dy_out = float(np.clip(sign_y * pos[1], G1_MIN_LATERAL_Y, G1_MAX_LATERAL_Y))
     yaw = sign_y * float(np.clip(sign_y * yaw, -G1_MAX_DPSI_INWARD, G1_MAX_DPSI_OUTWARD))
+
+    # Reverse F_land anti-crossover projection onto box ∩ half-space
+    rev_min = G1_MIN_ANTI_CROSSOVER_Y
+    rev_target = rev_min + 1e-12
+    c_y = math.cos(yaw)
+    s_signed = sign_y * math.sin(yaw)
+    lat_rev = c_y * dy_out - s_signed * dx
+    if lat_rev < rev_min:
+        deficit = rev_target - lat_rev
+        dy_cand = dy_out + deficit * c_y
+        dx_cand = dx - deficit * s_signed
+        if dy_cand > G1_MAX_LATERAL_Y:
+            dy_cand = G1_MAX_LATERAL_Y
+            if abs(s_signed) > 1e-12:
+                dx_cand = (c_y * dy_cand - rev_target) / s_signed
+        elif dx_cand < -G1_MAX_DX_BWD:
+            dx_cand = -G1_MAX_DX_BWD
+            dy_cand = (rev_target + s_signed * dx_cand) / c_y
+        elif dx_cand > G1_MAX_DX_FWD:
+            dx_cand = G1_MAX_DX_FWD
+            dy_cand = (rev_target + s_signed * dx_cand) / c_y
+        dx = float(np.clip(dx_cand, -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
+        dy_out = float(np.clip(dy_cand, G1_MIN_LATERAL_Y, G1_MAX_LATERAL_Y))
+
+    # Coupled reachability ellipsoid shrink toward neutral stance (0, sign_y * 0.24, 0)
+    dx_lim = G1_MAX_DX_FWD if dx >= 0.0 else G1_MAX_DX_BWD
+    dy_off = dy_out - G1_NOMINAL_STANCE_WIDTH
+    ell = (dx / dx_lim) ** 2 + (dy_off / 0.16) ** 2 + (yaw / 0.52) ** 2
+    if ell > G1_ELLIPSOID_LIMIT:
+        scale = math.sqrt(G1_ELLIPSOID_LIMIT / ell) * (1.0 - 1e-12)
+        dx *= scale
+        dy_out = G1_NOMINAL_STANCE_WIDTH + dy_off * scale
+        yaw *= scale
+        c_y = math.cos(yaw)
+        s_signed = sign_y * math.sin(yaw)
+
+    # Monotone safety pass: moving dy_out toward nominal (0.24) and |dx| toward 0
+    # both increase lat_rev and decrease ell.
+    if c_y * dy_out - s_signed * dx < rev_min:
+        if dy_out < G1_NOMINAL_STANCE_WIDTH:
+            dy_need = (rev_target + s_signed * dx) / c_y
+            dy_out = min(G1_NOMINAL_STANCE_WIDTH, max(dy_out, dy_need))
+        if c_y * dy_out - s_signed * dx < rev_min and abs(s_signed) > 1e-12:
+            dx = (c_y * dy_out - rev_target) / s_signed
+            dx = float(np.clip(dx, -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
+
+    pos[0] = dx
+    pos[1] = sign_y * dy_out
     return pos, yaw
 
 
@@ -801,8 +863,8 @@ class MidSwingTargetLock:
 
     def __init__(
         self,
-        phi_retarget_max: float = 0.65,
-        phi_freeze_hard: float = 0.70,
+        phi_retarget_max: float = G1_RETARGET_PHI_MAX,
+        phi_freeze_hard: float = G1_FREEZE_PHI_LOCK,
         v_swing_max: float = G1_V_SWING_MAX,
         wz_swing_max: float = 3.50,
         max_retarget_pert: float = G1_RETARGET_PERT_CAP,
@@ -883,7 +945,7 @@ class MidSwingTargetLock:
         phi_c = float(np.clip(phi, 0.0, 1.0))
         u1_cand = _as_3d_pos(u1_pos_local).reshape(3).copy()
         yaw_cand = float(wrap_to_pi_np(u1_yaw_local))
-        t1_cand = float(np.clip(T_1, 0.30, 0.55)) if T_1 > 0.0 else 0.42
+        t1_cand = float(np.clip(T_1, G1_STEP_T_MIN, G1_STEP_T_MAX)) if T_1 > 0.0 else 0.42
 
         if m == MODE_DS_STOP:
             self.reset()
