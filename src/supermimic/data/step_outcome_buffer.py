@@ -88,6 +88,8 @@ CONTACT_XI_SCALE: tuple[float, ...] = (0.50, 0.50, 0.015, 0.015, 0.010, 0.004)
 
 _TD_PHI_EPS: float = 1.0e-6
 _MIN_TARGET_PHI: float = 1.0e-4
+_MID_PHI_DRIFT_EPS: float = 1.0e-6
+_MID_PHI_DRIFT_PER_TICK: float = 6.0e-8  # >= 0.5 ulp(1.0) in float32 (2^-24)
 _P1_CHANGE_SQ_EPS: float = 1.0e-10
 _PSI1_CHANGE_EPS: float = 1.0e-5
 _STATE_DICT_VERSION: int = 1
@@ -296,7 +298,8 @@ def build_landability_snapshot(
         stop_flag_1: Optional ``(...,)`` closing-stop flag for ``u_1`` (defaults to ``(mode == DS_STOP)``).
         p2_w: Optional ``(..., 3)`` lookahead step ``u_2`` sole target position (origin-free world).
         psi2_w: Optional ``(...,)`` lookahead step ``u_2`` heading yaw (rad).
-        stop_flag_2: Optional ``(...,)`` closing-stop flag for ``u_2``.
+        stop_flag_2: Optional ``(...,)`` closing-stop flag for ``u_2``. Canonicalized to ``1.0``
+            whenever ``has_u2 == 0`` (including when ``p2_w`` or ``psi2_w`` is omitted).
         has_u2: Optional ``(...,)`` float/bool mask overriding lookahead availability. When ``None``,
             set to ``1.0`` iff ``p2_w`` and ``psi2_w`` are supplied and ``stop_flag_1 <= 0.5`` (and not DS).
         omega_0: LIPM natural frequency ``sqrt(g / z_c)`` (default :data:`G1_OMEGA_0`).
@@ -430,7 +433,7 @@ def build_landability_snapshot(
         sf2 = torch.where(hu2_mask, sf2_raw, torch.ones_like(sf2_raw))
     else:
         u2 = torch.zeros((*lead, 4), device=dev, dtype=dtype)
-        sf2 = torch.ones(lead, device=dev, dtype=dtype) if stop_flag_2 is None else stop_flag_2.to(device=dev, dtype=dtype)
+        sf2 = torch.ones(lead, device=dev, dtype=dtype)
 
     query = torch.cat(
         [
@@ -1326,13 +1329,28 @@ class StepOutcomeAccumulator:
         self.contacts_valid = torch.zeros(e, dtype=torch.bool, device=dev)
 
     def _sample_target_phi(self, start_phi: torch.Tensor, t1_dur: torch.Tensor, dt_f: float) -> torch.Tensor:
-        """Sample per-env ``target_phi ~ U(low, mid_swing_phi_max]`` strictly in ``(0, mid_swing_phi_max]``."""
+        """Sample per-env ``target_phi`` uniformly over reachable discrete ticks in ``(start_phi, mid_swing_phi_max]``.
+
+        Draws ``k ~ Uniform({1, ..., k_max})`` where ``k_max`` is the largest discrete phase step
+        remaining ``<= mid_swing_phi_max`` after guarding repeated fp32 ``phi + dphi`` accumulation
+        drift, and places ``target_phi`` at the tick midpoint ``start_phi + (k - 0.5) * dphi`` so
+        tick ``k`` (and never tick ``k - 1``) triggers ``nphi >= target_phi`` despite fp32 rounding.
+        When no discrete tick fits (``k_max == 0``), returns ``mid_swing_phi_max`` so only an exact
+        landing on ``mid_swing_phi_max`` captures and otherwise the step falls back cleanly to its
+        start snapshot (``mid_valid=False``).
+        """
         hi = self.mid_swing_phi_max
+        s0 = start_phi.clamp(min=0.0)
         dphi = dt_f / t1_dur.clamp(min=G1_STEP_T_MIN)
-        low = (start_phi.clamp(min=0.0) + dphi).clamp(min=_MIN_TARGET_PHI, max=hi)
+        k_est = (hi - s0).clamp(min=0.0) / dphi
+        drift_margin = _MID_PHI_DRIFT_EPS + k_est * _MID_PHI_DRIFT_PER_TICK
+        k_max = torch.floor(((hi - drift_margin - s0) / dphi).clamp(min=0.0))
+        has_tick = k_max >= 1.0
+        k_safe = k_max.clamp(min=1.0)
         u = torch.rand(t1_dur.shape, device=self.device, dtype=torch.float32, generator=self.generator)
-        # u in [0, 1) -> hi - (hi - low) * u in (low, hi] when low < hi, and hi when low == hi.
-        return hi - (hi - low) * u
+        k = torch.minimum(torch.floor(u * k_safe) + 1.0, k_safe)
+        tgt_tick = (s0 + (k - 0.5) * dphi).clamp(min=_MIN_TARGET_PHI, max=hi)
+        return torch.where(has_tick, tgt_tick, torch.full_like(s0, hi))
 
     @torch.no_grad()
     def clear(self, env_ids: torch.Tensor | None = None) -> None:
@@ -1895,11 +1913,12 @@ class StepOutcomeAccumulator:
         already_mid = self.mid_captured
         ret_in_step_cont = self.retargeted_in_step | ret_now_cont
         ret_after_mid_cont = self.retargeted_after_mid | (already_mid & ret_now_cont)
-        # First surviving tick with 0 < target_phi <= phi <= mid_swing_phi_max.
+        # First surviving tick with max(0, start_phi) < phi <= mid_swing_phi_max and phi >= target_phi.
         capture_mid = (
             continuing
             & (~already_mid)
             & (nphi > 0.0)
+            & (nphi > self.start_phi)
             & (nphi >= self.target_phi)
             & (nphi <= self.mid_swing_phi_max)
         )

@@ -1188,11 +1188,12 @@ def test_step_outcome_mid_swing_snap_71d_se2_invariance_ds_stop_and_partial_rese
     assert torch.equal(q_a[closing, 11], torch.zeros(int(closing.sum())))
     assert torch.equal(q_a[~closing, 11], torch.ones(int((~closing).sum())))
 
-    # Omitting p2_w also zeros u2 and sets has_u2=0.
+    # Omitting p2_w also zeros u2, sets canonical stop_flag_2=1, and sets has_u2=0.
     parts_no_p2 = build_landability_snapshot(
         s, mode, phi, t1_dur, p1, psi1, (p_l, psi_l, p_r, psi_r), xi=xi, stop_flag_1=torch.zeros(b),
     )
     assert torch.equal(parts_no_p2[4][:, 6:10], torch.zeros(b, 4))
+    assert torch.equal(parts_no_p2[4][:, 10], torch.ones(b))
     assert torch.equal(parts_no_p2[4][:, 11], torch.zeros(b))
 
     # Apply global SE(2) shift + Z-rotation crossing ±pi.
@@ -1284,6 +1285,254 @@ def test_step_outcome_mid_swing_snap_71d_se2_invariance_ds_stop_and_partial_rese
     assert not bool(b_start.is_mid_swing.any().item())
     assert torch.equal(b_start.phi, torch.zeros(48))
     assert torch.equal(b_start.q_legs, torch.zeros(48, 12))
+
+
+def test_build_landability_snapshot_canonical_stop_flag_2_when_no_u2():
+    """build_landability_snapshot canonicalizes stop_flag_2=1.0 whenever has_u2==0 (incl. p2_w=None)."""
+    b = 6
+    s = _make_upright_state(b)
+    mode = torch.tensor([MODE_LEFT_SWING, MODE_RIGHT_SWING, MODE_LEFT_SWING, MODE_RIGHT_SWING, MODE_DS_STOP, MODE_DS_STOP])
+    phi = torch.full((b,), 0.25)
+    t1_dur = torch.full((b,), 0.42)
+    soles = _make_soles(b)
+    p1 = torch.tensor([[0.25, 0.12, 0.0]]).expand(b, 3).clone()
+    psi1 = torch.zeros(b)
+    p2 = torch.tensor([[0.50, -0.12, 0.0]]).expand(b, 3).clone()
+    psi2 = torch.full((b,), 0.15)
+    zeros_b = torch.zeros(b)
+    ones_b = torch.ones(b)
+
+    ref_q = build_landability_snapshot(
+        s, mode, phi, t1_dur, p1, psi1, soles,
+        stop_flag_1=zeros_b, p2_w=p2, psi2_w=psi2, stop_flag_2=zeros_b, has_u2=zeros_b,
+    )[4]
+    assert torch.equal(ref_q[:, 6:10], torch.zeros(b, 4))
+    assert torch.equal(ref_q[:, 10], ones_b)
+    assert torch.equal(ref_q[:, 11], zeros_b)
+
+    for kw in (
+        {"p2_w": None, "psi2_w": None, "stop_flag_2": zeros_b},
+        {"p2_w": None, "psi2_w": None, "stop_flag_2": zeros_b, "has_u2": ones_b},
+        {"p2_w": p2, "psi2_w": None, "stop_flag_2": zeros_b},
+        {"p2_w": None, "psi2_w": psi2, "stop_flag_2": zeros_b},
+    ):
+        q = build_landability_snapshot(
+            s, mode, phi, t1_dur, p1, psi1, soles, stop_flag_1=zeros_b, **kw,
+        )[4]
+        assert torch.equal(q[:, 6:10], torch.zeros(b, 4))
+        assert torch.equal(q[:, 10], ones_b)
+        assert torch.equal(q[:, 11], zeros_b)
+        assert torch.equal(q, ref_q)
+
+    # Also verify StepOutcomeAccumulator when plan dict omits p2_w while passing stop_flag_2=0.
+    buf = StepOutcomeBuffer(8, "cpu")
+    acc = StepOutcomeAccumulator(b, buf, dt=0.02)
+    plan_no_p2 = _make_plan(b, mode=MODE_LEFT_SWING, phi=0.0, t1_dur=0.42, stop_flag_1=0.0, stop_flag_2=0.0)
+    plan_no_p2.pop("p2_w")
+    plan_no_p2.pop("psi2_w")
+    acc.reset(None, s, plan_no_p2, sole_poses=soles)
+    assert torch.equal(acc.start_query[:, 6:10], torch.zeros(b, 4))
+    assert torch.equal(acc.start_query[:, 10], ones_b)
+    assert torch.equal(acc.start_query[:, 11], zeros_b)
+
+
+def test_step_outcome_mid_swing_discrete_tick_quantization_and_uniformity():
+    """Discrete tick target_phi achieves 100% capture, uniform tick coverage, and strict (start_phi, 0.65]."""
+    dt = 0.02
+    hi = G1_RETARGET_PHI_MAX
+    e = 2048
+
+    # Cases advanced via repeated fp32 `phi <- phi + dt / t1_dur` matching `_advance_plan_one_tick`.
+    cases = [
+        (0.30, 0.0, 9),             # 0.65 / (0.02/0.30) = 9.75 -> ticks 1..9
+        (0.40, 0.0, 12),            # fp32 repeated +0.05f hits 0.6500000358 > float32(0.65) on tick 13
+        (0.42, 0.0, 13),            # 0.65 / (0.02/0.42) = 13.65 -> ticks 1..13
+        (0.46, 0.0, 14),            # 0.65 / (0.02/0.46) = 14.95 -> ticks 1..14
+        (0.55, 0.0, 17),            # 0.65 / (0.02/0.55) = 17.875 -> ticks 1..17
+        (0.36, dt / 0.36, 10),      # DS push-exit start_phi ≈ 0.0556 -> ticks 1..10 (phi 2/18..11/18)
+    ]
+    for seed_idx, (t1_dur, start_phi, expected_k_max) in enumerate(cases):
+        buf = StepOutcomeBuffer(e, "cpu")
+        gen = torch.Generator().manual_seed(1200 + seed_idx)
+        acc = StepOutcomeAccumulator(e, buf, dt=dt, mid_swing_phi_max=hi, generator=gen)
+        soles = _make_soles(e)
+        s0 = _make_upright_state(e)
+        plan0 = _make_plan(e, mode=MODE_LEFT_SWING, phi=start_phi, t1_dur=t1_dur)
+        acc.reset(None, s0, plan0, sole_poses=soles)
+        assert bool((acc.target_phi > start_phi).all().item())
+        assert bool((acc.target_phi <= hi).all().item())
+
+        dphi_t = torch.tensor(dt, dtype=torch.float32) / torch.tensor(t1_dur, dtype=torch.float32)
+        phi_cur = torch.tensor(start_phi, dtype=torch.float32)
+        tick = 0
+        while True:
+            tick += 1
+            phi_cur = phi_cur + dphi_t
+            landed = bool(phi_cur >= 1.0 - 1.0e-6)
+            p_t = (
+                _make_plan(e, mode=MODE_DS_STOP, phi=1.0, t1_dur=t1_dur)
+                if landed
+                else _make_plan(e, mode=MODE_LEFT_SWING, phi=float(phi_cur.item()), t1_dur=t1_dur)
+            )
+            s_t = _make_upright_state(e)
+            s_t[:, 7] = float(tick)
+            acc.step(s_t, p_t, sole_poses=soles)
+            if landed:
+                break
+
+        assert buf.size == e
+        assert bool(buf.mid_valid[:e].all().item()), f"missed mid_swing_snap for t1_dur={t1_dur}, start_phi={start_phi}"
+        mphi = buf.mid_phi[:e]
+        sphi = buf.start_phi[:e]
+        assert bool((mphi > 0.0).all().item())
+        assert bool((mphi > sphi).all().item())
+        assert bool((mphi <= hi).all().item()), f"strict mid_phi <= {hi} violated: max={float(mphi.max().item())}"
+
+        captured_ticks = buf.mid_q_legs[:e, 0].round().to(torch.long)
+        counts = torch.bincount(captured_ticks, minlength=expected_k_max + 1)
+        assert int(counts[0].item()) == 0
+        assert counts.shape[0] == expected_k_max + 1
+        bin_counts = counts[1:].to(torch.float32)
+        assert bool((bin_counts > 0).all().item()), f"missing ticks for t1_dur={t1_dur}: {bin_counts.tolist()}"
+        expected_mu = e / float(expected_k_max)
+        chi2 = float((((bin_counts - expected_mu) ** 2) / expected_mu).sum().item())
+        # Loose deterministic chi-square gate (df <= 16 -> mean <= 16, p < 1e-4 threshold ~ 46).
+        assert chi2 < 3.5 * expected_k_max, f"non-uniform ticks for t1_dur={t1_dur}: chi2={chi2:.2f}, counts={bin_counts.tolist()}"
+
+    # Also verify multiplicative phase progression `phi = tick * dt / t1_dur` keeps 100% capture & strict bound.
+    for t1_dur in (0.30, 0.40, 0.42, 0.46, 0.55):
+        n_env = 128
+        buf_m = StepOutcomeBuffer(n_env, "cpu")
+        acc_m = StepOutcomeAccumulator(
+            n_env, buf_m, dt=dt, mid_swing_phi_max=hi, generator=torch.Generator().manual_seed(77),
+        )
+        soles_m = _make_soles(n_env)
+        acc_m.reset(None, _make_upright_state(n_env), _make_plan(n_env, mode=MODE_LEFT_SWING, phi=0.0, t1_dur=t1_dur), sole_poses=soles_m)
+        tick = 0
+        while True:
+            tick += 1
+            phi_val = tick * dt / t1_dur
+            landed = phi_val >= 1.0 - 1.0e-6
+            p_t = (
+                _make_plan(n_env, mode=MODE_DS_STOP, phi=1.0, t1_dur=t1_dur)
+                if landed
+                else _make_plan(n_env, mode=MODE_LEFT_SWING, phi=phi_val, t1_dur=t1_dur)
+            )
+            acc_m.step(_make_upright_state(n_env), p_t, sole_poses=soles_m)
+            if landed:
+                break
+        assert buf_m.size == n_env
+        assert bool(buf_m.mid_valid[:n_env].all().item())
+        assert bool(((buf_m.mid_phi[:n_env] > 0.0) & (buf_m.mid_phi[:n_env] <= hi)).all().item())
+
+    # Edge case A: no discrete tick fits strictly in (start_phi, 0.65] (start_phi + dphi > 0.65) -> safe fallback.
+    for start_phi, t1_dur, step_dt in ((0.62, 0.40, 0.02), (0.0, 0.40, 0.30), (0.65, 0.40, 0.02)):
+        n_edge = 8
+        buf_e = StepOutcomeBuffer(n_edge, "cpu")
+        acc_e = StepOutcomeAccumulator(n_edge, buf_e, dt=step_dt, mid_swing_phi_max=hi)
+        soles_e = _make_soles(n_edge)
+        acc_e.reset(
+            None, _make_upright_state(n_edge),
+            _make_plan(n_edge, mode=MODE_LEFT_SWING, phi=start_phi, t1_dur=t1_dur),
+            sole_poses=soles_e,
+        )
+        if start_phi == hi:
+            # Even a frozen tick at nphi == start_phi == hi must not capture mid_swing_snap.
+            acc_e.step(
+                _make_upright_state(n_edge),
+                _make_plan(n_edge, mode=MODE_LEFT_SWING, phi=hi, t1_dur=t1_dur),
+                sole_poses=soles_e,
+            )
+        phi_cur = start_phi
+        dphi_val = step_dt / t1_dur
+        while True:
+            phi_cur += dphi_val
+            landed = phi_cur >= 1.0 - 1.0e-6
+            p_t = (
+                _make_plan(n_edge, mode=MODE_DS_STOP, phi=1.0, t1_dur=t1_dur)
+                if landed
+                else _make_plan(n_edge, mode=MODE_LEFT_SWING, phi=phi_cur, t1_dur=t1_dur)
+            )
+            acc_e.step(_make_upright_state(n_edge), p_t, sole_poses=soles_e)
+            if landed:
+                break
+        assert buf_e.size == n_edge
+        assert not bool(buf_e.mid_valid[:n_edge].any().item())
+        batch_fb = buf_e.sample(
+            16, include_mid_swing=True, mid_swing_prob=1.0, generator=torch.Generator().manual_seed(5),
+        )
+        assert not bool(batch_fb.is_mid_swing.any().item())
+
+    # Edge case B: single tick landing exactly on float32(mid_swing_phi_max) captures cleanly.
+    buf_exact = StepOutcomeBuffer(4, "cpu")
+    acc_exact = StepOutcomeAccumulator(4, buf_exact, dt=hi, mid_swing_phi_max=hi)
+    soles_x = _make_soles(4)
+    acc_exact.reset(
+        None, _make_upright_state(4), _make_plan(4, mode=MODE_LEFT_SWING, phi=0.0, t1_dur=1.0), sole_poses=soles_x,
+    )
+    acc_exact.step(
+        _make_upright_state(4), _make_plan(4, mode=MODE_LEFT_SWING, phi=hi, t1_dur=1.0), sole_poses=soles_x,
+    )
+    acc_exact.step(
+        _make_upright_state(4), _make_plan(4, mode=MODE_DS_STOP, phi=1.0, t1_dur=1.0), sole_poses=soles_x,
+    )
+    assert buf_exact.size == 4
+    assert bool(buf_exact.mid_valid[:4].all().item())
+    assert bool((buf_exact.mid_phi[:4] <= hi).all().item())
+    torch.testing.assert_close(buf_exact.mid_phi[:4], torch.full((4,), hi, dtype=torch.float32))
+
+
+def test_recorder_post_step_clears_accumulator_on_missing_plan_or_kin():
+    """record_post_step calls acc.clear(ids) when footstep plan is absent or sole kinematics return None."""
+    e = 4
+    full_plan = _make_plan(e, mode=MODE_LEFT_SWING, phi=0.0, t1_dur=0.40)
+
+    # Case 1: missing / incomplete footstep plan.
+    rb1 = ReplayBuffer(e, 16, 71, 29, 41, device="cpu", footstep_walk=True)
+    rec1, env1, _, _ = _make_stub_recorder(rb1, e, cmd_obj=SimpleNamespace(imagination_state_view=lambda: {"phi": torch.zeros(e)}))
+    so1 = StepOutcomeBuffer(16, "cpu")
+    acc1 = StepOutcomeAccumulator(e, so1, dt=0.02)
+    acc1.reset(None, _make_upright_state(e), full_plan, sole_poses=_make_soles(e))
+    cleared1: list[list[int]] = []
+    orig_clear1 = acc1.clear
+
+    def _spy_clear1(env_ids=None):
+        cleared1.append([] if env_ids is None else env_ids.tolist())
+        orig_clear1(env_ids)
+
+    acc1.clear = _spy_clear1  # type: ignore[method-assign]
+    rec1.step_outcomes = so1
+    rec1.step_accumulator = acc1
+    rec1.ep_start.fill_(False)
+    env1.reset_buf[:] = torch.tensor([False, True, False, True])
+    rec1.record_post_step()
+    assert cleared1 == [[0, 2]]
+    assert acc1.active.tolist() == [False, True, False, True]
+    assert so1.size == 0
+
+    # Case 2: valid footstep plan present, but _read_sole_kinematics returns None.
+    rb2 = ReplayBuffer(e, 16, 71, 29, 41, device="cpu", footstep_walk=True)
+    rec2, env2, _, _ = _make_stub_recorder(rb2, e, cmd_obj=SimpleNamespace(imagination_state_view=lambda: full_plan))
+    rec2._read_sole_kinematics = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    so2 = StepOutcomeBuffer(16, "cpu")
+    acc2 = StepOutcomeAccumulator(e, so2, dt=0.02)
+    acc2.reset(None, _make_upright_state(e), full_plan, sole_poses=_make_soles(e))
+    cleared2: list[list[int]] = []
+    orig_clear2 = acc2.clear
+
+    def _spy_clear2(env_ids=None):
+        cleared2.append([] if env_ids is None else env_ids.tolist())
+        orig_clear2(env_ids)
+
+    acc2.clear = _spy_clear2  # type: ignore[method-assign]
+    rec2.step_outcomes = so2
+    rec2.step_accumulator = acc2
+    rec2.ep_start.fill_(False)
+    env2.reset_buf[:] = torch.tensor([True, False, False, True])
+    rec2.record_post_step()
+    assert cleared2 == [[1, 2]]
+    assert acc2.active.tolist() == [True, False, False, True]
+    assert so2.size == 0
 
 
 def test_step_outcome_foot_contacts_tracking():
@@ -1387,6 +1636,60 @@ def test_step_outcome_ring_wraparound_and_oversized_batch_tail_preservation():
             torch.tensor([5.0, 6.0, 7.0, 8.0]),
         )
         assert set(buf.start_obs_state_core[:cap, 0].tolist()) == {5.0, 6.0, 7.0, 8.0}
+    finally:
+        torch.use_deterministic_algorithms(prev_det)
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA unavailable")
+def test_step_outcome_cuda_deterministic_oversized_batch_tail_preservation():
+    """CUDA deterministic mode + write_count > capacity from non-zero ptr keeps exact tail rows."""
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        cap = 4
+        dev = torch.device("cuda")
+        buf = StepOutcomeBuffer(cap, dev, policy_ckpt_sha="wrap_cuda")
+
+        # Advance ptr to non-zero position (ptr = 2).
+        init_mask = torch.tensor([True, False, True], device=dev)
+        init_tags = torch.tensor([100.0, -500.0, 101.0], device=dev)
+        buf.write_masked(init_mask, **_make_dummy_write_kwargs(3, device=dev, tag=init_tags))
+        assert buf.size == 2 and buf.ptr == 2 and buf.total_written == 2
+
+        # Poison unread sink slot cap with NaN/True to verify it stays isolated.
+        buf.start_obs_state_core[cap].fill_(float("nan"))
+        buf.e_land_xy[cap] = float("nan")
+        buf.valid[cap] = True
+
+        # Oversized write (write_count = 9 > cap = 4) starting at ptr = 2 -> exact tail [5, 6, 7, 8].
+        big_mask = torch.tensor(
+            [True, False, True, True, True, False, True, True, True, True, True],
+            device=dev,
+        )
+        big_tags = torch.tensor(
+            [0.0, -1.0, 1.0, 2.0, 3.0, -2.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            device=dev,
+        )
+        buf.write_masked(big_mask, **_make_dummy_write_kwargs(11, device=dev, tag=big_tags))
+        assert buf.size == cap
+        assert buf.total_written == 11
+        assert buf.ptr == 3  # (2 + 9) % 4 == 3
+        # Slot mapping: rank 5 -> (2+5)%4=3 (5.0), rank 6 -> 0 (6.0), rank 7 -> 1 (7.0), rank 8 -> 2 (8.0).
+        ordered_idx = buf._ordered_valid_indices()
+        torch.testing.assert_close(
+            buf.start_obs_state_core[ordered_idx, 0],
+            torch.tensor([5.0, 6.0, 7.0, 8.0], device=dev),
+        )
+        torch.testing.assert_close(
+            buf.start_obs_state_core[:cap, 0],
+            torch.tensor([6.0, 7.0, 8.0, 5.0], device=dev),
+        )
+        batch = buf.sample(32, include_mid_swing=False, generator=torch.Generator(device=dev).manual_seed(11))
+        assert torch.isfinite(batch.obs_state_core).all()
+        assert torch.isfinite(batch.e_land_xy).all()
+        assert set(batch.obs_state_core[:, 0].cpu().tolist()).issubset({5.0, 6.0, 7.0, 8.0})
+        sd = buf.state_dict()
+        assert torch.isfinite(sd["tensors"]["start_obs_state_core"]).all()
     finally:
         torch.use_deterministic_algorithms(prev_det)
 

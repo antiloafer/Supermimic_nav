@@ -553,10 +553,12 @@ class ReplayRecorder(RecorderTerm):
                 return
             plan_all = self._get_cmd_extra_state_view(cmd)
             if not _has_footstep_plan(plan_all):
+                acc.clear(ids)
                 return
             assert plan_all is not None
             kin = self._read_sole_kinematics(cmd, self.prev_s, None, prefer_fk=False, need_vel=True)
             if kin is None:
+                acc.clear(ids)
                 return
             sole_poses, sole_vels = kin
             fc = getattr(env, "_sm_foot_contacts", None)
