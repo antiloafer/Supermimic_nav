@@ -1441,6 +1441,108 @@ def test_kinematics_projection_fuzz_2000_np_torch_and_clamp_parity() -> None:
         assert abs(float(wrap_to_pi_np(float(pyaw_n[i]) - float(c_yaw)))) < 1e-5
 
 
+def test_projection_adversarial_ellipsoid_boundary_fp32_roundtrip() -> None:
+    """Adversarial steps on ell = 1.35 - 1e-8 pass zero-tolerance kinematics after fp32 roundtrip."""
+    rng = np.random.default_rng(2026)
+    dx_parts: list[np.ndarray] = []
+    dy_parts: list[np.ndarray] = []
+    yaw_parts: list[np.ndarray] = []
+    sy_parts: list[np.ndarray] = []
+
+    for n_draw, ell_target in ((16000, G1_ELLIPSOID_LIMIT - 1.0e-8), (4000, G1_ELLIPSOID_LIMIT)):
+        sy_c = np.where(rng.random(n_draw) > 0.5, 1.0, -1.0)
+        u_dir = rng.standard_normal((n_draw, 3))
+        u_dir /= np.linalg.norm(u_dir, axis=1, keepdims=True)
+        u_pts = u_dir * math.sqrt(ell_target)
+        dx_lim = np.where(u_pts[:, 0] >= 0.0, G1_MAX_DX_FWD, G1_MAX_DX_BWD)
+        dx_c = u_pts[:, 0] * dx_lim
+        dy_out = G1_NOMINAL_STANCE_WIDTH + u_pts[:, 1] * 0.16
+        yaw_c = u_pts[:, 2] * 0.52
+        in_box = (
+            (dx_c >= -G1_MAX_DX_BWD)
+            & (dx_c <= G1_MAX_DX_FWD)
+            & (dy_out >= G1_MIN_LATERAL_Y)
+            & (dy_out <= G1_MAX_LATERAL_Y)
+            & (sy_c * yaw_c >= -G1_MAX_DPSI_INWARD)
+            & (sy_c * yaw_c <= G1_MAX_DPSI_OUTWARD)
+            & ((np.cos(yaw_c) * dy_out - sy_c * np.sin(yaw_c) * dx_c) >= 0.151)
+        )
+        dx_parts.append(dx_c[in_box])
+        dy_parts.append((sy_c * dy_out)[in_box])
+        yaw_parts.append(yaw_c[in_box])
+        sy_parts.append(sy_c[in_box])
+
+    dx64 = np.concatenate(dx_parts)
+    dy64 = np.concatenate(dy_parts)
+    yaw64 = np.concatenate(yaw_parts)
+    sy64 = np.concatenate(sy_parts)
+    assert dx64.shape[0] >= 1000
+
+    # 1) float64 inputs projected to float32 (NumPy & PyTorch) + cos/sin -> atan2 roundtrip.
+    px64_n, py64_n, pw64_n = project_steps_kinematics_np(dx64, dy64, yaw64, sy64)
+    px64_t, py64_t, pw64_t = project_steps_kinematics_torch(
+        torch.from_numpy(dx64),
+        torch.from_numpy(dy64),
+        torch.from_numpy(yaw64),
+        torch.from_numpy(sy64),
+    )
+    px64_t32 = px64_t.to(torch.float32).numpy()
+    py64_t32 = py64_t.to(torch.float32).numpy()
+    pw64_t32 = pw64_t.to(torch.float32).numpy()
+    np.testing.assert_allclose(px64_n, px64_t32, atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(py64_n, py64_t32, atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(pw64_n, pw64_t32, atol=1e-6, rtol=0.0)
+
+    for tag, px, py, pw in (
+        ("np f64", px64_n, py64_n, pw64_n),
+        ("torch f64", px64_t32, py64_t32, pw64_t32),
+    ):
+        ok = check_step_kinematics_batch_np(px, py, pw, sy64)
+        assert bool(np.all(ok)), f"{tag} boundary failures: {int(np.sum(~ok))}/{dx64.shape[0]}"
+        pw_rt = np.arctan2(np.sin(pw), np.cos(pw)).astype(np.float32)
+        ok_rt = check_step_kinematics_batch_np(px, py, pw_rt, sy64)
+        assert bool(np.all(ok_rt)), (
+            f"{tag} cos/sin->atan2 boundary failures: {int(np.sum(~ok_rt))}/{dx64.shape[0]}"
+        )
+
+    # 2) float32 inputs projected in NumPy & PyTorch + cos/sin -> atan2 roundtrip.
+    dx32 = dx64.astype(np.float32)
+    dy32 = dy64.astype(np.float32)
+    yaw32 = yaw64.astype(np.float32)
+    sy32 = sy64.astype(np.float32)
+    px32_n, py32_n, pw32_n = project_steps_kinematics_np(dx32, dy32, yaw32, sy32)
+    px32_t, py32_t, pw32_t = project_steps_kinematics_torch(
+        torch.from_numpy(dx32),
+        torch.from_numpy(dy32),
+        torch.from_numpy(yaw32),
+        torch.from_numpy(sy32),
+    )
+    px32_tn, py32_tn, pw32_tn = px32_t.numpy(), py32_t.numpy(), pw32_t.numpy()
+    np.testing.assert_allclose(px32_n, px32_tn, atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(py32_n, py32_tn, atol=1e-6, rtol=0.0)
+    np.testing.assert_allclose(pw32_n, pw32_tn, atol=1e-6, rtol=0.0)
+
+    for tag, px, py, pw in (
+        ("np f32", px32_n, py32_n, pw32_n),
+        ("torch f32", px32_tn, py32_tn, pw32_tn),
+    ):
+        ok = check_step_kinematics_batch_np(px, py, pw, sy32)
+        assert bool(np.all(ok)), f"{tag} boundary failures: {int(np.sum(~ok))}/{dx32.shape[0]}"
+        pw_rt = np.arctan2(np.sin(pw), np.cos(pw)).astype(np.float32)
+        ok_rt = check_step_kinematics_batch_np(px, py, pw_rt, sy32)
+        assert bool(np.all(ok_rt)), (
+            f"{tag} cos/sin->atan2 boundary failures: {int(np.sum(~ok_rt))}/{dx32.shape[0]}"
+        )
+
+    # 3) Stay within < 1e-5 of clamp_u1_local_np on the boundary shell.
+    for i in range(100):
+        m_i = MODE_LEFT_SWING if sy64[i] > 0.0 else MODE_RIGHT_SWING
+        c_pos, c_yaw = clamp_u1_local_np(m_i, np.array([dx64[i], dy64[i], 0.0]), float(yaw64[i]))
+        assert abs(float(px64_n[i]) - float(c_pos[0])) < 1e-5
+        assert abs(float(py64_n[i]) - float(c_pos[1])) < 1e-5
+        assert abs(float(wrap_to_pi_np(float(pw64_n[i]) - float(c_yaw)))) < 1e-5
+
+
 def test_encode_sampler_mode_to_g_step_17d_parity_and_roundtrip() -> None:
     """encode_sampler_mode_to_g_step_{np,torch} matches canonical 17-D g_step encoders & round-trips."""
     from supermimic.envs.footstep_sampler import encode_g_step_torch
@@ -2006,6 +2108,283 @@ def test_bc_synthetic_bimodal_obstacle_bypass_overfit() -> None:
     assert metrics["effective_num_modes_pi"] > 1.8, (
         f"expected effective_num_modes_pi > 1.8, got {metrics['effective_num_modes_pi']:.3f}"
     )
+
+
+def test_bc_ds_stop_left_first_frame_anchor_parity() -> None:
+    """DS-stop with first_swing_is_left==1 anchors chaining/DCM/obstacles at Right foot obs[6:11]."""
+    bc_mod = _load_bc_module()
+    cfg = FootstepSamplerNetCfg(use_contact_xi=True, xi_noise_std=0.0, xi_dropout_prob=0.0)
+
+    def _build_gt_raw(ds: dict[str, Any]) -> np.ndarray:
+        n = int(ds["num_samples"])
+        raw = np.zeros((n, SAMPLER_RAW_OUTPUT_DIM), dtype=np.float32)
+        for i in range(n):
+            fs_l = bool(float(ds["first_swing_is_left"][i]) >= 0.5)
+            sy = compute_swing_sign_schedule_np(int(ds["mode"][i]), fs_l)
+            cont = np.zeros((SAMPLER_NUM_MODES, SAMPLER_HORIZON_STEPS, 4, 2), dtype=np.float32)
+            cont[:, :, :, 1] = -2.0
+            st_l = np.zeros((SAMPLER_NUM_MODES, SAMPLER_HORIZON_STEPS), dtype=np.float32)
+            n_refs = int(ds["ref_valid"].shape[1])
+            for m_idx in range(SAMPLER_NUM_MODES):
+                r_src = m_idx if (m_idx < n_refs and int(ds["ref_valid"][i, m_idx]) > 0) else 0
+                cont[m_idx, :, :, 0] = physical_to_pretanh_np(
+                    ds["ref_steps"][i, r_src], sign_y=sy, eps=1.0e-6
+                )
+                st_l[m_idx] = np.where(
+                    ds["ref_stop"][i, r_src] >= 0.5, 12.0, -12.0
+                ).astype(np.float32)
+            raw[i, 3:99] = cont.reshape(-1)
+            raw[i, 99:111] = st_l.reshape(-1)
+            raw[i, 111] = 12.0 if fs_l else -12.0
+        return raw
+
+    class _ExactGTSampler(FootstepSamplerNet):
+        def __init__(self, raw_gt: np.ndarray) -> None:
+            super().__init__(cfg)
+            self.register_buffer("_raw_gt", torch.from_numpy(raw_gt.astype(np.float32, copy=True)))
+
+        def forward_raw(
+            self,
+            obs_state: torch.Tensor,
+            path_waypoints: torch.Tensor,
+            obs_tubes: torch.Tensor,
+            *,
+            xi_contact: torch.Tensor | None = None,
+            apply_xi_aug: bool | None = None,
+        ) -> torch.Tensor:
+            del path_waypoints, obs_tubes, xi_contact, apply_xi_aug
+            return self._raw_gt[: obs_state.shape[0]].to(
+                device=obs_state.device, dtype=obs_state.dtype
+            )
+
+    def _pack_batch_t(ds: dict[str, Any]) -> dict[str, torch.Tensor]:
+        obs40 = pack_sampler_obs_state_np(ds["obs_state"], ds["xi_contact"], use_contact_xi=True)
+        return {
+            "obs_state": torch.from_numpy(obs40),
+            "path_waypoints": torch.from_numpy(ds["path_waypoints"]),
+            "obs_tubes": torch.from_numpy(ds["obs_tubes"]),
+            "mode": torch.from_numpy(ds["mode"]),
+            "phi": torch.from_numpy(ds["phi"]),
+            "active_t1": torch.from_numpy(ds["active_t1"]),
+            "active_stop1": torch.from_numpy(ds["active_stop1"]),
+            "first_swing_is_left": torch.from_numpy(ds["first_swing_is_left"]),
+            "ref_steps": torch.from_numpy(ds["ref_steps"]),
+            "ref_stop": torch.from_numpy(ds["ref_stop"]),
+            "ref_valid": torch.from_numpy(ds["ref_valid"]),
+            "ref_homotopy": torch.from_numpy(ds["ref_homotopy"]),
+            "ref_weights": torch.from_numpy(ds["ref_weights"]),
+            "is_blocking_obstacle": torch.from_numpy(ds["is_blocking_obstacle"]),
+            "is_bilateral": torch.from_numpy(ds["is_bilateral"]),
+        }
+
+    def _make_analytic_ds(
+        *,
+        fs_left: bool,
+        p_right: tuple[float, float] = (0.0, -G1_NOMINAL_STANCE_WIDTH),
+        psi_right: float = 0.0,
+        include_obstacle: bool = True,
+    ) -> dict[str, Any]:
+        dt_step = 0.34
+        dx_step = 0.18
+        sy = np.array([1.0, -1.0, 1.0, -1.0], dtype=np.float32)
+        if not fs_left:
+            sy = -sy
+        steps = np.zeros((4, 4), dtype=np.float32)
+        steps[:, 0] = dx_step
+        steps[:, 1] = sy * G1_NOMINAL_STANCE_WIDTH
+        steps[:, 3] = dt_step
+
+        xr, yr = float(p_right[0]), float(p_right[1])
+        p_st = (xr, yr) if fs_left else (0.0, 0.0)
+        psi_st = float(psi_right) if fs_left else 0.0
+        pts, _, mids = _chain_relative_steps_np(steps, p0=p_st, psi0=psi_st)
+
+        # Place waypoints right through the true anchored midpoints (y=-0.12 when unrotated).
+        wp = np.zeros((1, SAMPLER_DEFAULT_NUM_WAYPOINTS, SAMPLER_WAYPOINT_DIM), dtype=np.float32)
+        c_st, s_st = math.cos(psi_st), math.sin(psi_st)
+        mid0 = (
+            np.array([xr - 0.12 * s_st, yr + 0.12 * c_st])
+            if fs_left
+            else np.array([0.0, -0.12])
+        )
+        for j in range(SAMPLER_DEFAULT_NUM_WAYPOINTS):
+            s_val = 0.09 * float(j)
+            wp[0, j, 0] = float(mid0[0] + s_val * c_st)
+            wp[0, j, 1] = float(mid0[1] + s_val * s_st)
+            wp[0, j, 2] = float(c_st)
+            wp[0, j, 3] = float(s_st)
+            wp[0, j, 4] = dx_step / dt_step
+        # Sanity check: true anchored midpoints lie exactly on waypoints 1, 3, 5, 7.
+        np.testing.assert_allclose(mids, wp[0, [1, 3, 5, 7], :2], atol=1e-5)
+
+        obs = _make_sampler_obs_np(1, mode=MODE_DS_STOP, phi=1.0, use_contact_xi=False, seed=501)
+        obs[0, 6:11] = np.array(
+            [xr, yr, 0.0, math.cos(psi_right), math.sin(psi_right)], dtype=np.float32
+        )
+        obs[0, 14:19] = obs[0, 6:11]
+        a1 = math.exp(-G1_OMEGA_0 * dt_step)
+        xi_x = p_st[0] + a1 * (float(pts[1, 0]) - p_st[0])
+        xi_y = p_st[1] + a1 * (float(pts[1, 1]) - p_st[1])
+        obs[0, 26:28] = np.array([xi_x, xi_y], dtype=np.float32)
+
+        tubes = np.zeros((1, SAMPLER_DEFAULT_NUM_OBS_SLOTS, SAMPLER_OBS_TUBE_DIM), dtype=np.float32)
+        if include_obstacle:
+            # At +0.60 m left of y=-0.12: free of body+r+margin (0.58 m), collides if shifted +0.24 m.
+            tubes[0, 0] = np.array([0.45, 0.48, 0.0, 0.0, 0.14, 0.0, 1.0], dtype=np.float32)
+
+        ref_steps = np.zeros((1, SAMPLER_MAX_REFS, SAMPLER_HORIZON_STEPS, 4), dtype=np.float32)
+        ref_steps[0, 0] = steps
+        ref_valid = np.array([[1, 0, 0]], dtype=np.uint8)
+        ref_hom = np.array([[0, HOMOTOPY_INVALID, HOMOTOPY_INVALID]], dtype=np.int8)
+        ref_w = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+        return {
+            "obs_state": obs,
+            "xi_contact": np.zeros((1, SAMPLER_CONTACT_XI_DIM), dtype=np.float32),
+            "path_waypoints": wp,
+            "obs_tubes": tubes,
+            "mode": np.array([MODE_DS_STOP], dtype=np.int32),
+            "phi": np.array([1.0], dtype=np.float32),
+            "active_t1": np.array([dt_step], dtype=np.float32),
+            "active_stop1": np.array([0.0], dtype=np.float32),
+            "first_swing_is_left": np.array([1.0 if fs_left else 0.0], dtype=np.float32),
+            "ref_steps": ref_steps,
+            "ref_stop": np.zeros((1, SAMPLER_MAX_REFS, SAMPLER_HORIZON_STEPS), dtype=np.float32),
+            "ref_valid": ref_valid,
+            "ref_homotopy": ref_hom,
+            "ref_weights": ref_w,
+            "path_family": np.array([PATH_STRAIGHT], dtype=np.int32),
+            "is_blocking_obstacle": np.array([0], dtype=np.uint8),
+            "is_bilateral": np.array([0], dtype=np.uint8),
+            "num_samples": 1,
+            "metadata": {"schema_version": SAMPLER_LABEL_SCHEMA_VERSION, "num_samples": 1},
+        }
+
+    # (A) Symmetric analytic DS-stop pair: fs_left=1 vs fs_left=0 must agree without +0.24 m shift.
+    ds_l = _make_analytic_ds(fs_left=True)
+    ds_r = _make_analytic_ds(fs_left=False)
+    raw_l, raw_r = _build_gt_raw(ds_l), _build_gt_raw(ds_r)
+
+    _, info_l = bc_mod.compute_wta_bc_loss(torch.from_numpy(raw_l), _pack_batch_t(ds_l), cfg)
+    _, info_r = bc_mod.compute_wta_bc_loss(torch.from_numpy(raw_r), _pack_batch_t(ds_r), cfg)
+    assert info_l["loss_reg_path_xy"] < 1e-4
+    assert info_l["loss_reg_path_xy"] == pytest.approx(info_r["loss_reg_path_xy"], abs=1e-4)
+    assert info_l["loss_reg_obstacle"] == pytest.approx(0.0, abs=1e-5)
+    assert info_r["loss_reg_obstacle"] == pytest.approx(0.0, abs=1e-5)
+    assert info_l["loss_reg_dcm"] < 5e-3
+
+    eval_l = bc_mod.evaluate_sampler_bc(
+        _ExactGTSampler(raw_l), ds_l, cfg, device="cpu", batch_size=64, quantize_duration=False
+    )
+    eval_r = bc_mod.evaluate_sampler_bc(
+        _ExactGTSampler(raw_r), ds_r, cfg, device="cpu", batch_size=64, quantize_duration=False
+    )
+    for tag, ev in (("fs_left=1", eval_l), ("fs_left=0", eval_r)):
+        assert ev["min_ade_xy_m"] < 1e-3, f"{tag} min_ade_xy_m={ev['min_ade_xy_m']}"
+        assert ev["path_pos_err_mean_m"] < 1e-2, f"{tag} shifted err={ev['path_pos_err_mean_m']}"
+        assert ev["dcm_feasible_rate"] == pytest.approx(1.0, abs=1e-9), f"{tag} DCM failed"
+        assert ev["obstacle_collision_rate_best"] == pytest.approx(0.0, abs=1e-9), f"{tag} col"
+        assert ev["obstacle_collision_rate_top1"] == pytest.approx(0.0, abs=1e-9), f"{tag} col"
+        assert ev["obstacle_collision_rate_all_modes"] == pytest.approx(0.0, abs=1e-9), f"{tag} col"
+
+    # (B) Rotated Right-foot anchor (x_r=0.04, y_r=-0.24, psi_r=0.15) verifies yaw rotation too.
+    ds_rot = _make_analytic_ds(
+        fs_left=True, p_right=(0.04, -0.24), psi_right=0.15, include_obstacle=False
+    )
+    raw_rot = _build_gt_raw(ds_rot)
+    _, info_rot = bc_mod.compute_wta_bc_loss(torch.from_numpy(raw_rot), _pack_batch_t(ds_rot), cfg)
+    assert info_rot["loss_reg_path_xy"] < 1e-4
+    eval_rot = bc_mod.evaluate_sampler_bc(
+        _ExactGTSampler(raw_rot), ds_rot, cfg, device="cpu", batch_size=64, quantize_duration=False
+    )
+    assert eval_rot["path_pos_err_mean_m"] < 1e-2
+    assert eval_rot["dcm_feasible_rate"] == pytest.approx(1.0, abs=1e-9)
+
+    # (C) Real generated moving MODE_DS_STOP scenarios (8 fs_left==1 vs 8 fs_left==0).
+    rng = np.random.default_rng(77)
+    rows_l: list[tuple[OfflineScenario, MultimodalPlanResult]] = []
+    rows_r: list[tuple[OfflineScenario, MultimodalPlanResult]] = []
+    for _ in range(80):
+        if len(rows_l) >= 8 and len(rows_r) >= 8:
+            break
+        sc = sample_offline_scenario_np(
+            rng, phase_bucket="ds_stop", obstacle_prob=0.8, blocking_obstacle_prob=0.5
+        )
+        plan = plan_multimodal_path_references_np(
+            mode=sc.mode,
+            phi=sc.phi,
+            p_swing_local=sc.p_swing_local,
+            psi_swing_local=sc.psi_swing_local,
+            xi_dcm_local=sc.xi_dcm_local,
+            path_waypoints=sc.path_waypoints,
+            obs_tubes=sc.obstacles,
+            active_u1_local=sc.active_u1_local,
+            active_u1_yaw=sc.active_u1_yaw,
+            active_t1=sc.active_t1,
+            active_stop1=sc.active_stop1,
+            first_swing_is_left=sc.first_swing_is_left,
+            p_swing_start_local=sc.p_swing_start_local,
+            astar_time_budget_ms=8.0,
+            rng=rng,
+        )
+        if plan.ref_valid[0] == 0 or plan.ref_stop[0, 0] >= 0.5:
+            continue
+        if plan.first_swing_is_left >= 0.5 and len(rows_l) < 8:
+            assert float(sc.obs_state[7]) < -0.15
+            rows_l.append((sc, plan))
+        elif plan.first_swing_is_left < 0.5 and len(rows_r) < 8:
+            rows_r.append((sc, plan))
+    assert len(rows_l) == 8 and len(rows_r) == 8
+
+    def _collate(items: list[tuple[OfflineScenario, MultimodalPlanResult]]) -> dict[str, Any]:
+        return {
+            "obs_state": np.stack([s.obs_state for s, _ in items], axis=0),
+            "xi_contact": np.stack([s.xi_contact for s, _ in items], axis=0),
+            "path_waypoints": np.stack([s.path_waypoints for s, _ in items], axis=0),
+            "obs_tubes": np.stack([s.obs_tubes for s, _ in items], axis=0),
+            "mode": np.array([s.mode for s, _ in items], dtype=np.int32),
+            "phi": np.array([s.phi for s, _ in items], dtype=np.float32),
+            "active_t1": np.array([s.active_t1 for s, _ in items], dtype=np.float32),
+            "active_stop1": np.array([s.active_stop1 for s, _ in items], dtype=np.float32),
+            "first_swing_is_left": np.array(
+                [p.first_swing_is_left for _, p in items], dtype=np.float32
+            ),
+            "ref_steps": np.stack([p.ref_steps for _, p in items], axis=0),
+            "ref_stop": np.stack([p.ref_stop for _, p in items], axis=0),
+            "ref_valid": np.stack([p.ref_valid for _, p in items], axis=0),
+            "ref_homotopy": np.stack([p.ref_homotopy for _, p in items], axis=0),
+            "ref_weights": np.stack([p.ref_weights for _, p in items], axis=0),
+            "path_family": np.array([s.path_family for s, _ in items], dtype=np.int32),
+            "is_blocking_obstacle": np.array(
+                [1 if p.is_blocking_obstacle else 0 for _, p in items], dtype=np.uint8
+            ),
+            "is_bilateral": np.array(
+                [1 if p.is_bilateral else 0 for _, p in items], dtype=np.uint8
+            ),
+            "num_samples": len(items),
+            "metadata": {"schema_version": SAMPLER_LABEL_SCHEMA_VERSION, "num_samples": len(items)},
+        }
+
+    real_l, real_r = _collate(rows_l), _collate(rows_r)
+    raw_rl, raw_rr = _build_gt_raw(real_l), _build_gt_raw(real_r)
+    _, info_rl = bc_mod.compute_wta_bc_loss(torch.from_numpy(raw_rl), _pack_batch_t(real_l), cfg)
+    _, info_rr = bc_mod.compute_wta_bc_loss(torch.from_numpy(raw_rr), _pack_batch_t(real_r), cfg)
+    assert info_rl["loss_reg_path_xy"] < 0.03
+    assert info_rl["loss_reg_path_xy"] <= 2.0 * max(info_rr["loss_reg_path_xy"], 0.01)
+    assert info_rl["loss_reg_dcm"] <= 2.0 * max(info_rr["loss_reg_dcm"], 0.02)
+
+    ev_rl = bc_mod.evaluate_sampler_bc(
+        _ExactGTSampler(raw_rl), real_l, cfg, device="cpu", batch_size=64, quantize_duration=False
+    )
+    ev_rr = bc_mod.evaluate_sampler_bc(
+        _ExactGTSampler(raw_rr), real_r, cfg, device="cpu", batch_size=64, quantize_duration=False
+    )
+    for tag, ev in (("real fs_left=1", ev_rl), ("real fs_left=0", ev_rr)):
+        assert ev["min_ade_xy_m"] < 1e-3, f"{tag} min_ade_xy_m={ev['min_ade_xy_m']}"
+        assert ev["dcm_feasible_rate"] == pytest.approx(1.0, abs=1e-9), f"{tag} DCM failed"
+        assert ev["obstacle_collision_rate_best"] == pytest.approx(0.0, abs=1e-9), f"{tag} col"
+        assert ev["obstacle_collision_rate_top1"] == pytest.approx(0.0, abs=1e-9), f"{tag} col"
+    assert ev_rl["path_pos_err_mean_m"] < 0.15
+    assert ev_rl["path_pos_err_mean_m"] <= 1.8 * max(ev_rr["path_pos_err_mean_m"], 0.08)
 
 
 # ---------------------------------------------------------------------------
