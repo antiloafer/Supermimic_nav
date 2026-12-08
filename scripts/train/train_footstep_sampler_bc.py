@@ -62,6 +62,7 @@ from supermimic.planner.footstep_sampler_np import (
     SAMPLER_OBS_TUBE_FEAT_DIM,
     SAMPLER_OBS_TUBE_VALID_IDX,
     SAMPLER_SUPPORTED_ACTIVATIONS,
+    SAMPLER_SW_POSE_SLICE,
     SAMPLER_TIMING_SLICE,
     SAMPLER_WAYPOINT_DIM,
     SAMPLER_XI_DCM_SLICE,
@@ -172,7 +173,7 @@ _BOUNDS_ATOL: float = 1.0e-6
 _GATE_LATENCY_HARD_MS: float = 1.5
 _GATE_LATENCY_STRETCH_MS: float = 0.85
 
-# Permutation cache keyed by (num_modes, num_refs, device_str) for vectorized WTA assignment.
+# Permutation cache keyed by (num_modes, num_refs) for vectorized WTA assignment.
 _PERM_CACHE: dict[tuple[int, int], tuple[tuple[int, ...], ...]] = {}
 
 # FootstepSamplerNetCfg CLI default mirrors (verified exact parity with policy/footstep_planner_net.py).
@@ -994,7 +995,7 @@ def compute_wta_bc_loss(
             raw_out.new_zeros(()),
         )
 
-        p_bar = pi_probs.mean(dim=0)  # (M,)
+        p_bar = (pi_probs * has_valid_f.unsqueeze(-1)).sum(dim=0) / n_valid_samples  # (M,)
         kl_pi_bal = (-math.log(float(n_modes)) - p_bar.clamp_min(1.0e-6).log().mean()).clamp_min(0.0)
 
         q_soft = torch.softmax(-pair_l1 / 0.15, dim=-1)  # (B, R, M)
@@ -1041,9 +1042,21 @@ def compute_wta_bc_loss(
         else step0_chain.unsqueeze(2)
     )
 
-    px = torch.zeros((bsz, n_modes), device=device, dtype=dtype)
-    py = torch.zeros((bsz, n_modes), device=device, dtype=dtype)
-    psi = torch.zeros((bsz, n_modes), device=device, dtype=dtype)
+    # Anchor effective stance foot in reference F_stance: in MODE_DS_STOP the frame origin is the
+    # Left foot and obs_state[6:11] is the Right foot, so when first_swing_is_left == True the
+    # Right foot is the effective stance foot for step 0 chaining & LIPM/DCM propagation.
+    ds_left = is_ds & fs_left_bool  # (B,)
+    sw_pose = obs_state[:, SAMPLER_SW_POSE_SLICE].detach()  # (B, 5) [x, y, z, cos, sin]
+    sw_psi = torch.atan2(sw_pose[:, 4], sw_pose[:, 3])
+    zeros_b = torch.zeros((bsz,), device=device, dtype=dtype)
+    p_st_x = torch.where(ds_left, sw_pose[:, 0], zeros_b)
+    p_st_y = torch.where(ds_left, sw_pose[:, 1], zeros_b)
+    psi_st = torch.where(ds_left, sw_psi, zeros_b)
+    p_st_xy = torch.stack([p_st_x, p_st_y], dim=-1)  # (B, 2)
+
+    px = p_st_x.unsqueeze(1).expand(bsz, n_modes)
+    py = p_st_y.unsqueeze(1).expand(bsz, n_modes)
+    psi = psi_st.unsqueeze(1).expand(bsz, n_modes)
     t_acc = torch.zeros((bsz, n_modes), device=device, dtype=dtype)
 
     p_list: list[torch.Tensor] = []
@@ -1146,8 +1159,7 @@ def compute_wta_bc_loss(
 
     # 4) Backward-normalized 2-step discrete LIPM/DCM capture residual (bounded exp(-omega_0*T)).
     xi_0 = obs_state[:, SAMPLER_XI_DCM_SLICE].unsqueeze(1)  # (B, 1, 2)
-    sw_xy_0 = obs_state[:, 6:8].unsqueeze(1)  # (B, 1, 2)
-    p0_eff = torch.where(is_ds[:, None, None], 0.5 * sw_xy_0, torch.zeros_like(sw_xy_0))
+    p0_eff = p_st_xy.unsqueeze(1)  # (B, 1, 2): effective stance foot (Right for DS left-first)
     t1_c = chain_steps[:, :, 0, 3].clamp(G1_STEP_T_MIN, G1_STEP_T_MAX)
     dt_1 = torch.where(
         is_ds.unsqueeze(1),
@@ -1157,7 +1169,7 @@ def compute_wta_bc_loss(
     alpha_1 = torch.exp(-G1_OMEGA_0 * dt_1)  # (B, M) in [0.138, 1.0]
     s1_prob = torch.sigmoid(stop_logits_s[:, :, 0]).detach().unsqueeze(-1)  # (B, M, 1)
     p1 = p_chain[:, :, 0, :]  # (B, M, 2)
-    target_1 = (1.0 - s1_prob) * p1 + s1_prob * (0.5 * p1)
+    target_1 = (1.0 - s1_prob) * p1 + s1_prob * (0.5 * (p0_eff + p1))
     res_1_back = (xi_0 - p0_eff) - alpha_1.unsqueeze(-1) * (target_1 - p0_eff)
     d1_back = torch.sqrt((res_1_back * res_1_back).sum(dim=-1) + 1.0e-8)
     hinge_1 = F.relu(d1_back - _DCM_CAPTURE_MARGIN_M * alpha_1)
@@ -1263,17 +1275,50 @@ def compute_wta_bc_loss(
 # ---------------------------------------------------------------------------
 
 
+def _effective_stance_swing_np(
+    obs_state: np.ndarray,
+    mode: np.ndarray,
+    first_swing_is_left: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(p_st_xy, psi_st, p_sw_eff_xy)`` in reference ``F_stance``.
+
+    Matches ``path_label_adapter.plan_multimodal_path_references_np``: in ``MODE_DS_STOP`` the
+    reference frame origin is the Left foot and ``obs_state[:, 6:11]`` stores the Right foot, so
+    when ``first_swing_is_left`` is True the Right foot becomes the effective stance foot and the
+    Left foot ``(0, 0)`` becomes the initial swing foot. All other cases keep ``p_st = (0, 0, 0)``.
+    """
+    ds_left = (np.asarray(mode) == MODE_DS_STOP) & np.asarray(first_swing_is_left, dtype=bool)
+    sw_pose = np.asarray(obs_state[:, SAMPLER_SW_POSE_SLICE], dtype=np.float64)
+    sw_xy = sw_pose[:, 0:2]
+    sw_psi = np.arctan2(sw_pose[:, 4], sw_pose[:, 3])
+    p_st_xy = np.where(ds_left[:, None], sw_xy, 0.0)
+    psi_st = np.where(ds_left, sw_psi, 0.0)
+    p_sw_eff_xy = np.where(ds_left[:, None], 0.0, sw_xy)
+    return p_st_xy, psi_st, p_sw_eff_xy
+
+
 def _chain_steps_np(
     steps_raw: np.ndarray,
     mode: np.ndarray,
     phi: np.ndarray,
+    *,
+    init_xy: np.ndarray | None = None,
+    init_yaw: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Chain ``(..., K, 4)`` relative steps in ``F_stance`` -> poses, midpoints, times."""
+    """Chain ``(..., K, 4)`` relative steps from ``(init_xy, init_yaw)`` in ``F_stance``."""
     lead = steps_raw.shape[:-2]
     horizon = int(steps_raw.shape[-2])
-    px = np.zeros(lead, dtype=np.float64)
-    py = np.zeros(lead, dtype=np.float64)
-    psi = np.zeros(lead, dtype=np.float64)
+    if init_xy is None:
+        px = np.zeros(lead, dtype=np.float64)
+        py = np.zeros(lead, dtype=np.float64)
+    else:
+        xy_b = np.broadcast_to(np.asarray(init_xy, dtype=np.float64), (*lead, 2))
+        px = xy_b[..., 0].copy()
+        py = xy_b[..., 1].copy()
+    if init_yaw is None:
+        psi = np.zeros(lead, dtype=np.float64)
+    else:
+        psi = np.broadcast_to(np.asarray(init_yaw, dtype=np.float64), lead).copy()
     t_acc = np.zeros(lead, dtype=np.float64)
 
     is_ds = np.broadcast_to(mode == MODE_DS_STOP, lead)
@@ -1378,6 +1423,8 @@ def _signed_lateral_to_obstacle_np(
     t_durs_m: np.ndarray,
     obs: Any,
     tangent_xy: np.ndarray,
+    *,
+    p_st0: np.ndarray | None = None,
 ) -> float:
     """Signed lateral coordinate (+left, -right) of body midpoint trajectory passing ``obs``."""
     tx, ty = float(tangent_xy[0]), float(tangent_xy[1])
@@ -1385,9 +1432,15 @@ def _signed_lateral_to_obstacle_np(
     k_len = int(pos_m.shape[0])
     mids = np.empty((k_len + 1, 2), dtype=np.float64)
     times = np.empty((k_len + 1,), dtype=np.float64)
-    mids[0] = 0.5 * p_sw0
+    st0 = (
+        np.zeros(2, dtype=np.float64)
+        if p_st0 is None
+        else np.asarray(p_st0, dtype=np.float64)[:2]
+    )
+    sw0 = np.asarray(p_sw0, dtype=np.float64)[:2]
+    mids[0] = 0.5 * (st0 + sw0)
     times[0] = 0.0
-    prev = np.zeros(2, dtype=np.float64)
+    prev = st0.copy()
     for k in range(k_len):
         mids[k + 1] = 0.5 * (prev + pos_m[k])
         times[k + 1] = float(t_starts_m[k] + t_durs_m[k])
@@ -1619,9 +1672,22 @@ def evaluate_sampler_bc(
         dec_proj.steps_raw, dec_proj.sign_y[:, None, :]
     )
 
-    # Chain projected modes in F_stance.
+    # Effective stance/swing anchors in reference F_stance: predicted first_swing_is_left for
+    # decoded model trajectories, GT first_swing_is_left for reference trajectory chaining.
+    p_st_pred, psi_st_pred, p_sw_pred = _effective_stance_swing_np(
+        obs_all, mode_all, dec_proj.first_swing_is_left
+    )
+    p_st_gt, psi_st_gt, _ = _effective_stance_swing_np(
+        obs_all, mode_all, fs_gt_all > np.float32(0.5)
+    )
+
+    # Chain projected modes in F_stance from effective stance anchor.
     pos_m, yaw_m, mid_m, yaw_mid_m, t_starts_m, t_durs_m = _chain_steps_np(
-        dec_proj.steps_raw, mode_all[:, None], phi_all[:, None]
+        dec_proj.steps_raw,
+        mode_all[:, None],
+        phi_all[:, None],
+        init_xy=p_st_pred[:, None, :],
+        init_yaw=psi_st_pred[:, None],
     )
 
     # Path tracking errors (mean across all modes vs top-1 argmax pi mode).
@@ -1646,15 +1712,14 @@ def evaluate_sampler_bc(
 
     # DCM feasibility & backward-normalized residual.
     xi_all = obs_all[:, SAMPLER_XI_DCM_SLICE].astype(np.float64)
-    sw_xy_all = obs_all[:, 6:8].astype(np.float64)
     dcm_ok_cnt = 0
     dcm_total = n_samples * n_modes
     dcm_res_sum = 0.0
     for i in range(n_samples):
         is_ds_i = int(mode_all[i]) == MODE_DS_STOP
         xi_x, xi_y = float(xi_all[i, 0]), float(xi_all[i, 1])
-        p0x = 0.5 * float(sw_xy_all[i, 0]) if is_ds_i else 0.0
-        p0y = 0.5 * float(sw_xy_all[i, 1]) if is_ds_i else 0.0
+        p0x, p0y = float(p_st_pred[i, 0]), float(p_st_pred[i, 1])
+        psi0 = float(psi_st_pred[i])
         foot_land_0 = FOOT_LEFT if float(dec_proj.sign_y[i, 0]) > 0.0 else FOOT_RIGHT
         for m in range(n_modes):
             p1x, p1y = float(pos_m[i, m, 0, 0]), float(pos_m[i, m, 0, 1])
@@ -1664,13 +1729,15 @@ def evaluate_sampler_bc(
             ds_d = _STOP_DS_DURATION_S if s1 else _DEFAULT_DS_DURATION_S
 
             if is_ds_i and s1:
-                ok_d = math.hypot(xi_x - p0x, xi_y - p0y) <= _DCM_CAPTURE_MARGIN_M + 0.075
-                res_d = math.hypot(xi_x - p0x, xi_y - p0y)
+                mid1x = 0.5 * (p0x + p1x)
+                mid1y = 0.5 * (p0y + p1y)
+                res_d = math.hypot(xi_x - mid1x, xi_y - mid1y)
+                ok_d = res_d <= _DCM_CAPTURE_MARGIN_M + 0.075
             else:
                 ok_d, _, _ = propagate_and_check_dcm_capture(
                     p0x,
                     p0y,
-                    0.0,
+                    psi0,
                     xi_x,
                     xi_y,
                     p1x,
@@ -1682,8 +1749,8 @@ def evaluate_sampler_bc(
                     omega_0=G1_OMEGA_0,
                 )
                 a1 = math.exp(-G1_OMEGA_0 * dt1)
-                tx1 = 0.5 * p1x if s1 else p1x
-                ty1 = 0.5 * p1y if s1 else p1y
+                tx1 = 0.5 * (p0x + p1x) if s1 else p1x
+                ty1 = 0.5 * (p0y + p1y) if s1 else p1y
                 res_d = math.hypot((xi_x - p0x) - a1 * (tx1 - p0x), (xi_y - p0y) - a1 * (ty1 - p0y))
             if ok_d:
                 dcm_ok_cnt += 1
@@ -1700,7 +1767,13 @@ def evaluate_sampler_bc(
     ref_w_norm = np.where(w_sum > 1.0e-8, raw_w / np.maximum(w_sum, 1.0e-8), vf / v_cnt)
     has_valid = np.any(ref_valid > 0, axis=-1)
 
-    pos_ref, _, _, _, _, _ = _chain_steps_np(ref_steps, mode_all[:, None], phi_all[:, None])
+    pos_ref, _, _, _, _, _ = _chain_steps_np(
+        ref_steps,
+        mode_all[:, None],
+        phi_all[:, None],
+        init_xy=p_st_gt[:, None, :],
+        init_yaw=psi_st_gt[:, None],
+    )
     # Pairwise ADE (N, R, M)
     d_pos = pos_m[:, None, :, :, :] - pos_ref[:, :, None, :, :]
     ade_rm = np.mean(np.sqrt(np.sum(d_pos * d_pos, axis=-1)), axis=-1)  # (N, R, M)
@@ -1784,11 +1857,12 @@ def evaluate_sampler_bc(
         obs_list = _safe_decode_obs_tubes_np(tubes_all[i])
         if not obs_list:
             continue
-        p_sw0 = sw_xy_all[i]
+        p_st0 = p_st_pred[i]
+        p_sw0 = p_sw_pred[i]
         is_lk = bool(locked_mask[i])
         collided_i = np.zeros((n_modes,), dtype=bool)
         for m in range(n_modes):
-            prev_st_x, prev_st_y = 0.0, 0.0
+            prev_st_x, prev_st_y = float(p_st0[0]), float(p_st0[1])
             prev_sw_x, prev_sw_y = float(p_sw0[0]), float(p_sw0[1])
             col_m = False
             for k in range(horizon):
@@ -1824,7 +1898,13 @@ def evaluate_sampler_bc(
             prim_obs, prim_tan = _pick_primary_obstacle_and_tangent(path_all[i], obs_list)
             lats = [
                 _signed_lateral_to_obstacle_np(
-                    pos_m[i, m], p_sw0, t_starts_m[i, m], t_durs_m[i, m], prim_obs, prim_tan
+                    pos_m[i, m],
+                    p_sw0,
+                    t_starts_m[i, m],
+                    t_durs_m[i, m],
+                    prim_obs,
+                    prim_tan,
+                    p_st0=p_st0,
                 )
                 for m in range(n_modes)
             ]
