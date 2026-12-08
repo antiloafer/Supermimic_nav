@@ -29,6 +29,7 @@ class WindowBatch:
     ref_root_pos: torch.Tensor | None = None  # (k, n, 3) logged reference root pos when omni_walk=True
     ref_root_quat: torch.Tensor | None = None  # (k, n, 4) logged reference root quat when omni_walk=True
     contacts: torch.Tensor | None = None  # (k, n, 2) optional foot contact labels [c_L, c_R] of states 1..k
+    term_base: torch.Tensor | None = None  # (k, n) optional pure (root_height | root_tilt) label of states 1..k
 
 
 @dataclass
@@ -87,6 +88,7 @@ class ReplayBuffer:
         self._env_ar = torch.arange(E, device=self.device)
         self._has_ref_root = False
         self.contacts: torch.Tensor | None = None
+        self.term_base: torch.Tensor | None = None
         self.extra_state: dict[str, torch.Tensor] = {}
         if self.free_walk:
             if support_lag_steps < 1:
@@ -127,6 +129,7 @@ class ReplayBuffer:
         pushed: torch.Tensor | None = None,
         support_diff: torch.Tensor | None = None,
         contacts: torch.Tensor | None = None,
+        term_base: torch.Tensor | None = None,
     ) -> None:
         p = self.ptr[env_ids]
         self.s[env_ids, p] = s
@@ -153,6 +156,12 @@ class ReplayBuffer:
             self.contacts[env_ids, p] = contacts.to(device=self.device, dtype=self.contacts.dtype)
         elif self.contacts is not None:
             self.contacts[env_ids, p] = 0.0
+        if term_base is not None:
+            if self.term_base is None:
+                self.term_base = self.done.clone()
+            self.term_base[env_ids, p] = term_base.to(device=self.device, dtype=self.term_base.dtype)
+        elif self.term_base is not None:
+            self.term_base[env_ids, p] = done
         if self.omni_walk:
             if ema_vel_err is not None:
                 self.ema_vel_err[env_ids, p] = ema_vel_err
@@ -239,6 +248,7 @@ class ReplayBuffer:
             ref_root_pos=self.ref_root_pos[ee[:-1], tt[:-1]] if (self.omni_walk and self._has_ref_root) else None,
             ref_root_quat=self.ref_root_quat[ee[:-1], tt[:-1]] if (self.omni_walk and self._has_ref_root) else None,
             contacts=self.contacts[ee[1:], tt[1:]] if self.contacts is not None else None,
+            term_base=self.term_base[ee[1:], tt[1:]] if self.term_base is not None else None,
         )
 
     @torch.no_grad()

@@ -42,7 +42,13 @@ _INIT_PLAN_HAS_STEP_SCALE: bool = (
 )
 from supermimic.kinematics.rotations import projected_gravity, quat_apply, quat_apply_inverse, quat_normalize
 from supermimic.policy.nets import Policy
-from supermimic.world_model.heads import ReferenceFrame, analytic_observation, anchor_relative_obs, flatten_history_term_major
+from supermimic.world_model.heads import (
+    _FOOTSTEP_ERR_FN_PARAMS,
+    ReferenceFrame,
+    analytic_observation,
+    anchor_relative_obs,
+    flatten_history_term_major,
+)
 from supermimic.world_model.wm_trainer import reference_at
 from supermimic.world_model.world_model import WorldModel
 
@@ -243,6 +249,35 @@ def _sample_split_mu_xi(xi0: torch.Tensor, horizon: int, split_mu_prob: float) -
     return torch.where(sw_mask[..., None], xi_sw[None], xi_traj)
 
 
+_SOLE_CENTER_OFFSET: tuple[float, float, float] = (0.04, 0.0, -0.035)
+
+
+def _soft_clamp_sym_rollout(x: torch.Tensor, knee: float = 8.0, margin: float = 2.0) -> torch.Tensor:
+    ax = x.abs()
+    excess = (ax - knee).clamp(min=0.0)
+    return torch.where(ax <= knee, x, x.sign() * (knee + margin * torch.tanh(excess / margin)))
+
+
+def _inv_soft_clamp_sym(y: torch.Tensor, knee: float = 8.0, margin: float = 2.0) -> torch.Tensor:
+    """Exact inverse of ``_soft_clamp_sym`` on ``(-(knee + margin), +(knee + margin))`` (NaN-free grads)."""
+    ay = y.abs()
+    u = ((ay - knee) / margin).clamp(min=0.0, max=1.0 - 1.0e-6)
+    excess = margin * torch.atanh(u)
+    return torch.where(ay <= knee, y, y.sign() * (knee + excess))
+
+
+def _shift_soft_clamped(
+    y: torch.Tensor, delta: torch.Tensor, knee: float = 8.0, margin: float = 2.0
+) -> torch.Tensor:
+    """Shift a soft-clamped feature ``y = soft_clamp(x)`` by ``delta`` in pre-clamp space and re-clamp."""
+    shifted = _soft_clamp_sym_rollout(
+        _inv_soft_clamp_sym(y, knee=knee, margin=margin) + delta,
+        knee=knee,
+        margin=margin,
+    )
+    return torch.where(delta == 0.0, y, shifted)
+
+
 def apply_footstep_push_update(
     s_next: torch.Tensor,
     obs_clean: torch.Tensor,
@@ -253,14 +288,16 @@ def apply_footstep_push_update(
     inv_omega_0: float,
     *,
     ankle_pos: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ankle_quat: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact O(n) update of ``(s_next, obs_clean, g_next, e_sp)`` under velocity impulse ``d_s`` (zero FK calls).
 
     ``d_s`` modifies ONLY ``root_lin_vel_w[..., 36:38]`` and ``root_ang_vel_b[..., 39:42]`` (``qpos[..., 0:36]`` is 0),
     so ``g_next`` and ``e_sp[..., :8]`` are strictly invariant, ``obs_clean`` shifts only in ``base_ang_vel``
-    ``[..., 58:61]``, ``e_sp[..., 8:12]`` (``v_com_xy`` & ``e_dcm_xy``) shifts linearly by
+    ``[..., 58:61]``, ``e_sp[..., 8:12]`` (``v_com_xy`` & ``e_dcm_xy``) shifts in pre-soft-clamp space by
     ``R_z(-psi0_w) d_s[..., 36:38]``, and (when ``ankle_pos=(pos_l, pos_r)`` is provided for 84-D ``e_sp``)
-    ``e_sp[..., 18:24]`` (``v_feet``) shifts by the exact rigid-body impulse ``dv_w + dw_w x (p_ankle - p_root)``.
+    ``e_sp[..., 18:24]`` (``v_feet``) shifts in pre-soft-clamp space by the exact rigid-body impulse
+    ``dv_w + dw_w x (p_ref - p_root)`` (using sole center when ``ankle_quat`` is also given, else ankle origin).
     """
     s_pushed = s_next + d_s
     obs_pushed = torch.cat(
@@ -278,11 +315,19 @@ def apply_footstep_push_update(
             dim=-1,
         )
     else:
-        # 84-D normalized e_step_priv: v_com_xy at [8:10] (/1.0), e_dcm_xy at [10:12] (/0.30),
+        # 84-D normalized e_step_priv (soft-clamped with knee=8.0, margin=2.0):
+        # v_com_xy at [8:10] (/1.0), e_dcm_xy at [10:12] (/0.30),
         # v_feet at [18:24] (/ [1.5, 1.5, 1.0, 1.5, 1.5, 1.0]).
-        # Closed-loop rollout with push replanning recomputes e_sp directly with exact shifted ankle_lin_vels.
+        # Closed-loop rollout with push replanning recomputes e_sp directly with exact shifted ankle velocities.
+        v_com_pushed = _shift_soft_clamped(e_sp[..., 8:10], dv_rot)
+        e_dcm_pushed = _shift_soft_clamped(e_sp[..., 10:12], dv_rot * (float(inv_omega_0) / 0.30))
         if ankle_pos is not None and e_sp.shape[-1] >= 24:
             pos_l, pos_r = ankle_pos
+            if ankle_quat is not None:
+                quat_l, quat_r = ankle_quat
+                off = pos_l.new_tensor(_SOLE_CENTER_OFFSET).expand_as(pos_l)
+                pos_l = pos_l + quat_apply(quat_normalize(quat_l), off)
+                pos_r = pos_r + quat_apply(quat_normalize(quat_r), off)
             dv_w = d_s[..., 36:39]
             dw_w = quat_apply(quat_normalize(s_next[..., 3:7]), d_s[..., 39:42])
             p_root = s_next[..., 0:3]
@@ -297,15 +342,16 @@ def apply_footstep_push_update(
                 dim=-1,
             )
             vf_scale = e_sp.new_tensor([1.0 / 1.5, 1.0 / 1.5, 1.0])
-            v_feet_pushed = e_sp[..., 18:24] + torch.cat([dv_l_loc * vf_scale, dv_r_loc * vf_scale], dim=-1)
+            dv_feet = torch.cat([dv_l_loc * vf_scale, dv_r_loc * vf_scale], dim=-1)
+            v_feet_pushed = _shift_soft_clamped(e_sp[..., 18:24], dv_feet)
             tail = [e_sp[..., 12:18], v_feet_pushed, e_sp[..., 24:]]
         else:
             tail = [e_sp[..., 12:]]
         e_pushed = torch.cat(
             [
                 e_sp[..., :8],
-                e_sp[..., 8:10] + dv_rot,
-                e_sp[..., 10:12] + dv_rot * (float(inv_omega_0) / 0.30),
+                v_com_pushed,
+                e_dcm_pushed,
                 *tail,
             ],
             dim=-1,
@@ -342,6 +388,8 @@ def imagine(
     step_scale: float = 1.0,
     retarget_prob: float = 0.0,
     imag_reward_min: float | None = None,
+    td_miss_threshold: float = 0.30,
+    body_contact_min_height: float = 0.12,
 ) -> ImagRollout:
     device = start.state.device
     n = start.state.shape[0]
@@ -363,6 +411,8 @@ def imagine(
         footstep_walk=is_footstep,
         stand_pelvis_z=stand_pelvis_z,
         imag_reward_min=imag_reward_min,
+        td_miss_threshold=td_miss_threshold,
+        body_contact_min_height=body_contact_min_height,
     )
     noise_half = OBS_NOISE_HALF.to(device)
     if wm.spec.locked_joints:
@@ -466,7 +516,13 @@ def imagine(
 
         push_t_lo = 4
         push_t_hi = min(19, horizon)
-        has_push = (imag_push_prob > 0.0) and (push_scale > 0.0) and (push_t_hi > push_t_lo)
+        has_push = (
+            (imag_push_prob > 0.0)
+            and (push_scale > 0.0)
+            and (float(push_dv_xy_max) > 0.0)
+            and (push_t_hi > push_t_lo)
+        )
+        use_sole_vel_push = "ankle_ang_vels" in _FOOTSTEP_ERR_FN_PARAMS
         inv_omega_0 = 1.0 / math.sqrt(9.81 / max(float(stand_pelvis_z), 0.20))
         if has_push:
             with torch.no_grad():
@@ -539,7 +595,11 @@ def imagine(
                     )
             else:
                 st_next = fs_targets.at(t + 1)
-                s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next = step_fn(
+                want_push_t = has_push and (push_t_lo <= t < push_t_hi)
+                step_kw = {}
+                if want_push_t and isinstance(step_fn, ImagStep):
+                    step_kw["return_ankle_poses"] = True
+                step_out = step_fn(
                     s,
                     a,
                     a_prev,
@@ -548,12 +608,30 @@ def imagine(
                     step_targets_t=st_cur,
                     step_targets_next=st_next,
                     xi_next=xi_traj[t + 1],
+                    **step_kw,
                 )
-                if has_push and push_t_lo <= t < push_t_hi:
+                s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next = step_out[:8]
+                if want_push_t:
                     mask_t = (do_push & (t_push == t)).unsqueeze(-1)
                     d_s = torch.where(mask_t, push_delta, zero_delta)
+                    ank_pos_t = (
+                        (step_out[8][..., 0, :], step_out[8][..., 1, :]) if len(step_out) >= 9 else None
+                    )
+                    ank_quat_t = (
+                        (step_out[9][..., 0, :], step_out[9][..., 1, :])
+                        if (use_sole_vel_push and len(step_out) >= 10)
+                        else None
+                    )
                     s_next, obs_clean, g_next, e_sp = apply_footstep_push_update(
-                        s_next, obs_clean, g_next, e_sp, d_s, st_next, inv_omega_0
+                        s_next,
+                        obs_clean,
+                        g_next,
+                        e_sp,
+                        d_s,
+                        st_next,
+                        inv_omega_0,
+                        ankle_pos=ank_pos_t,
+                        ankle_quat=ank_quat_t,
                     )
                 st_cur = st_next
             if use_amp:

@@ -198,6 +198,8 @@ class ImagStep:
         footstep_walk: bool = False,
         stand_pelvis_z: float = 0.757,
         imag_reward_min: float | None = None,
+        td_miss_threshold: float = 0.30,
+        body_contact_min_height: float = 0.12,
     ):
         n_modes = int(bool(omni_walk is True)) + int(bool(free_walk)) + int(bool(footstep_walk))
         if n_modes > 1:
@@ -215,6 +217,8 @@ class ImagStep:
         self.ema_alpha = float(ema_alpha)
         self.stand_pelvis_z = float(stand_pelvis_z)
         self.imag_reward_min = None if imag_reward_min is None else float(imag_reward_min)
+        self.td_miss_threshold = float(td_miss_threshold)
+        self.body_contact_min_height = float(body_contact_min_height)
         self._ankle_l = int(wm.heads.ankle_indices[0])
         self._ankle_r = int(wm.heads.ankle_indices[1])
         self._cl_step_cache: dict[tuple, tuple] = {}
@@ -353,7 +357,8 @@ class ImagStep:
 
     def _wm_step_clamped(self, s: torch.Tensor, a: torch.Tensor, xi: torch.Tensor, a_prev: torch.Tensor) -> torch.Tensor:
         if _WM_STEP_HAS_CLAMP_VEL:
-            return self.wm.step(s, a, xi, prev_action=a_prev, clamp_vel=True)
+            clamp_vel = bool(getattr(self.wm.spec.cfg, "soft_clamp_vel", False))
+            return self.wm.step(s, a, xi, prev_action=a_prev, clamp_vel=clamp_vel)
         return self.wm.step(s, a, xi, prev_action=a_prev)
 
     def _get_footstep_cl_step_fn(self, spec: tuple, with_push: bool):
@@ -410,8 +415,21 @@ class ImagStep:
             )
             r = terms["total"]
             term_vec = torch.stack([terms[k] for k in FOOTSTEP_WALK_REWARD_TERM_NAMES], dim=0)
-            logits = self.wm.term_head(
+            base_logits = self.wm.term_head(
                 self.wm.heads.free_walk_termination_features(s_next, stand_pelvis_z=self.stand_pelvis_z)
+            )
+            logits = self.wm.heads.footstep_termination_logits(
+                base_logits,
+                bodies,
+                mode=st_cur.mode,
+                p1_w=st_cur.p1_w,
+                phi=st_cur.phi,
+                t1_dur=getattr(st_cur, "t1_dur", None),
+                dt=dt_t,
+                roughness_amp=xi_t[..., 5],
+                td_miss_threshold=self.td_miss_threshold,
+                body_contact_min_height=self.body_contact_min_height,
+                ankle_poses=ankle_poses,
             )
             obs_clean = analytic_observation(s_next, a, xi_t, self.q0)
 
@@ -445,7 +463,8 @@ class ImagStep:
                     + dv_w.unsqueeze(-2)
                     + torch.cross(dw_w.unsqueeze(-2), bodies["pos"] - s_next[..., 0:3].unsqueeze(-2), dim=-1)
                 )
-                bodies_next = {**bodies, "lin_vel": lin_vel_shifted}
+                ang_vel_shifted = bodies["ang_vel"] + dw_w.unsqueeze(-2)
+                bodies_next = {**bodies, "lin_vel": lin_vel_shifted, "ang_vel": ang_vel_shifted}
                 with torch.no_grad():
                     plan_next = replan_footstep_plan_on_push(
                         plan_next,
@@ -603,8 +622,21 @@ class ImagStep:
         )
         r = terms["total"]
         term_vec = torch.stack([terms[k] for k in FOOTSTEP_WALK_REWARD_TERM_NAMES], dim=0)
-        logits = self.wm.term_head(
+        base_logits = self.wm.term_head(
             self.wm.heads.free_walk_termination_features(s_next, stand_pelvis_z=self.stand_pelvis_z)
+        )
+        logits = self.wm.heads.footstep_termination_logits(
+            base_logits,
+            bodies,
+            mode=mode_t,
+            p1_w=p1_t,
+            phi=phi_t,
+            t1_dur=t1_t,
+            dt=self.wm.spec.dt,
+            roughness_amp=roughness_amp,
+            td_miss_threshold=self.td_miss_threshold,
+            body_contact_min_height=self.body_contact_min_height,
+            ankle_poses=ankle_poses,
         )
         obs_clean = analytic_observation(s_next, a, xi, self.q0)
         tgt_kw: dict[str, Any] = dict(
@@ -642,7 +674,9 @@ class ImagStep:
             roughness_amp=roughness_next,
         )
         ankle_z = torch.stack([ankle_poses[0][..., 2], ankle_poses[2][..., 2]], dim=-1)
-        return s_next, r, term_vec, logits, obs_clean, g_next, e_step_priv, ankle_z
+        ankle_pos = torch.stack([ankle_poses[0], ankle_poses[2]], dim=-2)
+        ankle_quat = torch.stack([ankle_poses[1], ankle_poses[3]], dim=-2)
+        return s_next, r, term_vec, logits, obs_clean, g_next, e_step_priv, ankle_z, ankle_pos, ankle_quat
 
     def __call__(
         self,
@@ -660,11 +694,13 @@ class ImagStep:
         step_targets_t: FootstepStepTargets | None = None,
         step_targets_next: FootstepStepTargets | None = None,
         xi_next=None,
+        return_ankle_pos: bool = False,
+        return_ankle_poses: bool = False,
     ):
         """A Free-Walk call with a support lag also returns the reached state's support difference."""
         if self.footstep_walk:
             assert step_targets_t is not None and step_targets_next is not None
-            return self._fn(
+            result = self._fn(
                 s,
                 a,
                 a_prev,
@@ -698,6 +734,11 @@ class ImagStep:
                 getattr(step_targets_next, "retarget_done", None),
                 xi_next,
             )
+            if return_ankle_poses:
+                return result
+            if return_ankle_pos:
+                return result[:9]
+            return result[:8]
         if self.free_walk:
             result = self._fn(s, a, a_prev, a_prev_prev, xi, ema_vel_err, cmd_vel, walk_mask, lagged_support_diff)
             return result if lagged_support_diff is not None else result[:-1]

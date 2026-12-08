@@ -45,6 +45,78 @@ class WorldModelTrainer:
         self.opt = opt_cls(param_groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
         wm.enable_compile(cfg.compile)
 
+    def load_optimizer_state_dict(self, opt_state: dict) -> str:
+        """Load ``wm_opt`` state dict, migrating legacy 1-group checkpoints cleanly into ``(backbone, heads)``."""
+        old_groups = opt_state.get("param_groups") if isinstance(opt_state, dict) else None
+        cur_groups = self.opt.param_groups
+        if not isinstance(old_groups, list) or len(old_groups) == len(cur_groups):
+            self.opt.load_state_dict(opt_state)
+            return "loaded"
+        if len(old_groups) != 1 or len(cur_groups) < 2:
+            self.opt.load_state_dict(opt_state)
+            return "loaded"
+
+        old_g = old_groups[0]
+        old_pids = list(old_g.get("params", ()))
+        old_state = opt_state.get("state", {})
+        cur_sd = self.opt.state_dict()
+
+        # Map each parameter in current optimizer groups back to its index in legacy list(wm.parameters()).
+        wm = getattr(self, "wm", None)
+        legacy_idx_by_obj: dict[int, int] = (
+            {id(p): i for i, p in enumerate(wm.parameters())} if wm is not None else {}
+        )
+        new_groups: list[dict] = []
+        new_state: dict = {}
+        seq_cursor = 0
+        migrated = 0
+        skipped = 0
+        total_params = 0
+
+        for g_live, g_sd in zip(cur_groups, cur_sd["param_groups"]):
+            merged_g = dict(g_sd)
+            for k, v in old_g.items():
+                if k in ("params", "name", "decoupled_weight_decay"):
+                    continue
+                if k in merged_g:
+                    merged_g[k] = v
+            new_groups.append(merged_g)
+            live_params = g_live["params"]
+            sd_pids = g_sd["params"]
+            total_params += len(live_params)
+            for p_obj, new_pid in zip(live_params, sd_pids):
+                old_idx = legacy_idx_by_obj.get(id(p_obj), seq_cursor)
+                seq_cursor += 1
+                if not (0 <= old_idx < len(old_pids)):
+                    skipped += 1
+                    continue
+                old_pid = old_pids[old_idx]
+                st_entry = old_state.get(old_pid)
+                if st_entry is None:
+                    continue
+                if not isinstance(st_entry, dict):
+                    skipped += 1
+                    continue
+                shape_ok = all(
+                    (not torch.is_tensor(sv)) or sv.ndim == 0 or sv.shape == p_obj.shape
+                    for sv in st_entry.values()
+                )
+                if not shape_ok:
+                    skipped += 1
+                    continue
+                new_state[new_pid] = {
+                    sk: (sv.clone() if torch.is_tensor(sv) else sv) for sk, sv in st_entry.items()
+                }
+                migrated += 1
+
+        self.opt.load_state_dict({"state": new_state, "param_groups": new_groups})
+        if skipped == 0 and len(old_pids) == total_params:
+            return f"migrated 1->{len(cur_groups)} param groups ({migrated} states)"
+        return (
+            f"migrated 1->{len(cur_groups)} param groups "
+            f"(partial: {migrated}/{total_params} states, skipped {skipped}, src_params={len(old_pids)})"
+        )
+
     def set_lr(self, lr: float, backbone_scale: float = 1.0) -> None:
         """Set optimizer LR; scales the ``dynamics`` backbone by ``backbone_scale`` while keeping heads at ``1.0 * lr``."""
         base_lr = float(lr)
@@ -62,6 +134,7 @@ class WorldModelTrainer:
             refs = [ReferenceFrame(None, None, None, None, r.root_pos_w[j * n : (j + 1) * n], r.root_quat_w[j * n : (j + 1) * n]) for j in range(k)]
         xi_in = w.xi_seq if w.xi_seq is not None else w.xi
         contacts = getattr(w, "contacts", None)
+        term_base = getattr(w, "term_base", None)
         return self.wm.window_loss(
             w.states,
             w.a_exec,
@@ -70,6 +143,7 @@ class WorldModelTrainer:
             refs,
             a_exec_prev=w.a_exec_prev,
             contacts=contacts,
+            term_target=term_base,
         )
 
     def update(self, buffer: ReplayBuffer) -> dict[str, float]:

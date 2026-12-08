@@ -59,6 +59,8 @@ class PolicyTrainerCfg:
     stand_pelvis_z: float = 0.757
     push_dv_xy_max: float = 1.2
     push_dw_max: tuple[float, float, float] = (1.2, 1.2, 1.5)
+    footstep_td_miss_threshold: float = 0.30
+    footstep_body_contact_min_height: float = 0.12
 
     def __post_init__(self) -> None:
         n_modes = int(bool(self.omni_walk)) + int(bool(self.free_walk)) + int(bool(self.footstep_walk))
@@ -142,6 +144,8 @@ class PolicyTrainer:
             footstep_walk=cfg.footstep_walk,
             stand_pelvis_z=cfg.stand_pelvis_z,
             imag_reward_min=cfg.imag_reward_min,
+            td_miss_threshold=cfg.footstep_td_miss_threshold,
+            body_contact_min_height=cfg.footstep_body_contact_min_height,
         )
 
     def set_curriculum(
@@ -276,6 +280,8 @@ class PolicyTrainer:
                         step_scale=self.step_scale,
                         retarget_prob=self.retarget_prob,
                         imag_reward_min=cfg.imag_reward_min,
+                        td_miss_threshold=cfg.footstep_td_miss_threshold,
+                        body_contact_min_height=cfg.footstep_body_contact_min_height,
                     )
                     feat, goals, e_root = self._critic_inputs(ro)
                     xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
@@ -311,6 +317,8 @@ class PolicyTrainer:
                     step_scale=self.step_scale,
                     retarget_prob=self.retarget_prob,
                     imag_reward_min=cfg.imag_reward_min,
+                    td_miss_threshold=cfg.footstep_td_miss_threshold,
+                    body_contact_min_height=cfg.footstep_body_contact_min_height,
                 )
                 feat, goals, e_root = self._critic_inputs(ro)
                 xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm

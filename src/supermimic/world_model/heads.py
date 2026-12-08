@@ -15,7 +15,12 @@ from dataclasses import dataclass
 
 import torch
 
-from supermimic.envs.footstep_sampler import compute_e_step_priv
+from supermimic.envs.footstep_sampler import (
+    MODE_DS_STOP,
+    MODE_LEFT_SWING,
+    STEP_T_MIN,
+    compute_e_step_priv,
+)
 from supermimic.envs.mdp.rewards import (
     TrackingRewardCfg,
     footstep_walk_reward_terms,
@@ -24,6 +29,7 @@ from supermimic.envs.mdp.rewards import (
     tilt_error_angle,
     tracking_reward_terms,
 )
+from supermimic.envs.mdp.terminations import FOOTSTEP_UNDESIRABLE_CONTACT_BODIES
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import (
     heading_quat,
@@ -45,6 +51,11 @@ _REWARD_FN_PARAMS = frozenset(inspect.signature(tracking_reward_terms).parameter
 _FOOTSTEP_REWARD_FN_PARAMS = frozenset(inspect.signature(footstep_walk_reward_terms).parameters)
 _FOOTSTEP_ERR_FN_PARAMS = frozenset(inspect.signature(compute_e_step_priv).parameters)
 _SOLE_OFFSETS = ((-0.04, 0.0, -0.035), (0.04, 0.0, -0.035), (0.12, 0.0, -0.035))
+
+
+def combine_termination_logits(logit_a: torch.Tensor, logit_b: torch.Tensor) -> torch.Tensor:
+    """Exact logit of ``1 - (1 - sigmoid(a)) * (1 - sigmoid(b))`` without float32 cancellation."""
+    return torch.logaddexp(torch.logaddexp(logit_a, logit_b), logit_a + logit_b)
 
 
 def split_state(s: torch.Tensor):
@@ -285,6 +296,11 @@ class AnalyticHeads:
             for n in ("left_ankle_roll_link", "right_ankle_roll_link")
             if n in tracked_body_names
         ) or (3, 6)
+        self.undesirable_body_indices = tuple(
+            tracked_body_names.index(n)
+            for n in FOOTSTEP_UNDESIRABLE_CONTACT_BODIES
+            if n in tracked_body_names
+        )
         self.soft_limits = soft_limits
         self.default_joint_pos = default_joint_pos
         self.reward_cfg = reward_cfg or TrackingRewardCfg()
@@ -502,6 +518,7 @@ class AnalyticHeads:
         ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         *,
         ankle_lin_vels: tuple[torch.Tensor, torch.Tensor] | None = None,
+        ankle_ang_vels: tuple[torch.Tensor, torch.Tensor] | None = None,
         prev_action: torch.Tensor | None = None,
         prev_prev_action: torch.Tensor | None = None,
         roughness_amp: torch.Tensor | float | None = None,
@@ -520,9 +537,16 @@ class AnalyticHeads:
                 bodies["lin_vel"][..., al, :],
                 bodies["lin_vel"][..., ar, :],
             )
+        if ankle_ang_vels is None and bodies is not None and "ang_vel" in bodies:
+            ankle_ang_vels = (
+                bodies["ang_vel"][..., al, :],
+                bodies["ang_vel"][..., ar, :],
+            )
         extra_kw: dict[str, object] = {}
         if ankle_lin_vels is not None and "ankle_lin_vels" in _FOOTSTEP_ERR_FN_PARAMS:
             extra_kw["ankle_lin_vels"] = ankle_lin_vels
+        if ankle_ang_vels is not None and "ankle_ang_vels" in _FOOTSTEP_ERR_FN_PARAMS:
+            extra_kw["ankle_ang_vels"] = ankle_ang_vels
         if prev_action is not None and "prev_action" in _FOOTSTEP_ERR_FN_PARAMS:
             extra_kw["prev_action"] = prev_action
         if prev_prev_action is not None and "prev_prev_action" in _FOOTSTEP_ERR_FN_PARAMS:
@@ -537,6 +561,66 @@ class AnalyticHeads:
             ankle_poses=ankle_poses,
             **extra_kw,
         )
+
+    def footstep_termination_logits(
+        self,
+        base_logits: torch.Tensor,
+        bodies: dict[str, torch.Tensor],
+        *,
+        mode: torch.Tensor,
+        p1_w: torch.Tensor,
+        phi: torch.Tensor,
+        t1_dur: torch.Tensor | None = None,
+        dt: float | torch.Tensor = 0.02,
+        roughness_amp: torch.Tensor | float | None = None,
+        td_miss_threshold: float = 0.30,
+        body_contact_min_height: float = 0.12,
+        td_miss_sharpness: float = 0.02,
+        body_contact_sharpness: float = 0.015,
+        ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Combine pure ``(root_height | root_tilt)`` ``base_logits`` with smooth differentiable analytic
+        ``footstep_td_miss`` and ``undesirable_body_contact`` termination logits so that
+        ``sigmoid(out) == 1 - (1 - dhat_base) * (1 - dhat_td) * (1 - dhat_body)``.
+        """
+        logits = base_logits
+        if td_miss_threshold > 0.0:
+            if ankle_poses is not None:
+                pos_l, quat_l, pos_r, quat_r = ankle_poses
+            else:
+                al, ar = int(self.ankle_indices[0]), int(self.ankle_indices[1])
+                pos_l, quat_l = bodies["pos"][..., al, :], bodies["quat"][..., al, :]
+                pos_r, quat_r = bodies["pos"][..., ar, :], bodies["quat"][..., ar, :]
+            off = pos_l.new_tensor(_SOLE_OFFSETS[1]).expand_as(pos_l)
+            p_l = pos_l + quat_apply(quat_normalize(quat_l), off)
+            p_r = pos_r + quat_apply(quat_normalize(quat_r), off)
+            is_l_sw = mode == MODE_LEFT_SWING
+            p_sw = torch.where(is_l_sw.unsqueeze(-1), p_l, p_r)
+            diff_xy = p_sw[..., :2] - p1_w[..., :2]
+            err_xy = torch.sqrt((diff_xy * diff_xy).sum(dim=-1) + 1.0e-12)
+            t1 = 0.42 if t1_dur is None else t1_dur.clamp(min=STEP_T_MIN)
+            dt_val = dt if isinstance(dt, torch.Tensor) else float(dt)
+            phi_next = phi + dt_val / t1
+            td_mask = (mode != MODE_DS_STOP) & (phi_next >= 1.0 - 1.0e-6)
+            logit_td = ((err_xy - float(td_miss_threshold)) / float(td_miss_sharpness)).clamp(-80.0, 80.0)
+            logits = torch.where(td_mask, combine_termination_logits(logits, logit_td), logits)
+
+        if body_contact_min_height > 0.0 and self.undesirable_body_indices:
+            z_bodies = bodies["pos"][..., list(self.undesirable_body_indices), 2]
+            if roughness_amp is not None:
+                if isinstance(roughness_amp, torch.Tensor):
+                    r_amp = roughness_amp.to(device=z_bodies.device, dtype=z_bodies.dtype)
+                    if r_amp.dim() == z_bodies.dim() - 1:
+                        r_amp = r_amp.unsqueeze(-1)
+                    z_local = z_bodies - r_amp
+                else:
+                    z_local = z_bodies - float(roughness_amp)
+            else:
+                z_local = z_bodies
+            logit_b_all = ((float(body_contact_min_height) - z_local) / float(body_contact_sharpness)).clamp(-80.0, 80.0)
+            for j in range(len(self.undesirable_body_indices)):
+                logits = combine_termination_logits(logits, logit_b_all[..., j])
+        return logits
 
     @staticmethod
     def free_walk_termination_features(s_next: torch.Tensor, stand_pelvis_z: float = 0.757) -> torch.Tensor:

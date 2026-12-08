@@ -961,3 +961,580 @@ def test_heading_yaw_gimbal_grad_bouts_ds_symmetry_dz1_and_loop_helpers(g1_cpu_b
     assert scalars["footstep/term_frac_root_tilt"] == pytest.approx(0.75, abs=1e-6)
     assert scalars["footstep/term_frac_footstep_td_miss"] == pytest.approx(0.25, abs=1e-6)
     assert "footstep/term_frac_total_terminated" not in scalars
+
+
+# --------------------------------------------------------------------------- 10. Pre-M0 audit regressions (H1, H2, M1-M5)
+
+
+def test_h1_term_base_separation_scale_preservation_and_analytic_imag(g1_cpu_bundle):
+    from supermimic.envs.mdp.terminations import FOOTSTEP_UNDESIRABLE_CONTACT_BODIES
+
+    fk, q0, _, _, heads = g1_cpu_bundle
+    torch.manual_seed(101)
+
+    # All 7 undesirable contact links are present in TRACKED_BODIES / G1Kinematics (zero extra FK).
+    assert len(heads.undesirable_body_indices) == len(FOOTSTEP_UNDESIRABLE_CONTACT_BODIES) == 7
+
+    # 10a. Recorder + ReplayBuffer separate pure (root_height | root_tilt) term_base from full done.
+    E, T = 5, 32
+    buf = ReplayBuffer(E, T, 71, 29, 41, device="cpu", omni_walk=True, footstep_walk=True)
+    rec, env, act_term, state_box = _make_stub_recorder(buf, E)
+    term_masks = {
+        "root_height": torch.tensor([True, False, False, False, False]),
+        "root_tilt": torch.tensor([False, True, False, False, False]),
+        "footstep_td_miss": torch.tensor([False, False, True, False, False]),
+        "undesirable_body_contact": torch.tensor([False, False, False, True, False]),
+    }
+    env.termination_manager = SimpleNamespace(
+        active_terms=tuple(term_masks.keys()),
+        get_term=lambda k: term_masks[k],
+    )
+    all_ids = torch.arange(E, dtype=torch.long)
+    s_stand = _grounded_stand_states(fk, q0, E)
+    state_box["s"][:] = s_stand
+    rec.record_post_reset(all_ids)
+    for step in range(1, 10):
+        state_box["s"][:] = s_stand
+        env.reset_terminated[:] = False
+        rec.record_post_step()
+    state_box["s"][:] = s_stand
+    env.reset_terminated[:] = torch.tensor([True, True, True, True, False])
+    rec.record_pre_reset(all_ids)
+
+    assert torch.equal(buf.done[:, 10], torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0]))
+    assert buf.term_base is not None
+    assert torch.equal(buf.term_base[:, 10], torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0]))
+    assert torch.all(buf.term_base[:, :10] == 0.0)
+
+    # WorldModelTrainer.loss_on supervises term_head using term_base, NOT full done.
+    wm_fs = WorldModel(
+        WorldModelCfg(omni_walk=True, tilt_threshold=0.36, state_spec=StateSpecCfg(omni_walk=True)),
+        heads,
+        "cpu",
+    )
+    with torch.no_grad():
+        wm_fs.term_head.mlp.net[-1].bias.fill_(1.5)
+    wmt = WorldModelTrainer(wm_fs, lib=None, cfg=WMTrainerCfg(compile=None))
+    wb = buf.sample_windows(256, 4)
+    assert wb.term_base is not None
+    assert (wb.done != wb.term_base).any(), "expected windows including td_miss / body_contact terminal rows"
+    loss_tb, m_tb = wmt.loss_on(wb)
+    refs = [ReferenceFrame(None, None, None, None, wb.ref_root_pos[j], wb.ref_root_quat[j]) for j in range(4)]
+    loss_ref_tb, _ = wm_fs.window_loss(wb.states, wb.a_exec, wb.xi_seq, wb.term_base, refs, a_exec_prev=wb.a_exec_prev)
+    loss_ref_done, _ = wm_fs.window_loss(wb.states, wb.a_exec, wb.xi_seq, wb.done, refs, a_exec_prev=wb.a_exec_prev)
+    torch.testing.assert_close(loss_tb, loss_ref_tb, atol=1e-6, rtol=0)
+    assert abs(float((loss_tb - loss_ref_done).detach())) > 1e-4
+
+    # Non-footstep recorder keeps term_base=None.
+    buf_nf = ReplayBuffer(2, 16, 71, 29, 41, device="cpu", omni_walk=True, footstep_walk=False)
+    rec_nf, env_nf, _, _ = _make_stub_recorder(buf_nf, 2)
+    rec_nf.footstep_walk = False
+    env_nf.termination_manager = SimpleNamespace(
+        active_terms=("root_height", "root_tilt"),
+        get_term=lambda k: torch.tensor([True, False]),
+    )
+    rec_nf.record_post_reset(torch.tensor([0, 1]))
+    env_nf.reset_terminated[:] = torch.tensor([True, False])
+    rec_nf.record_pre_reset(torch.tensor([0, 1]))
+    assert buf_nf.term_base is None
+
+    # 10b. footstep_walk preset sets tilt_threshold=0.36; warm-start preserves term_head.scale.
+    cfg_fs = TrainConfig(footstep_walk=True)
+    assert cfg_fs.world_model.tilt_threshold == pytest.approx(0.36)
+    wm_src = WorldModel(
+        WorldModelCfg(omni_walk=False, tilt_threshold=0.8, state_spec=StateSpecCfg(omni_walk=False)),
+        heads,
+        "cpu",
+    )
+    if E11C_CKPT.exists():
+        ck_e11 = torch.load(E11C_CKPT, map_location="cpu", weights_only=False)
+        wm_src.load_state_dict(ck_e11["wm"])
+        warmstart_wm_from_mimic_ckpt(wm_fs, ck_e11)
+    else:
+        with torch.no_grad():
+            for p in wm_src.term_head.parameters():
+                p.normal_(0.0, 0.2)
+        warmstart_wm_from_mimic_ckpt(wm_fs, {"wm": wm_src.state_dict()})
+    torch.testing.assert_close(wm_fs.term_head.scale, torch.tensor([1.0 / 0.25, 1.0 / 0.36]), atol=1e-6, rtol=0)
+    with torch.no_grad():
+        # Pretrained boundary at tilt_err=0.8 maps identically to tilt_err=0.36!
+        torch.testing.assert_close(
+            wm_fs.term_head(torch.tensor([[0.0, 0.36]])),
+            wm_src.term_head(torch.tensor([[0.0, 0.80]])),
+            atol=1e-6,
+            rtol=0,
+        )
+
+    # 10c. Analytic footstep_termination_logits matches 1 - (1-d_base)*(1-d_td)*(1-d_body) with NaN-free grads.
+    s_test = _grounded_stand_states(fk, q0, 4).requires_grad_(True)
+    bodies = heads.robot_bodies(s_test)
+    p_l, _, p_r, _ = fk_sole_centers_and_yaw(s_test.detach(), fk)
+    # Row 0: exact zero err_xy at touchdown (checks sqrt(0 + eps) grad safety)
+    # Row 1: exact 0.30 m err_xy at touchdown (d_td == 0.5)
+    # Row 2: 0.45 m err_xy mid-swing (phi=0.5 -> td_mask=False -> d_td == 0)
+    # Row 3: 0.45 m err_xy in DS_STOP (-> td_mask=False -> d_td == 0)
+    p1_w = p_l.clone()
+    p1_w[1, 0] += 0.30
+    p1_w[2, 0] += 0.45
+    p1_w[3, 0] += 0.45
+    mode = torch.tensor([MODE_LEFT_SWING, MODE_LEFT_SWING, MODE_LEFT_SWING, MODE_DS_STOP], dtype=torch.long)
+    phi = torch.tensor([0.98, 0.98, 0.50, 1.00])
+    t1_dur = torch.full((4,), 0.40)
+    base_logits = torch.tensor([-20.0, -2.0, -3.0, -4.0], requires_grad=True)
+
+    comb = heads.footstep_termination_logits(
+        base_logits,
+        bodies,
+        mode=mode,
+        p1_w=p1_w,
+        phi=phi,
+        t1_dur=t1_dur,
+        dt=0.02,
+        roughness_amp=0.0,
+        td_miss_threshold=0.30,
+        body_contact_min_height=0.12,
+    )
+    d_comb = torch.sigmoid(comb)
+    d_base = torch.sigmoid(base_logits)
+    assert d_comb[0].item() < 1e-5
+    torch.testing.assert_close(d_comb[1], 1.0 - (1.0 - d_base[1]) * 0.5, atol=1e-5, rtol=0)
+    torch.testing.assert_close(d_comb[2], d_base[2], atol=1e-5, rtol=0)
+    torch.testing.assert_close(d_comb[3], d_base[3], atol=1e-5, rtol=0)
+    gs, gb = torch.autograd.grad(d_comb.sum(), (s_test, base_logits))
+    assert torch.isfinite(gs).all() and torch.isfinite(gb).all()
+    assert float(gs[1].abs().max()) > 1e-3  # smooth gradient at td_miss boundary
+
+    # Low knee triggers undesirable_body_contact (with roughness_amp shift)
+    s_low = _grounded_stand_states(fk, q0, 1)
+    s_low[:, 2] -= 0.35  # push knees below 0.12 m
+    s_low.requires_grad_(True)
+    b_low = heads.robot_bodies(s_low)
+    bl = torch.tensor([-10.0])
+    comb_low = heads.footstep_termination_logits(
+        bl,
+        b_low,
+        mode=torch.tensor([MODE_DS_STOP]),
+        p1_w=p_l[:1],
+        phi=torch.tensor([1.0]),
+        roughness_amp=torch.tensor([0.008]),
+    )
+    assert torch.sigmoid(comb_low).item() > 0.90
+    (g_low,) = torch.autograd.grad(comb_low.sum(), s_low)
+    assert torch.isfinite(g_low).all()
+
+    # Disabling both thresholds returns exact base_logits
+    comb_off = heads.footstep_termination_logits(
+        base_logits.detach(),
+        heads.robot_bodies(s_test.detach()),
+        mode=mode,
+        p1_w=p1_w,
+        phi=phi,
+        t1_dur=t1_dur,
+        td_miss_threshold=0.0,
+        body_contact_min_height=0.0,
+    )
+    assert torch.equal(comb_off, base_logits.detach())
+
+
+def test_h2_wm_trainer_migrates_legacy_1group_optimizer_state(g1_cpu_bundle, tmp_path: Path):
+    fk, q0, _, _, heads = g1_cpu_bundle
+    torch.manual_seed(202)
+
+    wm = WorldModel(
+        WorldModelCfg(omni_walk=True, use_contact_head=False, state_spec=StateSpecCfg(omni_walk=True)),
+        heads,
+        "cpu",
+    )
+    # Build a legacy 1-group Adam optimizer and perform 2 steps so non-trivial state exists for all 14 params.
+    legacy_opt = torch.optim.Adam(wm.parameters(), lr=1.23e-4)
+    for _ in range(2):
+        legacy_opt.zero_grad()
+        loss = sum((p * p).sum() for p in wm.parameters())
+        loss.backward()
+        legacy_opt.step()
+    legacy_sd = legacy_opt.state_dict()
+    assert len(legacy_sd["param_groups"]) == 1 and len(legacy_sd["state"]) == len(list(wm.parameters()))
+
+    # Confirm raw opt.load_state_dict fails, while load_optimizer_state_dict migrates 1->2 cleanly.
+    wmt = WorldModelTrainer(wm, lib=None, cfg=WMTrainerCfg(lr=2e-4, weight_decay=1e-4, compile=None))
+    assert len(wmt.opt.param_groups) == 2
+    with pytest.raises(ValueError, match="different number of parameter groups"):
+        wmt.opt.load_state_dict(legacy_sd)
+    msg = wmt.load_optimizer_state_dict(legacy_sd)
+    assert "migrated 1->2" in msg and "partial" not in msg
+    assert [g["name"] for g in wmt.opt.param_groups] == ["backbone", "heads"]
+    for g in wmt.opt.param_groups:
+        assert g["lr"] == pytest.approx(1.23e-4)
+        assert g.get("decoupled_weight_decay", True) is True
+
+    # Verify per-parameter exp_avg / exp_avg_sq parity across both backbone and heads!
+    legacy_list = list(wm.parameters())
+    for i, p in enumerate(legacy_list):
+        old_st = legacy_sd["state"][i]
+        new_st = wmt.opt.state[p]
+        torch.testing.assert_close(new_st["exp_avg"], old_st["exp_avg"], atol=0, rtol=0)
+        torch.testing.assert_close(new_st["exp_avg_sq"], old_st["exp_avg_sq"], atol=0, rtol=0)
+        torch.testing.assert_close(new_st["step"], old_st["step"], atol=0, rtol=0)
+
+    # Next optimizer step runs cleanly without shape/device errors.
+    wmt.opt.zero_grad()
+    sum((p * p).sum() for p in wm.parameters()).backward()
+    wmt.opt.step()
+
+    # Partial/extra-head fallback: migrating 14-param legacy state into 20-param WM (+contact_head) never raises.
+    wm_ch = WorldModel(
+        WorldModelCfg(omni_walk=True, use_contact_head=True, state_spec=StateSpecCfg(omni_walk=True)),
+        heads,
+        "cpu",
+    )
+    wmt_ch = WorldModelTrainer(wm_ch, lib=None, cfg=WMTrainerCfg(lr=2e-4, weight_decay=0.0, compile=None))
+    msg_part = wmt_ch.load_optimizer_state_dict(legacy_sd)
+    assert "partial" in msg_part
+    wmt_ch.opt.zero_grad()
+    sum((p * p).sum() for p in wm_ch.parameters()).backward()
+    wmt_ch.opt.step()
+
+    # Real e11c 133-D legacy 1-group wm_opt migration + Trainer.load round-trip (if checkpoint on disk).
+    if E11C_CKPT.exists():
+        ck_e11 = torch.load(E11C_CKPT, map_location="cpu", weights_only=False)
+        wm_133 = WorldModel(WorldModelCfg(omni_walk=False, state_spec=StateSpecCfg(omni_walk=False)), heads, "cpu")
+        wm_133.load_state_dict(ck_e11["wm"])
+        wmt_133 = WorldModelTrainer(wm_133, lib=None, cfg=WMTrainerCfg(lr=2e-4, compile=None))
+        msg_e11 = wmt_133.load_optimizer_state_dict(ck_e11["wm_opt"])
+        assert "migrated 1->2" in msg_e11 and "partial" not in msg_e11
+
+
+def test_m1_contact_head_detaches_dynamics_gradients(g1_cpu_bundle):
+    fk, q0, _, _, heads = g1_cpu_bundle
+    torch.manual_seed(303)
+    B, k = 4, 3
+    s0 = _grounded_stand_states(fk, q0, B)
+    states = s0[None].expand(k + 1, B, 71).clone()
+    states[1:] += torch.randn(k, B, 71) * 0.005
+    a_exec = torch.randn(k, B, 29) * 0.05
+    done = torch.zeros(k, B)
+    refs = [
+        ReferenceFrame(None, None, None, None, torch.tensor([[0.0, 0.0, 0.757]]).expand(B, 3), torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(B, 4))
+        for _ in range(k)
+    ]
+    contacts = torch.randint(0, 2, (k, B, 2), dtype=torch.float32)
+
+    wm = WorldModel(
+        WorldModelCfg(
+            omni_walk=True,
+            state_spec=StateSpecCfg(omni_walk=True),
+            fk_foot_loss_weight=0.0,
+            use_contact_head=True,
+            contact_loss_weight=0.0,
+        ),
+        heads,
+        "cpu",
+    )
+    xi = wm.spec.xi_offset[None].expand(k, B, 41).clone()
+    wm.zero_grad(set_to_none=True)
+    loss_0, _ = wm.window_loss(states, a_exec, xi, done, refs, contacts=contacts)
+    loss_0.backward()
+    grads_0 = [p.grad.detach().clone() for p in wm.dynamics.parameters()]
+    assert all(p.grad is None for p in wm.contact_head.parameters())
+
+    wm.cfg.contact_loss_weight = 50.0
+    wm.zero_grad(set_to_none=True)
+    loss_50, _ = wm.window_loss(states, a_exec, xi, done, refs, contacts=contacts)
+    loss_50.backward()
+    grads_50 = [p.grad.detach().clone() for p in wm.dynamics.parameters()]
+    for g0, g50 in zip(grads_0, grads_50):
+        assert torch.equal(g0, g50), "FootContactHead leaked gradients into DynamicsMLP!"
+    assert any(p.grad is not None and float(p.grad.abs().max()) > 1e-4 for p in wm.contact_head.parameters())
+
+
+def test_m2_m3_resume_without_config_json_amp_preservation_and_launcher(tmp_path: Path):
+    from supermimic.config import AMPCfg, EnvCfg
+    from supermimic.training.loop import _load_prior_resume_config
+
+    # M3: CLI default consistency (footstep_walk defaults AMP OFF; free_walk / AMPCfg keep AMP ON).
+    assert AMPCfg().amp_library == Path("data/library/amp_loco_v2.pt")
+    assert TrainConfig(free_walk=True).amp.amp_library == Path("data/library/amp_loco_v2.pt")
+    assert TrainConfig(footstep_walk=True).amp.amp_library is None
+
+    # M2 + M3: Checkpoint-only resume (no sibling config.json!) restores enable_push + push_dw_max + amp_library.
+    ckpt_dir = tmp_path / "standalone_ckpt"
+    ckpt_dir.mkdir()
+    ckpt_path = ckpt_dir / "ckpt_0020000.pt"
+    saved_cfg = TrainConfig(
+        footstep_walk=True,
+        footstep_curriculum=FootstepCurriculumCfg(enable_push=True, phase1_end=0.15),
+    )
+    saved_cfg.amp.amp_library = Path("data/library/amp_loco_v2.pt")
+    torch.save(
+        {
+            "iteration": 20_000,
+            "footstep_curriculum": dataclasses.asdict(saved_cfg.footstep_curriculum),
+            "config": dataclasses.asdict(saved_cfg),
+            "amp": {"dummy": torch.zeros(1)},
+        },
+        ckpt_path,
+    )
+    assert not (ckpt_dir / "config.json").exists()
+    prior = _load_prior_resume_config(ckpt_path, tmp_path / "new_log_dir", peek_ckpt=True)
+    assert prior is not None
+
+    cfg_res = TrainConfig(footstep_walk=True)
+    assert cfg_res.env.free_push_enabled is False
+    assert cfg_res.policy_trainer.push_dw_max == (0.0, 0.0, 0.0)
+    restored = _restore_resume_metadata(cfg_res, prior, argv=["--footstep-walk", "--resume", str(ckpt_path)])
+    cfg_res.apply_footstep_walk_preset()
+    assert cfg_res.footstep_curriculum.enable_push is True
+    assert cfg_res.env.free_push_enabled is True
+    assert cfg_res.env.free_push_dv_xy == pytest.approx(0.45)
+    assert cfg_res.policy_trainer.push_dv_xy_max == pytest.approx(0.45)
+    assert cfg_res.policy_trainer.push_dw_max == pytest.approx((0.45, 0.45, 0.60))
+    assert cfg_res.amp.amp_library == Path("data/library/amp_loco_v2.pt")
+    assert any("amp.amp_library" in r for r in restored)
+
+    # Explicit --amp.amp-library None overrides prior AMP on resume.
+    cfg_no_amp = TrainConfig(footstep_walk=True)
+    _restore_resume_metadata(
+        cfg_no_amp,
+        prior,
+        argv=["--footstep-walk", "--resume", str(ckpt_path), "--amp.amp-library", "None"],
+    )
+    assert cfg_no_amp.amp.amp_library is None
+
+    # M8 alignment: footstep_push_dv_xy == 0.0 zeroes both dv_xy and dw_max.
+    cfg_zero_push = TrainConfig(
+        footstep_walk=True,
+        env=EnvCfg(footstep_push_dv_xy=0.0),
+        footstep_curriculum=FootstepCurriculumCfg(enable_push=True),
+    )
+    assert cfg_zero_push.policy_trainer.push_dv_xy_max == 0.0
+    assert cfg_zero_push.policy_trainer.push_dw_max == (0.0, 0.0, 0.0)
+
+    # M3 launcher checks: RESUME_CKPT omits --amp.amp-library unless AMP_LIBRARY is explicitly set;
+    # explicit missing WARMSTART_WM_CKPT fails fast; explicit empty WARMSTART_WM_CKPT warns and proceeds.
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    uv_shim = shim_dir / "uv"
+    uv_shim.write_text(
+        "#!/bin/bash\n"
+        "if [ \"$1\" = \"run\" ] && [ \"$2\" = \"python\" ] && [ \"$3\" = \"-c\" ]; then exit 0; fi\n"
+        "printf '%s\\n' \"$@\"\n"
+    )
+    uv_shim.chmod(uv_shim.stat().st_mode | stat.S_IEXEC)
+
+    def _run_sh(extra_env: dict[str, str], check: bool = True):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("RESUME_CKPT", "PHASE1_END", "ENABLE_PUSH", "AMP_LIBRARY", "WARMSTART_FREE_CKPT", "WARMSTART_WM_CKPT", "RUN_NAME", "NPROC")
+        }
+        env["PATH"] = f"{shim_dir}:{env.get('PATH', '')}"
+        env.update(extra_env)
+        return subprocess.run(["bash", str(TRAIN_SH)], env=env, capture_output=True, text=True, check=check)
+
+    r_res = _run_sh({"RESUME_CKPT": str(ckpt_path)})
+    toks_res = [line for line in r_res.stdout.splitlines() if line]
+    assert "--amp.amp-library" not in toks_res
+
+    r_res_off = _run_sh({"RESUME_CKPT": str(ckpt_path), "AMP_LIBRARY": ""})
+    toks_off = [line for line in r_res_off.stdout.splitlines() if line]
+    assert toks_off[toks_off.index("--amp.amp-library") + 1] == "None"
+
+    fake_amp = tmp_path / "amp_test.pt"
+    fake_amp.write_bytes(b"stub")
+    r_res_on = _run_sh({"RESUME_CKPT": str(ckpt_path), "AMP_LIBRARY": str(fake_amp)})
+    toks_on = [line for line in r_res_on.stdout.splitlines() if line]
+    assert toks_on[toks_on.index("--amp.amp-library") + 1] == str(fake_amp)
+
+    r_bad_ws = _run_sh({"WARMSTART_WM_CKPT": str(tmp_path / "does_not_exist.pt")}, check=False)
+    assert r_bad_ws.returncode != 0
+    assert "missing WARMSTART_WM_CKPT" in r_bad_ws.stderr
+
+    r_empty_ws = _run_sh({"WARMSTART_WM_CKPT": ""})
+    assert "--warmstart-wm-ckpt" not in r_empty_ws.stdout.splitlines()
+
+
+def test_m4_open_loop_push_ankle_pos_and_soft_clamp_tail_parity(g1_cpu_bundle):
+    from supermimic.imagination.rollout import _shift_soft_clamped, _soft_clamp_sym_rollout, apply_footstep_push_update
+    from supermimic.world_model.heads import _FOOTSTEP_ERR_FN_PARAMS, analytic_observation
+
+    fk, q0, _, _, heads = g1_cpu_bundle
+    torch.manual_seed(404)
+
+    # 10d. Soft-clamp shift exact forward & backward parity across knee, tail, and extreme saturation.
+    x_raw = torch.tensor([-30.0, -11.5, -7.5, 0.0, 7.5, 11.5, 30.0], requires_grad=True)
+    delta = torch.tensor([0.0, 5.0, -2.5, 1.2, 2.5, -5.0, 0.0])
+    y_pre = _soft_clamp_sym_rollout(x_raw)
+    y_shifted = _shift_soft_clamped(y_pre, delta)
+    y_ref = _soft_clamp_sym_rollout(x_raw + delta)
+    # Exact on all unpushed rows (even |x|=30) and all finite tail/knee rows (|x| <= 12).
+    torch.testing.assert_close(y_shifted, y_ref, atol=2e-5, rtol=0)
+    (gx_sh,) = torch.autograd.grad(y_shifted.sum(), x_raw, retain_graph=True)
+    (gx_ref,) = torch.autograd.grad(y_ref.sum(), x_raw)
+    assert torch.isfinite(gx_sh).all()
+    torch.testing.assert_close(gx_sh[1:-1], gx_ref[1:-1], atol=2e-4, rtol=1e-4)
+
+    # Extreme pushed saturation remains finite with NaN-free grads.
+    x_sat = torch.tensor([35.0, -35.0], requires_grad=True)
+    y_sat = _shift_soft_clamped(_soft_clamp_sym_rollout(x_sat), torch.tensor([2.0, -2.0]))
+    (g_sat,) = torch.autograd.grad(y_sat.sum(), x_sat)
+    assert torch.isfinite(y_sat).all() and torch.isfinite(g_sat).all()
+
+    # Full-FK parity in the soft-clamp tail (high initial root velocity -> e_dcm_xy / v_com_xy > 8.0!).
+    B = 4
+    s_hi = _grounded_stand_states(fk, q0, B)
+    s_hi[:, 36:38] = torch.tensor([[9.5, -4.0], [7.8, 7.6], [-10.5, 2.0], [0.5, -0.3]])
+    s_hi[:, 39:42] = torch.tensor([[0.5, -0.4, 0.8]] * B)
+    plan = init_plan_state_from_robot_state(s_hi, fk, step_scale=1.0, ds_prob=0.0)
+    st_next = rollout_footstep_horizon(s_hi, plan, horizon=1, dt=0.02, fk=fk).at(1)
+    d_s = torch.zeros(B, 71)
+    d_s[:, 36:38] = torch.tensor([[-3.5, 1.5], [2.0, -1.2], [4.0, -0.5], [0.0, 0.0]])
+    d_s[:, 39:42] = torch.tensor([[0.4, -0.3, 0.5], [-0.4, 0.2, -0.3], [0.3, 0.3, -0.4], [0.0, 0.0, 0.0]])
+    inv_omega_0 = 1.0 / math.sqrt(9.81 / 0.757)
+    xi = torch.zeros(B, 41)
+    a0 = torch.zeros(B, 29)
+    al, ar = int(heads.ankle_indices[0]), int(heads.ankle_indices[1])
+    b_pre = heads.robot_bodies(s_hi)
+    e_pre = heads.footstep_error_features(s_hi, st_next, stand_pelvis_z=0.757, bodies=b_pre)
+    use_sole = "ankle_ang_vels" in _FOOTSTEP_ERR_FN_PARAMS
+    _, _, _, e_opt = apply_footstep_push_update(
+        s_hi,
+        analytic_observation(s_hi, a0, xi, q0),
+        build_footstep_goal_tensor(s_hi, st_next, fk),
+        e_pre,
+        d_s,
+        st_next,
+        inv_omega_0,
+        ankle_pos=(b_pre["pos"][..., al, :], b_pre["pos"][..., ar, :]),
+        ankle_quat=(b_pre["quat"][..., al, :], b_pre["quat"][..., ar, :]) if use_sole else None,
+    )
+    e_ref = heads.footstep_error_features(s_hi + d_s, st_next, stand_pelvis_z=0.757)
+    torch.testing.assert_close(e_opt, e_ref, atol=5e-5, rtol=0)
+
+    # Open-loop imagine(goal_rollout_fn=...) passes ankle_pos (and ankle_quat if M11 active) on pushed steps!
+    wm = WorldModel(WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True)), heads, "cpu")
+    policy = FootstepWalkPolicy()
+    s0 = _grounded_stand_states(fk, q0, B)
+    plan0 = init_plan_state_from_robot_state(s0, fk, step_scale=1.0, ds_prob=0.0)
+    buf = ReplayBuffer(B, 24, 71, 29, 41, device="cpu", footstep_walk=True)
+    xi_row = wm.spec.xi_offset[None].expand(B, -1).clone()
+    for t in range(18):
+        buf.add(
+            torch.arange(B), s=s0, a=torch.zeros(B, 29), a_exec=torch.zeros(B, 29),
+            xi=xi_row, r=torch.zeros(B), done=torch.zeros(B), frame=torch.full((B,), t, dtype=torch.long),
+            clip=torch.zeros(B, dtype=torch.long), terminal=torch.zeros(B, dtype=torch.bool),
+            ep_start=torch.full((B,), t == 0, dtype=torch.bool),
+            extra_state=plan0,
+        )
+    start = buf.sample_starts(B, 15)
+    ht_fixed = rollout_footstep_horizon(start.state, plan0, horizon=6, dt=0.02, fk=fk)
+    ro = imagine(
+        wm,
+        policy,
+        None,
+        start,
+        horizon=6,
+        obs_noise=False,
+        footstep_walk=True,
+        goal_rollout_fn=lambda st, H: ht_fixed,
+        default_joint_pos=q0,
+        split_mu_prob=0.0,
+        imag_push_prob=1.0,
+        push_scale=1.0,
+        push_dv_xy_max=0.45,
+        push_dw_max=(0.45, 0.45, 0.60),
+    )
+    # Verify every step's e_root (including pushed steps t=4,5!) matches full-FK recomputation on ro.states[t]!
+    for t in range(1, 7):
+        a_p = ro.actions[t - 1]
+        a_pp = ro.actions[t - 2] if t >= 2 else start.prev_action
+        e_fk = heads.footstep_error_features(
+            ro.states[t],
+            ht_fixed.at(t),
+            stand_pelvis_z=0.757,
+            prev_action=a_p,
+            prev_prev_action=a_pp,
+            roughness_amp=start.xi[:, 5],
+        )
+        torch.testing.assert_close(ro.e_root[t], e_fk, atol=2e-5, rtol=0)
+
+    # Default ImagStep.__call__ preserves legacy 8-tuple length.
+    istep = ImagStep(wm, q0, compile_mode=None, footstep_walk=True, stand_pelvis_z=0.757)
+    out8 = istep(s0, a0, a0, xi_row, a_prev_prev=a0, step_targets_t=ht_fixed.at(0), step_targets_next=ht_fixed.at(1))
+    assert len(out8) == 8
+
+
+def test_m5_tyro_cli_preset_overrides_and_wm_step_clamped(g1_cpu_bundle):
+    import tyro
+
+    fk, q0, _, _, heads = g1_cpu_bundle
+
+    # Explicit tyro.cli ablations MUST NOT be overwritten by apply_footstep_walk_preset().
+    cfg_cli = tyro.cli(
+        TrainConfig,
+        args=[
+            "--footstep-walk",
+            "--world-model.no-use-contact-head",
+            "--world-model.fk-foot-loss-weight", "0.0",
+            "--world-model.state-spec.no-soft-clamp-vel",
+            "--world-model.tilt-threshold", "0.8",
+            "--wm-trainer.window", "8",
+            "--wm-trainer.weight-decay", "0.0",
+            "--policy-trainer.critic-loss-type", "mse",
+            "--policy-trainer.horizon", "32",
+            "--policy-trainer.weight-decay", "0.0",
+            "--amp.amp-library", "data/library/amp_loco_v2.pt",
+        ],
+    )
+    for _ in range(2):
+        assert cfg_cli.world_model.use_contact_head is False
+        assert cfg_cli.world_model.contact_loss_weight == 0.0
+        assert cfg_cli.world_model.fk_foot_loss_weight == 0.0
+        assert cfg_cli.world_model.state_spec.soft_clamp_vel is False
+        assert cfg_cli.world_model.tilt_threshold == pytest.approx(0.8)
+        assert cfg_cli.wm_trainer.window == 8
+        assert cfg_cli.wm_trainer.weight_decay == 0.0
+        assert cfg_cli.policy_trainer.critic_loss_type == "mse"
+        assert cfg_cli.policy_trainer.horizon == 32
+        assert cfg_cli.policy_trainer.weight_decay == 0.0
+        assert cfg_cli.amp.amp_library == Path("data/library/amp_loco_v2.pt")
+        # Non-overridden fields still get v3 defaults!
+        assert cfg_cli.policy_trainer.batch_size == 2048
+        assert cfg_cli.policy_trainer.imag_reward_min == pytest.approx(-0.25)
+        assert cfg_cli.schedule.wm_backbone_warmup_iters == 750
+        cfg_cli.apply_footstep_walk_preset()
+
+    # Programmatic TrainConfig(footstep_walk=True) retains ALL v3 defaults.
+    cfg_prog = TrainConfig(footstep_walk=True)
+    cfg_prog.apply_footstep_walk_preset()
+    assert cfg_prog.world_model.use_contact_head is True
+    assert cfg_prog.world_model.contact_loss_weight == pytest.approx(0.5)
+    assert cfg_prog.world_model.fk_foot_loss_weight == pytest.approx(2.0)
+    assert cfg_prog.world_model.state_spec.soft_clamp_vel is True
+    assert cfg_prog.world_model.tilt_threshold == pytest.approx(0.36)
+    assert cfg_prog.wm_trainer.window == 12
+    assert cfg_prog.wm_trainer.weight_decay == pytest.approx(1e-4)
+    assert cfg_prog.policy_trainer.critic_loss_type == "smooth_l1"
+    assert cfg_prog.policy_trainer.horizon == 36
+    assert cfg_prog.policy_trainer.weight_decay == pytest.approx(5e-4)
+    assert cfg_prog.amp.amp_library is None
+
+    # ImagStep._wm_step_clamped honors wm.spec.cfg.soft_clamp_vel instead of hardcoding True.
+    s_fast = _grounded_stand_states(fk, q0, 2)
+    s_fast[:, 36] = 50.0  # far above lin_vel knee+margin = 12.0 m/s
+    a0 = torch.zeros(2, 29)
+    wm_unclamped = WorldModel(
+        WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True, soft_clamp_vel=False)),
+        heads,
+        "cpu",
+    )
+    wm_clamped = WorldModel(
+        WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True, soft_clamp_vel=True)),
+        heads,
+        "cpu",
+    )
+    xi = wm_unclamped.spec.xi_offset[None].expand(2, -1).clone()
+    is_off = ImagStep(wm_unclamped, q0, compile_mode=None, footstep_walk=True)
+    is_on = ImagStep(wm_clamped, q0, compile_mode=None, footstep_walk=True)
+    with torch.no_grad():
+        assert float(is_off._wm_step_clamped(s_fast, a0, xi, a0)[:, 36].abs().max()) > 40.0
+        assert float(is_on._wm_step_clamped(s_fast, a0, xi, a0)[:, 36].abs().max()) <= 12.0 + 1e-5

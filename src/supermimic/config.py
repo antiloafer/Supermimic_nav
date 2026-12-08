@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,6 +27,41 @@ except ImportError:
         batch_size: int = 2048
         batches_per_update: int = 4
         grad_clip: float = 1.0
+
+
+_DEFAULT_AMP_LIBRARY = Path("data/library/amp_loco_v2.pt")
+
+
+def cli_has_flag(prefix: str, field_name: str, argv: Sequence[str] | None = None) -> bool:
+    """Check whether tyro CLI argv explicitly set ``--<prefix>.<kebab>`` or ``--<prefix>.no-<kebab>``."""
+    args = sys.argv[1:] if argv is None else argv
+    p = prefix.replace("_", "-")
+    f = field_name.replace("_", "-")
+    targets = (f"--{p}.{f}", f"--{p}.no-{f}") if p else (f"--{f}", f"--no-{f}")
+    for tok in args:
+        head = tok.split("=", 1)[0].replace("_", "-")
+        if head in targets:
+            return True
+    return False
+
+
+def _detect_tyro_cli_argv() -> tuple[str, ...] | None:
+    """Return active CLI argv tuple when constructed inside ``tyro.cli(...)``, else ``None``."""
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            mod = frame.f_globals.get("__name__", "")
+            if mod.startswith("tyro") and frame.f_code.co_name == "cli" and "args" in frame.f_locals:
+                raw_args = frame.f_locals["args"]
+                if raw_args is None:
+                    return tuple(sys.argv[1:])
+                if isinstance(raw_args, Sequence) and not isinstance(raw_args, (str, bytes)):
+                    return tuple(str(x) for x in raw_args)
+                return ()
+            frame = frame.f_back
+        return None
+    finally:
+        del frame
 
 
 @dataclass
@@ -60,6 +98,7 @@ class EnvCfg:
     free_push_enabled: bool = True
     free_push_dv_xy: float = 1.2
     footstep_push_dv_xy: float = 0.45  # capturable push limit when footstep_curriculum.enable_push=True
+    footstep_push_dw_max: tuple[float, float, float] = (0.45, 0.45, 0.60)  # angular push cap aligned with root_tilt=0.36
     free_push_dw: tuple[float, float, float] = (1.2, 1.2, 1.5)
     elbow_soft_upper: float = 1.30
     stand_pelvis_z: float = 0.757
@@ -332,7 +371,31 @@ class TrainConfig:
         if self.schedule.total_iterations == 320_000:
             self.schedule.total_iterations = 60_000
 
-    def apply_footstep_walk_preset(self) -> None:
+    def sync_footstep_push_cfg(self, argv: Sequence[str] | None = None) -> None:
+        """Synchronize env & imagination push velocity/angular caps with ``footstep_curriculum.enable_push``."""
+        cli_argv: tuple[str, ...] = tuple(str(x) for x in argv) if argv is not None else (getattr(self, "_cli_argv", None) or ())
+        push_on = bool(self.footstep_curriculum.enable_push)
+        if not cli_has_flag("env", "free_push_enabled", cli_argv):
+            self.env.free_push_enabled = push_on
+        dv_cap = max(0.0, float(self.env.footstep_push_dv_xy))
+        if push_on:
+            dv_eff = min(max(0.0, float(self.env.free_push_dv_xy)), dv_cap)
+            self.env.free_push_dv_xy = dv_eff
+        else:
+            dv_eff = 0.0
+        if push_on and dv_eff > 0.0:
+            dw_eff = tuple(
+                min(max(0.0, float(x)), max(0.0, float(c)))
+                for x, c in zip(self.env.free_push_dw, self.env.footstep_push_dw_max)
+            )
+        else:
+            dw_eff = (0.0, 0.0, 0.0)
+        if not cli_has_flag("policy-trainer", "push_dv_xy_max", cli_argv):
+            self.policy_trainer.push_dv_xy_max = float(dv_eff)
+        if not cli_has_flag("policy-trainer", "push_dw_max", cli_argv):
+            self.policy_trainer.push_dw_max = dw_eff
+
+    def apply_footstep_walk_preset(self, argv: Sequence[str] | None = None) -> None:
         if (
             self.omni_walk
             or self.env.omni_walk
@@ -346,100 +409,158 @@ class TrainConfig:
             or self.policy_trainer.free_walk
         ):
             raise ValueError("footstep_walk, free_walk, and omni_walk are mutually exclusive")
+        if argv is not None:
+            cli_argv: tuple[str, ...] = tuple(str(x) for x in argv)
+            self._cli_argv = cli_argv
+        else:
+            stored = getattr(self, "_cli_argv", None)
+            cli_argv = () if stored is None else stored
+
+        def _has(prefix: str, field_name: str) -> bool:
+            return cli_has_flag(prefix, field_name, cli_argv)
+
+        already_applied = bool(getattr(self, "_footstep_preset_applied", False))
         self.footstep_walk = True
         self.env.footstep_walk = True
-        if self.env.obs_history == 10:
-            self.env.obs_history = 15
-        self.env.rough_flat = True
-        if not self.env.lock_waist:
-            self.env.waist_coupling = True
-            if self.env.waist_roll_range is None:
-                self.env.waist_roll_range = 0.72
-            if self.env.dr_waist_roll_damping is None:
-                self.env.dr_waist_roll_damping = (0.0, 3.6)
-            if self.env.dr_waist_roll_friction is None:
-                self.env.dr_waist_roll_friction = (0.0, 2.0)
-        if self.env.dr_kp_range is None:
-            self.env.dr_kp_range = (0.85, 1.15)
-        if self.env.dr_torso_mass_add is None:
-            self.env.dr_torso_mass_add = (0.0, 1.8)
-        if self.env.dr_action_delay_substeps == 0:
-            self.env.dr_action_delay_substeps = 4
-        if self.env.imu_sat_prob == 0.0:
-            self.env.imu_sat_prob = 0.75
-        if self.env.tilt_hinge_weight == 0.0:
-            self.env.tilt_hinge_weight = -20.0
-        if self.env.joint_torque_weight == 0.0:
-            self.env.joint_torque_weight = -0.02
-        if self.env.joint_vel_hinge_weight == 0.0:
-            self.env.joint_vel_hinge_weight = -0.05
+        saved_obs_hist = self.env.obs_history
+        if not already_applied:
+            if not _has("env", "obs_history") and self.env.obs_history == 10:
+                self.env.obs_history = 15
+            if not _has("env", "rough_flat"):
+                self.env.rough_flat = True
+            if not self.env.lock_waist:
+                if not _has("env", "waist_coupling"):
+                    self.env.waist_coupling = True
+                if not _has("env", "waist_roll_range") and self.env.waist_roll_range is None:
+                    self.env.waist_roll_range = 0.72
+                if not _has("env", "dr_waist_roll_damping") and self.env.dr_waist_roll_damping is None:
+                    self.env.dr_waist_roll_damping = (0.0, 3.6)
+                if not _has("env", "dr_waist_roll_friction") and self.env.dr_waist_roll_friction is None:
+                    self.env.dr_waist_roll_friction = (0.0, 2.0)
+            if not _has("env", "dr_kp_range") and self.env.dr_kp_range is None:
+                self.env.dr_kp_range = (0.85, 1.15)
+            if not _has("env", "dr_torso_mass_add") and self.env.dr_torso_mass_add is None:
+                self.env.dr_torso_mass_add = (0.0, 1.8)
+            if not _has("env", "dr_action_delay_substeps") and self.env.dr_action_delay_substeps == 0:
+                self.env.dr_action_delay_substeps = 4
+            if not _has("env", "imu_sat_prob") and self.env.imu_sat_prob == 0.0:
+                self.env.imu_sat_prob = 0.75
+            if not _has("env", "tilt_hinge_weight") and self.env.tilt_hinge_weight == 0.0:
+                self.env.tilt_hinge_weight = -20.0
+            if not _has("env", "joint_torque_weight") and self.env.joint_torque_weight == 0.0:
+                self.env.joint_torque_weight = -0.02
+            if not _has("env", "joint_vel_hinge_weight") and self.env.joint_vel_hinge_weight == 0.0:
+                self.env.joint_vel_hinge_weight = -0.05
+            # Align CLI default with train_footstep_walk.sh v3 (AMP OFF unless explicitly enabled).
+            if not _has("amp", "amp_library") and self.amp.amp_library == _DEFAULT_AMP_LIBRARY:
+                self.amp.amp_library = None
         # External push adaptation toggle (defaults to OFF for footstep_walk).
-        push_on = bool(self.footstep_curriculum.enable_push)
-        self.env.free_push_enabled = push_on
-        if push_on:
-            self.env.free_push_dv_xy = min(float(self.env.free_push_dv_xy), float(self.env.footstep_push_dv_xy))
+        self.sync_footstep_push_cfg(cli_argv)
         self.env.__post_init__()
+        if _has("env", "obs_history") or already_applied:
+            self.env.obs_history = saved_obs_hist
 
         # Shared task-agnostic 170-D WorldModel (41-D SimContext + prev_action) + Wave 1/2 stabilizers.
         self.world_model.omni_walk = True
-        if hasattr(self.world_model.state_spec, "soft_clamp_vel"):
-            self.world_model.state_spec.soft_clamp_vel = True
-        if hasattr(self.world_model, "fk_foot_loss_weight") and self.world_model.fk_foot_loss_weight == 0.0:
-            self.world_model.fk_foot_loss_weight = 2.0
-        if hasattr(self.world_model, "use_contact_head"):
-            self.world_model.use_contact_head = True
-        if hasattr(self.world_model, "contact_loss_weight") and self.world_model.contact_loss_weight == 0.0:
-            self.world_model.contact_loss_weight = 0.5
+        if not already_applied:
+            if (
+                hasattr(self.world_model, "tilt_threshold")
+                and not _has("world-model", "tilt_threshold")
+                and self.world_model.tilt_threshold == 0.8
+            ):
+                self.world_model.tilt_threshold = 0.36
+            if hasattr(self.world_model.state_spec, "soft_clamp_vel") and not _has(
+                "world-model.state-spec", "soft_clamp_vel"
+            ):
+                self.world_model.state_spec.soft_clamp_vel = True
+            if (
+                hasattr(self.world_model, "fk_foot_loss_weight")
+                and not _has("world-model", "fk_foot_loss_weight")
+                and self.world_model.fk_foot_loss_weight == 0.0
+            ):
+                self.world_model.fk_foot_loss_weight = 2.0
+            if hasattr(self.world_model, "use_contact_head") and not _has("world-model", "use_contact_head"):
+                self.world_model.use_contact_head = True
+            if (
+                hasattr(self.world_model, "contact_loss_weight")
+                and not _has("world-model", "contact_loss_weight")
+                and self.world_model.contact_loss_weight == 0.0
+                and getattr(self.world_model, "use_contact_head", False)
+            ):
+                self.world_model.contact_loss_weight = 0.5
         self.world_model.__post_init__()
-        if self.wm_trainer.window == 8:
-            self.wm_trainer.window = 12
-        if self.wm_trainer.weight_decay == 0.0:
-            self.wm_trainer.weight_decay = 1e-4
+        if not already_applied:
+            if not _has("wm-trainer", "window") and self.wm_trainer.window == 8:
+                self.wm_trainer.window = 12
+            if not _has("wm-trainer", "weight_decay") and self.wm_trainer.weight_decay == 0.0:
+                self.wm_trainer.weight_decay = 1e-4
 
         self.policy.footstep_walk = True
-        self.policy.history = self.env.obs_history
+        saved_pol_hist = self.policy.history if _has("policy", "history") else self.env.obs_history
+        self.policy.history = saved_pol_hist
         self.policy.__post_init__()
+        if _has("policy", "history") or _has("env", "obs_history") or already_applied:
+            self.policy.history = saved_pol_hist
 
         self.critic.footstep_walk = True
+        saved_critic_hidden = self.critic.hidden
+        saved_critic_err = self.critic.err_dim
+        saved_critic_xi = self.critic.xi_dim
         self.critic.__post_init__()
+        if _has("critic", "hidden"):
+            self.critic.hidden = saved_critic_hidden
+        if _has("critic", "err_dim"):
+            self.critic.err_dim = saved_critic_err
+        if _has("critic", "xi_dim"):
+            self.critic.xi_dim = saved_critic_xi
 
         self.policy_trainer.footstep_walk = True
-        self.policy_trainer.history = self.env.obs_history
+        saved_pt_hist = self.policy_trainer.history if _has("policy-trainer", "history") else self.env.obs_history
+        self.policy_trainer.history = saved_pt_hist
         self.policy_trainer.stand_pelvis_z = self.env.stand_pelvis_z
-        self.policy_trainer.push_dv_xy_max = float(self.env.free_push_dv_xy) if push_on else 0.0
-        self.policy_trainer.push_dw_max = self.env.free_push_dw
-        if self.policy_trainer.horizon == 32:
-            self.policy_trainer.horizon = 36
-        if self.policy_trainer.batch_size == 4096:
-            self.policy_trainer.batch_size = 2048
-        if self.policy_trainer.critic_loss_type == "mse":
-            self.policy_trainer.critic_loss_type = "smooth_l1"
-        if self.policy_trainer.weight_decay == 0.0:
-            self.policy_trainer.weight_decay = 5e-4
-        if self.policy_trainer.imag_reward_min is None:
-            self.policy_trainer.imag_reward_min = -0.25
+        saved_horizon = self.policy_trainer.horizon
+        if not already_applied:
+            if not _has("policy-trainer", "horizon") and self.policy_trainer.horizon == 32:
+                self.policy_trainer.horizon = 36
+            if not _has("policy-trainer", "batch_size") and self.policy_trainer.batch_size == 4096:
+                self.policy_trainer.batch_size = 2048
+            if not _has("policy-trainer", "critic_loss_type") and self.policy_trainer.critic_loss_type == "mse":
+                self.policy_trainer.critic_loss_type = "smooth_l1"
+            if not _has("policy-trainer", "weight_decay") and self.policy_trainer.weight_decay == 0.0:
+                self.policy_trainer.weight_decay = 5e-4
+            if not _has("policy-trainer", "imag_reward_min") and self.policy_trainer.imag_reward_min is None:
+                self.policy_trainer.imag_reward_min = -0.25
+            saved_horizon = self.policy_trainer.horizon
         self.policy_trainer.__post_init__()
+        if _has("policy-trainer", "horizon") or already_applied:
+            self.policy_trainer.horizon = saved_horizon
+        if _has("policy-trainer", "history") or _has("env", "obs_history") or already_applied:
+            self.policy_trainer.history = saved_pt_hist
 
-        if self.schedule.lr_decay_fraction == 250_000 / 320_000:
-            self.schedule.lr_decay_fraction = 0.95
-        if self.schedule.lr_final_ratio == 0.03:
-            self.schedule.lr_final_ratio = 0.10
-        if self.schedule.wm_lr_final_ratio is None:
-            self.schedule.wm_lr_final_ratio = 0.15
-        if self.schedule.lr_warmup_updates == 0:
-            self.schedule.lr_warmup_updates = 300
-        if self.schedule.critic_warmup_updates == 0:
-            self.schedule.critic_warmup_updates = 30
-        if self.schedule.wm_backbone_warmup_iters == 0:
-            self.schedule.wm_backbone_warmup_iters = 750
-        if self.schedule.wm_backbone_warmup_scale == 1.0:
-            self.schedule.wm_backbone_warmup_scale = 0.25
-        if self.schedule.action_noise_final is None:
-            self.schedule.action_noise_final = 0.03
-        if self.schedule.total_iterations == 320_000:
-            self.schedule.total_iterations = 60_000
+        if not already_applied:
+            if not _has("schedule", "lr_decay_fraction") and self.schedule.lr_decay_fraction == 250_000 / 320_000:
+                self.schedule.lr_decay_fraction = 0.95
+            if not _has("schedule", "lr_final_ratio") and self.schedule.lr_final_ratio == 0.03:
+                self.schedule.lr_final_ratio = 0.10
+            if not _has("schedule", "wm_lr_final_ratio") and self.schedule.wm_lr_final_ratio is None:
+                self.schedule.wm_lr_final_ratio = 0.15
+            if not _has("schedule", "lr_warmup_updates") and self.schedule.lr_warmup_updates == 0:
+                self.schedule.lr_warmup_updates = 300
+            if not _has("schedule", "critic_warmup_updates") and self.schedule.critic_warmup_updates == 0:
+                self.schedule.critic_warmup_updates = 30
+            if not _has("schedule", "wm_backbone_warmup_iters") and self.schedule.wm_backbone_warmup_iters == 0:
+                self.schedule.wm_backbone_warmup_iters = 750
+            if not _has("schedule", "wm_backbone_warmup_scale") and self.schedule.wm_backbone_warmup_scale == 1.0:
+                self.schedule.wm_backbone_warmup_scale = 0.25
+            if not _has("schedule", "action_noise_final") and self.schedule.action_noise_final is None:
+                self.schedule.action_noise_final = 0.03
+            if not _has("schedule", "total_iterations") and self.schedule.total_iterations == 320_000:
+                self.schedule.total_iterations = 60_000
+        self._footstep_preset_applied = True
 
     def __post_init__(self) -> None:
+        self._cli_argv = _detect_tyro_cli_argv()
+        self._footstep_preset_applied = False
         want_omni = (
             self.omni_walk
             or self.env.omni_walk

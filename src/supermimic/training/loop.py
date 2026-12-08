@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from supermimic.config import TrainConfig
+from supermimic.config import AMPCfg, TrainConfig, cli_has_flag
 from supermimic.data.motion_convert import load_g1_model
 from supermimic.envs import SuperMimicEnvCfgArgs, make_default_omni_reward_cfg, make_env
 from supermimic.envs.lock_waist import full_joint_constants
@@ -59,42 +59,70 @@ def _resolve_amp_library(amp_library: Path | str | None) -> Path | None:
     return Path(text)
 
 
-def _cli_has_flag(prefix: str, field_name: str, argv: list[str] | None = None) -> bool:
+def _cli_has_flag(prefix: str, field_name: str, argv: list[str] | tuple[str, ...] | None = None) -> bool:
     """Check whether tyro CLI argv explicitly set ``--<prefix>.<kebab>`` or ``--<prefix>.no-<kebab>``."""
-    args = sys.argv[1:] if argv is None else argv
-    kebab = field_name.replace("_", "-")
-    targets = (
-        f"--{prefix}.{kebab}",
-        f"--{prefix}.no-{kebab}",
-        f"--{prefix}.{field_name}",
-        f"--{prefix}.no-{field_name}",
-    )
-    for tok in args:
-        head = tok.split("=", 1)[0]
-        if head in targets:
-            return True
-    return False
+    return cli_has_flag(prefix, field_name, argv=argv)
 
 
-def _load_prior_resume_config(resume_path: Path, log_dir: Path) -> dict | None:
-    """Load sibling ``config.json`` next to a resume checkpoint (fallback ``log_dir/config.json``)."""
+def _load_prior_resume_ckpt_metadata(resume_path: Path) -> dict | None:
+    """Peek lightweight metadata from a resume checkpoint when sibling ``config.json`` is missing."""
+    if not resume_path.is_file():
+        return None
+    try:
+        ck = torch.load(resume_path, map_location="cpu", weights_only=False)
+    except Exception:
+        return None
+    if not isinstance(ck, dict):
+        return None
+    prior: dict = {}
+    if isinstance(ck.get("config"), dict):
+        prior.update(ck["config"])
+    if isinstance(ck.get("footstep_curriculum"), dict):
+        prior["footstep_curriculum"] = ck["footstep_curriculum"]
+    if "amp" in ck:
+        prior["_ckpt_has_amp"] = True
+    return prior if prior else None
+
+
+def _load_prior_resume_config(
+    resume_path: Path,
+    log_dir: Path,
+    *,
+    peek_ckpt: bool = False,
+) -> dict | None:
+    """Load sibling ``config.json`` next to a resume checkpoint (fallback ``log_dir/config.json``, and optionally ckpt)."""
     candidates = [resume_path.parent / "config.json"]
     log_cfg = log_dir / "config.json"
     if log_cfg != candidates[0]:
         candidates.append(log_cfg)
+    prior: dict | None = None
     for cand in candidates:
         if cand.is_file():
             try:
                 data = json.loads(cand.read_text())
                 if isinstance(data, dict):
-                    return data
+                    prior = data
+                    break
             except (OSError, json.JSONDecodeError):
                 continue
-    return None
+    if peek_ckpt and (prior is None or "footstep_curriculum" not in prior):
+        ck_meta = _load_prior_resume_ckpt_metadata(resume_path)
+        if ck_meta is not None:
+            merged = dict(ck_meta)
+            if prior is not None:
+                merged.update(prior)
+                if "footstep_curriculum" not in prior and "footstep_curriculum" in ck_meta:
+                    merged["footstep_curriculum"] = ck_meta["footstep_curriculum"]
+            prior = merged
+    return prior
 
 
-def _restore_resume_metadata(cfg: TrainConfig, prior: dict, argv: list[str] | None = None) -> list[str]:
-    """Preserve prior warm-start paths and non-overridden ``footstep_curriculum`` fields on ``--resume``."""
+def _restore_resume_metadata(
+    cfg: TrainConfig,
+    prior: dict,
+    argv: list[str] | tuple[str, ...] | None = None,
+) -> list[str]:
+    """Preserve prior warm-start paths, ``footstep_curriculum``, and ``amp.amp_library`` on ``--resume``."""
     restored: list[str] = []
     if cfg.warmstart_wm_ckpt is None and cfg.warmstart_free_ckpt is None and cfg.warmstart_ckpt is None:
         for key in ("warmstart_free_ckpt", "warmstart_wm_ckpt", "warmstart_ckpt"):
@@ -127,6 +155,19 @@ def _restore_resume_metadata(cfg: TrainConfig, prior: dict, argv: list[str] | No
             if raw != cur_val:
                 setattr(cfg.footstep_curriculum, fname, raw)
                 restored.append(f"footstep_curriculum.{fname}={raw}")
+    if cfg.footstep_walk and not _cli_has_flag("amp", "amp_library", argv=argv):
+        cur_amp = _resolve_amp_library(cfg.amp.amp_library)
+        prior_amp = prior.get("amp")
+        if isinstance(prior_amp, dict) and "amp_library" in prior_amp:
+            prior_lib = _resolve_amp_library(prior_amp["amp_library"])
+            if cur_amp is None and prior_lib is not None:
+                cfg.amp.amp_library = prior_lib
+                restored.append(f"amp.amp_library={prior_lib}")
+        elif cur_amp is None and prior.get("_ckpt_has_amp"):
+            default_lib = _resolve_amp_library(AMPCfg().amp_library)
+            if default_lib is not None:
+                cfg.amp.amp_library = default_lib
+                restored.append(f"amp.amp_library={default_lib}")
     return restored
 
 
@@ -241,19 +282,17 @@ class Trainer:
         cfg.amp.amp_library = _resolve_amp_library(cfg.amp.amp_library)
         self.log_dir = Path(cfg.log_root) / cfg.run_name
         self._restored_resume_fields: list[str] = []
+        cli_argv = getattr(cfg, "_cli_argv", None)
         if cfg.resume is not None:
-            prior_cfg = _load_prior_resume_config(Path(cfg.resume), self.log_dir)
+            prior_cfg = _load_prior_resume_config(Path(cfg.resume), self.log_dir, peek_ckpt=cfg.footstep_walk)
             if prior_cfg is not None:
-                self._restored_resume_fields = _restore_resume_metadata(cfg, prior_cfg)
+                self._restored_resume_fields = _restore_resume_metadata(cfg, prior_cfg, argv=cli_argv)
         if cfg.footstep_walk:
             cfg.apply_footstep_walk_preset()
             cfg.policy.history = cfg.env.obs_history
             cfg.policy_trainer.history = cfg.env.obs_history
             cfg.policy_trainer.stand_pelvis_z = cfg.env.stand_pelvis_z
-            cfg.policy_trainer.push_dv_xy_max = (
-                float(cfg.env.free_push_dv_xy) if cfg.footstep_curriculum.enable_push else 0.0
-            )
-            cfg.policy_trainer.push_dw_max = cfg.env.free_push_dw
+            cfg.sync_footstep_push_cfg()
         elif cfg.free_walk:
             cfg.apply_free_walk_preset()
             cfg.policy.history = cfg.env.obs_history
@@ -321,6 +360,8 @@ class Trainer:
             env_extra["free_push_dv_xy"] = cfg.env.free_push_dv_xy
         if "footstep_push_dv_xy" in _ENV_CFG_FIELDS:
             env_extra["footstep_push_dv_xy"] = cfg.env.footstep_push_dv_xy
+        if "footstep_push_dw_max" in _ENV_CFG_FIELDS:
+            env_extra["footstep_push_dw_max"] = cfg.env.footstep_push_dw_max
         if "free_push_dw" in _ENV_CFG_FIELDS:
             env_extra["free_push_dw"] = cfg.env.free_push_dw
         if "elbow_soft_upper" in _ENV_CFG_FIELDS:
@@ -803,7 +844,12 @@ class Trainer:
         self.wm.load_state_dict(ck["wm"])
         self.policy.load_state_dict(ck["policy"])
         self.critic.load_state_dict(ck["critic"])
-        self.wm_trainer.opt.load_state_dict(ck["wm_opt"])
+        if hasattr(self.wm_trainer, "load_optimizer_state_dict"):
+            wm_opt_msg = self.wm_trainer.load_optimizer_state_dict(ck["wm_opt"])
+            if self.is_main and wm_opt_msg != "loaded":
+                print(f"[INFO] wm_opt state dict: {wm_opt_msg}", flush=True)
+        else:
+            self.wm_trainer.opt.load_state_dict(ck["wm_opt"])
         self.policy_trainer.opt.load_state_dict(ck["policy_opt"])
         self.policy_trainer.critic_opt.load_state_dict(ck["critic_opt"])
         target_critic = getattr(self.policy_trainer, "target_critic", None)
@@ -820,18 +866,24 @@ class Trainer:
         if isinstance(ck.get("footstep_curriculum"), dict):
             ck_prior["footstep_curriculum"] = ck["footstep_curriculum"]
         if ck_prior:
-            extra_restored = _restore_resume_metadata(self.cfg, ck_prior)
+            cli_argv = getattr(self.cfg, "_cli_argv", None)
+            extra_restored = _restore_resume_metadata(self.cfg, ck_prior, argv=cli_argv)
             if extra_restored:
                 if hasattr(self, "_restored_resume_fields"):
                     self._restored_resume_fields.extend(extra_restored)
                 if self.cfg.footstep_walk:
-                    push_on = bool(self.cfg.footstep_curriculum.enable_push)
-                    self.cfg.env.free_push_enabled = push_on
-                    if push_on:
-                        self.cfg.env.free_push_dv_xy = min(
-                            float(self.cfg.env.free_push_dv_xy), float(self.cfg.env.footstep_push_dv_xy)
+                    self.cfg.sync_footstep_push_cfg()
+                    if self.is_main and self.cfg.footstep_curriculum.enable_push:
+                        ev_mgr = getattr(getattr(self, "env", None), "event_manager", None)
+                        has_sim_push = getattr(getattr(self, "env", None), "_sm_velocity_impulse", None) is not None or (
+                            ev_mgr is not None
+                            and any(hasattr(fn, "set_push_scale") for fn in self._iter_event_funcs(ev_mgr))
                         )
-                    self.cfg.policy_trainer.push_dv_xy_max = float(self.cfg.env.free_push_dv_xy) if push_on else 0.0
+                        if ev_mgr is not None and not has_sim_push:
+                            print(
+                                "[WARN] enable_push=True restored in load() after env creation without RandomVelocityImpulse",
+                                flush=True,
+                            )
         if self.amp_disc is not None and "amp" in ck:
             self.amp_disc.load_state_dict(ck["amp"])
         if self.amp_trainer is not None and "amp_opt" in ck:

@@ -411,7 +411,9 @@ def warmstart_wm_from_mimic_ckpt(
     wm_params = dict(world_model.named_parameters())
     wm_buffers = dict(world_model.named_buffers())
     for k, v in wm_sd.items():
-        if k == "dynamics.mlp.net.0.weight":
+        # Preserve target term_head.scale ([1/height_thr, 1/tilt_thr]) so pretrained normalized
+        # termination boundaries rescale cleanly to target thresholds (e.g. 0.8 -> 0.36 for footstep_walk).
+        if k in ("dynamics.mlp.net.0.weight", "term_head.scale"):
             continue
         if k in wm_params:
             wm_params[k].copy_(v.to(device=wm_params[k].device, dtype=wm_params[k].dtype))

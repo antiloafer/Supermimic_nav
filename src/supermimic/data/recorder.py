@@ -187,11 +187,30 @@ class ReplayRecorder(RecorderTerm):
         )
         self.ep_start[ids] = False
 
+    def _read_base_terminated(self, env_ids: torch.Tensor, terminated: torch.Tensor) -> torch.Tensor | None:
+        """Pure ``(root_height | root_tilt)`` label for ``TerminationHead`` supervision in ``footstep_walk``."""
+        if not self.footstep_walk:
+            return None
+        tm = getattr(self._env, "termination_manager", None)
+        if tm is None or not callable(getattr(tm, "get_term", None)):
+            return None
+        active = tuple(getattr(tm, "active_terms", ()))
+        base_names = tuple(nm for nm in ("root_height", "root_tilt") if nm in active)
+        if not base_names:
+            return None
+        base = torch.zeros(env_ids.numel(), dtype=torch.bool, device=terminated.device)
+        for nm in base_names:
+            term_val = tm.get_term(nm)
+            if term_val is not None:
+                base = base | term_val[env_ids].to(device=terminated.device, dtype=torch.bool)
+        return (base & (terminated > 0.5)).to(dtype=terminated.dtype)
+
     def record_pre_reset(self, env_ids: torch.Tensor) -> None:
         if not self.enabled or env_ids.numel() == 0:
             return
         env = self._env
         terminated = env.reset_terminated[env_ids].float()
+        term_base = self._read_base_terminated(env_ids, terminated)
         # Row T holds the *surviving* pre-terminal state s_T; ReplayBuffer.sample_windows
         # indexes done[1:] as the termination label of target states s_{t+1..t+k}, so only
         # the terminal row s_{T+1} below carries terminated (fixes 66.7% / 100% push FP).
@@ -226,6 +245,7 @@ class ReplayRecorder(RecorderTerm):
             ep_start=torch.zeros(env_ids.numel(), dtype=torch.bool, device=env.device),
             pushed=None,
             contacts=contacts_next,
+            term_base=term_base,
             **omni_term_kw,
         )
 

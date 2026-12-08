@@ -219,13 +219,16 @@ class WorldModel(nn.Module):
         refs: list[ReferenceFrame],
         a_exec_prev: torch.Tensor | None = None,
         contacts: torch.Tensor | None = None,
+        term_target: torch.Tensor | None = None,
     ):
         """k-step autoregressive loss.
 
         states: (k+1, n, 71) logged states; a_exec: (k, n, 29); xi: (n, X) or (k, n, X);
         done: (k, n) termination label of states 1..k; refs[j]: reference of transition j (for the
         termination features of state j+1); a_exec_prev: (n, 29) executed action preceding states[0];
-        contacts: optional (k, n, 2) foot contact labels [c_L, c_R] in [0, 1] for states 1..k.
+        contacts: optional (k, n, 2) foot contact labels [c_L, c_R] in [0, 1] for states 1..k;
+        term_target: optional (k, n) pure (root_height | root_tilt) label supervising ``term_head``
+        (defaults to ``done`` when omitted).
         """
         k = a_exec.shape[0]
         n = states.shape[1]
@@ -243,14 +246,15 @@ class WorldModel(nn.Module):
         use_contact = self.contact_head is not None
         use_contact_loss = use_contact and self.cfg.contact_loss_weight > 0.0
         need_fk = use_fk_loss or use_contact
+        t_tgt = done if term_target is None else term_target
         pred_states: list[torch.Tensor] | None = [] if need_fk else None
         for j in range(k):
             xi_j = xi[j] if xi.dim() == 3 else xi
             if self.cfg.omni_walk:
                 ap = (a_exec_prev if a_exec_prev is not None else zero_a) if j == 0 else a_exec[j - 1]
-                s, sq, bce, logits = step_fn(s, a_exec[j], ap, xi_j, states[j + 1], done[j], refs[j].root_pos_w, refs[j].root_quat_w)
+                s, sq, bce, logits = step_fn(s, a_exec[j], ap, xi_j, states[j + 1], t_tgt[j], refs[j].root_pos_w, refs[j].root_quat_w)
             else:
-                s, sq, bce, logits = step_fn(s, a_exec[j], xi_j, states[j + 1], done[j], refs[j].root_pos_w, refs[j].root_quat_w)
+                s, sq, bce, logits = step_fn(s, a_exec[j], xi_j, states[j + 1], t_tgt[j], refs[j].root_pos_w, refs[j].root_quat_w)
             if pred_states is not None:
                 pred_states.append(s)
             total_state = total_state + sq.sum(-1).mean()
@@ -260,7 +264,7 @@ class WorldModel(nn.Module):
                 if j == 0:
                     err_first = nse
                 err_last = nse
-                acc_num += ((logits > 0).float() == done[j]).float().mean()
+                acc_num += ((logits > 0).float() == t_tgt[j]).float().mean()
         loss = total_state / k + self.cfg.term_loss_weight * total_term / k
         if need_fk:
             assert pred_states is not None
@@ -275,7 +279,7 @@ class WorldModel(nn.Module):
                     true_vel = tv.reshape(k, n, 2, 3)
                     true_cos = tc.reshape(k, n, 2)
                     true_sin = ts.reshape(k, n, 2)
-            with torch.set_grad_enabled(torch.is_grad_enabled() and (use_fk_loss or use_contact_loss)):
+            with torch.set_grad_enabled(torch.is_grad_enabled() and use_fk_loss):
                 pp, pv, pc, ps = fk_fn(s_pred_all.reshape(kn, -1))
                 pred_pos = pp.reshape(k, n, 2, 3)
                 pred_vel = pv.reshape(k, n, 2, 3)
@@ -311,7 +315,14 @@ class WorldModel(nn.Module):
                         z_rel = true_pos[..., 2] - (r_amp.unsqueeze(-1) if r_amp is not None else 0.0)
                         c_tgt = ((z_rel < 0.015) & (true_vel[..., 2].abs() < 0.20)).to(dtype=states.dtype)
                 with torch.set_grad_enabled(torch.is_grad_enabled() and use_contact_loss):
-                    c_logits = self._contact_logits_from_sole(s_pred_all, pred_pos, pred_vel, roughness_amp=r_amp)
+                    # Detach predicted dynamics/FK outputs so early random FootContactHead gradients
+                    # cannot corrupt a warm-started DynamicsMLP backbone.
+                    c_logits = self._contact_logits_from_sole(
+                        s_pred_all.detach(),
+                        pred_pos.detach(),
+                        pred_vel.detach(),
+                        roughness_amp=r_amp,
+                    )
                     c_bce = F.binary_cross_entropy_with_logits(c_logits, c_tgt)
                 if use_contact_loss:
                     loss = loss + self.cfg.contact_loss_weight * c_bce
