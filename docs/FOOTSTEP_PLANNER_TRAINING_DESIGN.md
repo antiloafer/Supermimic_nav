@@ -2,25 +2,27 @@
 
 > 中文概览见 [README.md](../README.md)。离散落脚点跟踪与机载局部规划器现状见 [FOOTSTEP_PLANNER.md](FOOTSTEP_PLANNER.md)。全向速度控制设计见 [LOCOMOTION.md](LOCOMOTION.md)。世界模型与方法细节见 [METHOD.md](METHOD.md)。实机部署参考见 [REAL_ROBOT_LEAN35KFS.md](REAL_ROBOT_LEAN35KFS.md)。
 
-> **状态提示**：**v1.1（基线与热启动路线同步版）**。基于仓库 Wave 1+2 / v3 变更（提交 `bc5d259..915b1fb`）、模块化 Pre-M0 / CLI 提交（`49e8a76`、`c5d1cc1`、`20b2d7a`、`03589c8`，含 `scripts/deploy/sim2sim.py`、`scripts/render_imagination.py` 与 `tests/test_footstep_eval_cli.py`）与模块化 **M0** 提交（`47ef9e3`、`4e0f25a`、`cccfd47`、`916a9bb`）完成基线同步，核心反映**默认热启动从 `free_walk_v2` 切换至通用 mimic 基座模型 `e11c_0220000`（Tier-A 仅 WM）**。完整保留 v1.0 `/grill-me` 全部分支 A–E 共 18 项决策的可追溯性，并在受影响条目中以 `[v1.1 同步]` 标注增量。Pre-M0 与 M0 均已完成并按模块提交，现就绪进入 **`M1`（`Gen 0a` / `Gen 0b`）** 训练。
+> **状态提示**：**v1.1（基线与热启动路线同步版）**。基于仓库 Wave 1+2 / v3 变更（提交 `bc5d259..915b1fb`）、模块化 Pre-M0 / CLI 提交（`49e8a76`、`c5d1cc1`、`20b2d7a`、`03589c8`，含 `scripts/deploy/sim2sim.py`、`scripts/render_imagination.py` 与 `tests/test_footstep_eval_cli.py`）、模块化 **M0** 提交（`47ef9e3`、`4e0f25a`、`cccfd47`、`916a9bb`）与模块化 **M1 代码管线**提交（`64ebc61`、`6f416f2`、`589203a`、`8f0f605`）完成基线同步，核心反映**默认热启动从 `free_walk_v2` 切换至通用 mimic 基座模型 `e11c_0220000`（Tier-A 仅 WM）**。完整保留 v1.0 `/grill-me` 全部分支 A–E 共 18 项决策的可追溯性，并在受影响条目中以 `[v1.1 同步]` 标注增量。Pre-M0 与 M0 均已完成并按模块提交；**`M1`（`LandabilityHead`）代码管线与离线验证已按模块提交（`[部分已完成]`），待运行 `Gen 0a`（60k `footstep_walk_v3`）与 `Gen 0b`（实仿采集 + `LandabilityHead_0`）真实训练**。
 >
 > **Pre-M0 修复同步（已按模块提交：`49e8a76` / `c5d1cc1` / `20b2d7a` / `03589c8`）**：全部 **4 项 HIGH（`H1–H4`）+ 16 项 MEDIUM（`M1–M16`）** 代码修复（含 2 项闭环 bug：`deploy/core.py` `vis_obj_rel_stance` 换脚系变换与 `planner/dcm_dcbf_qp.py` `closing_snap_steps` `zmp_td >= 0.0`）均已完成、验证并提交至本地 `main`（见 5.6 节，`#23, #26, #29, #32, #33, #41`）；Pre-M0 阶段 **`118/118` 测试跨 9 个套件全通过**（6 个 footstep 文件 **`82`** 个收集用例 + `test_free_walk_v2` `14` = `96`，另 `test_sampler` `14` + `test_amp_free_walk` `8` = `22`，含未设 `MUJOCO_GL` 环境）。关联文档 `docs/FOOTSTEP_PLANNER.md` 与 `README.md` 已同步更新 Pre-M0 状态。
 >
-> **M0 完成同步（已按模块提交：`47ef9e3` / `4e0f25a` / `cccfd47` / `916a9bb`）**：**M0 基础契约与数据管线全部完成、验证并提交至本地 `main`**（见 5.4 节）：纯 NumPy `planner/path_utils.py` + `planner/__init__.py` 导出与 GPU 批量 `envs/path_generator.py`（8 类路径族 + `EpisodePathTable`，`47ef9e3`）；终止行 `extra_state` + `ReplayBuffer.add` 回绕清零 + 可选 `sample_windows(..., include_extra_state=False)` 与纯实仿零同步 `data/step_outcome_buffer.py`（`StepOutcomeBuffer` / `StepOutcomeAccumulator`，`recorder.py` 默认关闭接线 `0 B`，`4e0f25a`）；`tests/test_step_outcome_buffer.py` 回归套件（`cccfd47`）；以及关闭审计全部 4 项 `LOW` 后续项（`916a9bb`）。**8 文件 `126/126` 回归测试全通过**（未设 `MUJOCO_GL`：6 个基线 footstep 文件 `82` + `test_step_outcome_buffer.py` `30` = **`112`** 个 footstep 用例，+ `test_free_walk_v2.py` `14` = **`126`**；`test_sampler.py` / `test_amp_free_walk.py` 保留 Pre-M0 历史记录未重跑），CUDA 零同步与零依赖子进程隔离全过，现就绪进入 **`M1`（`Gen 0a` / `Gen 0b`）**。
+> **M0 完成同步（已按模块提交：`47ef9e3` / `4e0f25a` / `cccfd47` / `916a9bb`）**：**M0 基础契约与数据管线全部完成、验证并提交至本地 `main`**（见 5.4 节）：纯 NumPy `planner/path_utils.py` + `planner/__init__.py` 导出与 GPU 批量 `envs/path_generator.py`（8 类路径族 + `EpisodePathTable`，`47ef9e3`）；终止行 `extra_state` + `ReplayBuffer.add` 回绕清零 + 可选 `sample_windows(..., include_extra_state=False)` 与纯实仿零同步 `data/step_outcome_buffer.py`（`StepOutcomeBuffer` / `StepOutcomeAccumulator`，`recorder.py` 默认关闭接线 `0 B`，`4e0f25a`）；`tests/test_step_outcome_buffer.py` 回归套件（`cccfd47`）；以及关闭审计全部 4 项 `LOW` 后续项（`916a9bb`）。M0 阶段 **8 文件 `126/126` 回归测试全通过**（未设 `MUJOCO_GL`：6 个基线 footstep 文件 `82` + `test_step_outcome_buffer.py` `30` = **`112`** 个 footstep 用例，+ `test_free_walk_v2.py` `14` = **`126`**；`test_sampler.py` / `test_amp_free_walk.py` 保留 Pre-M0 历史记录未重跑），CUDA 零同步与零依赖子进程隔离全过。
+>
+> **M1 代码落地同步（已按模块提交：`64ebc61` / `6f416f2` / `589203a` / `8f0f605`）**：**M1 `LandabilityHead` 完整代码管线已实现、经独立只读验证（`#14`）并按模块提交至 `main`**（见 5.2.5 与 5.4 节，2 个修改文件 `+68` 行 + 5 个新增文件 `+8,268` 行，总 `+8,336` 行，`170-D DynamicsMLP` / `FootContactHead` / `policy/nets.py` / `recorder.py` 零改动）：`config.py`（复导出 `LandabilityCfg` + `TrainConfig.landability`）+ `planner/__init__.py` + 纯 NumPy `planner/landability_np.py`（零 `torch`/`mjlab`/`mujoco`）+ `world_model/landability.py`（`71 -> 8` 独立头、`query_grid`、ONNX `ir_version = 9 / opset = 17` 与 `.npz` 导出，`64ebc61`）；纯 `real_sim` `world_model/landability_trainer.py`（`policy_ckpt_sha` 强校验防混用、`step_group_id` 分组防泄漏、默认排除推力步、post-hoc 温度缩放、6 桶分片评估与门禁报告，`6f416f2`）；`scripts/train/train_landability.py` CLI（`collect`/`train`/`eval`/`export`/`pipeline`，`589203a`）；以及 `tests/test_landability_head.py`（**27** 个收集用例 / 24 个 `def test_`，`8f0f605`）。`ruff check` 0 错误；**9 文件 `153/153` 回归测试全通过**（`env -u MUJOCO_GL`，`218.25 s`：8 个 footstep 文件 **`139`**［Pre-M0 `82` + M0 `30` + M1 `27`］ + `test_free_walk_v2.py` `14` = **`153`**；`test_sampler.py` / `test_amp_free_walk.py` 保留 Pre-M0 历史基线未重跑）；ONNX `IR=9 / opset=17`（`onnx.reference` 回退）与 NumPy 对齐 `max_abs_diff <= 1.192e-7 < 1e-5`；单线程 CPU 纯 NumPy 中位延迟 `B=1` `0.0549` / `0.0610 ms`、`B=3` `0.0697 ms`、`B=625` `0.7550 ms`、`query_grid 25×25` `0.9480 ms`；合成训练验证达标（`AUROC=0.9299 / ECE=0.0389 / HR_FPR=0.0163`）。**注意：`Gen 0a`（60k `footstep_walk_v3`）与 `Gen 0b` 全量实仿 `StepOutcomeBuffer` 采集及 `LandabilityHead_0` 真实训练尚未运行，`M1` 当前为 `[部分已完成]`**。
 
 ## v1.0 → v1.1 核心变动摘要
 
-| 维度 | v1.0 基线描述（`bc5d259`） | v1.1 现状与设计同步（`915b1fb` + Pre-M0 `49e8a76`–`03589c8` + M0 `47ef9e3`–`916a9bb`） | 影响章节 |
+| 维度 | v1.0 基线描述（`bc5d259`） | v1.1 现状与设计同步（`915b1fb` + Pre-M0 `49e8a76`–`03589c8` + M0 `47ef9e3`–`916a9bb` + M1 代码 `64ebc61`–`8f0f605`） | 影响章节 |
 |---|---|---|---|
 | **默认热启动路线** | Tier-B 继承 `free_walk_v2`（全量 WM + Policy + AMP，`phase1_end = 0.15`） | 切换为 **Tier-A 仅 WM 热启动**：默认从通用 mimic 基座 **`e11c_0220000`** 执行 `133 -> 170` Layer-0 手术（含摩擦缩放修正 `0.5*(0.50/0.45)`），新初始化 `FootstepWalkPolicy` 与 Twin `Critic`，`phase1_end = 0.25`、`ramp_end = 0.72`；AMP 与推力默认关闭；Tier-B 降为显式 `WARMSTART_FREE_CKPT` 可选项 | 2.1, 2.5, `D2`, 5.1, 5.4 |
 | **训练采样器** | 纯逐步 i.i.d. 程序化采样，无动力学过滤 | **`90%` 相关步态段（8 类 bout，4–12 步）** + `enforce_step_feasibility`（`dv <= 0.75 m/s`、DCM 偏移、摆动速拉长 `t_dur`）；`10%` 退回 i.i.d. `BOUT_MIXED_RANDOM`；仍缺全局路径、避障、`F_land` 反向防交叉与椭球校验；`self.plan` `14 -> 17` 键（`+125 MiB`） | 1, 2.1, 2.5, 5.2 |
 | **途中重目标 & 抗推重规划** | `rp * 0.20` 偏置概率、`pert_rad` 误作可达半径、i.i.d. 重采 `u_2`、`phi.mean()` bug；无推力重规划 | **4 项重目标修复全部落地**（离散均匀风险率、`raw_rad` 校验、平滑保留 `u_2`、逐 env `phi`）；新增 `replan_footstep_plan_on_push`（注意其绕过 `phi > 0.70` 锁） | 2.1, 5.6 |
 | **Critic / 奖励 / 终止** | `141-D` 单头 Critic（`12-D e_step_priv`、MSE）；20 项奖励；4 项终止（`root_tilt = 0.8` [`78.5°`]，无漏步终止） | **`213-D` Twin LayerNorm Critic**（`1024->512->256->1`，**`84-D e_step_priv`**，Smooth-L1 `beta = 1.0`，每 minibatch EMA `target_critic` `tau = 0.01`）；**23 项奖励**（+3 项、`imag_reward_min = -0.25`、`max_step_reward = 0.18`）；**6 项终止**（`root_tilt = 0.36` [`50.2°`]、新增 `footstep_td_miss = 0.30 m` 与 `undesirable_body_contact = 0.12 m`，仍无交叉腿终止） | 2.1, 2.3, `C1`, `D1`, 5.2 |
-| **世界模型 & 数据管线** | `k = 8 (0.16 s)`、无接触头、Adam 单组；`recorder` 存在 `done` 双标与终止行缺 `extra_state` | `170-D DynamicsMLP` 保持任务无关不变；v3 升级 **`k = 12 (0.24 s)`**、`AdamW (wd = 1e-4)` 双参数组、`soft_clamp_vel`、可微 FK 足端损失（`w = 2.0`）、**新增 `FootContactHead`（`75->64->64->2, w = 0.5`）**（`env._sm_foot_contacts` 接线与 `.detach()` 已于 `c5d1cc1` / `20b2d7a` `[已修复提交]`）；`recorder.py` 已修 `done` 双标，**`[已提交]` M0**（`4e0f25a` / `916a9bb`）已补齐终止行 `extra_state`、`ReplayBuffer.add` 回绕清零、可选 `sample_windows(..., include_extra_state=False)` 与默认关闭的纯实仿 `StepOutcomeBuffer`，并新增 `B1` `path_utils.py` / `path_generator.py`（`47ef9e3`） | 2.2, 2.3, 2.4, `B1`, `C3`, `C4`, 5.4, 5.6 |
+| **世界模型 & 数据管线** | `k = 8 (0.16 s)`、无接触头、Adam 单组；`recorder` 存在 `done` 双标与终止行缺 `extra_state` | `170-D DynamicsMLP` 保持任务无关不变；v3 升级 **`k = 12 (0.24 s)`**、`AdamW (wd = 1e-4)` 双参数组、`soft_clamp_vel`、可微 FK 足端损失（`w = 2.0`）、**新增 `FootContactHead`（`75->64->64->2, w = 0.5`）**（`env._sm_foot_contacts` 接线与 `.detach()` 已于 `c5d1cc1` / `20b2d7a` `[已修复提交]`）；`recorder.py` 已修 `done` 双标，**`[已提交]` M0**（`4e0f25a` / `916a9bb`）补齐终止行 `extra_state`、`ReplayBuffer.add` 回绕清零、可选 `sample_windows(..., include_extra_state=False)` 与默认关闭的纯实仿 `StepOutcomeBuffer`，新增 `B1` `path_utils.py` / `path_generator.py`（`47ef9e3`）；**`[M1 代码已提交]`**（`64ebc61` / `6f416f2` / `589203a`）新增独立机载可观测 `world_model/landability.py`（`71 -> 8`）、`world_model/landability_trainer.py`（纯 `real_sim`）、纯 NumPy `planner/landability_np.py` 与 `scripts/train/train_landability.py`，与 `DynamicsMLP` / `FootContactHead` 完全解耦 | 2.2, 2.3, 2.4, `B1`, `C1–C4`, 5.2, 5.4, 5.6 |
 | **想象展开闭环** | 开环 `rollout_footstep_horizon`（`has_live_soles = False`），列为 M3 待办 | 默认 `goal_rollout_fn = None` **已实现闭环预测足底 SE(2) 重锚定**（`ImagStep.step_footstep_closed_loop`）；仅自定义 `goal_rollout_fn != None` 走旧开环 `_step_footstep_walk` | 2.1, 2.2, `D3`, 5.3, 5.4 |
 | **机载规划 / 部署 / 桥** | A* `2.5 ms`、较宽旧边界（`0.42/0.38/0.48/1.80`）；`jacobian_reg_sing = 0.06`；单槽 shm | `2cc5003` **已收紧 `planner/` 边界**、A* 预算降至 **`0.85 ms`**（定向双足凸包 DS DCM、可选 `async_astar`；`49e8a76` 统一 `0.15 m` 反向防交叉后默认原语 108→106 个）、后向归一化 QP；`stance_estimator` `jacobian_reg_sing = 5e-4`；`g1_bridge` v2 64 槽 ring 及 C/Python 封装（`49e8a76`）；`sim2sim.py`/`render_imagination.py` 已提交（`03589c8`） | 2.1, `B4`, `E1`, 5.2, 5.6 |
-| **Gen 0 路线（`D2`）** | 直接复用 60k `footstep_walk_v2` 检查点 | 拆分为 **Gen 0a**（基于 `e11c_0220000` 训出 `footstep_walk_v3`）+ **Gen 0b**（基于 `footstep_walk_v3` 采集 `StepOutcomeBuffer` 与训 `LandabilityHead_0`，**禁止混用 v2/v3 标签**）；明确 `footstep_walk_v2` `.pt` **不可**在 v3 `--resume` | 2.5, `D2`, 5.1, 5.4 |
-| **测试基线 & 审计发现** | 5 文件 43 个测试 | **7 个 footstep 文件 112 个收集用例**（原 `915b1fb` 基线 64 个、2 项失败；Pre-M0 6 文件 `82/82` + M0 新增 `test_step_outcome_buffer.py` `30/30` = **`112/112`**，+ `test_free_walk_v2.py` `14/14` = **8 文件 `126/126` `[已完成提交]`**，未设 `MUJOCO_GL`；*另 `test_sampler` `14` + `test_amp_free_walk` `8` = `22` 为 Pre-M0 历史基线，未在 M0 后重跑*）；**Pre-M0 4 HIGH + 16 MEDIUM（`49e8a76`–`03589c8`）与 M0（`47ef9e3`–`916a9bb`，含 4 项审计 `LOW` 关闭）均已按模块提交** | 2.5, `E2`, 5.4, 5.5, 5.6 |
+| **Gen 0 路线（`D2`）** | 直接复用 60k `footstep_walk_v2` 检查点 | 拆分为 **Gen 0a**（基于 `e11c_0220000` 训出 `footstep_walk_v3`）+ **Gen 0b**（基于 `footstep_walk_v3` 采集 `StepOutcomeBuffer` 与训 `LandabilityHead_0`，**禁止混用 v2/v3 标签**）；明确 `footstep_walk_v2` `.pt` **不可**在 v3 `--resume`。**`[M1 部分已完成]`**：`Gen 0b` CLI 管线（`train_landability.py` `collect`/`train`/`eval`/`export` 与 `policy_ckpt_sha` 防混用校验）已提交（`64ebc61`–`589203a`），**`Gen 0a` 60k 与 `Gen 0b` 真实实仿采集训练尚未运行** | 2.5, `D2`, 5.1, 5.4, 5.5 |
+| **测试基线 & 审计发现** | 5 文件 43 个测试 | **8 个 footstep 文件 139 个收集用例**（原 `915b1fb` 基线 64 个、2 项失败；Pre-M0 6 文件 `82/82` + M0 `test_step_outcome_buffer.py` `30/30` + M1 `test_landability_head.py` `27/27` = **`139/139`**，+ `test_free_walk_v2.py` `14/14` = **9 文件 `153/153` PASSED**，`218.25 s`，`env -u MUJOCO_GL`；*另 `test_sampler` `14` + `test_amp_free_walk` `8` = `22` 为 Pre-M0 历史基线，未在 M0/M1 后重跑*）；**Pre-M0 4 HIGH + 16 MEDIUM（`49e8a76`–`03589c8`）、M0（`47ef9e3`–`916a9bb`，含 4 项审计 `LOW` 关闭）与 M1 代码管线（`64ebc61`–`8f0f605`，`ruff 0` 错误，真实训练待运行）均已按模块提交** | 2.5, `E2`, 5.4, 5.5, 5.6 |
 
 ---
 
@@ -39,7 +41,7 @@
 
 ## 2. 代码库现状基线与直接回答（Current Baseline & Direct Answers）
 
-> 本节基于对提交 `915b1fb`（`bc5d259..915b1fb`，Wave 1+2 / v3）及当时未暂存文件（`scripts/deploy/sim2sim.py`、`scripts/render_imagination.py`，现已于 `03589c8` 提交）的历史只读审计整理；所有路径相对于仓库根目录，行号对应 `915b1fb` 审计基线（后续已按模块提交的 Pre-M0 修复、M0 完成提交 `47ef9e3`–`916a9bb` 及最新 8 文件 `126/126` 测试结果见顶部状态横幅、2.5 节测试表、5.4 节与 5.6 节）。
+> 本节基于对提交 `915b1fb`（`bc5d259..915b1fb`，Wave 1+2 / v3）及当时未暂存文件（`scripts/deploy/sim2sim.py`、`scripts/render_imagination.py`，现已于 `03589c8` 提交）的历史只读审计整理；所有路径相对于仓库根目录，行号对应 `915b1fb` 审计基线（后续已按模块提交的 Pre-M0 修复、M0 完成提交 `47ef9e3`–`916a9bb`、M1 代码管线提交 `64ebc61`–`8f0f605` 及最新 9 文件 `153/153` 测试结果见顶部状态横幅、2.5 节测试表、5.4 节与 5.6 节）。
 
 ### 2.1 当前 `footstep-walk` 采样、热启动与规划现状
 
@@ -330,11 +332,12 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 - **`FootstepWalkCommand` 与 `ReplayBuffer.extra_state` 显存基线**：`FootstepWalkCommand`（`footstep_sampler.py:2312-3020`，构建于 `tracking_env_cfg.py:194-216`）对外暴露 `goal`、`current_step_targets()`、`imagination_state_view()`、`set_curriculum()`、`replan_on_push()`、`forced_g_step` 与 `metrics`。**显存警示**：`self.plan` 写入 `ReplayBuffer.extra_state`（`recorder.py:137-145, 165`, `replay_buffer.py:167-170`），Wave 1+2 已从 14 键扩至 **17 键**（新增 `bout_type/bout_rem/bout_cmd` 占 **`+125 MiB`** @ `4096 × 1000`）；新增路径信息务必使用紧凑 episode 索引表而非直接平铺。
 - **想象注入钩子 `goal_rollout_fn`**：`imagine(..., footstep_walk=True, goal_rollout_fn=...)`（`imagination/rollout.py:331, 442-446`, `imagination/policy_trainer.py:111, 265, 300`, `training/loop.py:533`）仍保留，但如 2.2 节所述，传入 `goal_rollout_fn` 当前会回退到旧开环 `_step_footstep_walk`；M3 需为外部 `K = 4` 采样器提供闭环重锚定接口。
 - **部署/Sim2Sim 接口与零依赖隔离硬约束**：`FootstepGoalSource`（`deploy/core.py:590-1593`）支持自定义 `planner`（`:613`）、`set_footstep_queue()`（`:1006`）或 `set_external_g_step()`（`:1033`）。子进程隔离测试要求：
-  - `supermimic.planner`（`tests/test_local_planner.py:67`）、`supermimic.planner.path_utils`（`[M0 已提交 47ef9e3 / cccfd47]`，`tests/test_step_outcome_buffer.py:2498`）与 `supermimic.deploy.core`（`tests/test_footstep_deploy_e2e.py:167`）：**零导入 `torch` / `mjlab` / `mujoco`**；
+  - `supermimic.planner`（`tests/test_local_planner.py:67`）、`supermimic.planner.path_utils`（`[M0 已提交 47ef9e3 / cccfd47]`，`tests/test_step_outcome_buffer.py:2498`）、`supermimic.planner.landability_np`（`[M1 已提交 64ebc61 / 8f0f605]`，`tests/test_landability_head.py:1799`）与 `supermimic.deploy.core`（`tests/test_footstep_deploy_e2e.py:167`）：**零导入 `torch` / `mjlab` / `mujoco`**；
   - `supermimic.deploy.stance_estimator`（`tests/test_stance_estimator.py:60`）：`[已修复提交 49e8a76]` `:65` 已补检 `mujoco`（零导入 `torch` / `mjlab` / `mujoco`，见 5.6 节）；
   - `supermimic.data.step_outcome_buffer`（`[M0 已提交 4e0f25a / cccfd47]`，`tests/test_step_outcome_buffer.py:2498`）：**零导入 `mjlab` / `mujoco`**（`src/supermimic/envs/path_generator.py` 经 AST 验证零 `mjlab` / `mujoco` 导入）；
+  - `supermimic.world_model.landability`、`supermimic.world_model.landability_trainer` 与 `scripts/train/train_landability.py` 顶层导入（`[M1 已提交 64ebc61 / 6f416f2 / 589203a / 8f0f605]`，`tests/test_landability_head.py:1799`）：**零导入 `mjlab` / `mujoco`**（`collect` 子命令按需延迟导入且严格先于 `supermimic.data.recorder` 导入 `supermimic.envs`）；
   - `scripts/deploy/sim2sim.py`（`tests/test_footstep_eval_cli.py:85-95`）：**零导入 `torch` / `mjlab`**（自身需 `import mujoco` 跑 1 kHz 物理仿真）。
-  - 学习型采样器与 `LandabilityHead` 上机/入 `sim2sim` 须采用 **ONNX（IR <= 9，对齐 `deploy/export.py:573-585`）或纯 NumPy** 推理。
+  - 学习型采样器与 `LandabilityHead` 上机/入 `sim2sim` 须采用 **ONNX（IR <= 9，对齐 `deploy/export.py:573-585`）或纯 NumPy** 推理（`LandabilityHead` 已于 `64ebc61` 验证 ONNX `ir_version = 9 / opset = 17` 与纯 NumPy `.npz` 导出）。
 
 #### 磁盘检查点与 v3 兼容性矩阵
 
@@ -355,9 +358,9 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 > [!IMPORTANT]
 > **`footstep_walk_v2` 不可 `--resume` 警示**：`footstep_walk_v2` 的 `FootstepWalkPolicy` 权重/ONNX 因 `17-D g_step` 不变仍与 v3 形状兼容，**但其 `.pt` 检查点绝对不能在 v3 `Trainer` 中直接 `--resume`**——缺少 `WM.contact_head`、`Critic` 架构不匹配（`141 -> 512 -> 256` 单头 vs `213 -> 1024 -> 512 -> 256` Twin + LayerNorm）、缺少 `target_critic`，且优化器参数组数不匹配（1 组 Adam vs 2 组 AdamW）。`data/library/amp_loco_v2.pt`（490.6 MB）与 `loco_v1_compact.pt`（586.6 MB）已在磁盘就绪。
 
-#### 回归测试基线（共 **112 个收集用例** / 7 个 footstep 测试文件；8 文件合跑 **126/126**，`[已完成提交]`）
+#### 回归测试基线（共 **139 个收集用例** / 8 个 footstep 测试文件；9 文件合跑 **153/153**，`[已完成提交]`）
 
-| 测试文件 | 收集用例数（`def test_`） | 默认运行（未设 `MUJOCO_GL`） | `MUJOCO_GL=egl` | 零依赖隔离测试行 |
+| 测试文件 | 收集用例数（`def test_`） | 默认运行（`env -u MUJOCO_GL`） | `MUJOCO_GL=egl` | 零依赖隔离测试行 |
 |---|---:|---|---|---|
 | `tests/test_footstep_walk.py` | **25** (25) | **25 PASSED** | — | — |
 | `tests/test_local_planner.py` | **15** (14, 1×param 2) | **15 PASSED** | — | `:67`（`torch,mjlab,mujoco`） |
@@ -366,10 +369,11 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 | `tests/test_stance_estimator.py` | **15** (15) | **15 PASSED** | — | `:60`（**`:65` 已补 `mujoco`**） |
 | `tests/test_footstep_v3_integration.py` *（`915b1fb` 新增）* | **16** (15, 1×param 2) | **16 PASSED** | — | — |
 | `tests/test_step_outcome_buffer.py` *（M0 `cccfd47` 新增，`916a9bb` 增至 30）* | **30** (29, 1×param 2) | **30 PASSED**（`[已完成提交]`） | — | `:2498`（`planner/path_utils`: `torch,mjlab,mujoco`；`step_outcome_buffer`: `mjlab,mujoco`；`path_generator` AST） |
-| **Footstep 小计（7 文件）** | **112** (109) | **112 PASSED, 0 FAILED** | — | 5 个隔离测试函数 |
-| *参考：Pre-M0 基线 6 个 footstep 文件（原 `915b1fb` 5 文件 77）* | **82** (80) | **82 PASSED, 0 FAILED** | **82 PASSED, 0 FAILED** *(Pre-M0)* | 4 个子进程测试 |
-| *相关：`tests/test_free_walk_v2.py`* | **14** (11) | **14 PASSED**（含 `0.50/0.45` `mu` 校验；与上 7 文件 8 套件合跑合计 **`126/126`**，`207.51 s`） | — | — |
-| *历史 Pre-M0 附加回归：`test_sampler.py` + `test_amp_free_walk.py`* | **22**（`14 + 8`） | **22 PASSED**（**Pre-M0 历史基线，未在 M0 后重跑**；Pre-M0 时 9 套件共 `118/118`） | — | — |
+| `tests/test_landability_head.py` *（M1 `8f0f605` 新增）* | **27** (24, 1×param 4) | **27 PASSED**（`[已完成提交]`） | — | `:1799`（`planner/landability_np`: `torch,mjlab,mujoco`；`world_model.{landability,landability_trainer}` 与 `train_landability.py` 顶层: `mjlab,mujoco`） |
+| **Footstep 小计（8 文件）** | **139** (133) | **139 PASSED, 0 FAILED** | — | 6 个隔离测试函数 |
+| *参考：M0 7 文件（Pre-M0 6 文件 82 / 原 `915b1fb` 5 文件 77）* | **112** (109) | **112 PASSED, 0 FAILED** | **82 PASSED** *(Pre-M0 6 文件)* | 5 个隔离测试函数 |
+| *相关：`tests/test_free_walk_v2.py`* | **14** (11) | **14 PASSED**（含 `0.50/0.45` `mu` 校验；与上 8 文件 9 套件合跑合计 **`153/153`**，`218.25 s`，`env -u MUJOCO_GL`） | — | — |
+| *历史 Pre-M0 附加回归：`test_sampler.py` + `test_amp_free_walk.py`* | **22**（`14 + 8`） | **22 PASSED**（**Pre-M0 历史基线，未在 M0/M1 后重跑**；Pre-M0 时 9 套件共 `118/118`） | — | — |
 
 - `tests/test_footstep_eval_cli.py`（已于 `03589c8` 提交）原 2 项失败**均已修复提交**（`#29, #33`）：(1) `H3` `sim2sim.py` 向 `core.step` 与 `ingest_foot_imu` 统一传入仿真时钟 `float(rob.d.time)`，`dorsal_imu_active_frac > 0.5`；(2) `M16` 将 `os.environ.setdefault("MUJOCO_GL", "egl")` 提前至文件顶部 `load_g1_model` / `mujoco` 导入之前，无须手动预设 `MUJOCO_GL` 即可通过。（注：7 文件合跑时 `test_local_planner.py::test_dcbf_moving_obstacle_emergency_capture_stop_and_runtime` 曾偶发一次 CPU 竞争抖动 `p99 = 7.54 ms >= 6.0 ms`，单独重跑 `15/15` 通过，3 次隔离计时 `med = 1.36–1.56 ms, p99 = 4.41–4.73 ms`，`#33`。）
 
@@ -420,20 +424,21 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 - [x] 已定 **C1. “可落地”语义定义**
   - **选定方案**：**策略条件化的多维动力学安全可跟踪（不含障碍物）**。2D 动/静态障碍物在外部与 `DynamicObstacleTube` 解析求交，保持世界模型侧障碍无关与任务无关。
   - **覆盖指标与硬边界**：落地 XY/yaw 误差、峰值倾角 `<= ~20°`（对齐真机保护）、支撑滑移、力矩/关节速度裕度、DCM 裕度与不跌倒，并叠加解析双向防交叉（`F_stance + F_land`）与椭球硬边界。
-  - *`[v1.1 同步]`*：真实环境虽已将 `root_tilt` 收紧至 **`50.2°`（`0.36`）** 并新增 **`footstep_td_miss = 0.30 m`** 与 **`undesirable_body_contact = 0.12 m`**，但仍显著宽于真机 `~20°` 与 `0.05 m` 落地精度要求，且 `TerminationHead` 存在 4-D 混叠，因此 `C1` 多维裕度语义依然必要。
+  - *`[v1.1 同步 · M1 代码已提交 64ebc61]`*：真实环境虽已将 `root_tilt` 收紧至 **`50.2°`（`0.36`）** 并新增 **`footstep_td_miss = 0.30 m`** 与 **`undesirable_body_contact = 0.12 m`**，但仍显著宽于真机 `~20°` 与 `0.05 m` 落地精度要求，且 `TerminationHead` 存在 4-D 混叠，因此 `C1` 多维裕度语义依然必要。`world_model/landability.py` 与 `planner/landability_np.py`（`check_step_kinematics_batch_np` 双向 `0.15 m` 防交叉 + 非对称 `dpsi` `[-0.22, +0.45]` + `1.35` 椭球，与 `spatiotemporal_astar.check_step_kinematics` 全量对齐）已实现该无障碍物多维语义。
 - [x] 已定 **C2. 可落地区域输出表征**
   - **选定方案**：**连续查询式多指标预测头**：`f(obs_state, xi_hat, mode, phi, u_1, T_1, [u_2, stop]) -> [P(feasible), e_land_xy, e_land_yaw, peak_tilt, max_slip, torque_ratio, e_dcm, p_fall]`。
   - **优势**：对连续 `(dx, dy, dpsi, T_1)` 平滑可微、每步具备稠密回归监督、真机安全阈值可在线调节而无需重训；需要显式 2D 可落地热力图时，可单次 batch 扫网格（如 `25 × 25`）直接输出用于可视化与调试。
+  - *`[M1 代码已提交 64ebc61 / 6f416f2]`*：`LandabilityHead` 与 `NumpyLandabilityHead` 已实现 `71 -> 8` 映射（前 6 项 `softplus` 非负裕度、`p_fall` raw-logit BCE、标量温度缩放、`has_u2_mask = 0` 经 `where` 实现 `0.0` 差值与 `0.0` 梯度、对 `(dx_1, dy_1, dpsi_1, T_1)` 平滑可微，以及 `query_grid` `25 × 25` 热力图接口）；`recompute_feasible_labels` / `predicted_feasible_from_margins` 支持推理期免重训在线调阈。
 - [x] 已定 **C3. 监督标签与 `ReplayBuffer` 改造**
   - **选定方案**：**纯实仿真值监督（不做 WM 反事实增广，零 WM 误差污染）**：
     - 在 `recorder.py` 中新增轻量 **`StepOutcomeBuffer`**，为每个并行 env 维护步内累计器，在落地或终止时记录 `phi = 0` 及途中随机 `phi ∈ (0, 0.65]` 起点快照，并标注 `pushed_in_step` 隔离随机推力步。
     - 补齐 `ReplayBuffer` 终止行缺失的 `extra_state`；接线真实 MuJoCo 足底接触标志。
     - 配合少量实仿边界/激进步探索提供无幻觉的真实负样本。
-  - *`[v1.1 同步 · M0 已提交]`*：**`done` 双标 bug 已修复**，真实 **`env._sm_foot_contacts`** 已于 `c5d1cc1` 接线（`M1`）；**M0 改造已全部 `[已提交]`**（`4e0f25a` / `cccfd47` / `916a9bb`）：补齐 `ReplayRecorder.record_pre_reset` 终止行 `extra_state`（含 `replan_on_push` 实时视图与 `prev_extra` 回退）、`ReplayBuffer.add` 回绕清零、`sample_windows(..., include_extra_state=False)` 可选暴露，以及纯实仿零同步 `src/supermimic/data/step_outcome_buffer.py`（`StepOutcomeBuffer` / `StepOutcomeAccumulator`）与 `recorder.py` 默认关闭接线（`tests/test_step_outcome_buffer.py` `30/30`）。
+  - *`[v1.1 同步 · M0 / M1 代码已提交]`*：**`done` 双标 bug 已修复**，真实 **`env._sm_foot_contacts`** 已于 `c5d1cc1` 接线（`M1`）；**M0**（`4e0f25a` / `cccfd47` / `916a9bb`）已补齐终止行 `extra_state`、`ReplayBuffer.add` 回绕清零、`sample_windows(..., include_extra_state=False)` 与纯实仿零同步 `data/step_outcome_buffer.py`（`recorder.py` 默认关闭接线，`tests/test_step_outcome_buffer.py` `30/30`）；**M1**（`6f416f2` / `589203a`）在 `LandabilityTrainer`、无损多 buffer 合并 `load_and_merge_step_outcome_buffers`（无 `allow_sha_mismatch`）与 `train_landability.py` 中贯通强制 `label_source == "real_sim"` 与同 `policy_ckpt_sha` 校验，并支持 `--boundary-explore-ratio 0.20` 实仿边界探索采集（**真实全量 `Gen 0b` 采集待运行**）。
 - [x] 已定 **C4. 模块挂载方式**
   - **选定方案**：**保持现有 `170-D DynamicsMLP` 任务无关不变**，在 `world_model/` 下外挂独立、**机载可观测**的 **`LandabilityHead`**。
   - **输入与复用**：输入含本体低维动力学、下半身关节 `q_legs / dq_legs`、`mode / phi / T_rem` 与 `xi_hat[0:6]`（训练期对真值 `xi[0:6]` 加噪/dropout 对齐），由 `StepOutcomeBuffer` 独立训练；训练期评估与部署期 `M_mode = 3` 候选排序共用同一模块，支持 **ONNX（IR <= 9）或纯 NumPy** 导出。
-  - *`[v1.1 同步]`*：v3 已将 `footstep_walk` WM 拟合窗口升级至 **`k = 12`（`0.24 s`）** 并新增 `FootContactHead`（`75 -> 2` 二值接触，仍保持 `170-D DynamicsMLP` 输入布局与 `133 -> 170` 通用基座热启动完全兼容）；`LandabilityHead` 保持与 `FootContactHead` 及 `DynamicsMLP` 解耦，避免反传梯度干扰热启动动力学主干。
+  - *`[v1.1 同步 · M1 代码已提交 64ebc61]`*：v3 已将 `footstep_walk` WM 拟合窗口升级至 **`k = 12`（`0.24 s`）** 并新增 `FootContactHead`（`75 -> 2` 二值接触，仍保持 `170-D DynamicsMLP` 输入布局与 `133 -> 170` 通用基座热启动完全兼容）；已提交的 `world_model/landability.py`、`world_model/landability_trainer.py` 与纯 NumPy `planner/landability_np.py` 经 AST 与运行时验证与 `FootContactHead` 及 `DynamicsMLP` 完全解耦（`xi_hat[0:6]` 加噪/dropout 仅在 `LandabilityHead.forward_raw` 训练态单源施加），并验证 ONNX `ir_version = 9 / opset = 17` 与纯 NumPy `.npz` 导出。
 
 ### Branch D：动力学感知采样器训练与共训
 
@@ -450,6 +455,7 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
     - **`Gen 2+`**：以 `70 / 20 / 10` 混合配比微调/迭代 `Policy_g + WM_g + LandabilityHead_g`；**每代独立门禁验收**。
     - **防坍缩三重锁**：固定约 `20%` 边界探索 + 强路径弧长推进/`v_ref` 匹配奖励 + 多模态熵正则。
     - *历史 `footstep_walk_v2` 角色*：仅作为离线管线烟测或 `sim2sim` 历史对照基线，不再作为 v3 主线 `Gen 0` 训练起点（且 `.pt` 不可 `--resume`）。
+  - *`[M1 部分已完成 · 64ebc61–8f0f605]`*：`Gen 0b` 采集/训练/校准/评估/导出管线（`scripts/train/train_landability.py`）已提交，全链路强制同 `policy_ckpt_sha` 防混用（加载 v2 仅直载 `Policy` 权重用于烟测、打印醒目 stderr `WARNING` 并独立记录 SHA，`--strict-v3` 直接拒绝）；**`Gen 0a` 60k `footstep_walk_v3` 与 `Gen 0b` 真实实仿采集训练均尚未运行**。
 - [x] 已定 **D3. OOD 防护、时域鸿沟与真值验证**
   - **选定方案**：**短时域 WM 展开 + 终端 `target_critic V_H` + 远端解析打分 + 信赖域 + 周期性真仿校验**：
     - WM 展开保持短时域 **`H = 36`（`0.72 s`）** 覆盖 `u_1 ~ u_2`，并在落地切换时使用**基于预测足底的 SE(2) 重锚定**；末端用冻结 **EMA Twin `target_critic V_H`** 截断。
@@ -472,9 +478,10 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
     - `LandabilityHead` 指标：AUROC `>= 0.88`、ECE `<= 0.05`，并严格控制高危倾覆（`peak_tilt > 20°` 或跌倒）假阳性率。
     - 推理延迟：机载 CPU 下 ONNX（IR <= 9）或纯 NumPy 的 `Sampler + LandabilityHead` 合计保持 **`< 1.5 ms` 硬上限**（`[v1.1 同步]` 鉴于 `2cc5003` 已将 `A*` 预算压至 **`0.85 ms`** 且提供可选 `async_astar=True`，同步增设 **`< 0.85 ms` 进取目标 [stretch target]**，确保同步模式下不劣于现行 `A* + QP`）。
     - 采样器离线质量：校验几何双向防交叉/椭球与 DCM 合法率、路径跟踪偏差及 `M_mode = 3` 多模态多样性。
+  - *`[M1 代码/合成门禁已验证 · 64ebc61–8f0f605]`*：合成训练烟测（`2000` 步 `(64,64)`）达 `AUROC = 0.9299`、`ECE = 0.0389`、`high_risk_fpr = 0.0163`（`T = 1.474`）；默认 `(128,128)` `silu` ONNX `ir_version = 9 / opset = 17`（`onnx.reference` 回退）与 NumPy `.npz` 对齐 `max_abs_diff <= 1.192e-7 < 1e-5`；单线程 CPU 纯 NumPy 中位延迟 `B=1` `0.0549`（1D）/ `0.0610`（2D）`ms`、`B=3` `0.0697 ms`、`B=625` `0.7550 ms`、`query_grid 25×25` `0.9480 ms`（为 `Sampler` 留出充裕预算）。**真实 `Gen 0b` `LandabilityHead_0` 的 AUROC/ECE 门禁待 `Gen 0a` 完成后实测**。
 - [x] 已定 **E2. 端到端 `footstep-walk` 与 `sim2sim` `footstep_gate` 指标**
   - **选定方案**：在 1 kHz torque-PD `scripts/deploy/sim2sim.py --cmd footstep`（`footstep_gate`，含 `estimator` 闭环、动态障碍、`rough_flat`/split-`μ` 与 `1.0 m/s` 侧推）新增路径跟随 profile，要求路径完成率、落地位置/偏航误差、越界倾角（`> 20°`）率与抗扰恢复率全面优于基线；同时现有回归测试与子进程零依赖隔离测试全通过。
-  - *`[v1.1 同步]`*：**主对照基线更新为 `footstep_walk_v3 + A*`**（`footstep_walk_v2 + A*` 保留为历史对照参考；抗推力子项要求 `v3` 已启用 `ENABLE_PUSH=1` 课程）；现有 footstep 测试基线更新为 **7 文件 112 个收集用例**（`[已完成提交]` 6 个 Pre-M0 基线文件 `82/82` + M0 新增 `test_step_outcome_buffer.py` `30/30` = **`112/112`**，含 `test_free_walk_v2.py` `14/14` 共 **8 文件 `126/126` 通过**，未设 `MUJOCO_GL`）。
+  - *`[v1.1 同步]`*：**主对照基线更新为 `footstep_walk_v3 + A*`**（`footstep_walk_v2 + A*` 保留为历史对照参考；抗推力子项要求 `v3` 已启用 `ENABLE_PUSH=1` 课程）；现有 footstep 测试基线更新为 **8 文件 139 个收集用例**（`[已完成提交]` Pre-M0 6 文件 `82/82` + M0 `test_step_outcome_buffer.py` `30/30` + M1 `test_landability_head.py` `27/27` = **`139/139`**，含 `test_free_walk_v2.py` `14/14` 共 **9 文件 `153/153` 通过**，`218.25 s`，`env -u MUJOCO_GL`）。
 - [x] 已定 **E3. 阶段性里程碑与最小 MVP**
   - **选定方案**：采用 **`M0 -> M4` 渐进式实施路线**（见第 5.4 节），每阶段设独立退出门禁；**`scripts/deploy/bridge/g1_runner_bridge.py` 真机桥接留作后续独立任务**（注：`g1_bridge` v2 环形缓冲的 Python 绑定缺口归档在 5.6 节，上机前须补齐）。
 
@@ -491,16 +498,16 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 | 5 | Branch B / `B2` | 采样器输入状态 | 低维机载可观测动力学状态（`30–38 D`，`F_stance` 系：`e_mode`, `sin/cos(π·phi)`, `T_rem`, 摆动脚位姿/速度, 活跃 `u_1`, 骨盆位姿, `v_com_xy`, `xi_dcm_xy`, `proj_grav`, `ang_vel_b`）+ 可选 `xi_hat[0:6]`（来自 `Policy.aux_contact_head`，加噪/dropout 对齐）；不绑定 `z_adapt`；RL Critic 可用特权 `s(71) + xi(41) + e_step_priv(84)` | 放弃“纯几何无动力学”“直接喂入 `z_adapt` / `1395-D obs_hist`”（`z_adapt` 随策略重训漂移）与“推理期用特权 `xi`” | 采样器网络与特征构建, `policy/nets.py`（`aux_contact_head`）, `deploy/core.py`, `deploy/stance_estimator.py` |
 | 6 | Branch B / `B3` | 输出形式、时域与 `g_step` 兼容 | 一次性并行输出 `K = 4` 步链式相对步序 `(dx, dy, cos/sin dpsi, T_k, stop_logit)` + 多模态高斯头（`M_mode = 3`）；退出 `DS-stop` 附首摆脚 `L/R` logit；`phi > 0.65` 硬锁 `u_1`；**严格保持 `17-D g_step` 不变** | 放弃“1–2 步输出”“单峰确定性输出”（左右绕障平均穿障）与“Diffusion 重型头”；不改 `g_step` 保策略权重/ONNX 与测试兼容 | 采样器输出头, `envs/footstep_sampler.py`, `planner/dcm_dcbf_qp.py`, `deploy/core.py`, `tests/test_footstep_walk.py` |
 | 7 | Branch B / `B4` | `sampler` vs `planner` 边界统一 | 以纯 NumPy `planner/types.py` 为单一事实源，收紧对齐 `dx ∈ [-0.22, +0.38]`, `\|dy\| ∈ [0.15, 0.36]`, `sign_y * dpsi ∈ [-0.22, +0.45]`, `V_SWING_MAX = 1.10`，双端统一双向防交叉 + 椭球校验。**`[已修复提交 49e8a76 / c5d1cc1 / 03589c8]`** 已完成 `footstep_sampler.py` 导入、`0.15 m` 统一、采样器反向/椭球校验、常量导出与 CLI 非对称 `dpsi` 修复 | 放弃放宽训练采样器迁就旧 `planner/`；放弃以 `footstep_sampler.py` 为事实源（会破坏零 `torch` 隔离） | `planner/types.py`, `planner/__init__.py`, `planner/spatiotemporal_astar.py`, `planner/dcm_dcbf_qp.py`, `planner/terminal_stance.py`, `envs/footstep_sampler.py`, `sim2sim.py`, `render_imagination.py` |
-| 8 | Branch C / `C1` | “可落地”语义定义 | **策略条件化的多维动力学安全可跟踪（不含障碍物）**：落地 XY/yaw 误差、峰值倾角 `<= ~20°`、滑移、力矩/速度裕度、DCM 裕度与不跌倒 + 双向防交叉/椭球硬边界；2D 障碍外部解析求交。**`[v1.1 同步]`** 环境已收紧 `root_tilt = 50.2°` 并增 `td_miss = 0.30 m` / `body_contact = 0.12 m`，但仍远宽于真机保护且 `TerminationHead` 存在 4-D 混叠 | 放弃“障碍物并入 WM 可落地语义”与“仅依赖 `TerminationHead` 跌倒” | `world_model/`（`LandabilityHead`）, `planner/types.py`, `planner/dcm_dcbf_qp.py`, `envs/mdp/rewards.py` |
-| 9 | Branch C / `C2` | 可落地区域输出表征 | **连续查询式多指标预测头**：`f(obs_state, xi_hat, mode, phi, u_1, T_1, [u_2, stop]) -> [P(feasible), e_land_xy, e_land_yaw, peak_tilt, max_slip, torque_ratio, e_dcm, p_fall]`；支持 `25 × 25` batch 扫网格输出热力图 | 放弃“纯二分类”“固定 2D 网格输出”与“单一凸包/椭球包络” | `world_model/`（`LandabilityHead`）, 采样器训练损失与可视化工具, `deploy/core.py` |
-| 10 | Branch C / `C3` | 监督标签与 `ReplayBuffer` 改造 | **纯实仿真值监督（零 WM 反事实增广）**：`data/step_outcome_buffer.py` 实现 `StepOutcomeBuffer` / `StepOutcomeAccumulator`（`phi = 0` + 离散量化随机 `phi ∈ (0, 0.65]` 快照，标 `pushed_in_step`），`recorder.py` 默认关闭接线；补齐终止行 `extra_state`；接线真实接触标志。**`[M0 已提交 c5d1cc1 / 4e0f25a / cccfd47 / 916a9bb]`** `done` 双标、`env._sm_foot_contacts`、终止行 `extra_state`、`add` 回绕清零与可选 `sample_windows(..., include_extra_state=False)` 均已落地验证 | 放弃“WM 反事实增广”（避开 `k = 12` 窗口外漂移与 OOD 幻觉污染）与“在 `sample_windows()` 跨步重算” | `data/step_outcome_buffer.py`, `data/recorder.py`, `data/replay_buffer.py`, `envs/footstep_sampler.py`, `training/loop.py` |
-| 11 | Branch C / `C4` | 模块挂载方式 | **保持 `170-D DynamicsMLP` 任务无关不变**，外挂独立、机载可观测 `LandabilityHead`（输入低维动力学、`q_legs/dq_legs`、`mode/phi/T_rem`、`xi_hat[0:6]`），支持 ONNX IR <= 9 / 纯 NumPy 导出。**`[v1.1 同步]`** 兼容 v3 **`k = 12`（`0.24 s`）**、现有 `FootContactHead`（独立职责）与 `133 -> 170` 通用基座热启动 | 放弃改造 `DynamicsMLP` 主干或共享特权隐层（破坏兼容与机载可观测性，且反传梯度干扰热启动动力学） | `world_model/`（`LandabilityHead` + trainer）, `planner/dcm_dcbf_qp.py`, `deploy/core.py`, ONNX 导出 |
+| 8 | Branch C / `C1` | “可落地”语义定义 | **策略条件化的多维动力学安全可跟踪（不含障碍物）**：落地 XY/yaw 误差、峰值倾角 `<= ~20°`、滑移、力矩/速度裕度、DCM 裕度与不跌倒 + 双向防交叉/椭球硬边界；2D 障碍外部解析求交。**`[v1.1 同步 · M1 代码已提交 64ebc61]`** 环境已收紧 `root_tilt = 50.2°` 并增 `td_miss = 0.30 m` / `body_contact = 0.12 m`，但仍远宽于真机保护且 `TerminationHead` 存在 4-D 混叠；`LandabilityHead` 与 `check_step_kinematics_batch_np`（双向 `0.15 m` + 非对称 `dpsi` + `1.35` 椭球）已落地 | 放弃“障碍物并入 WM 可落地语义”与“仅依赖 `TerminationHead` 跌倒” | `world_model/landability.py`, `planner/landability_np.py`, `planner/types.py`, `planner/dcm_dcbf_qp.py`, `envs/mdp/rewards.py` |
+| 9 | Branch C / `C2` | 可落地区域输出表征 | **连续查询式多指标预测头**：`f(obs_state, xi_hat, mode, phi, u_1, T_1, [u_2, stop]) -> [P(feasible), e_land_xy, e_land_yaw, peak_tilt, max_slip, torque_ratio, e_dcm, p_fall]`；支持 `25 × 25` batch 扫网格输出热力图。**`[M1 代码已提交 64ebc61 / 6f416f2]`** 已实现 `71 -> 8`（`softplus` 非负前 6 项、`p_fall` BCE、标量温度缩放、`has_u2_mask=0` 零梯度、`query_grid` 与在线调阈辅助） | 放弃“纯二分类”“固定 2D 网格输出”与“单一凸包/椭球包络” | `world_model/landability.py`, `world_model/landability_trainer.py`, `planner/landability_np.py`, 采样器训练损失与可视化工具, `deploy/core.py` |
+| 10 | Branch C / `C3` | 监督标签与 `ReplayBuffer` 改造 | **纯实仿真值监督（零 WM 反事实增广）**：`data/step_outcome_buffer.py` 实现 `StepOutcomeBuffer` / `StepOutcomeAccumulator`（`phi = 0` + 离散量化随机 `phi ∈ (0, 0.65]` 快照，标 `pushed_in_step`），`recorder.py` 默认关闭接线；补齐终止行 `extra_state`；接线真实接触标志。**`[M0 / M1 代码已提交 c5d1cc1 / 4e0f25a / cccfd47 / 916a9bb / 6f416f2 / 589203a]`** M0 缓冲与接线已落地；M1 在 `LandabilityTrainer`、无损多 buffer 合并与 `train_landability.py` 中强制 `label_source == "real_sim"` 与同 `policy_ckpt_sha` 校验（真实 `Gen 0b` 采集待运行） | 放弃“WM 反事实增广”（避开 `k = 12` 窗口外漂移与 OOD 幻觉污染）与“在 `sample_windows()` 跨步重算” | `data/step_outcome_buffer.py`, `data/recorder.py`, `data/replay_buffer.py`, `world_model/landability_trainer.py`, `scripts/train/train_landability.py` |
+| 11 | Branch C / `C4` | 模块挂载方式 | **保持 `170-D DynamicsMLP` 任务无关不变**，外挂独立、机载可观测 `LandabilityHead`（输入低维动力学、`q_legs/dq_legs`、`mode/phi/T_rem`、`xi_hat[0:6]`），支持 ONNX IR <= 9 / 纯 NumPy 导出。**`[v1.1 同步 · M1 代码已提交 64ebc61]`** 兼容 v3 **`k = 12`（`0.24 s`）**、`FootContactHead`（AST/运行时完全解耦）与 `133 -> 170` 通用基座热启动；已验证 ONNX `ir_version = 9 / opset = 17` 与 `.npz` 对齐 `<= 1.192e-7` | 放弃改造 `DynamicsMLP` 主干或共享特权隐层（破坏兼容与机载可观测性，且反传梯度干扰热启动动力学） | `config.py`, `world_model/{landability,landability_trainer}.py`, `planner/landability_np.py`, `scripts/train/train_landability.py`, `deploy/core.py` |
 | 12 | Branch D / `D1` | 采样器训练范式 | **两阶段混合范式**：Stage 1 随机路径 + `planner/` 离线伪标签 WTA 多模态 BC；Stage 2 纯实仿 `LandabilityHead` + 冻结 `Policy + WM` `@torch.no_grad()` 批量展开 PPO/REINFORCE 无梯度 RL 微调。**`[v1.1 同步]`** RL 非对称 Critic 同步升级为 **`s(71) + xi(41) + e_step_priv(84)`**，终端截断用冻结 EMA Twin `target_critic V_H` | 放弃“纯模仿学习”与“纯直接 BPTT”（离散切步、`imag_reward_min` 零梯度与 OOD 梯度利用风险） | 离线伪标签脚本, `planner/`, 采样器 trainer, `imagination/rollout.py`, `world_model/` |
-| 13 | Branch D / `D2` | 冷启动与交替共训防坍缩 | **`[v1.1 重大同步]` 拆分 `Gen 0` 为 `Gen 0a + Gen 0b`**：`Gen 0a` 从通用基座 **`e11c_0220000`（Tier-A 仅 WM `133->170`）** 训出 **`footstep_walk_v3`**（可选 `e13i_0291000` / Tier-B `free_walk_v2` 消融；抗推评测前开 `ENABLE_PUSH=1`）；`Gen 0b` 用 `footstep_walk_v3` 采 `StepOutcomeBuffer` 训 `LandabilityHead_0`（**严禁混用 v2/v3 标签**）+ 并行离线训 `Sampler_0`；`Gen 1` 冻结微调 `Sampler_1`；`Gen 2+` `70/20/10` 混合迭代；三重防坍缩锁 | 放弃继续以 `free_walk_v2` 为默认热启动（消除速度策略偏置、利用 129k 通用 BONES-SEED 动力学基座）；放弃混用 v2/v3 策略条件化可落地标签 | `scripts/train/train_footstep_walk.sh`, `training/loop.py`, `training/schedule.py`, `envs/footstep_sampler.py`, `data/recorder.py` |
+| 13 | Branch D / `D2` | 冷启动与交替共训防坍缩 | **`[v1.1 重大同步]` 拆分 `Gen 0` 为 `Gen 0a + Gen 0b`**：`Gen 0a` 从通用基座 **`e11c_0220000`（Tier-A 仅 WM `133->170`）** 训出 **`footstep_walk_v3`**（可选 `e13i_0291000` / Tier-B `free_walk_v2` 消融；抗推评测前开 `ENABLE_PUSH=1`）；`Gen 0b` 用 `footstep_walk_v3` 采 `StepOutcomeBuffer` 训 `LandabilityHead_0`（**严禁混用 v2/v3 标签**）+ 并行离线训 `Sampler_0`；`Gen 1` 冻结微调 `Sampler_1`；`Gen 2+` `70/20/10` 混合迭代；三重防坍缩锁。**`[M1 部分已完成 64ebc61–8f0f605]`** `Gen 0b` CLI 与 `policy_ckpt_sha` 防混用已提交，**`Gen 0a` 60k 与 `Gen 0b` 真实训练待运行** | 放弃继续以 `free_walk_v2` 为默认热启动（消除速度策略偏置、利用 129k 通用 BONES-SEED 动力学基座）；放弃混用 v2/v3 策略条件化可落地标签 | `scripts/train/train_footstep_walk.sh`, `scripts/train/train_landability.py`, `world_model/landability_trainer.py`, `training/loop.py`, `data/recorder.py` |
 | 14 | Branch D / `D3` | OOD 防护、时域鸿沟与真值验证 | 短时域 WM 展开（**`H = 36`, `0.72 s`** 覆盖 `u_1~u_2`，预测足底 SE(2) 重锚定）+ 冻结 EMA Twin **`target_critic V_H`** 截断 + `u_3~u_4` 解析路径/DCM/DCBF 打分 + `LandabilityHead` & KL-to-BC 信赖域 + 周期真仿校验。**`[v1.1 同步]`** 默认 `goal_rollout_fn=None` 闭环重锚定**已实现**；剩余工作为将外部 `K = 4` `Sampler` 步序接入闭环内核；适配 `k = 12` 窗口 | 放弃 `1.5–3.0 s` 长时域 WM 展开与无信赖域自由探索；避免自定义 `goal_rollout_fn` 回退至旧开环 `_step_footstep_walk` | `imagination/rollout.py`, `imagination/compiled.py`, `envs/footstep_sampler.py`, 采样器 RL rollout 后端 |
 | 15 | Branch D / `D4` | 离散切换与重规划节奏 | **结构化混合动作空间**：摆动期固定左右交替（仅退出 `DS-stop` 输出 `first_swing_foot` L/R logit）；连续高斯 `(dx_k, dy_k, dpsi_k, T_k)`（`T_k ∈ [0.30, 0.55] s` 量化至 `0.02 s` 整数 tick）；单调伯努利 `stop_flag_k`；重规划 `phi = 0` + 每 **`0.08 s`（`~12.5 Hz`）**，**`phi > 0.65` 硬锁 `u_1`** | 放弃任意同脚连跳、固定 `T_k` 与每 `0.02 s` 高频重规划 | 采样器动作头, `envs/footstep_sampler.py`, `planner/dcm_dcbf_qp.py`, `deploy/core.py` |
-| 16 | Branch E / `E1` | 分模块离线指标与延迟预算 | `feasible = 1` 默认判据（不跌倒、`peak_tilt <= 18°`、`e_land_xy <= 0.05 m`、`e_land_yaw <= 0.15 rad`、`max_slip <= 0.04 m`、`torque_ratio <= 0.95`）；`LandabilityHead` AUROC `>= 0.88`、ECE `<= 0.05`；CPU ONNX/NumPy `Sampler + LandabilityHead` **`< 1.5 ms` 硬上限**。**`[v1.1 同步]`** 因 `A*` 预算已降至 **`0.85 ms`**（+ 可选 `async_astar`），增设 **`< 0.85 ms` 进取目标** | 放弃过松仿真跌倒口径；同步模式下力争不劣于优化后的 `0.85 ms` A* | `world_model/`（评估）, 采样器离线评测脚本, ONNX/NumPy benchmark |
-| 17 | Branch E / `E2` | 端到端与 `sim2sim` 门禁 | 1 kHz torque-PD `sim2sim.py --cmd footstep`（`footstep_gate`，含 `estimator` 闭环、动态障碍、`rough_flat`/split-`μ`、`1.0 m/s` 侧推）新增路径跟随 profile。**`[v1.1 同步]`** 主对照基线更新为 **`footstep_walk_v3 + A*`**（`footstep_walk_v2 + A*` 作历史参考）；**7 个 footstep 文件 112 个现有回归测试**及零依赖隔离测试全通过（`[已完成提交]` 6 基线 `82/82` + `test_step_outcome_buffer.py` `30/30` = `112/112`，+ `test_free_walk_v2` `14/14` = `126/126`） | 放弃仅看 50 Hz MuJoCo Warp 指标；`sim2sim.py` 时钟域 bug（`H3`）、EGL 顺序（`M16`）与 `test_stance_estimator.py:65` `mujoco` 断言已于 Pre-M0 修复，M0 `test_step_outcome_buffer.py` `30/30` 已提交（`cccfd47` / `916a9bb`） | `scripts/deploy/sim2sim.py`, 全部 7 个 footstep / planner / deploy / `step_outcome_buffer` 测试 |
+| 16 | Branch E / `E1` | 分模块离线指标与延迟预算 | `feasible = 1` 默认判据（不跌倒、`peak_tilt <= 18°`、`e_land_xy <= 0.05 m`、`e_land_yaw <= 0.15 rad`、`max_slip <= 0.04 m`、`torque_ratio <= 0.95`）；`LandabilityHead` AUROC `>= 0.88`、ECE `<= 0.05`；CPU ONNX/NumPy `Sampler + LandabilityHead` **`< 1.5 ms` 硬上限**（进取 **`< 0.85 ms`**）。**`[M1 合成/导出已验证 64ebc61–8f0f605]`** 合成 `AUROC=0.9299 / ECE=0.0389 / HR_FPR=0.0163`；单线程 CPU NumPy `B=1` `0.0549/0.0610 ms`、`B=3` `0.0697 ms`、`B=625` `0.7550 ms`、`query_grid 25×25` `0.9480 ms`（真实 `Gen 0b` 门禁待训后实测） | 放弃过松仿真跌倒口径；同步模式下力争不劣于优化后的 `0.85 ms` A* | `world_model/landability_trainer.py`, `planner/landability_np.py`, `scripts/train/train_landability.py`, `tests/test_landability_head.py` |
+| 17 | Branch E / `E2` | 端到端与 `sim2sim` 门禁 | 1 kHz torque-PD `sim2sim.py --cmd footstep`（`footstep_gate`，含 `estimator` 闭环、动态障碍、`rough_flat`/split-`μ`、`1.0 m/s` 侧推）新增路径跟随 profile。**`[v1.1 同步]`** 主对照基线更新为 **`footstep_walk_v3 + A*`**（`footstep_walk_v2 + A*` 作历史参考）；**8 个 footstep 文件 139 个现有回归测试**及零依赖隔离测试全通过（`[已完成提交]` Pre-M0 `82/82` + M0 `30/30` + M1 `test_landability_head.py` `27/27` = `139/139`，+ `test_free_walk_v2` `14/14` = **`153/153`**，`218.25 s`，`env -u MUJOCO_GL`） | 放弃仅看 50 Hz MuJoCo Warp 指标；Pre-M0（`H3`/`M16`/`test_stance_estimator.py:65`）、M0 `test_step_outcome_buffer.py`（`30/30`）与 M1 `test_landability_head.py`（`27/27`，`8f0f605`）均已提交通过 | `scripts/deploy/sim2sim.py`, 全部 8 个 footstep / planner / deploy / `step_outcome_buffer` / `landability_head` 测试 |
 | 18 | Branch E / `E3` | 里程碑拆分与范围边界 | 采用 **`M0 -> M4` 渐进路线**（每阶段独立门禁验收）；**`g1_runner_bridge.py` 真机桥接留作后续独立任务**（`[v1.1 同步]` 增补 Pre-M0 审计修复清单与 `Gen 0a` 前置训练阶段） | 放弃一步到位耦合重写与真机桥接；先通过 Pre-M0 + 纯仿真 + `sim2sim` 闭环验证 | 见 5.4 与 5.6 节；`g1_runner_bridge.py` 延后 |
 
 ---
@@ -512,7 +519,7 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 > **三条不可违背的架构不变量（v1.1 同步）**：
 > 1. **`170-D DynamicsMLP` 保持任务无关与通用基座热启动兼容**：不引入落脚点或障碍物输入，保持 v3 **`k = 12`（`0.24 s`）**拟合窗口与 **`133 -> 170` Layer-0 手术兼容**（确保 `e11c_0220000` / `e13i_0291000` / `lafan1` 热启动及 `omni_walk` / `free_walk` / `footstep_walk` 共享主干不被破坏）。
 > 2. **`17-D g_step` 策略接口保持不变**：`FootstepWalkPolicy`（`1428 -> ... -> 29`）权重与 ONNX 导出零破坏；同时须注意 **`footstep_walk_v2` `.pt` 检查点不可直接 `--resume` 进 v3 `Trainer`**（因 `WM.contact_head`、`213-D` Twin+LN `Critic`、`target_critic` 与 2 组 AdamW 结构演进）。
-> 3. **部署/规划包零依赖隔离**：`supermimic.planner`（含 `path_utils`）与 `supermimic.deploy` 零导入 `torch` / `mjlab` / `mujoco`（仅允许标准库 / NumPy / SciPy / ONNX Runtime IR <= 9），`supermimic.data.step_outcome_buffer` 零导入 `mjlab` / `mujoco`（`envs/path_generator.py` AST 零 `mjlab` / `mujoco`），`scripts/deploy/sim2sim.py` 零导入 `torch` / `mjlab`（本身需 `import mujoco` 跑 1 kHz 仿真），通过全部子进程隔离测试（`[已提交 49e8a76 / 47ef9e3 / 4e0f25a / cccfd47]`）。
+> 3. **部署/规划包零依赖隔离**：`supermimic.planner`（含 `path_utils`、`landability_np`）与 `supermimic.deploy` 零导入 `torch` / `mjlab` / `mujoco`（仅允许标准库 / NumPy / SciPy / ONNX Runtime IR <= 9），`supermimic.data.step_outcome_buffer`、`supermimic.world_model.{landability,landability_trainer}` 与 `scripts/train/train_landability.py` 顶层导入零 `mjlab` / `mujoco`（`envs/path_generator.py` AST 零 `mjlab` / `mujoco`），`scripts/deploy/sim2sim.py` 零导入 `torch` / `mjlab`（本身需 `import mujoco` 跑 1 kHz 仿真），通过全部子进程隔离测试（`[已提交 49e8a76 / 47ef9e3 / 4e0f25a / cccfd47 / 64ebc61 / 6f416f2 / 589203a / 8f0f605]`）。
 
 ### 5.1 总体架构与数据流
 
@@ -684,9 +691,11 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 
 - 原始输出总计 `3 + 96 + 12 + 1 = 112` 维标量（轻量 MLP / 1D-Conv 航点编码 + Set/Attention 障碍池化，确保 CPU ONNX/NumPy 推理满足 `< 1.5 ms` 硬上限并冲击 `< 0.85 ms` 进取目标）。
 
-#### 5. `LandabilityHead` 契约（`C1–C4`）
+#### 5. `LandabilityHead` 契约（`C1–C4`）`[M1 代码已提交 64ebc61 / 6f416f2 / 589203a / 8f0f605]`
 
-独立外挂于 `src/supermimic/world_model/`（如 `landability.py`），**不改动 `170-D DynamicsMLP` 任何权重或接口**（与 `WorldModel.contact_head` 职责解耦），输入全部机载可观测：
+> **已实现模块（`[部分已完成]`：代码管线已提交，真实 `Gen 0a` / `Gen 0b` 长训待运行）**：`src/supermimic/config.py`（复导出 `LandabilityCfg` + `TrainConfig.landability`，保持 `170-D WorldModelCfg` 不变）、`src/supermimic/world_model/landability.py`（`LandabilityCfg` / `LandabilityHead` / ONNX 与 `.npz` 导出）、纯 NumPy `src/supermimic/planner/landability_np.py`（`NumpyLandabilityHead` + `check_step_kinematics_batch_np`，经 `planner/__init__.py` 导出，零 `torch`/`mjlab`/`mujoco`）、`src/supermimic/world_model/landability_trainer.py`（纯 `real_sim` `LandabilityTrainer`、无损 `load_and_merge_step_outcome_buffers`［无 `allow_sha_mismatch`］、`fit_temperature`、6 桶评估与门禁报告）、`scripts/train/train_landability.py`（`collect`/`train`/`eval`/`export`/`pipeline` CLI，顶层零 `mjlab`/`mujoco`）与 `tests/test_landability_head.py`（**27/27** PASSED）。关键守卫：编译期 `71-D` 维度断言、`has_u2_mask = 0` 经 `where(has_u2 > 0, ...)` 实现 `0.0` 差值与 `0.0` 梯度（免疫 `±1e6`/`inf`/`nan` 脏值）、`xi_hat[0:6]` 加噪/dropout 仅在 `LandabilityHead.forward_raw` 训练态单源施加、`step_group_id` 分组防泄漏、normalizer 仅在未推训练集拟合（`std < 1e-6 -> 1.0`）、默认 `exclude_pushed = True`。
+
+独立外挂于 `src/supermimic/world_model/landability.py`，**不改动 `170-D DynamicsMLP` 任何权重或接口**（与 `WorldModel.contact_head` 职责解耦），输入全部机载可观测：
 
 | 类别 | 字段 | 维度 | 说明 |
 |---|---|---:|---|
@@ -699,7 +708,10 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 | 输出 · 7 维连续物理裕度 | `[e_land_xy, e_land_yaw, peak_tilt, max_slip, torque_ratio, e_dcm, p_fall]` | `7` | 前 6 项 Smooth-L1/Huber（非负 `softplus`），`p_fall` 用 BCE；推理期可在线调阈值 |
 | **输出总计** | — | **`8`** | 对连续 `(dx_1, dy_1, dpsi_1, T_1)` 平滑可微 |
 
-- **2D 网格热力图接口**：提供 `query_grid(..., dx_grid, dy_grid, dpsi=0.0, T_1=0.42)`，对同一状态单次 batch 扫 `25 × 25 = 625` 个候选落点，直接导出 `F_stance` 可落地概率与各项裕度热力图。
+- **2D 网格热力图接口**：提供 `query_grid(base_state, dx_grid, dy_grid, *, dpsi=0.0, T_1=0.42, apply_kinematic_mask=True, ...)`，对同一状态单次 batch 扫 `25 × 25 = 625` 个候选落点，叠加 `check_step_kinematics_batch_np`（双向 `0.15 m` 防交叉 + 非对称 `dpsi` `[-0.22, +0.45]` + `1.35` 椭球），直接导出 `F_stance` 可落地概率与各项裕度热力图。
+- **已验证导出对齐与单线程 CPU 延迟（`#14`，默认 `(128, 128)` `silu`，`torch 2.14.1+cu130` / `onnx 1.23.2` / `numpy 2.5.4`）**：
+  - **ONNX / NumPy 导出**：当前环境未安装 `onnxruntime`，自动回退至 **`onnx.reference.ReferenceEvaluator`** 校验；ONNX 产物满足 **`ir_version = 9`、`opset = 17`**（`113,989 B`，`0` 外部权重，动态 batch `[(0, 'batch'), (71, '')] -> [(0, 'batch'), (8, '')]`，`verify_diff = 8.941e-8`）；纯 NumPy `.npz` 为 `113,922 B`（`verify_diff = 1.192e-7`）。跨 `B ∈ {1, 3, 64, 625}`（含 `has_u2 = 0` `±1e5` 脏值）及全部 4 种激活函数（`silu`/`gelu`/`tanh`/`relu`）相对 PyTorch **`max_abs_diff <= 1.192e-7 < 1e-5`**。
+  - **单线程 CPU 延迟**（`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`，`torch.set_num_threads(1)`，预热后中位 / p99）：纯 NumPy **`B=1 (1D)` `0.0549`** / `0.0598 ms`（PyTorch CPU `0.1197 / 0.1296 ms`）、**`B=1 (2D)` `0.0610`** / `0.0657 ms`（PyTorch `0.1162 / 0.1258 ms`）、**`B=3 (M_mode=3)` `0.0697`** / `0.0813 ms`（PyTorch `0.1311 / 0.1407 ms`）、**`B=625 (25×25)` `0.7550`** / `0.7606 ms`（PyTorch `0.6522 / 0.6605 ms`）、**`query_grid 25×25`（含运动学掩码）`0.9480`** / `0.9592 ms`。
 
 #### 6. `StepOutcomeBuffer` 契约（`C3`）`[M0 已提交 4e0f25a / 916a9bb]`
 
@@ -757,13 +769,13 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 
 ### 5.4 里程碑与文件级修改计划（Pre-M0 + M0–M4）
 
-> **范围说明**：`scripts/deploy/bridge/g1_runner_bridge.py` 真机桥接**不在 `M0–M4` 范围内**，留作后续独立任务。以下状态徽章反映 Pre-M0（`49e8a76`–`03589c8`）与 M0（`47ef9e3` / `4e0f25a` / `cccfd47` / `916a9bb`）模块化提交后的当前状态：`[已修复提交]`、`[已完成提交]`、`[部分已完成]`、`[待实施]`。
+> **范围说明**：`scripts/deploy/bridge/g1_runner_bridge.py` 真机桥接**不在 `M0–M4` 范围内**，留作后续独立任务。以下状态徽章反映 Pre-M0（`49e8a76`–`03589c8`）、M0（`47ef9e3` / `4e0f25a` / `cccfd47` / `916a9bb`）与 M1 代码管线（`64ebc61` / `6f416f2` / `589203a` / `8f0f605`）模块化提交后的当前状态：`[已修复提交]`、`[已完成提交]`、`[部分已完成]`、`[待实施]`。
 
 | 里程碑 | 状态 | 核心目标 | 拟修改现有文件 | 拟新增文件（建议） | 退出门禁（Exit Gate） |
 |---|---|---|---|---|---|
 | **`Pre-M0` 审计阻断项修复** | **`[已修复提交]`**<br>*(`49e8a76` / `c5d1cc1` / `20b2d7a` / `03589c8`)* | 全部 5.6 节 4 项 HIGH（`H1–H4`）与 16 项 MEDIUM（`M1–M16`）+ 2 项闭环 bug 均 **`[已修复提交]`**：`H1` `TerminationHead` 4-D 混叠拆分、`H2` `wm_trainer` 2-group `--resume` 迁移、`H3` `sim2sim.py` 时钟域、`H4` `g1_bridge` v2 ring 绑定、`M1` `FootContactHead` `.detach()` + `env._sm_foot_contacts` 接线、`M2–M5` 续训/AMP/开环推力/CLI preset、`M16` EGL 顺序、`test_stance_estimator.py:65` `mujoco` | `world_model/{world_model,wm_trainer,heads}.py`<br>`data/{recorder,replay_buffer}.py`<br>`imagination/{compiled,rollout,policy_trainer}.py`<br>`training/loop.py`, `policy/nets.py`, `config.py`<br>`scripts/train/train_footstep_walk.sh`<br>`scripts/deploy/sim2sim.py`, `bridge/g1_bridge_*`<br>`tests/test_footstep_eval_cli.py`, `test_stance_estimator.py` | — | **已达标（`#33`）**：**6 文件 `82/82` 测试全过**（未设 `MUJOCO_GL`；+ `test_free_walk_v2` `14/14` = `96/96`，9 套件 `118/118`）；旧 ckpt `--resume` 正常；`H1` `term_head` 仅由可观测 `term_base` 监督；`dorsal_imu_active_frac > 0.5` |
 | **`M0` 基础契约与数据管线** | **`[已完成提交]`**<br>*(`49e8a76` / `c5d1cc1` / `20b2d7a` / `03589c8` + `47ef9e3` / `4e0f25a` / `cccfd47` / `916a9bb`)* | 先前已提交 `B4`/`M9`（`footstep_sampler.py` 导入 `planner/types.py`、统一 `0.15 m` 反向防交叉 + `1.35` 椭球、导出常量）、`M13/M14`、`M6–M8`、`M10–M12` 与 `done` 双标修复；**本次 M0 交付全部落地**：(1) 终止行 `extra_state` + `ReplayBuffer.add` 回绕清零 + 可选 `sample_windows(..., include_extra_state=False)`（`4e0f25a`）；(2) 纯实仿零同步 `StepOutcomeBuffer` / `StepOutcomeAccumulator`（`src/supermimic/data/step_outcome_buffer.py`）+ `recorder.py` 默认关闭接线（`4e0f25a`）；(3) 纯 NumPy `planner/path_utils.py` + `planner/__init__.py` 导出，GPU 批量 `envs/path_generator.py` 8 类路径族 + `EpisodePathTable`（`47ef9e3`）；(4) `tests/test_step_outcome_buffer.py` `30/30`（`cccfd47`）并关闭全部 4 项审计 `LOW` 后续项（`916a9bb`：离散 tick 量化 + fp32 漂移守卫与 `nphi > start_phi`、缺 `u_2` 规范 `stop_flag_2 = 1.0`、`record_post_step` 异常 `acc.clear(ids)`、+4 回归测试含 CUDA deterministic 超容量尾部保序） | `data/recorder.py`<br>`data/replay_buffer.py`<br>`planner/__init__.py`<br>*（`planner/*`、`envs/*`、`sim2sim.py`、`render_imagination.py` 的 `B4`/`M6–M14` 已于 `49e8a76` / `c5d1cc1` / `20b2d7a` / `03589c8` 提交）* | `data/step_outcome_buffer.py`（纯 PyTorch，零 `mjlab`/`mujoco`）<br>`planner/path_utils.py`（纯 NumPy 等弧长重采样/障碍槽位）<br>`envs/path_generator.py`（GPU 批量 8 类随机路径族 + `EpisodePathTable`）<br>`tests/test_step_outcome_buffer.py`（`30/30`） | **已达标**：**`126/126` 回归测试全过**（未设 `MUJOCO_GL`：6 基线 footstep `82` + `test_step_outcome_buffer.py` `30` = `112` footstep，+ `test_free_walk_v2.py` `14` = `126`）；双端与 CLI 边界一致（`max diff 1.004e-5`）；`extra_state` 索引 `8 B/row = 31.25 MiB` @ `4096 × 1000`（`EpisodePathTable` 合计 **`44.02 MiB`** [`num_envs=0`] / **`44.05 MiB`** [`num_envs=4096`] `<= 64 MiB`）；`StepOutcomeBuffer(65536)` 默认关闭 **`0 B`**（启用 `40.69 MiB`）；终止行 `extra_state` 完整；`set_sync_debug_mode("error")` 零 CUDA 同步；零依赖子进程隔离全过（`planner`/`path_utils`/`deploy` 零 `torch`/`mjlab`/`mujoco`；`step_outcome_buffer` 零 `mjlab`/`mujoco`；`sim2sim.py` 零 `torch`/`mjlab`；`path_generator.py` AST 零 `mjlab`/`mujoco`） |
-| **`M1` `Gen 0a` 基线 + `LandabilityHead`（`Gen 0b`）** | `[待实施]`<br>*(Pre-M0 与 M0 前置均已就绪)* | **`Gen 0a`**：基于 `e11c_0220000`（Tier-A 仅 WM `133->170`）训出 `footstep_walk_v3`（可选 `e13i`/`free_walk_v2` 消融；含 `ENABLE_PUSH=1` 段）。**`Gen 0b`**：用 **`footstep_walk_v3`**（禁止混用 v2 标签）+ 边界探索步采纯实仿 `StepOutcomeBuffer`，训练独立机载可观测 `LandabilityHead_0`（`C1–C4`），验证 `25 × 25` 热力图与 ONNX IR <= 9 / NumPy 导出 | `config.py`（新增配置项，不改 `170-D` WM 默认输入布局） | `world_model/landability.py`<br>`world_model/landability_trainer.py`<br>`scripts/train/train_landability.py`<br>`tests/test_landability_head.py` | `footstep_walk_v3` 通过 `footstep_gate` 基础 profile；`LandabilityHead_0` AUROC `>= 0.88`、ECE `<= 0.05`；高危倾覆（`> 20°`/跌倒）FPR 达标；纯实仿零 WM 反事实标签；ONNX IR <= 9 对齐误差 `< 1e-5`；`170-D DynamicsMLP` 零改动 |
+| **`M1` `Gen 0a` 基线 + `LandabilityHead`（`Gen 0b`）** | **`[部分已完成]`**<br>*(代码管线已提交：`64ebc61` / `6f416f2` / `589203a` / `8f0f605`；待运行 `Gen 0a` 60k 与 `Gen 0b` 实仿采集训练)* | **`[已提交]` M1 代码管线**：独立机载可观测 `LandabilityHead`（`71 -> 8`）、纯 NumPy `NumpyLandabilityHead` + 双向 `0.15 m` / `1.35` 椭球掩码、ONNX `IR=9 / opset=17` 与 `.npz` 导出、`query_grid 25×25` 热力图（`64ebc61`）；纯 `real_sim` `LandabilityTrainer` + `policy_ckpt_sha` 防混用无损合并 + `step_group_id` 分组 + 温度校准 + 6 桶评估（`6f416f2`）；`train_landability.py` `collect`/`train`/`eval`/`export`/`pipeline` CLI（`589203a`）；`test_landability_head.py`（`8f0f605`）。**`[待运行]` 真实长训**：(1) **`Gen 0a`** 基于 `e11c_0220000`（Tier-A 仅 WM `133->170`）训出 60k `footstep_walk_v3`（可选 `e13i`/`free_walk_v2` 消融；含 `ENABLE_PUSH=1` 段）；(2) **`Gen 0b`** 用 `footstep_walk_v3` + 边界探索步采全量实仿 `StepOutcomeBuffer` 并训练/校准 `LandabilityHead_0`（严禁混用 v2 标签） | `config.py`（+2 行：复导出 `LandabilityCfg` + `TrainConfig.landability`，不改 `170-D` WM 默认输入布局）<br>`planner/__init__.py`（+66 行：导出纯 NumPy `Landability` 接口） | `planner/landability_np.py`（纯 NumPy，零 `torch`/`mjlab`/`mujoco`）<br>`world_model/landability.py`<br>`world_model/landability_trainer.py`<br>`scripts/train/train_landability.py`<br>`tests/test_landability_head.py`（`27/27`） | **`[已达标 · 代码/合成门禁]`**：**9 文件 `153/153` 回归全过**（`env -u MUJOCO_GL`，`218.25 s`：8 个 footstep `139` + `test_free_walk_v2` `14`）；`ruff check` **`0` 错误**；`170-D DynamicsMLP` / `FootContactHead` / `policy/nets.py` / `recorder.py` 零改动；纯 `real_sim` 与 `policy_ckpt_sha` 防混用强校验；ONNX **`IR=9 / opset=17`**（`onnx.reference` 回退）与 NumPy **`max_abs_diff <= 1.192e-7 < 1e-5`**；单线程 CPU NumPy `B=1` **`0.0549–0.0610 ms`**、`B=3` **`0.0697 ms`**、`B=625` **`0.7550 ms`**、`query_grid 25×25` **`0.9480 ms`**；合成训练 **`AUROC = 0.9299 / ECE = 0.0389 / HR_FPR = 0.0163`**（`2000` 步 `(64,64)`）；零依赖子进程隔离全过。<br>**`[待达标 · 真实训练门禁]`**：`Gen 0a` `footstep_walk_v3` 60k 通过 `footstep_gate` 基础 profile；真实 `Gen 0b` `LandabilityHead_0` 在实仿验证集达成 **`AUROC >= 0.88`、`ECE <= 0.05`** 及高危倾覆（`> 20°`/跌倒）FPR 达标 |
 | **`M2` 离线伪标签 + Stage 1 `Sampler_0`（MVP）** | `[待实施]`<br>*(可与 `Gen 0a` 并行)* | 构建前瞻目标对适配器与双侧绕障种子，用 `planner/` 生成离线伪标签，训练 `K=4, M_mode=3` WTA 多模态 `Sampler_0`（`B1–B3, D1`），跑通离线评测与导出 | `planner/spatiotemporal_astar.py`（可选辅助接口，零 `torch`） | `policy/footstep_planner_net.py`<br>`scripts/data/gen_footstep_path_labels.py`<br>`scripts/train/train_footstep_sampler_bc.py`<br>`tests/test_footstep_sampler_net.py` | 双向防交叉/椭球/DCM 合法率达标；绕障 `M_mode = 3` 呈有效左右双峰；`phi > 0.65` 硬锁 `u_1` 100% 生效；CPU ONNX/NumPy `Sampler + LandabilityHead < 1.5 ms`（进取 `< 0.85 ms`） |
 | **`M3` Stage 2 无梯度 RL 微调（`Gen 1`）** | `[部分已完成]`<br>*(默认闭环 SE(2) 重锚定已实现；`M4` 开环推力 **`[已修复提交 20b2d7a]`**)* | 将外部 `K = 4` `Sampler` 步序队列接入已实现的 `step_footstep_plan_closed_loop` / `ImagStep.step_footstep_closed_loop`（`H = 36`）；构建 `@torch.no_grad()` rollout 后端抽象（WM vs MuJoCo Warp）；冻结 `Policy_0 + WM_0 + target_critic_0 + LandabilityHead_0` 微调 `Sampler_1`（`84-D e_step_priv` Critic） | `imagination/rollout.py`<br>`imagination/compiled.py`<br>`envs/footstep_sampler.py` | `imagination/sampler_rl_trainer.py`<br>`scripts/train/train_footstep_sampler_rl.py` | WM vs 真仿回报排名相关性达标；`Sampler_1` 在真仿路径评测中的跌倒/`> 20°` 倾角率、落地误差与完成率均优于 `Sampler_0` 且无步幅保守坍缩 |
 | **`M4` 混合部署接入、`sim2sim` 门禁与 `Gen 2+` 迭代** | `[待实施]`<br>*(`M15` 部署边界与 `H4` ring 绑定 **`[已修复提交 49e8a76]`**)* | 接入 `Sampler (mode 1..3) -> LandabilityHead -> DCM-DCBF QP -> A* (0.85 ms) -> 2步急停` 降级链至 `planner/`、`deploy/core.py` 与 `sim2sim.py`；新增 `footstep_gate` 路径跟随 profile；执行 `70/20/10` `Gen 2+` 底层微调（`A1, A3, D2, E2`） | `planner/dcm_dcbf_qp.py`<br>`deploy/core.py`<br>`scripts/deploy/sim2sim.py`<br>`training/loop.py`<br>`training/schedule.py` | `planner/onnx_sampler.py`（纯 NumPy / ORT，零 `torch`）<br>`scripts/export/export_footstep_sampler.py`（ONNX IR <= 9）<br>`tests/test_hybrid_footstep_planner.py` | 1 kHz `sim2sim.py --cmd footstep` 路径 profile 全面优于 **`footstep_walk_v3 + A*`**（并记录相对 `v2 + A*` 增益）；全部 `82+` 回归与零依赖隔离测试通过；`Sampler + LandabilityHead < 1.5 ms`（进取 `< 0.85 ms`）、`QP < 1 ms` |
@@ -779,29 +791,18 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
 | 默认单步 `feasible = 1` 标签 | 跌倒 / 峰值倾角 | 不跌倒且 `peak_tilt <= 18°` | 较真机 `20°` 急停保护留 `2°` 裕度 |
 | 默认单步 `feasible = 1` 标签 | 落地误差 | `e_land_xy <= 0.05 m`，`e_land_yaw <= 0.15 rad`（`~8.6°`） | 推理期可通过 `C2` 连续头在线调阈 |
 | 默认单步 `feasible = 1` 标签 | 滑移与力矩 | `max_slip <= 0.04 m`，`torque_ratio <= 0.95` | 同步记录 `e_dcm`、`pushed_in_step` 与真实 `foot_contacts` |
-| `LandabilityHead` 离线 | AUROC / ECE | `AUROC >= 0.88`，`ECE <= 0.05` | 重点监控 `peak_tilt > 20°`/跌倒假阳性率；严禁混用 v2/v3 标签 |
-| 机载 CPU 延迟 | `Sampler + LandabilityHead` | **硬上限 `< 1.5 ms`；进取目标 `< 0.85 ms`**（ONNX IR <= 9 / 纯 NumPy） | 对比现行 `A* 0.85 ms` 预算（+ 可选 `async_astar`）；叠加 `QP < 1 ms` |
+| `LandabilityHead` 离线 | AUROC / ECE | `AUROC >= 0.88`，`ECE <= 0.05` | 重点监控 `peak_tilt > 20°`/跌倒假阳性率；严禁混用 v2/v3 标签（M1 合成烟测 `0.9299 / 0.0389 / HR_FPR 0.0163` 已过；真实 `Gen 0b` 待 `Gen 0a` 后实测） |
+| 机载 CPU 延迟 | `Sampler + LandabilityHead` | **硬上限 `< 1.5 ms`；进取目标 `< 0.85 ms`**（ONNX IR <= 9 / 纯 NumPy） | 对比现行 `A* 0.85 ms` 预算（+ 可选 `async_astar`）；叠加 `QP < 1 ms`（`LandabilityHead` 单独单线程 NumPy 已测 `B=1` `0.0549–0.0610 ms`、`B=3` `0.0697 ms`） |
 | 采样器离线质量 | 合法率 / 跟踪 / 多样性 | 双向防交叉（`0.15 m`）与椭球（`<= 1.35`）100% 合法，`M_mode = 3` 覆盖双侧绕障 | 严格满足 `phi > 0.65` 硬锁 `u_1` |
 | `sim2sim` `footstep_gate` | 1 kHz torque-PD 闭环 | 路径完成率、落地误差、`> 20°` 越界率、抗扰恢复率全面优于 **`footstep_walk_v3 + A*`** | 历史参考：`footstep_walk_v2 + A*`；抗 `1.0 m/s` 侧推需 `ENABLE_PUSH=1` |
-| 回归与依赖隔离 | 自动化测试 | **7 个 footstep 文件 112 个现有用例** + 新增测试全通过 | 已验证 **`112/112` PASSED**（6 基线 `82` + `test_step_outcome_buffer.py` `30`），+ `test_free_walk_v2.py` `14/14` = **8 文件 `126/126` PASSED**（未设 `MUJOCO_GL`；*`test_sampler` `14` + `test_amp_free_walk` `8` = `22` 为 Pre-M0 历史基线未重跑*）；`planner/`（含 `path_utils`）与 `deploy/`（含 `stance_estimator`）零 `torch`/`mjlab`/`mujoco`；`step_outcome_buffer` 零 `mjlab`/`mujoco`；`sim2sim.py` 零 `torch`/`mjlab`；`path_generator.py` AST 零 `mjlab`/`mujoco` |
+| 回归与依赖隔离 | 自动化测试 | **8 个 footstep 文件 139 个现有用例** + 新增测试全通过 | 已验证 **`139/139` PASSED**（Pre-M0 `82` + M0 `30` + M1 `test_landability_head.py` `27`），+ `test_free_walk_v2.py` `14/14` = **9 文件 `153/153` PASSED**（`218.25 s`，`env -u MUJOCO_GL`；*`test_sampler` `14` + `test_amp_free_walk` `8` = `22` 为 Pre-M0 历史基线未重跑*）；`planner/`（含 `path_utils`、`landability_np`）与 `deploy/`（含 `stance_estimator`）零 `torch`/`mjlab`/`mujoco`；`step_outcome_buffer`、`world_model.{landability,landability_trainer}` 与 `train_landability.py` 顶层零 `mjlab`/`mujoco`；`sim2sim.py` 零 `torch`/`mjlab`；`path_generator.py` AST 零 `mjlab`/`mujoco` |
 
-#### 现有基线回归、`Gen 0a` 训练与 `sim2sim` 参考命令
+#### 现有基线回归、`Gen 0a` / `Gen 0b` 训练与 `sim2sim` 参考命令
 
 ```bash
-# 1) 运行 7 个 Footstep-Walk / Planner / Deploy / M0 数据管线回归与零依赖隔离测试套件
-#    共 112 个收集用例（25+15+6+5+15+16+30）；无需预设 MUJOCO_GL=egl，当前 112/112 PASSED
-uv run pytest \
-  tests/test_footstep_walk.py \
-  tests/test_local_planner.py \
-  tests/test_footstep_deploy_e2e.py \
-  tests/test_footstep_eval_cli.py \
-  tests/test_stance_estimator.py \
-  tests/test_footstep_v3_integration.py \
-  tests/test_step_outcome_buffer.py
-
-#    加跑相关 free_walk_v2 校验（8 文件合计 112 + 14 = 126/126 PASSED，未设 MUJOCO_GL）
-#    注: test_sampler.py (14) + test_amp_free_walk.py (8) = 22 为 Pre-M0 历史基线，未在 M0 后重跑
-uv run pytest \
+# 1) 运行 8 个 Footstep-Walk / Planner / Deploy / M0 数据管线 / M1 LandabilityHead 回归与零依赖隔离测试套件
+#    共 139 个收集用例（25+15+6+5+15+16+30+27）；无需预设 MUJOCO_GL=egl，当前 139/139 PASSED
+env -u MUJOCO_GL uv run pytest \
   tests/test_footstep_walk.py \
   tests/test_local_planner.py \
   tests/test_footstep_deploy_e2e.py \
@@ -809,18 +810,63 @@ uv run pytest \
   tests/test_stance_estimator.py \
   tests/test_footstep_v3_integration.py \
   tests/test_step_outcome_buffer.py \
+  tests/test_landability_head.py
+
+#    加跑相关 free_walk_v2 校验（9 文件合计 139 + 14 = 153/153 PASSED，218.25 s，env -u MUJOCO_GL）
+#    注: test_sampler.py (14) + test_amp_free_walk.py (8) = 22 为 Pre-M0 历史基线，未在 M0/M1 后重跑
+env -u MUJOCO_GL uv run pytest \
+  tests/test_footstep_walk.py \
+  tests/test_local_planner.py \
+  tests/test_footstep_deploy_e2e.py \
+  tests/test_footstep_eval_cli.py \
+  tests/test_stance_estimator.py \
+  tests/test_footstep_v3_integration.py \
+  tests/test_step_outcome_buffer.py \
+  tests/test_landability_head.py \
   tests/test_free_walk_v2.py
 
-# 2) Gen 0a: 默认 Tier-A 通用基座 e11c_0220000 仅 WM 热启动训练 footstep_walk_v3（Pre-M0 与 M0 前置均已提交就绪）
+# 2) Gen 0a: 默认 Tier-A 通用基座 e11c_0220000 仅 WM 热启动训练 60k footstep_walk_v3（尚未运行，前置均已就绪）
 bash scripts/train/train_footstep_walk.sh
 #    可选开启推力课程（抗推门禁必需）:
-#      ENABLE_PUSH=1 bash scripts/train/train_footstep_walk.sh
+#      ENABLE_PUSH=1 RUN_NAME=footstep_walk_v3_push_2gpu bash scripts/train/train_footstep_walk.sh
 #    可选 Tier-A e13i_0291000 消融:
 #      WARMSTART_WM_CKPT=deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt RUN_NAME=footstep_walk_v3_e13i bash scripts/train/train_footstep_walk.sh
 #    可选 Tier-B free_walk_v2 消融（自动 phase1_end=0.15）:
 #      WARMSTART_FREE_CKPT=logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt RUN_NAME=footstep_walk_v3_tierb bash scripts/train/train_footstep_walk.sh
 
-# 3) sim2sim 1 kHz torque-PD 离散落脚点门禁参考入口（M4 将在此扩展路径跟随 profile）
+# 3) Gen 0b (M1 CLI 已提交 589203a；待 Gen 0a 产出 footstep_walk_v3 后运行):
+#    3a) 采集纯 real_sim StepOutcomeBuffer（未推主集 + 可选受推独立评估分片；--strict-v3 拒绝非 v3 ckpt）
+uv run python scripts/train/train_landability.py collect \
+  --policy-ckpt logs/footstep_walk_v3_2gpu/ckpt_latest.pt \
+  --out data/landability/v3_unpushed.pt \
+  --num-envs 4096 --num-steps 500 --capacity 262144 \
+  --boundary-explore-ratio 0.20 --strict-v3
+uv run python scripts/train/train_landability.py collect \
+  --policy-ckpt logs/footstep_walk_v3_2gpu/ckpt_latest.pt \
+  --out data/landability/v3_pushed.pt \
+  --num-envs 4096 --num-steps 250 --capacity 131072 \
+  --boundary-explore-ratio 0.20 --enable-push --strict-v3
+
+#    3b) 训练 + 温度缩放校准 + 默认导出 ONNX (IR <= 9) / NumPy .npz / 25x25 热力图
+#        注: 若真实数据正负严重不平衡且 ECE > 0.05，可加传 --no-auto-pos-weight
+uv run python scripts/train/train_landability.py train \
+  --data data/landability/v3_unpushed.pt data/landability/v3_pushed.pt \
+  --out-dir logs/landability_v3_gen0b \
+  --epochs 30 --batch-size 512 --export-heatmap --save-heatmap-png
+
+#    3c) 独立分桶评估与导出/延迟基准测试
+uv run python scripts/train/train_landability.py eval \
+  --ckpt logs/landability_v3_gen0b/landability_ckpt.pt \
+  --data data/landability/v3_unpushed.pt data/landability/v3_pushed.pt \
+  --out-json logs/landability_v3_gen0b/eval_report.json
+uv run python scripts/train/train_landability.py export \
+  --ckpt logs/landability_v3_gen0b/landability_ckpt.pt \
+  --onnx-out logs/landability_v3_gen0b/landability.onnx \
+  --numpy-out logs/landability_v3_gen0b/landability_np.npz \
+  --heatmap-out logs/landability_v3_gen0b/heatmap_25x25.npz \
+  --benchmark-iters 200
+
+# 4) sim2sim 1 kHz torque-PD 离散落脚点门禁参考入口（M4 将在此扩展路径跟随 profile）
 uv run python scripts/deploy/sim2sim.py --cmd footstep --help
 ```
 
@@ -871,6 +917,7 @@ uv run python scripts/deploy/sim2sim.py --cmd footstep --help
 - **热启动与调度**：`train_footstep_walk.sh:32, 88-98` 默认路径指向 `downloads/e11c_0220000/`（README 指向 `deploy_artifacts/e11c_0220000/`），且缺失 `WARMSTART_WM_CKPT` 时静默退回从零训练（建议改为快速失败或双路径探测）；`it == 750` 时 WM `backbone` LR 存在 4× 瞬时阶跃（`loop.py:890-894`），`effective_lrs()`（`:907`）仅记录 `backbone` 隐藏 `heads` LR；`_sample_split_mu_xi`（`rollout.py:215-243`）从 iter 40 即全范围采 `[0.20, 1.35]` 忽略早中期摩擦课程；`wm_trainer.py:41-45` 将 `AdamW wd=1e-4` 施加于 1-D bias（与 `PolicyTrainer` 不同）；`imag_reward_min=-0.25` 仅裁剪 `out["total"]` 而 `imag_r/*` 日志未裁剪，且含推力启用 AMP 时 `phi_next`（`rollout.py:560`）读取推后不连续速度；`train_footstep_walk.sh:4` 与 `rewards.py:1377` 引用的 `docs/FOOTSTEP_WALK_AUDIT.md` 在仓库中不存在。
 - **环境与运动学**：`replan_footstep_plan_on_push` Branch A（`:1949-1954`）缺框后 `rad_ds` 重验、同 tick 内 `command_manager.compute(dt)` 紧随 `mode="step"` 将恢复 `phi` 由 `0.0` 推至 `0.0556`、`FootstepWalkCommand.replan_on_push`（`:2432-2433`）读 pre-`sim.forward()` 位姿、Branch B `keep_stop1`（`:2039, 2057`）未重置 `t2_sw_new = 0.30`；`exit_ds`（`:1667`）硬编码 `stop_flag_2` 概率 `0.10` 且未归零负 `ds_hold_rem ∈ (-dt, 0]`（泄漏至 `e_step_priv[12]` `:589`）；`error_td_xy` 存在幸存者偏差（`terminations.py:78-91` 触发重置清零，漏报 `> 0.30 m` 失误）且 `td_miss` 读 5 ms 旧位姿；`safe_atan2`（`rotations.py:82-93`）在 `r = 1e-3` 处有至多 `π/4` 跳变，`rotvec_from_quat`（`:60`）在 `xyz = 0` 有 `0/0` NaN 梯度；其余代码卫生：`psi_prev_w` 未使用（`:955`）、`_advance_plan_one_tick`（`:1597, 1655`）硬编码 `0.757`、`maybe_retarget_mid_swing`（`:1151, 1154`）缺 `step_scale` 上界 `1.0` 裁剪、复位与回退 `stop2` 概率差异（`0.12` vs `0.18`）、`tracking_env_cfg.py:766` 哨兵值阻止显式设 `0.8`、`FootstepEnvRewardTracker.reset`（`rewards.py:1786-1790`）未清 `_cached_step = -1`、`SpatialFootTribology` 复位检足底中心而步进检踝原点（`-4 cm`，`rough_tribology.py:268-269`）且部分重置重分配全长 `roughness_amp`（`:320`）。
 - **规划 / 部署 / 桥 / 测试**：`spatiotemporal_astar.py:1288, 1341, 1344` 尾部补齐未计 `ds_duration = 0.40`（`t_end` 偏小 `0.35 s`）；`:945` goal-snap 跳过 `phi == 0.0` 弦长检查，`:1327-1334` 尾部回退跳过避障；`planner/types.py:894-910, 960` `MidSwingTargetLock` 新步首帧未裁剪 `u1_cand` 且末步裁剪后未重验半径；`:42` 注释笔误 `~3.6000018`（真值 `3.59986790`）；`g1_bridge.cpp:230-239` `pkt.seq <= last_seq` 在足端 MCU 中途重启 `seq=1` 时会永久丢包；`render_imagination.py:186-189` 未过滤 `StateSpecCfg`/`WorldModelCfg` 额外字段；`sim2sim.py` 未调用 `core.close()`（开启 `async_astar` 时需补）；**`tests/test_stance_estimator.py:65` 隔离测试漏检 `mujoco`**（建议 Pre-M0 补入）；`tests/test_footstep_deploy_e2e.py:982` 触发 3 条 `onnx.reference` sigmoid 溢出 RuntimeWarning；`spatiotemporal_astar.py:7` 与 `dcm_dcbf_qp.py:4` 模块 docstring 陈旧。
+- **M1 非阻塞训练提示（`#14` LOW）**：`world_model/landability_trainer.py` 默认 `auto_pos_weight=True` 会将 `feasible_logit` 偏移 `log(n_neg / n_pos)`，标量温度缩放 `logits / T` 无法重新居中；若真实 `Gen 0b` 数据正负严重不平衡/含噪导致 `ECE > 0.05`，请在 `train_landability.py train` 中传入 `--no-auto-pos-weight`。
 
 #### 关联文档同步状态（已同步）
 
