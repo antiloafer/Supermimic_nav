@@ -131,14 +131,26 @@ class RandomVelocityImpulse:
         interval = p.get("interval_steps", (100, 225))
         self.interval_steps: tuple[int, int] = (int(interval[0]), int(interval[1]))
         assert 1 <= self.interval_steps[0] <= self.interval_steps[1], self.interval_steps
-        self.dv_xy_max: float = float(p.get("dv_xy_max", 1.2))
+        self.dv_xy_max: float = max(0.0, float(p.get("dv_xy_max", 1.2)))
         dv_clamp_raw = p.get("dv_xy_clamp", None)
         self.dv_xy_clamp: float | None = None if dv_clamp_raw is None else max(0.0, float(dv_clamp_raw))
         if self.dv_xy_clamp is not None:
             self.dv_xy_max = min(self.dv_xy_max, self.dv_xy_clamp)
-        dw_max = p.get("dw_max", (1.2, 1.2, 1.5))
-        self.dw_max = torch.tensor(dw_max, dtype=torch.float32, device=dev).reshape(3)
-        self._has_nonzero_impulse: bool = (self.dv_xy_max > 0.0) or bool(max(abs(float(x)) for x in dw_max) > 0.0)
+        dw_max_vals = [max(0.0, abs(float(x))) for x in p.get("dw_max", (1.2, 1.2, 1.5))]
+        if len(dw_max_vals) != 3:
+            raise ValueError(f"dw_max must have length 3, got {dw_max_vals!r}")
+        dw_clamp_raw = p.get("dw_clamp", None)
+        self.dw_clamp: tuple[float, float, float] | None = (
+            None if dw_clamp_raw is None else tuple(max(0.0, float(x)) for x in dw_clamp_raw)
+        )
+        if self.dw_clamp is not None:
+            if len(self.dw_clamp) != 3:
+                raise ValueError(f"dw_clamp must have length 3, got {self.dw_clamp!r}")
+            dw_max_vals = [min(v, c) for v, c in zip(dw_max_vals, self.dw_clamp, strict=True)]
+        if self.dv_xy_clamp is not None and self.dv_xy_clamp <= 0.0:
+            dw_max_vals = [0.0, 0.0, 0.0]
+        self.dw_max = torch.tensor(dw_max_vals, dtype=torch.float32, device=dev).reshape(3)
+        self._has_nonzero_impulse: bool = (self.dv_xy_max > 0.0) or bool(max(dw_max_vals) > 0.0)
         self.min_mag_frac: float = float(p.get("min_mag_frac", 0.25))
         self.push_scale: float = float(max(0.0, min(1.0, p.get("push_scale", 0.0))))
         self.enabled: bool = bool(p.get("enabled", True))

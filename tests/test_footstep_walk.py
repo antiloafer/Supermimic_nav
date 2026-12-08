@@ -959,11 +959,21 @@ def test_single_fk_ankle_poses_parity_and_imagstep_call_count(cpu_fk_and_heads, 
         bodies["lin_vel"][..., al, :],
         bodies["lin_vel"][..., ar, :],
     )
+    ankle_ang_vels = (
+        bodies["ang_vel"][..., al, :],
+        bodies["ang_vel"][..., ar, :],
+    )
     p_l_b, psi_l_b, p_r_b, psi_r_b = fk_sole_centers_and_yaw(s2, None, ankle_poses=ankle_poses)
     g_b = build_footstep_goal_tensor(s2, st0, None, ankle_poses=ankle_poses)
     e_b = heads.footstep_error_features(s2, st0, stand_pelvis_z=0.757, bodies=bodies)
     e_b_direct = compute_e_step_priv(
-        s2, st0, None, stand_pelvis_z=0.757, ankle_poses=ankle_poses, ankle_lin_vels=ankle_lin_vels
+        s2,
+        st0,
+        None,
+        stand_pelvis_z=0.757,
+        ankle_poses=ankle_poses,
+        ankle_lin_vels=ankle_lin_vels,
+        ankle_ang_vels=ankle_ang_vels,
     )
     loss_b = (g_b * 0.7).sum() + (e_b * -1.3).sum()
     (grad_b,) = torch.autograd.grad(loss_b, s2)
@@ -1071,6 +1081,7 @@ def test_footstep_push_update_forward_backward_parity_and_imagine_fk_count(cpu_f
         st_next,
         inv_omega_0,
         ankle_pos=(b_opt["pos"][..., al, :], b_opt["pos"][..., ar, :]),
+        ankle_quat=(b_opt["quat"][..., al, :], b_opt["quat"][..., ar, :]),
     )
     loss_opt = (
         (s_pushed_opt * w_s).sum()
@@ -2685,6 +2696,674 @@ def test_roi3_roi4_roi5_caching_sync_free_reset_single_d2h_and_recorder_view(cpu
     monkeypatch.setattr(cmd, "imagination_state_view", None)
     rec._remember(torch.tensor([0], dtype=torch.long))
     assert clone_hits == 1
+
+
+# --------------------------------------------------------------------------- 15. Pre-M0 env audit regressions (M1, M6-M12)
+
+
+def test_m1_foot_ground_contact_tracker_sync_free_and_cfg_wiring(cpu_fk_and_heads, monkeypatch):
+    from types import SimpleNamespace
+
+    from supermimic.envs.footstep_sampler import FootstepWalkCommand, FootstepWalkCommandCfg
+    from supermimic.envs.rough_tribology import (
+        FEET_GROUND_CONTACT_SENSOR_NAME,
+        FootGroundContactTracker,
+    )
+    from supermimic.envs.tracking_env_cfg import SuperMimicEnvCfgArgs, make_env_cfg
+
+    # make_env_cfg wires native ContactSensor + tracker for footstep/omni/free/rough even when DR is off,
+    # while leaving legacy tracking untouched.
+    for kw in (
+        dict(footstep_walk=True, domain_randomization=False),
+        dict(footstep_walk=True, domain_randomization=True),
+        dict(free_walk=True, domain_randomization=False),
+        dict(omni_walk=True, domain_randomization=False),
+        dict(rough_flat=True, domain_randomization=False),
+    ):
+        ecfg = make_env_cfg(SuperMimicEnvCfgArgs(**kw))
+        snames = [s.name for s in ecfg.scene.sensors]
+        assert FEET_GROUND_CONTACT_SENSOR_NAME in snames, kw
+        assert "foot_ground_contacts" in ecfg.events, kw
+
+    ecfg_legacy = make_env_cfg(SuperMimicEnvCfgArgs(domain_randomization=False))
+    assert len(ecfg_legacy.scene.sensors) == 0
+    assert "foot_ground_contacts" not in ecfg_legacy.events
+
+    # Tracker reads live sensordata (bypassing stale cached sensor.data), maps reversed [right, left] primary order,
+    # supports partial update/reset, and performs zero .cpu() / .item() calls.
+    n = 4
+    sensordata = torch.zeros((n, 6), dtype=torch.float32)
+    adr_map = {
+        f"{FEET_GROUND_CONTACT_SENSOR_NAME}_right_ankle_roll_link_found": SimpleNamespace(adr=[1], dim=[1]),
+        f"{FEET_GROUND_CONTACT_SENSOR_NAME}_left_ankle_roll_link_found": SimpleNamespace(adr=[4], dim=[1]),
+    }
+    stale_data = SimpleNamespace(found=torch.full((n, 2), 99.0))
+    fake_sensor = SimpleNamespace(
+        primary_names=["right_ankle_roll_link", "left_ankle_roll_link"],
+        cfg=SimpleNamespace(num_slots=1),
+        data=stale_data,
+    )
+    fake_env = SimpleNamespace(
+        num_envs=n,
+        device=torch.device("cpu"),
+        scene={FEET_GROUND_CONTACT_SENSOR_NAME: fake_sensor},
+        sim=SimpleNamespace(
+            mj_model=SimpleNamespace(sensor=lambda nm: adr_map[nm]),
+            data=SimpleNamespace(sensordata=sensordata),
+        ),
+    )
+    tracker = FootGroundContactTracker(
+        SimpleNamespace(params={"sensor_name": FEET_GROUND_CONTACT_SENSOR_NAME}),
+        fake_env,  # type: ignore[arg-type]
+    )
+    assert fake_env._sm_foot_contacts.shape == (n, 2)
+    assert fake_env._sm_foot_contacts.dtype == torch.float32
+    assert torch.equal(fake_env._sm_foot_contacts, torch.zeros(n, 2))
+
+    # Populate left=[5, 0, 12, 0] (col 4), right=[0, 3, 7, 0] (col 1)
+    sensordata[:, 4] = torch.tensor([5.0, 0.0, 12.0, 0.0])
+    sensordata[:, 1] = torch.tensor([0.0, 3.0, 7.0, 0.0])
+
+    orig_cpu = torch.Tensor.cpu
+    orig_item = torch.Tensor.item
+    sync_calls = 0
+
+    def _no_cpu(self_t, *a, **kw):
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_cpu(self_t, *a, **kw)
+
+    def _no_item(self_t):
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_item(self_t)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", _no_cpu)
+    monkeypatch.setattr(torch.Tensor, "item", _no_item)
+    try:
+        tracker(fake_env)  # type: ignore[arg-type]
+        exp = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]])
+        assert torch.equal(fake_env._sm_foot_contacts, exp)
+        tracker.reset(torch.tensor([0, 2], dtype=torch.long))
+        assert torch.equal(
+            fake_env._sm_foot_contacts,
+            torch.tensor([[0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]]),
+        )
+        sensordata[2, 4] = 0.0
+        sensordata[2, 1] = 4.0
+        tracker.update(torch.tensor([2], dtype=torch.long))
+        assert torch.equal(
+            fake_env._sm_foot_contacts,
+            torch.tensor([[0.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 0.0]]),
+        )
+        assert sync_calls == 0
+    finally:
+        monkeypatch.setattr(torch.Tensor, "cpu", orig_cpu)
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+
+    # FootstepWalkCommand.compute() refreshes tracker right after sim.forward()
+    _, q0, _, _, _ = cpu_fk_and_heads
+    cmd_env, _, _, _ = _make_fake_footstep_env(n, q0)
+    cmd_env._sm_foot_contact_tracker = tracker
+    cmd = FootstepWalkCommand(FootstepWalkCommandCfg(ds_spawn_prob=0.0), cmd_env)  # type: ignore[arg-type]
+    cmd.reset(torch.arange(n, dtype=torch.long))
+    sensordata[:, 4] = torch.tensor([1.0, 2.0, 0.0, 0.0])
+    sensordata[:, 1] = torch.tensor([0.0, 2.0, 0.0, 3.0])
+    cmd.compute(0.0, env_ids=torch.tensor([0, 3], dtype=torch.long))
+    assert torch.equal(tracker.contacts[0], torch.tensor([1.0, 0.0]))
+    assert torch.equal(tracker.contacts[3], torch.tensor([0.0, 1.0]))
+
+
+def test_m6_replan_on_push_enforces_freeze_phi_lock_and_dt_guard():
+    from supermimic.envs.footstep_sampler import (
+        ELLIPSOID_LIMIT,
+        FREEZE_PHI_LOCK,
+        G1_MAX_DX_BWD,
+        G1_MAX_DX_FWD,
+        MIN_ANTI_CROSSOVER_Y,
+        replan_footstep_plan_on_push,
+    )
+
+    # Rows 0..3: late swing > FREEZE_PHI_LOCK (0.70) -> MUST stay frozen
+    # Rows 4..5: allowed swing <= FREEZE_PHI_LOCK (0.35, 0.70) -> replan active
+    # Row 6: DS-stop -> exits into outward recovery swing step
+    phis = torch.tensor([0.701, 0.80, 0.94, 0.98, 0.35, 0.70, 1.0], dtype=torch.float32)
+    n = phis.shape[0]
+    mode = torch.tensor(
+        [MODE_LEFT_SWING, MODE_RIGHT_SWING, MODE_LEFT_SWING, MODE_RIGHT_SWING, MODE_LEFT_SWING, MODE_RIGHT_SWING, MODE_DS_STOP],
+        dtype=torch.long,
+    )
+    sign_y = torch.where(mode == MODE_LEFT_SWING, 1.0, -1.0)
+    p0 = torch.zeros(n, 3)
+    psi0 = torch.zeros(n)
+    p1 = torch.stack([torch.full((n,), 0.15), sign_y * 0.24, torch.zeros(n)], dim=-1)
+    psi1 = torch.zeros(n)
+    p2 = torch.stack([torch.full((n,), 0.30), torch.zeros(n), torch.zeros(n)], dim=-1)
+    psi2 = torch.zeros(n)
+    p_l = torch.where((mode == MODE_LEFT_SWING).unsqueeze(-1), p1.clone(), p0.clone())
+    p_r = torch.where((mode == MODE_LEFT_SWING).unsqueeze(-1), p0.clone(), p1.clone())
+    plan = dict(
+        mode=mode,
+        p0_w=p0,
+        psi0_w=psi0,
+        p1_w=p1,
+        psi1_w=psi1,
+        p2_w=p2,
+        psi2_w=psi2,
+        phi=phis,
+        t1_dur=torch.full((n,), 0.50),
+        t2_dur=torch.full((n,), 0.40),
+        stop_flag_1=(mode == MODE_DS_STOP).float(),
+        stop_flag_2=(mode == MODE_DS_STOP).float(),
+        ds_hold_rem=torch.where(mode == MODE_DS_STOP, torch.full((n,), 0.5), torch.zeros(n)),
+        retarget_done=torch.zeros(n, dtype=torch.bool),
+    )
+    state = torch.zeros(n, 71)
+    state[:, 0] = 0.05
+    state[:, 36] = 0.45
+    state[:, 37] = 0.25
+
+    upd = replan_footstep_plan_on_push(
+        plan, torch.ones(n, dtype=torch.bool), state, p_l, torch.zeros(n), p_r, torch.zeros(n), dt=0.02
+    )
+    assert FREEZE_PHI_LOCK == pytest.approx(0.70)
+    for k in ("p1_w", "psi1_w", "p2_w", "psi2_w", "t2_dur", "retarget_done"):
+        assert torch.equal(upd[k][:4], plan[k][:4]), f"row with phi > 0.70 mutated in {k}!"
+    assert float((upd["p1_w"][4:6] - plan["p1_w"][4:6]).abs().max()) > 0.02
+    assert bool(upd["retarget_done"][4:6].all())
+    assert int(upd["mode"][6].item()) != MODE_DS_STOP
+
+    # Verify dt guard freezes even when phi <= 0.70 if t_rem <= dt + 1e-5
+    plan_dt = {k: v[4:5].clone() for k, v in plan.items()}
+    plan_dt["phi"].fill_(0.65)
+    plan_dt["t1_dur"].fill_(0.30)  # t_rem = 0.105 s
+    upd_dt = replan_footstep_plan_on_push(
+        plan_dt, torch.ones(1, dtype=torch.bool), state[4:5], p_l[4:5], torch.zeros(1), p_r[4:5], torch.zeros(1), dt=0.105
+    )
+    assert torch.equal(upd_dt["p1_w"], plan_dt["p1_w"])
+    assert not bool(upd_dt["retarget_done"].any())
+
+    # Verify feasibility on replanned swing row (u1 & u2) and DS recovery row
+    for idx in (4, 5, 6):
+        sy = 1.0 if int(upd["mode"][idx].item()) == MODE_LEFT_SWING else -1.0
+        d = upd["p1_w"][idx, :2] - upd["p0_w"][idx, :2]
+        c0, s0 = math.cos(float(upd["psi0_w"][idx])), math.sin(float(upd["psi0_w"][idx]))
+        dx = float(c0 * d[0] + s0 * d[1])
+        dy_out = sy * float(-s0 * d[0] + c0 * d[1])
+        dpsi = float(upd["psi1_w"][idx] - upd["psi0_w"][idx])
+        assert math.cos(dpsi) * dy_out - sy * math.sin(dpsi) * dx >= MIN_ANTI_CROSSOVER_Y - 1e-5
+        dx_lim = G1_MAX_DX_FWD if dx >= 0.0 else G1_MAX_DX_BWD
+        ell = (dx / dx_lim) ** 2 + ((dy_out - NOMINAL_STANCE_WIDTH) / 0.16) ** 2 + (dpsi / 0.52) ** 2
+        assert ell <= ELLIPSOID_LIMIT + 1e-5
+
+
+def test_m7_maybe_retarget_enforces_u2_v_swing_max_and_reverse_fland(cpu_fk_and_heads):
+    from supermimic.envs.footstep_sampler import (
+        ELLIPSOID_LIMIT,
+        G1_MAX_DX_BWD,
+        G1_MAX_DX_FWD,
+        MIN_ANTI_CROSSOVER_Y,
+    )
+
+    torch.manual_seed(77)
+    n = 256
+    mode = torch.where(torch.arange(n) % 2 == 0, MODE_LEFT_SWING, MODE_RIGHT_SWING)
+    sign_y = torch.where(mode == MODE_LEFT_SWING, 1.0, -1.0)
+    p0 = torch.zeros(n, 3)
+    psi0 = torch.zeros(n)
+    # Audit counterexample: dx1=0.30, dx2=0.34 -> shifting dx1 toward 0.38 yields 0.72/0.55 = 1.31 > 1.10 m/s!
+    p1 = torch.stack([torch.full((n,), 0.30), sign_y * 0.24, torch.zeros(n)], dim=-1)
+    psi1 = sign_y * 0.20
+    c1, s1 = torch.cos(psi1), torch.sin(psi1)
+    dx2_init, dy2_init = 0.34, -sign_y * 0.16
+    p2 = torch.stack(
+        [p1[:, 0] + c1 * dx2_init - s1 * dy2_init, p1[:, 1] + s1 * dx2_init + c1 * dy2_init, torch.zeros(n)],
+        dim=-1,
+    )
+    psi2 = psi1 - sign_y * 0.35
+    t1 = torch.full((n,), 0.45)
+    t2 = torch.full((n,), 0.35)
+    phi = torch.full((n,), 0.40)
+
+    p1_o, psi1_o, p2_o, psi2_o, t2_o = maybe_retarget_mid_swing(
+        mode, phi, t1, p0, psi0, p1, psi1, p2, psi2, torch.zeros(n),
+        p_swing_curr_w=p1.clone(), retarget_mask=torch.ones(n, dtype=torch.bool),
+        step_scale=1.0, t2_dur=t2, return_t2_dur=True,
+    )
+    changed = ((p1_o - p1).abs().sum(-1) > 1e-6) | ((psi1_o - psi1).abs() > 1e-6)
+    assert bool(changed.any())
+    assert float(t2_o[changed].max()) > 0.35, "expected t2_dur to lengthen for shifted u_2"
+    assert float(t2_o.min()) >= STEP_T_MIN - 1e-6 and float(t2_o.max()) <= STEP_T_MAX + 1e-6
+    v_sw2 = torch.norm(p2_o[changed, :2] - p0[changed, :2], dim=-1) / t2_o[changed]
+    assert float(v_sw2.max()) <= V_SWING_MAX + 1e-4
+
+    # Check u_2 reverse F_land & ellipsoid on changed rows
+    c1o, s1o = torch.cos(psi1_o[changed]), torch.sin(psi1_o[changed])
+    d2 = p2_o[changed, :2] - p1_o[changed, :2]
+    rx2 = c1o * d2[:, 0] + s1o * d2[:, 1]
+    ry2 = -s1o * d2[:, 0] + c1o * d2[:, 1]
+    nsy = -sign_y[changed]
+    dy2_out = nsy * ry2
+    dp2 = torch.atan2(torch.sin(psi2_o[changed] - psi1_o[changed]), torch.cos(psi2_o[changed] - psi1_o[changed]))
+    lat_rev2 = torch.cos(dp2) * dy2_out - nsy * torch.sin(dp2) * rx2
+    assert float(lat_rev2.min()) >= MIN_ANTI_CROSSOVER_Y - 1e-5
+    dx2_lim = torch.where(rx2 >= 0.0, G1_MAX_DX_FWD, G1_MAX_DX_BWD)
+    ell2 = (rx2 / dx2_lim) ** 2 + ((dy2_out - NOMINAL_STANCE_WIDTH) / 0.16) ** 2 + (dp2 / 0.52) ** 2
+    assert float(ell2.max()) <= ELLIPSOID_LIMIT + 1e-5
+
+    # Legacy 4-tuple return with fixed t2_dur clamps ||p2 - p0|| / t2_dur <= V_SWING_MAX
+    p1_4, _, p2_4, _ = maybe_retarget_mid_swing(
+        mode, phi, t1, p0, psi0, p1, psi1, p2, psi2, torch.zeros(n),
+        p_swing_curr_w=p1.clone(), retarget_mask=torch.ones(n, dtype=torch.bool),
+        step_scale=1.0, t2_dur=t2,
+    )
+    ch4 = (p1_4 - p1).abs().sum(-1) > 1e-6
+    assert bool(ch4.any())
+    assert float((torch.norm(p2_4[ch4, :2] - p0[ch4, :2], dim=-1) / t2[ch4]).max()) <= V_SWING_MAX + 1e-4
+
+    # Full horizon rollout with high retarget_prob=0.50 maintains V_SWING_MAX across all active non-stop steps
+    fk, q0, _, _, _ = cpu_fk_and_heads
+    s0 = _sample_states(q0, batch=128, seed=19)
+    pl0 = init_plan_state_from_robot_state(s0, fk, step_scale=1.0, ds_prob=0.15)
+    ht = rollout_footstep_horizon(s0, pl0, horizon=60, dt=0.02, fk=fk, step_scale=1.0, retarget_prob=0.50)
+    sw = (ht.mode != MODE_DS_STOP) & (ht.stop_flag_2 < 0.5) & (ht.stop_flag_1 < 0.5)
+    v_all = torch.norm(ht.p2_w[..., :2] - ht.p0_w[..., :2], dim=-1) / ht.t2_dur.clamp(min=STEP_T_MIN)
+    assert float(v_all[sw].max()) <= V_SWING_MAX + 1e-4
+
+
+def test_m8_footstep_push_dw_cap_and_zero_dv_disables_all_impulse():
+    from types import SimpleNamespace
+
+    from supermimic.envs.mdp.events import RandomVelocityImpulse
+    from supermimic.envs.tracking_env_cfg import SuperMimicEnvCfgArgs, make_env_cfg
+
+    ecfg_def = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, free_push_enabled=True))
+    p_def = ecfg_def.events["random_velocity_impulse"].params
+    assert p_def["dv_xy_max"] == pytest.approx(0.45)
+    assert p_def["dw_max"] == pytest.approx((0.45, 0.45, 0.60))
+    assert p_def["dw_clamp"] == pytest.approx((0.45, 0.45, 0.60))
+    assert p_def["enabled"] is True
+
+    # Lower free_push_dw is never inflated above caller value
+    ecfg_low = make_env_cfg(
+        SuperMimicEnvCfgArgs(footstep_walk=True, free_push_enabled=True, free_push_dw=(0.2, 0.2, 0.3))
+    )
+    assert ecfg_low.events["random_velocity_impulse"].params["dw_max"] == pytest.approx((0.2, 0.2, 0.3))
+
+    # free_walk retains its original (1.2, 1.2, 1.5) angular push
+    ecfg_free = make_env_cfg(SuperMimicEnvCfgArgs(free_walk=True, free_push_enabled=True))
+    assert ecfg_free.events["random_velocity_impulse"].params["dw_max"] == pytest.approx((1.2, 1.2, 1.5))
+
+    # footstep_push_dv_xy == 0.0 OR free_push_dv_xy <= 0.0 zeroes dw_max, disables event,
+    # and matches TrainConfig.sync_footstep_push_cfg() (zero unmatched pure-angular impulses/replan).
+    for zero_kw, exp_clamp in (
+        (dict(footstep_push_dv_xy=0.0), 0.0),
+        (dict(free_push_dv_xy=0.0, footstep_push_dv_xy=0.45), 0.45),
+        (dict(free_push_dv_xy=-0.1, footstep_push_dv_xy=0.45), 0.45),
+    ):
+        ecfg_z = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, free_push_enabled=True, **zero_kw))
+        pz = ecfg_z.events["random_velocity_impulse"].params
+        assert pz["dv_xy_max"] == 0.0 and pz["dv_xy_clamp"] == pytest.approx(exp_clamp)
+        assert pz["dw_max"] == (0.0, 0.0, 0.0) and pz["dw_clamp"] == (0.0, 0.0, 0.0)
+        assert pz["enabled"] is False
+
+    p_zero = make_env_cfg(
+        SuperMimicEnvCfgArgs(footstep_walk=True, free_push_enabled=True, footstep_push_dv_xy=0.0)
+    ).events["random_velocity_impulse"].params
+
+    n = 16
+    writes: list[torch.Tensor] = []
+    replans: list[torch.Tensor] = []
+    robot = SimpleNamespace(
+        data=SimpleNamespace(
+            root_link_vel_w=torch.zeros(n, 6),
+            root_link_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(n, 4).clone(),
+        ),
+        write_root_link_velocity_to_sim=lambda v, env_ids=None: writes.append(v.clone()),
+    )
+    cmd = SimpleNamespace(replan_on_push=lambda ids, root_lin_vel_w=None: replans.append(ids.clone()))
+    fake_env = SimpleNamespace(
+        num_envs=n,
+        device=torch.device("cpu"),
+        scene={"robot": robot},
+        command_manager=SimpleNamespace(active_terms=("motion",), get_term=lambda name: cmd),
+    )
+    ev_zero = RandomVelocityImpulse(
+        SimpleNamespace(params={**p_zero, "interval_steps": (1, 1), "push_scale": 1.0}),
+        fake_env,  # type: ignore[arg-type]
+    )
+    ev_zero.set_enabled(True)
+    ev_zero.steps_until_push.fill_(1)
+    ev_zero(fake_env)  # type: ignore[arg-type]
+    assert len(writes) == 0 and len(replans) == 0 and not bool(ev_zero.push_step_mask.any())
+
+    # Active footstep push clamps both linear dv_xy <= 0.45 and angular |dw| <= (0.45, 0.45, 0.60)
+    ev_cap = RandomVelocityImpulse(
+        SimpleNamespace(
+            params={
+                "interval_steps": (1, 1),
+                "dv_xy_max": 1.2,
+                "dv_xy_clamp": 0.45,
+                "dw_max": (1.2, 1.2, 1.5),
+                "dw_clamp": (0.45, 0.45, 0.60),
+                "push_scale": 1.0,
+                "enabled": True,
+                "replan_on_push": True,
+            }
+        ),
+        fake_env,  # type: ignore[arg-type]
+    )
+    ev_cap.steps_until_push.fill_(1)
+    ev_cap(fake_env)  # type: ignore[arg-type]
+    assert len(writes) == 1 and len(replans) == 1
+    assert float(writes[0][:, :2].norm(dim=-1).max()) <= 0.45 + 1e-6
+    assert (writes[0][:, 3:6].abs() <= torch.tensor([0.45, 0.45, 0.60]) + 1e-6).all()
+
+
+def test_m9_planner_types_single_source_reverse_fland_and_ellipsoid():
+    import numpy as np
+    from supermimic.envs import footstep_sampler as fs
+    from supermimic.planner import types as pt
+
+    # Single source of truth checks
+    assert fs.SOLE_CENTER_OFFSET == pt.SOLE_CENTER_OFFSET
+    assert fs.SOLE_OFFSETS == pt.SOLE_OFFSETS
+    assert fs.FOOTSTEP_CMD_DIM == pt.FOOTSTEP_CMD_DIM
+    assert fs.FOOTSTEP_CMD_SCALE == pt.FOOTSTEP_CMD_SCALE
+    assert fs.GRAVITY_ACCEL == pt.G1_GRAVITY
+    assert fs.NOMINAL_STANCE_WIDTH == pt.G1_NOMINAL_STANCE_WIDTH
+    assert fs.MIN_LATERAL_CLEARANCE == pt.G1_MIN_LATERAL_Y == pt.G1_MIN_ANTI_CROSSOVER_Y == 0.15
+    assert fs.MAX_LATERAL_REACH == pt.G1_MAX_LATERAL_Y
+    assert fs.STEP_DX_BACK_MAX == -pt.G1_MAX_DX_BWD
+    assert fs.STEP_DX_FWD_MAX == pt.G1_MAX_DX_FWD
+    assert fs.STEP_DYAW_INWARD_MAX == -pt.G1_MAX_DPSI_INWARD
+    assert fs.STEP_DYAW_MAX == pt.G1_MAX_DPSI_OUTWARD
+    assert fs.V_SWING_MAX == pt.G1_V_SWING_MAX
+    assert fs.RETARGET_PERT_CAP == pt.G1_RETARGET_PERT_CAP
+    assert fs.DS_MAX_STAGGER_X == pt.G1_DS_MAX_STAGGER_X
+    assert fs.STEP_T_MIN == pt.G1_STEP_T_MIN
+    assert fs.STEP_T_MAX == pt.G1_STEP_T_MAX
+    assert fs.RETARGET_PHI_MAX == pt.G1_RETARGET_PHI_MAX
+    assert fs.FREEZE_PHI_LOCK == pt.G1_FREEZE_PHI_LOCK
+    assert fs.ELLIPSOID_LIMIT == pt.G1_ELLIPSOID_LIMIT == 1.35
+
+    def _assert_all_feasible(dx: torch.Tensor, dy: torch.Tensor, dpsi: torch.Tensor, sw_l: torch.Tensor):
+        sy = torch.where(sw_l, 1.0, -1.0)
+        dy_out = sy * dy
+        yaw_s = sy * dpsi
+        assert float(dx.min()) >= -pt.G1_MAX_DX_BWD - 1e-5
+        assert float(dx.max()) <= pt.G1_MAX_DX_FWD + 1e-5
+        assert float(dy_out.min()) >= pt.G1_MIN_LATERAL_Y - 1e-5
+        assert float(dy_out.max()) <= pt.G1_MAX_LATERAL_Y + 1e-5
+        assert float(yaw_s.min()) >= -pt.G1_MAX_DPSI_INWARD - 1e-5
+        assert float(yaw_s.max()) <= pt.G1_MAX_DPSI_OUTWARD + 1e-5
+        lat_rev = torch.cos(dpsi) * dy_out - sy * torch.sin(dpsi) * dx
+        assert float(lat_rev.min()) >= pt.G1_MIN_ANTI_CROSSOVER_Y - 1e-5
+        dx_lim = torch.where(dx >= 0.0, pt.G1_MAX_DX_FWD, pt.G1_MAX_DX_BWD)
+        ell = (dx / dx_lim) ** 2 + ((dy_out - pt.G1_NOMINAL_STANCE_WIDTH) / 0.16) ** 2 + (dpsi / 0.52) ** 2
+        assert float(ell.max()) <= pt.G1_ELLIPSOID_LIMIT + 1e-5
+
+    # Exact audit counterexamples + parity with planner.types.clamp_u1_local_np
+    corners = [
+        (0.38, 0.15, 0.45),
+        (0.27, 0.15, 0.20),
+        (0.26, 0.24, 0.34),
+        (-0.22, 0.15, -0.22),
+        (0.38, 0.36, 0.0),
+        (0.0, 0.24, 0.0),
+    ]
+    for is_l in (True, False):
+        sy = 1.0 if is_l else -1.0
+        mode_i = MODE_LEFT_SWING if is_l else MODE_RIGHT_SWING
+        for dx_v, lat_v, dp_v in corners:
+            o = torch.ones(1)
+            dx_t, dy_t, dp_t = fs._project_rel_step_feasible(
+                torch.tensor([dx_v]), torch.tensor([sy * lat_v]), torch.tensor([sy * dp_v]),
+                torch.tensor([sy]),
+                dx_lo=o * fs.STEP_DX_BACK_MAX, dx_hi=o * fs.STEP_DX_FWD_MAX,
+                lat_lo=o * fs.MIN_LATERAL_CLEARANCE, lat_hi=o * fs.MAX_LATERAL_REACH,
+                dpsi_signed_lo=o * fs.STEP_DYAW_INWARD_MAX, dpsi_signed_hi=o * fs.STEP_DYAW_MAX,
+            )
+            pos_np, yaw_np = pt.clamp_u1_local_np(mode_i, np.array([dx_v, sy * lat_v, 0.0]), sy * dp_v)
+            assert float(dx_t[0]) == pytest.approx(float(pos_np[0]), abs=5e-5)
+            assert float(dy_t[0]) == pytest.approx(float(pos_np[1]), abs=5e-5)
+            assert float(dp_t[0]) == pytest.approx(float(yaw_np), abs=5e-5)
+
+    # Neutral stance & valid closing stop strictly invariant
+    sw_l_2 = torch.tensor([True, False])
+    p_prev = torch.tensor([[0.0, 0.24, 0.0], [0.0, -0.24, 0.0]])
+    dx_n, dy_n, _, dp_n, _ = fs.enforce_step_feasibility(
+        p_prev, torch.zeros(2), torch.zeros(2, 3), torch.zeros(2),
+        torch.zeros(2), torch.tensor([0.24, -0.24]), torch.zeros(2), torch.zeros(2),
+        torch.full((2,), 0.42), sw_l_2,
+    )
+    torch.testing.assert_close(dx_n, torch.zeros(2), atol=1e-6, rtol=0)
+    torch.testing.assert_close(dy_n, torch.tensor([0.24, -0.24]), atol=1e-6, rtol=0)
+    torch.testing.assert_close(dp_n, torch.zeros(2), atol=1e-6, rtol=0)
+
+    # Fuzz 10,000 samples across i.i.d. sampler, bout sampler, and enforce_step_feasibility (with disk clamping)
+    torch.manual_seed(909)
+    m = 10_000
+    sw_l = torch.rand(m) < 0.5
+    is_stop = torch.rand(m) < 0.15
+    dx_r, dy_r, _, dp_r = fs.sample_relative_footstep(sw_l, step_scale=1.0, is_closing_stop=is_stop)
+    _assert_all_feasible(dx_r, dy_r, dp_r, sw_l)
+
+    bt, _, bc = fs.sample_gait_bout(m, torch.device("cpu"))
+    dx_b, dy_b, _, dp_b = fs.sample_bout_relative_footstep(sw_l, bt, bc, step_scale=1.0, is_closing_stop=is_stop)
+    _assert_all_feasible(dx_b, dy_b, dp_b, sw_l)
+
+    # Extreme out-of-box & high-speed prev foot inputs to enforce_step_feasibility
+    sy = torch.where(sw_l, 1.0, -1.0)
+    psi_ref = (torch.rand(m) * 2.0 - 1.0) * math.pi
+    p_ref = (torch.rand(m, 3) * 2.0 - 1.0) * 5.0
+    p_ref[:, 2] = 0.0
+    x0_loc = -0.38 + 0.60 * torch.rand(m)
+    y0_loc = sy * (0.15 + 0.21 * torch.rand(m))
+    c_r, s_r = torch.cos(psi_ref), torch.sin(psi_ref)
+    p_prev_f = torch.stack([p_ref[:, 0] + c_r * x0_loc - s_r * y0_loc, p_ref[:, 1] + s_r * x0_loc + c_r * y0_loc, torch.zeros(m)], dim=-1)
+    dx_f, dy_f, dz_f, dp_f, t_f = fs.enforce_step_feasibility(
+        p_prev_f, psi_ref, p_ref, psi_ref,
+        (torch.rand(m) * 2.0 - 1.0) * 0.8,
+        sy * (-0.2 + 0.8 * torch.rand(m)),
+        torch.zeros(m),
+        (torch.rand(m) * 2.0 - 1.0) * 1.2,
+        0.20 + 0.50 * torch.rand(m),
+        sw_l,
+        t_prev_dur=torch.full((m,), 0.40),
+        is_closing_stop=is_stop,
+    )
+    _assert_all_feasible(dx_f, dy_f, dp_f, sw_l)
+    p_new, _ = fs.apply_world_rel_step(p_ref, psi_ref, dx_f, dy_f, dz_f, dp_f)
+    v_sw = torch.norm(p_new[:, :2] - p_prev_f[:, :2], dim=-1) / t_f
+    assert float(v_sw.max()) <= pt.G1_V_SWING_MAX + 1e-4
+
+
+def test_m10_reset_3pt_heel_toe_z_lift_and_roughness_clearance(cpu_fk_and_heads):
+    from types import SimpleNamespace
+
+    from supermimic.envs.footstep_sampler import (
+        FootstepWalkCommand,
+        FootstepWalkCommandCfg,
+        _sole_3pt_z_from_ankle,
+    )
+    from supermimic.envs.rough_tribology import (
+        compute_roughness_reset_z_clearance,
+        roughness_reset_z_clearance,
+    )
+    from supermimic.envs.tracking_env_cfg import SuperMimicEnvCfgArgs, make_env_cfg
+
+    _, q0, _, _, _ = cpu_fk_and_heads
+    torch.manual_seed(1010)
+    n = 32
+    env, _, written, model = _make_fake_footstep_env(n, q0)
+    # Strong pitch noise pushes heel/toe (~12 cm lever arm) well below sole center even when center z > 0!
+    cfg = FootstepWalkCommandCfg(
+        pose_range={"z": (-0.015, 0.005), "roll": (-0.12, 0.12), "pitch": (-0.18, 0.18)},
+        joint_position_range=(-0.20, 0.20),
+        reset_z_offset=0.009,
+    )
+    cmd = FootstepWalkCommand(cfg, env)  # type: ignore[arg-type]
+    cmd.reset(torch.arange(n, dtype=torch.long))
+    pos_l, quat_l, pos_r, quat_r, _, _, _, _ = _mj_forward_sole_poses_local(
+        model, written["root_state"], written["joint_pos"], torch.zeros(n, 3)
+    )
+    min_3pt = torch.minimum(
+        _sole_3pt_z_from_ankle(pos_l, quat_l).amin(dim=-1),
+        _sole_3pt_z_from_ankle(pos_r, quat_r).amin(dim=-1),
+    )
+    assert float(min_3pt.min()) >= 0.009 - 1e-4, f"heel/toe dipped below 9mm: {float(min_3pt.min())}"
+
+    # Generator terrain with max_roughness_m = 0.020 lifts to >= 0.022 even if cfg.reset_z_offset = 0.009
+    env.scene.terrain = SimpleNamespace(cfg=SimpleNamespace(terrain_type="generator"))
+    env._sm_tribology = SimpleNamespace(max_roughness_m=0.020)
+    cmd.reset(torch.arange(n, dtype=torch.long))
+    pos_l2, quat_l2, pos_r2, quat_r2, _, _, _, _ = _mj_forward_sole_poses_local(
+        model, written["root_state"], written["joint_pos"], torch.zeros(n, 3)
+    )
+    min_3pt_r = torch.minimum(
+        _sole_3pt_z_from_ankle(pos_l2, quat_l2).amin(dim=-1),
+        _sole_3pt_z_from_ankle(pos_r2, quat_r2).amin(dim=-1),
+    )
+    assert float(min_3pt_r.min()) >= 0.022 - 1e-4
+
+    # make_env_cfg propagates clearance to FootstepWalkCommandCfg and roughness_reset_z_clearance avoids double-lift
+    assert compute_roughness_reset_z_clearance(0.005) == pytest.approx(0.009)
+    assert compute_roughness_reset_z_clearance(0.008) == pytest.approx(0.010)
+    assert compute_roughness_reset_z_clearance(0.018) == pytest.approx(0.020)
+    ecfg_r = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, rough_flat=True, max_roughness_m=0.018))
+    assert ecfg_r.commands["motion"].reset_z_offset == pytest.approx(0.020)
+    z_ev = ecfg_r.events["roughness_z_clearance"].params["z_clearance_m"]
+    assert z_ev == pytest.approx(0.020)
+    lifted = []
+    mock_r_env = SimpleNamespace(
+        num_envs=2,
+        device=torch.device("cpu"),
+        command_manager=SimpleNamespace(
+            active_terms=("motion",),
+            get_term=lambda name: SimpleNamespace(cfg=ecfg_r.commands["motion"]),
+        ),
+        scene={"robot": SimpleNamespace(write_root_link_pose_to_sim=lambda p, env_ids=None: lifted.append(p))},
+    )
+    roughness_reset_z_clearance(mock_r_env, None, z_clearance_m=z_ev)  # type: ignore[arg-type]
+    assert len(lifted) == 0, "roughness_reset_z_clearance double-lifted despite FootstepWalkCommand reset_z_offset!"
+
+
+def test_m11_compute_e_step_priv_3pt_csoft_vel_fallback_and_lever_arm(cpu_fk_and_heads):
+    from supermimic.envs.mdp.rewards import sole_points_fk
+
+    fk, q0, _, _, _ = cpu_fk_and_heads
+    s = _sample_states(q0, batch=4, seed=111)
+    # Pitch left ankle strongly so toe drops near ground while center stays elevated (> 0.03 m)
+    s[:, 2] = 0.785
+    s[:, 7 + 4] = 0.45  # left_ankle_pitch_joint
+    s[:, 39:42] = torch.tensor([[1.5, -2.0, 1.2]])
+    s[:, 42 + 4] = 3.0  # angular velocity at left ankle creates clear lever-arm omega x r_sole_w
+
+    plan = init_plan_state_from_robot_state(s, fk, step_scale=1.0, ds_prob=0.0)
+    st = rollout_footstep_horizon(s, plan, horizon=1, dt=0.02, fk=fk).at(0)
+
+    out_fk = fk(s[:, :36], s[:, 36:])
+    li, ri = fk.body_index("left_ankle_roll_link"), fk.body_index("right_ankle_roll_link")
+    ap = (out_fk["pos"][:, li], out_fk["quat"][:, li], out_fk["pos"][:, ri], out_fk["quat"][:, ri])
+    lv = (out_fk["lin_vel"][:, li], out_fk["lin_vel"][:, ri])
+    av = (out_fk["ang_vel"][:, li], out_fk["ang_vel"][:, ri])
+
+    e_full = compute_e_step_priv(s, st, fk, roughness_amp=0.004)
+    # (a) 3-pt c_soft matches rewards.sole_points_fk amax over [heel, center, toe] and differs from center-only
+    sp_l, sv_l = sole_points_fk(ap[0], ap[1], lv[0], av[0])
+    sp_r, sv_r = sole_points_fk(ap[2], ap[3], lv[1], av[1])
+    c_exp_l = torch.sigmoid((0.020 + 0.004 - sp_l[..., 2]) / 0.005).amax(dim=-1)
+    c_exp_r = torch.sigmoid((0.020 + 0.004 - sp_r[..., 2]) / 0.005).amax(dim=-1)
+    c_ctr_l = torch.sigmoid((0.020 + 0.004 - sp_l[:, 1, 2]) / 0.005)
+    torch.testing.assert_close(e_full[:, 24], c_exp_l, atol=1e-6, rtol=0)
+    torch.testing.assert_close(e_full[:, 25], c_exp_r, atol=1e-6, rtol=0)
+    assert float((c_exp_l - c_ctr_l).abs().max()) > 0.05
+
+    # (b) Passing ankle_poses without ankle_lin_vels falls back to FK(qpos, qvel) instead of zeroing v_feet
+    e_fallback = compute_e_step_priv(s, st, fk, ankle_poses=ap, roughness_amp=0.004)
+    torch.testing.assert_close(e_fallback, e_full, atol=1e-6, rtol=0)
+    assert float(e_fallback[:, 18:24].abs().max()) > 0.1
+
+    # (c) Lever-arm transported sole-center velocity (tuple & stacked tensor forms) matches sole_points_fk[:, 1]
+    e_tup = compute_e_step_priv(s, st, None, ankle_poses=ap, ankle_lin_vels=lv, ankle_ang_vels=av, roughness_amp=0.004)
+    e_ten = compute_e_step_priv(
+        s, st, None, ankle_poses=ap,
+        ankle_lin_vels=torch.stack(lv, dim=-2),
+        ankle_ang_vels=torch.stack(av, dim=-2),
+        roughness_amp=0.004,
+    )
+    torch.testing.assert_close(e_tup, e_full, atol=1e-6, rtol=0)
+    torch.testing.assert_close(e_ten, e_full, atol=1e-6, rtol=0)
+    c0, s0 = torch.cos(st.psi0_w), torch.sin(st.psi0_w)
+    vl_ctr = sv_l[:, 1]
+    vl_loc = torch.stack([c0 * vl_ctr[:, 0] + s0 * vl_ctr[:, 1], -s0 * vl_ctr[:, 0] + c0 * vl_ctr[:, 1], vl_ctr[:, 2]], dim=-1)
+    torch.testing.assert_close(e_tup[:, 18:21], vl_loc * torch.tensor([1.0 / 1.5, 1.0 / 1.5, 1.0]), atol=1e-6, rtol=0)
+
+    # Backward compatibility: fk=None and ankle_ang_vels=None keeps un-transported ankle-origin velocity
+    e_no_ang = compute_e_step_priv(s, st, None, ankle_poses=ap, ankle_lin_vels=lv, roughness_amp=0.004)
+    assert float((e_no_ang[:, 18:24] - e_full[:, 18:24]).abs().max()) > 0.02
+
+
+def test_m12_footstep_walk_locked_action_l2_when_lock_waist(cpu_fk_and_heads):
+    from supermimic.envs.lock_waist import LOCKED_JOINT_IDS
+    from supermimic.envs.mdp.rewards import footstep_walk_reward_terms
+    from supermimic.envs.tracking_env_cfg import (
+        SuperMimicEnvCfgArgs,
+        make_default_footstep_walk_reward_cfg,
+        make_env_cfg,
+    )
+
+    assert len(FOOTSTEP_WALK_REWARD_NAMES) == 23
+    ecfg_ul = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, lock_waist=False))
+    assert "locked_action_l2" not in ecfg_ul.rewards and len(ecfg_ul.rewards) == 23
+
+    ecfg_lw = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, lock_waist=True, locked_action_weight=-0.1))
+    assert "locked_action_l2" in ecfg_lw.rewards and len(ecfg_lw.rewards) == 24
+
+    ecfg_lw0 = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, lock_waist=True, locked_action_weight=0.0))
+    assert "locked_action_l2" not in ecfg_lw0.rewards and len(ecfg_lw0.rewards) == 23
+
+    fk, q0, _, rcfg_ul, heads = cpu_fk_and_heads
+    s = _sample_states(q0, batch=2, seed=121)
+    b = heads.robot_bodies(s)
+    p_l, psi_l, p_r, psi_r = fk_sole_centers_and_yaw(s, fk)
+    a_val = torch.zeros(2, 29)
+    a_val[0, list(LOCKED_JOINT_IDS)] = torch.tensor([0.5, -1.0])
+    a_val[1, list(LOCKED_JOINT_IDS)] = torch.tensor([0.0, 0.0])
+    a = a_val.clone().requires_grad_(True)
+    common = dict(
+        robot_body_pos_w=b["pos"],
+        robot_body_quat_w=b["quat"],
+        robot_body_lin_vel_w=b["lin_vel"],
+        robot_body_ang_vel_w=b["ang_vel"],
+        anchor_index=heads.anchor_index,
+        action=a,
+        prev_action=torch.zeros(2, 29),
+        joint_pos=s[:, 7:36],
+        soft_limits=heads.soft_limits,
+        mode=torch.tensor([MODE_LEFT_SWING, MODE_LEFT_SWING]),
+        p0_w=p_r, psi0_w=psi_r, p1_w=p_l, psi1_w=psi_l,
+        phi=torch.full((2,), 0.5),
+    )
+    t_ul = footstep_walk_reward_terms(cfg=rcfg_ul, **common)
+    assert "locked_action_l2" not in t_ul
+
+    rcfg_lw = make_default_footstep_walk_reward_cfg(
+        SuperMimicEnvCfgArgs(footstep_walk=True, lock_waist=True, locked_action_weight=-0.1),
+        locked_ids=LOCKED_JOINT_IDS,
+    )
+    t_lw = footstep_walk_reward_terms(cfg=rcfg_lw, **common)
+    assert "locked_action_l2" in t_lw
+    exp_pen = torch.tensor([-rcfg_lw.dt * 0.1 * (0.25 + 1.0), 0.0])
+    torch.testing.assert_close(t_lw["locked_action_l2"], exp_pen, atol=1e-6, rtol=0)
+    torch.testing.assert_close(t_lw["total"], t_ul["total"] + t_lw["locked_action_l2"], atol=1e-6, rtol=0)
+    (ga,) = torch.autograd.grad(t_lw["locked_action_l2"].sum(), a)
+    assert float(ga[0, 13].item()) == pytest.approx(-rcfg_lw.dt * 0.1 * 1.0, abs=1e-6)
+    assert float(ga[0, 14].item()) == pytest.approx(-rcfg_lw.dt * 0.1 * -2.0, abs=1e-6)
+    unlocked = [i for i in range(29) if i not in set(LOCKED_JOINT_IDS)]
+    assert float(ga[:, unlocked].abs().max()) == 0.0
+
 
 
 

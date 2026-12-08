@@ -46,9 +46,13 @@ from supermimic.envs.mdp import terminations as sm_term
 from supermimic.envs.mdp.commands import MultiClipMotionCommandCfg
 from supermimic.envs.mdp.free_vel_commands import FreeVelocityCommandCfg
 from supermimic.envs.rough_tribology import (
+    FEET_GROUND_CONTACT_SENSOR_NAME,
+    FootGroundContactTracker,
     SpatialFootTribology,
     apply_foot_elliptic_condim6,
+    build_feet_ground_contact_sensor_cfg,
     build_flat_roughness_terrain_cfg,
+    compute_roughness_reset_z_clearance,
     foot_contact_impedance,
     foot_micro_geometry_dr,
     roughness_reset_z_clearance,
@@ -175,6 +179,7 @@ class SuperMimicEnvCfgArgs:
     footstep_walk: bool = False
     footstep_walk_reward_cfg: sm_rew.TrackingRewardCfg | None = None
     footstep_push_dv_xy: float = 0.45
+    footstep_push_dw_max: tuple[float, float, float] = (0.45, 0.45, 0.60)
     footstep_root_tilt_threshold: float = 0.36  # 1 - cos(50.2 deg), tightened from 0.8 (78.5 deg)
     footstep_td_miss_threshold: float = 0.30  # [m] touchdown XY miss termination (<= 0 disables)
     footstep_td_miss_consecutive: int = 1
@@ -209,10 +214,18 @@ def _build_footstep_command_cfg(
         stand_pelvis_z=float(a.stand_pelvis_z),
         locked_joint_ids=locked_ids,
     )
+    if a.rough_flat:
+        base_kwargs["reset_z_offset"] = compute_roughness_reset_z_clearance(
+            a.max_roughness_m, base_offset_m=FootstepWalkCommandCfg.reset_z_offset
+        )
     valid_names = {f.name for f in dataclasses.fields(FootstepWalkCommandCfg)}
     for k, v in a.extra_command_kwargs.items():
         if k in valid_names:
             base_kwargs[k] = v
+    if a.rough_flat:
+        base_kwargs["reset_z_offset"] = compute_roughness_reset_z_clearance(
+            a.max_roughness_m, base_offset_m=float(base_kwargs["reset_z_offset"])
+        )
     return FootstepWalkCommandCfg(**base_kwargs)  # type: ignore[arg-type]
 
 
@@ -610,11 +623,21 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             },
         )
 
+    if use_omni_trib:
+        events["foot_ground_contacts"] = EventTermCfg(
+            mode="step",
+            func=FootGroundContactTracker,
+            params={"sensor_name": FEET_GROUND_CONTACT_SENSOR_NAME},
+        )
+
     if a.rough_flat:
         events["roughness_z_clearance"] = EventTermCfg(
             mode="reset",
             func=roughness_reset_z_clearance,
-            params={"z_clearance_m": max(0.002, float(a.max_roughness_m)) + 0.001, "entity_name": "robot"},
+            params={
+                "z_clearance_m": compute_roughness_reset_z_clearance(a.max_roughness_m),
+                "entity_name": "robot",
+            },
         )
 
     if a.omni_walk:
@@ -660,23 +683,38 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             )
         if a.free_push_enabled:
             fs_dv_cap = max(0.0, float(a.footstep_push_dv_xy))
+            fs_dv_max = min(max(0.0, float(a.free_push_dv_xy)), fs_dv_cap)
+            if fs_dv_max <= 0.0:
+                fs_dw_clamp = (0.0, 0.0, 0.0)
+                fs_dw_max = (0.0, 0.0, 0.0)
+            else:
+                fs_dw_clamp = tuple(max(0.0, float(c)) for c in a.footstep_push_dw_max)
+                fs_dw_max = tuple(
+                    min(max(0.0, float(x)), c)
+                    for x, c in zip(a.free_push_dw, fs_dw_clamp, strict=True)
+                )
             events["random_velocity_impulse"] = EventTermCfg(
                 mode="step",
                 func=sm_ev.RandomVelocityImpulse,
                 params={
-                    "dv_xy_max": min(float(a.free_push_dv_xy), fs_dv_cap),
+                    "dv_xy_max": fs_dv_max,
                     "dv_xy_clamp": fs_dv_cap,
-                    "dw_max": tuple(float(x) for x in a.free_push_dw),
+                    "dw_max": fs_dw_max,
+                    "dw_clamp": fs_dw_clamp,
                     "entity_name": "robot",
                     "command_name": "motion",
                     "replan_on_push": True,
-                    "enabled": True,
+                    "enabled": fs_dv_max > 0.0,
                 },
             )
 
     # ---------------------------------------------------------------- rewards
     if a.footstep_walk:
         rcfg = a.footstep_walk_reward_cfg or make_default_footstep_walk_reward_cfg(a, locked_ids)
+        fs_terms = (
+            *sm_rew.FOOTSTEP_WALK_REWARD_NAMES,
+            *(("locked_action_l2",) if (rcfg.w_locked_action != 0.0 and rcfg.locked_action_ids) else ()),
+        )
         rewards = {
             tname: RewardTermCfg(
                 func=sm_rew.footstep_walk_reward_term_unscaled,
@@ -688,7 +726,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                     "tracked_bodies": TRACKED_BODIES,
                 },
             )
-            for tname in sm_rew.FOOTSTEP_WALK_REWARD_NAMES
+            for tname in fs_terms
         }
     elif a.free_walk:
         rcfg = a.free_walk_reward_cfg or make_default_free_walk_reward_cfg(a, locked_ids)
@@ -848,6 +886,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                     template_z_clearance=(max(0.002, float(a.max_roughness_m)) * 2.0 + 0.010) if a.rough_flat else 0.0,
                 )
             },
+            sensors=(build_feet_ground_contact_sensor_cfg(),) if use_omni_trib else (),
         ),
         observations=observations,
         actions=actions,

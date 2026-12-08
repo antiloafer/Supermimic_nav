@@ -1745,6 +1745,11 @@ def footstep_walk_reward_terms(
     total = terms[FOOTSTEP_WALK_REWARD_NAMES[0]]
     for k in FOOTSTEP_WALK_REWARD_NAMES[1:]:
         total = total + terms[k]
+    if cfg.w_locked_action != 0.0 and cfg.locked_action_ids:
+        locked_act_sq = (action[..., list(cfg.locked_action_ids)] ** 2).sum(-1)
+        locked_action_term = -dt * abs(cfg.w_locked_action) * _smooth_cap_pos(locked_act_sq, 40.0)
+        terms["locked_action_l2"] = locked_action_term
+        total = total + locked_action_term
     terms["total"] = total
     return terms
 

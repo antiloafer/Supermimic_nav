@@ -37,18 +37,40 @@ from supermimic.data.motion_convert import load_g1_model
 from supermimic.data.vel_synthesizer import build_symmetric_stand_ref71
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import quat_normalize, safe_atan2
+from supermimic.planner.types import (
+    FOOTSTEP_CMD_DIM,
+    FOOTSTEP_CMD_SCALE,
+    G1_COM_HEIGHT,
+    G1_DS_MAX_STAGGER_X,
+    G1_ELLIPSOID_LIMIT,
+    G1_FREEZE_PHI_LOCK,
+    G1_GRAVITY,
+    G1_MAX_DPSI_INWARD,
+    G1_MAX_DPSI_OUTWARD,
+    G1_MAX_DX_BWD,
+    G1_MAX_DX_FWD,
+    G1_MAX_LATERAL_Y,
+    G1_MIN_ANTI_CROSSOVER_Y,
+    G1_MIN_LATERAL_Y,
+    G1_NOMINAL_STANCE_WIDTH,
+    G1_RETARGET_PERT_CAP,
+    G1_RETARGET_PHI_MAX,
+    G1_STEP_T_MAX,
+    G1_STEP_T_MIN,
+    G1_V_SWING_MAX,
+    MODE_DS_STOP,
+    MODE_LEFT_SWING,
+    MODE_RIGHT_SWING,
+    SOLE_CENTER_OFFSET,
+    SOLE_OFFSETS,
+)
 
 if TYPE_CHECKING:
     from mjlab.entity import Entity
     from mjlab.envs import ManagerBasedRlEnv
 
-FOOTSTEP_CMD_DIM: int = 17
 FOOTSTEP_PRIV_ERR_DIM: int = 84
 FOOTSTEP_HORIZON_DEFAULT: int = 36
-
-MODE_LEFT_SWING: int = 0
-MODE_RIGHT_SWING: int = 1
-MODE_DS_STOP: int = 2
 
 # Correlated gait bout types (Wave 2 / P1 #1)
 BOUT_FWD_CRUISE: int = 0
@@ -64,40 +86,26 @@ BOUT_STEPS_MAX: int = 12
 STEP_DV_MAX: float = 0.75
 DCM_CAP_OFFSET_MAX: float = 0.145
 
-SOLE_CENTER_OFFSET: tuple[float, float, float] = (0.04, 0.0, -0.035)
-FOOTSTEP_CMD_SCALE: tuple[float, ...] = (
-    1.0,
-    1.0,
-    1.0,
-    0.5,
-    0.5,
-    0.25,
-    1.0,
-    1.0,
-    1.0,
-    1.0,
-    0.5,
-    0.5,
-    0.5,
-    0.25,
-    1.0,
-    1.0,
-    1.0,
-)
 assert len(FOOTSTEP_CMD_SCALE) == FOOTSTEP_CMD_DIM == 17
 
-NOMINAL_STANCE_WIDTH: float = 0.24
-MIN_LATERAL_CLEARANCE: float = 0.15
-MAX_LATERAL_REACH: float = 0.36
-STEP_DX_BACK_MAX: float = -0.22
-STEP_DX_FWD_MAX: float = 0.38
-STEP_DYAW_MAX: float = 0.45
-STEP_T_MIN: float = 0.30
-STEP_T_MAX: float = 0.55
-V_SWING_MAX: float = 1.10
-RETARGET_PHI_MAX: float = 0.65
-FREEZE_PHI_LOCK: float = 0.70
-GRAVITY_ACCEL: float = 9.81
+# Backward-compatible aliases backed by supermimic.planner.types (single source of truth).
+NOMINAL_STANCE_WIDTH: float = G1_NOMINAL_STANCE_WIDTH
+MIN_LATERAL_CLEARANCE: float = G1_MIN_LATERAL_Y
+MIN_ANTI_CROSSOVER_Y: float = G1_MIN_ANTI_CROSSOVER_Y
+MAX_LATERAL_REACH: float = G1_MAX_LATERAL_Y
+STEP_DX_BACK_MAX: float = -G1_MAX_DX_BWD
+STEP_DX_FWD_MAX: float = G1_MAX_DX_FWD
+STEP_DYAW_INWARD_MAX: float = -G1_MAX_DPSI_INWARD
+STEP_DYAW_MAX: float = G1_MAX_DPSI_OUTWARD
+STEP_T_MIN: float = G1_STEP_T_MIN
+STEP_T_MAX: float = G1_STEP_T_MAX
+V_SWING_MAX: float = G1_V_SWING_MAX
+RETARGET_PHI_MAX: float = G1_RETARGET_PHI_MAX
+FREEZE_PHI_LOCK: float = G1_FREEZE_PHI_LOCK
+RETARGET_PERT_CAP: float = G1_RETARGET_PERT_CAP
+DS_MAX_STAGGER_X: float = G1_DS_MAX_STAGGER_X
+ELLIPSOID_LIMIT: float = G1_ELLIPSOID_LIMIT
+GRAVITY_ACCEL: float = G1_GRAVITY
 
 
 # ---------------------------------------------------------------------- Differentiable kinematics & frame transforms
@@ -121,6 +129,7 @@ def _heading_cos_sin_from_quat(q_wxyz: torch.Tensor) -> tuple[torch.Tensor, torc
 
 
 _SOLE_OFFSET_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_SOLE_OFFSETS_3PT_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _U2_DS_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _RANGE_KEYS: tuple[str, ...] = ("x", "y", "z", "roll", "pitch", "yaw")
 
@@ -141,6 +150,30 @@ def _get_sole_center_offset(device: torch.device, dtype: torch.dtype) -> torch.T
             t = torch.tensor(SOLE_CENTER_OFFSET, dtype=dtype, device=device)
         _SOLE_OFFSET_CACHE[key] = t
     return t
+
+
+def _get_sole_offsets_3pt(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Return cached ``SOLE_OFFSETS`` ``(3, 3)`` tensor ``[heel, center, toe]``, safe under compile & inference_mode."""
+    if _is_compiling():
+        return torch.tensor(SOLE_OFFSETS, dtype=dtype, device=device)
+    key = (device, dtype)
+    t = _SOLE_OFFSETS_3PT_CACHE.get(key)
+    if t is None:
+        with torch.inference_mode(False):
+            t = torch.tensor(SOLE_OFFSETS, dtype=dtype, device=device)
+        _SOLE_OFFSETS_3PT_CACHE[key] = t
+    return t
+
+
+def _sole_3pt_z_from_ankle(ankle_pos_w: torch.Tensor, ankle_quat_w: torch.Tensor) -> torch.Tensor:
+    """World Z heights ``(..., 3)`` for the 3 sole keypoints ``[heel, center, toe]`` (matching ``rewards.sole_points_fk``)."""
+    q = quat_normalize(ankle_quat_w)
+    offs = _get_sole_offsets_3pt(ankle_pos_w.device, ankle_pos_w.dtype)  # (3, 3)
+    lead = ankle_pos_w.shape[:-1]
+    q_exp = q[..., None, :].expand(*lead, 3, 4)
+    r_exp = offs.reshape(*(1,) * len(lead), 3, 3).expand(*lead, 3, 3)
+    r_w = quat_apply(q_exp, r_exp)
+    return ankle_pos_w[..., None, 2] + r_w[..., 2]
 
 
 def _get_u2_ds_const(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -487,12 +520,13 @@ def compute_e_step_priv(
     state: torch.Tensor,
     targets_t: FootstepStepTargets,
     fk: G1Kinematics | None = None,
-    stand_pelvis_z: float = 0.757,
+    stand_pelvis_z: float = G1_COM_HEIGHT,
     left_body_idx: int | None = None,
     right_body_idx: int | None = None,
     ankle_poses: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     *,
     ankle_lin_vels: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None,
+    ankle_ang_vels: tuple[torch.Tensor, torch.Tensor] | torch.Tensor | None = None,
     prev_action: torch.Tensor | None = None,
     prev_prev_action: torch.Tensor | None = None,
     roughness_amp: torch.Tensor | float | None = None,
@@ -511,22 +545,30 @@ def compute_e_step_priv(
       15..16 ``retarget_done``  (1)  / ``1.0`` (zeros if ``None``)
       16..18 ``stance_yaw_err`` (2)  ``[cos-1, sin] / 0.5``
       18..24 ``v_feet``         (6)  ``[v_L(3), v_R(3)]`` in ``psi0_w`` frame / ``[1.5,1.5,1.0,1.5,1.5,1.0]``
-      24..26 ``c_soft``         (2)  ``[c_soft_L, c_soft_R]`` in ``(0, 1)``
+                                     (lever-arm transported to sole center when ``ankle_ang_vels`` is provided or from FK)
+      24..26 ``c_soft``         (2)  ``[c_soft_L, c_soft_R]`` 3-pt ``amax`` over ``[heel, center, toe]`` in ``(0, 1)``
       26..55 ``prev_action``    (29) (zeros if ``None``)
       55..84 ``prev_prev_act``  (29) (zeros if ``None``)
     """
-    if ankle_poses is None and ankle_lin_vels is None and fk is not None:
+    has_qvel = fk is not None and state.shape[-1] >= 36 + fk.nv
+    if fk is not None and (ankle_poses is None or (ankle_lin_vels is None and has_qvel)):
         l_idx = fk.body_index("left_ankle_roll_link") if left_body_idx is None else int(left_body_idx)
         r_idx = fk.body_index("right_ankle_roll_link") if right_body_idx is None else int(right_body_idx)
-        out = fk(state[..., :36], state[..., 36:])
-        ankle_poses = (
-            out["pos"][..., l_idx, :],
-            out["quat"][..., l_idx, :],
-            out["pos"][..., r_idx, :],
-            out["quat"][..., r_idx, :],
-        )
-        if "lin_vel" in out:
+        out = fk(state[..., :36], state[..., 36 : 36 + fk.nv] if has_qvel else None)
+        if ankle_poses is None:
+            ankle_poses = (
+                out["pos"][..., l_idx, :],
+                out["quat"][..., l_idx, :],
+                out["pos"][..., r_idx, :],
+                out["quat"][..., r_idx, :],
+            )
+        if ankle_lin_vels is None and "lin_vel" in out:
             ankle_lin_vels = (out["lin_vel"][..., l_idx, :], out["lin_vel"][..., r_idx, :])
+            if ankle_ang_vels is None and "ang_vel" in out:
+                ankle_ang_vels = (out["ang_vel"][..., l_idx, :], out["ang_vel"][..., r_idx, :])
+    if ankle_poses is None:
+        raise ValueError("fk must be provided when ankle_poses is None")
+    pos_l, quat_l, pos_r, quat_r = ankle_poses
     p_l, cos_l, sin_l, p_r, cos_r, sin_r = _fk_sole_centers_cos_sin(
         state, fk, left_body_idx, right_body_idx, ankle_poses=ankle_poses
     )
@@ -612,19 +654,33 @@ def compute_e_step_priv(
         else:
             v_l_w = ankle_lin_vels[0].to(device=dev, dtype=dtype)
             v_r_w = ankle_lin_vels[1].to(device=dev, dtype=dtype)
+        if ankle_ang_vels is not None:
+            if isinstance(ankle_ang_vels, torch.Tensor):
+                w_l_w = ankle_ang_vels[..., 0, :].to(device=dev, dtype=dtype)
+                w_r_w = ankle_ang_vels[..., 1, :].to(device=dev, dtype=dtype)
+            else:
+                w_l_w = ankle_ang_vels[0].to(device=dev, dtype=dtype)
+                w_r_w = ankle_ang_vels[1].to(device=dev, dtype=dtype)
+            r_off = _get_sole_center_offset(dev, dtype).reshape(*(1,) * len(lead), 3)
+            r_l_w = quat_apply(quat_normalize(quat_l.to(device=dev, dtype=dtype)), r_off.expand_as(v_l_w))
+            r_r_w = quat_apply(quat_normalize(quat_r.to(device=dev, dtype=dtype)), r_off.expand_as(v_r_w))
+            v_l_w = v_l_w + torch.cross(w_l_w, r_l_w, dim=-1)
+            v_r_w = v_r_w + torch.cross(w_r_w, r_r_w, dim=-1)
         v_l_loc = _rot3d_inv(c0, s0, v_l_w)
         v_r_loc = _rot3d_inv(c0, s0, v_r_w)
         vf_scale = v_l_loc.new_tensor([1.0 / 1.5, 1.0 / 1.5, 1.0])
         v_feet = torch.cat([v_l_loc * vf_scale, v_r_loc * vf_scale], dim=-1)
 
     if roughness_amp is None:
-        r_amp: torch.Tensor | float = 0.0
+        r_amp_3: torch.Tensor | float = 0.0
     elif isinstance(roughness_amp, torch.Tensor):
-        r_amp = roughness_amp.to(device=dev, dtype=dtype).reshape(lead)
+        r_amp_3 = roughness_amp.to(device=dev, dtype=dtype).reshape(lead).unsqueeze(-1)
     else:
-        r_amp = float(roughness_amp)
-    c_soft_l = torch.sigmoid((0.020 + r_amp - p_l[..., 2]) / 0.005)
-    c_soft_r = torch.sigmoid((0.020 + r_amp - p_r[..., 2]) / 0.005)
+        r_amp_3 = float(roughness_amp)
+    z_l_3 = _sole_3pt_z_from_ankle(pos_l.to(device=dev, dtype=dtype), quat_l.to(device=dev, dtype=dtype))
+    z_r_3 = _sole_3pt_z_from_ankle(pos_r.to(device=dev, dtype=dtype), quat_r.to(device=dev, dtype=dtype))
+    c_soft_l = torch.sigmoid((0.020 + r_amp_3 - z_l_3) / 0.005).amax(dim=-1)
+    c_soft_r = torch.sigmoid((0.020 + r_amp_3 - z_r_3) / 0.005).amax(dim=-1)
     c_soft = torch.stack([c_soft_l, c_soft_r], dim=-1)
 
     a_prev = (
@@ -673,6 +729,154 @@ def _clamp_step_scale(
     if isinstance(step_scale, torch.Tensor):
         return step_scale.to(device=device, dtype=dtype).clamp(0.0, 1.0)
     return float(max(0.0, min(1.0, step_scale)))
+
+
+def _project_rel_step_feasible(
+    dx: torch.Tensor,
+    dy: torch.Tensor,
+    dpsi: torch.Tensor,
+    sign_y: torch.Tensor,
+    *,
+    dx_lo: torch.Tensor,
+    dx_hi: torch.Tensor,
+    lat_lo: torch.Tensor,
+    lat_hi: torch.Tensor,
+    dpsi_signed_lo: torch.Tensor,
+    dpsi_signed_hi: torch.Tensor,
+    rev_min: float = MIN_ANTI_CROSSOVER_Y,
+    ell_limit: float = ELLIPSOID_LIMIT,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Branchless ``torch.compile``-friendly projection onto box ∩ reverse-``F_land`` ∩ reach ellipsoid.
+
+    Mirrors ``supermimic.planner.types.clamp_u1_local_np`` in batched fp32 tensor ops:
+      1. Stance-frame box ``[dx_lo, dx_hi] x [lat_lo, lat_hi] x [dpsi_signed_lo, dpsi_signed_hi]``.
+      2. Reverse landing-frame anti-crossover:
+         ``-sign_y * y_stance_in_land = cos(dpsi) * (sign_y * dy) - sign_y * sin(dpsi) * dx >= rev_min``.
+      3. Coupled reachability ellipsoid around neutral stance ``(0, sign_y * 0.24, 0)``:
+         ``(dx / dx_lim)^2 + ((|dy| - 0.24) / 0.16)^2 + (dpsi / 0.52)^2 <= ell_limit``.
+    Neutral stance ``(0, sign_y * 0.24, 0)`` and all valid closing stops are strictly feasible.
+    """
+    eps = 1.0e-5
+    dx_c = torch.maximum(torch.minimum(dx, dx_hi), dx_lo)
+    dy_out = torch.maximum(torch.minimum(sign_y * dy, lat_hi), lat_lo)
+    yaw_s = torch.maximum(torch.minimum(sign_y * dpsi, dpsi_signed_hi), dpsi_signed_lo)
+    yaw = sign_y * yaw_s
+
+    # 1. Reverse F_land anti-crossover projection onto box ∩ half-space.
+    rev_target = float(rev_min) + eps
+    c_y = torch.cos(yaw)
+    s_signed = sign_y * torch.sin(yaw)
+    s_nz = s_signed.abs() > 1.0e-8
+    s_safe = torch.where(
+        s_nz,
+        s_signed,
+        torch.where(s_signed >= 0.0, torch.full_like(s_signed, 1.0e-8), torch.full_like(s_signed, -1.0e-8)),
+    )
+    lat_rev = c_y * dy_out - s_signed * dx_c
+    viol_rev = lat_rev < float(rev_min)
+    deficit = (rev_target - lat_rev).clamp(min=0.0)
+    dy_cand = dy_out + deficit * c_y
+    dx_cand = dx_c - deficit * s_signed
+
+    hit_hi_y = dy_cand > lat_hi
+    hit_lo_x = (~hit_hi_y) & (dx_cand < dx_lo)
+    hit_hi_x = (~hit_hi_y) & (~hit_lo_x) & (dx_cand > dx_hi)
+
+    dy_f = torch.where(
+        hit_hi_y,
+        lat_hi,
+        torch.where(
+            hit_lo_x,
+            (rev_target + s_signed * dx_lo) / c_y,
+            torch.where(hit_hi_x, (rev_target + s_signed * dx_hi) / c_y, dy_cand),
+        ),
+    )
+    dx_hi_y = torch.where(s_nz, (c_y * lat_hi - rev_target) / s_safe, dx_cand)
+    dx_f = torch.where(
+        hit_hi_y,
+        dx_hi_y,
+        torch.where(hit_lo_x, dx_lo, torch.where(hit_hi_x, dx_hi, dx_cand)),
+    )
+    dx_f = torch.maximum(torch.minimum(dx_f, dx_hi), dx_lo)
+    dy_f = torch.maximum(torch.minimum(dy_f, lat_hi), lat_lo)
+    dx_c = torch.where(viol_rev, dx_f, dx_c)
+    dy_out = torch.where(viol_rev, dy_f, dy_out)
+
+    # 2. Coupled reachability ellipsoid shrink toward neutral stance (0, sign_y * NOMINAL_STANCE_WIDTH, 0).
+    dx_lim = torch.where(
+        dx_c >= 0.0,
+        torch.full_like(dx_c, G1_MAX_DX_FWD),
+        torch.full_like(dx_c, G1_MAX_DX_BWD),
+    )
+    dy_off = dy_out - NOMINAL_STANCE_WIDTH
+    ell = (dx_c / dx_lim) ** 2 + (dy_off / 0.16) ** 2 + (yaw / 0.52) ** 2
+    over_ell = ell > float(ell_limit)
+    scale = torch.sqrt((float(ell_limit) / ell.clamp(min=1.0e-12)).clamp(max=1.0)) * (1.0 - eps)
+    dx_c = torch.where(over_ell, dx_c * scale, dx_c)
+    dy_out = torch.where(over_ell, NOMINAL_STANCE_WIDTH + dy_off * scale, dy_out)
+    yaw = torch.where(over_ell, yaw * scale, yaw)
+
+    # 3. Monotone safety pass: moving dy_out toward NOMINAL_STANCE_WIDTH and |dx| toward 0
+    #    both increases lat_rev and strictly decreases ell while staying inside the box.
+    c_y = torch.cos(yaw)
+    s_signed = sign_y * torch.sin(yaw)
+    lat_rev = c_y * dy_out - s_signed * dx_c
+    need_dy = (lat_rev < float(rev_min)) & (dy_out < NOMINAL_STANCE_WIDTH)
+    dy_need = ((rev_target + s_signed * dx_c) / c_y).clamp(max=NOMINAL_STANCE_WIDTH)
+    dy_out = torch.where(need_dy, torch.maximum(dy_out, dy_need), dy_out)
+
+    lat_rev = c_y * dy_out - s_signed * dx_c
+    s_nz2 = s_signed.abs() > 1.0e-8
+    s_safe2 = torch.where(
+        s_nz2,
+        s_signed,
+        torch.where(s_signed >= 0.0, torch.full_like(s_signed, 1.0e-8), torch.full_like(s_signed, -1.0e-8)),
+    )
+    need_dx = (lat_rev < float(rev_min)) & s_nz2
+    dx_fix = torch.maximum(torch.minimum((c_y * dy_out - rev_target) / s_safe2, dx_hi), dx_lo)
+    dx_c = torch.where(need_dx, dx_fix, dx_c)
+
+    return dx_c, sign_y * dy_out, yaw
+
+
+def _clamp_dpsi_rev_and_ell(
+    dx: torch.Tensor,
+    lat_out: torch.Tensor,
+    dpsi: torch.Tensor,
+    sign_y: torch.Tensor,
+    dpsi_signed_lo: torch.Tensor,
+    dpsi_signed_hi: torch.Tensor,
+    *,
+    rev_min: float = MIN_ANTI_CROSSOVER_Y,
+    ell_limit: float = ELLIPSOID_LIMIT,
+) -> torch.Tensor:
+    """Shrink ``|dpsi|`` toward 0 (leaving ``(dx, dy)`` fixed) to satisfy ellipsoid & reverse ``F_land``."""
+    eps = 1.0e-5
+    yaw_s = torch.maximum(torch.minimum(sign_y * dpsi, dpsi_signed_hi), dpsi_signed_lo)
+
+    # Fit remaining ellipsoid budget without moving (dx, dy).
+    dx_lim = torch.where(
+        dx >= 0.0,
+        torch.full_like(dx, G1_MAX_DX_FWD),
+        torch.full_like(dx, G1_MAX_DX_BWD),
+    )
+    ell_xy = (dx / dx_lim) ** 2 + ((lat_out - NOMINAL_STANCE_WIDTH) / 0.16) ** 2
+    yaw_ell_max = 0.52 * torch.sqrt((float(ell_limit) - ell_xy).clamp(min=0.0)) * (1.0 - eps)
+    yaw_s = torch.maximum(torch.minimum(yaw_s, yaw_ell_max), -yaw_ell_max)
+
+    # Exact closed-form reverse F_land interval: lat_out*cos(u) - dx*sin(u) = R*cos(u + alpha) >= rev_eff.
+    # Because rev_eff <= lat_out <= R, u = 0 always lies in [-theta_max - alpha, theta_max - alpha],
+    # so clamping never increases |yaw_s| (preserving both ellipsoid and box yaw bounds).
+    rev_eff = torch.minimum(lat_out, torch.full_like(lat_out, float(rev_min) + eps))
+    r_xy = torch.sqrt(dx * dx + lat_out * lat_out + 1.0e-12)
+    alpha = torch.atan2(dx, lat_out.clamp(min=1.0e-6))
+    theta_max = torch.acos((rev_eff / r_xy).clamp(-1.0, 1.0))
+    u_lo = -theta_max - alpha
+    u_hi = theta_max - alpha
+    lat_rev = torch.cos(yaw_s) * lat_out - torch.sin(yaw_s) * dx
+    yaw_rev = torch.maximum(torch.minimum(yaw_s, u_hi), u_lo)
+    yaw_s = torch.where(lat_rev < float(rev_min), yaw_rev, yaw_s)
+    return sign_y * yaw_s
 
 
 def sample_relative_footstep(
@@ -728,20 +932,45 @@ def sample_relative_footstep(
     dpsi_diag = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * (0.20 * s)
     dpsi_small = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * (0.08 * s)
     dpsi = torch.where(m_turn, dpsi_turn, torch.where(m_diag, dpsi_diag, dpsi_small))
-    # Prevent inward toe-in collision: if sign_y * dpsi < -0.22 rad, clamp inward rotation
-    inward_lim = -0.22
+    # Prevent inward toe-in collision: if sign_y * dpsi < STEP_DYAW_INWARD_MAX (-0.22 rad), clamp inward rotation
     signed_dpsi = sign_y * dpsi
-    dpsi = sign_y * signed_dpsi.clamp(min=inward_lim, max=STEP_DYAW_MAX)
+    dpsi = sign_y * signed_dpsi.clamp(min=STEP_DYAW_INWARD_MAX, max=STEP_DYAW_MAX)
 
+    ones = torch.ones(n, device=dev, dtype=dtype)
+    dx_lo = ones * STEP_DX_BACK_MAX
+    dx_hi = ones * STEP_DX_FWD_MAX
+    lat_lo = ones * MIN_LATERAL_CLEARANCE
+    lat_hi = ones * MAX_LATERAL_REACH
+    dpsi_lo = ones * STEP_DYAW_INWARD_MAX
+    dpsi_hi = ones * STEP_DYAW_MAX
     if is_closing_stop is not None:
         s_stop = s.clamp(min=0.4) if isinstance(s, torch.Tensor) else max(0.4, s)
-        dx_stop = (-0.08 + 0.16 * torch.rand(n, device=dev, dtype=dtype)) * s_stop
+        dx_stop = (-DS_MAX_STAGGER_X + (2.0 * DS_MAX_STAGGER_X) * torch.rand(n, device=dev, dtype=dtype)) * s_stop
         dy_stop = sign_y * (0.22 + 0.04 * torch.rand(n, device=dev, dtype=dtype))
         dpsi_stop = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * 0.08
         dx = torch.where(is_closing_stop, dx_stop, dx)
         dy = torch.where(is_closing_stop, dy_stop, dy)
         dpsi = torch.where(is_closing_stop, dpsi_stop, dpsi)
+        stop_dx_lim = ones * (DS_MAX_STAGGER_X * s_stop)
+        dx_lo = torch.where(is_closing_stop, -stop_dx_lim, dx_lo)
+        dx_hi = torch.where(is_closing_stop, stop_dx_lim, dx_hi)
+        lat_lo = torch.where(is_closing_stop, ones * 0.22, lat_lo)
+        lat_hi = torch.where(is_closing_stop, ones * 0.26, lat_hi)
+        dpsi_lo = torch.where(is_closing_stop, ones * -0.08, dpsi_lo)
+        dpsi_hi = torch.where(is_closing_stop, ones * 0.08, dpsi_hi)
 
+    dx, dy, dpsi = _project_rel_step_feasible(
+        dx,
+        dy,
+        dpsi,
+        sign_y,
+        dx_lo=dx_lo,
+        dx_hi=dx_hi,
+        lat_lo=lat_lo,
+        lat_hi=lat_hi,
+        dpsi_signed_lo=dpsi_lo,
+        dpsi_signed_hi=dpsi_hi,
+    )
     dz = torch.zeros(n, device=dev, dtype=dtype)
     return dx, dy, dz, dpsi
 
@@ -929,7 +1158,7 @@ def sample_bout_relative_footstep(
     )
     dy_b = sign_y * lat_b
     dpsi_raw = (bout_cmd[:, 2] + dpsi_jit) * s
-    dpsi_b = sign_y * (sign_y * dpsi_raw).clamp(min=-0.22, max=STEP_DYAW_MAX)
+    dpsi_b = sign_y * (sign_y * dpsi_raw).clamp(min=STEP_DYAW_INWARD_MAX, max=STEP_DYAW_MAX)
 
     # Mixed random bout falls back to the diverse i.i.d. step family mixture
     dx_r, dy_r, dz_r, dpsi_r = sample_relative_footstep(
@@ -941,12 +1170,39 @@ def sample_bout_relative_footstep(
     dy = torch.where(is_mix, dy_r, dy_b)
     dpsi = torch.where(is_mix, dpsi_r, dpsi_b)
 
+    ones = torch.ones(n, device=dev, dtype=dtype)
+    dx_lo = ones * STEP_DX_BACK_MAX
+    dx_hi = ones * STEP_DX_FWD_MAX
+    lat_lo = ones * MIN_LATERAL_CLEARANCE
+    lat_hi = ones * MAX_LATERAL_REACH
+    dpsi_lo = ones * STEP_DYAW_INWARD_MAX
+    dpsi_hi = ones * STEP_DYAW_MAX
     if is_closing_stop is not None:
         # Reuse the exact closing-stop draw already computed in sample_relative_footstep when is_closing_stop=True.
         dx = torch.where(is_closing_stop, dx_r, dx)
         dy = torch.where(is_closing_stop, dy_r, dy)
         dpsi = torch.where(is_closing_stop, dpsi_r, dpsi)
+        s_stop = s.clamp(min=0.4) if isinstance(s, torch.Tensor) else max(0.4, s)
+        stop_dx_lim = ones * (DS_MAX_STAGGER_X * s_stop)
+        dx_lo = torch.where(is_closing_stop, -stop_dx_lim, dx_lo)
+        dx_hi = torch.where(is_closing_stop, stop_dx_lim, dx_hi)
+        lat_lo = torch.where(is_closing_stop, ones * 0.22, lat_lo)
+        lat_hi = torch.where(is_closing_stop, ones * 0.26, lat_hi)
+        dpsi_lo = torch.where(is_closing_stop, ones * -0.08, dpsi_lo)
+        dpsi_hi = torch.where(is_closing_stop, ones * 0.08, dpsi_hi)
 
+    dx, dy, dpsi = _project_rel_step_feasible(
+        dx,
+        dy,
+        dpsi,
+        sign_y,
+        dx_lo=dx_lo,
+        dx_hi=dx_hi,
+        lat_lo=lat_lo,
+        lat_hi=lat_hi,
+        dpsi_signed_lo=dpsi_lo,
+        dpsi_signed_hi=dpsi_hi,
+    )
     return dx, dy, dz_r, dpsi
 
 
@@ -965,14 +1221,16 @@ def enforce_step_feasibility(
     t_prev_dur: torch.Tensor | None = None,
     is_closing_stop: torch.Tensor | None = None,
     step_scale: float | torch.Tensor = 1.0,
-    stand_pelvis_z: float = 0.757,
+    stand_pelvis_z: float = G1_COM_HEIGHT,
     enforce_vel_continuity: bool = True,
+    _allow_lengthen_t: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Enforce ``||p_new - p_prev||_xy / T <= V_SWING_MAX`` and 3D-LIPM capturability/continuity (SE(2)-invariant).
+    """Enforce ``||p_new - p_prev||_xy / T <= V_SWING_MAX``, reverse ``F_land`` anti-crossover, ellipsoid reach, and 3D-LIPM continuity (SE(2)-invariant).
 
     ``p_prev_w`` is the swinging foot's starting world position (e.g. ``p0_w`` when planning ``u_2`` from ``p1_w``).
-    First lengthens ``t_dur`` within ``[STEP_T_MIN, STEP_T_MAX]``, then clamps ``(dx, dy)`` inside the feasible
-    stance-relative box intersected with the ``V_SWING_MAX * t_dur`` disk around ``p_prev_w``.
+    First projects ``(dx, dy, dpsi)`` onto box ∩ reverse ``F_land`` ∩ reach ellipsoid, lengthens ``t_dur`` within
+    ``[STEP_T_MIN, STEP_T_MAX]``, then clamps ``(dx, dy)`` inside the feasible stance-relative box intersected with
+    the ``V_SWING_MAX * t_dur`` disk around ``p_prev_w`` and re-enforces ellipsoid & reverse ``F_land`` bounds.
     """
     dev = dx.device
     dtype = dx.dtype
@@ -986,8 +1244,18 @@ def enforce_step_feasibility(
     dx_hi_base = ones * STEP_DX_FWD_MAX
     lat_lo_base = ones * MIN_LATERAL_CLEARANCE
     lat_hi_base = ones * MAX_LATERAL_REACH
+    dpsi_lim_lo = (
+        torch.where(is_closing_stop, ones * -0.08, ones * STEP_DYAW_INWARD_MAX)
+        if is_closing_stop is not None
+        else ones * STEP_DYAW_INWARD_MAX
+    )
+    dpsi_lim_hi = (
+        torch.where(is_closing_stop, ones * 0.08, ones * STEP_DYAW_MAX)
+        if is_closing_stop is not None
+        else ones * STEP_DYAW_MAX
+    )
     if is_closing_stop is not None:
-        stop_dx_lim = ones * (0.08 * s_stop)
+        stop_dx_lim = ones * (DS_MAX_STAGGER_X * s_stop)
         dx_lo = torch.where(is_closing_stop, -stop_dx_lim, dx_lo_base)
         dx_hi = torch.where(is_closing_stop, stop_dx_lim, dx_hi_base)
         lat_lo = torch.where(is_closing_stop, ones * 0.22, lat_lo_base)
@@ -1005,6 +1273,7 @@ def enforce_step_feasibility(
     dx_out = torch.maximum(torch.minimum(dx, dx_hi), dx_lo)
     lat_out = torch.maximum(torch.minimum(sign_y * dy, lat_hi), lat_lo)
     dy_out = sign_y * lat_out
+    dpsi_out = sign_y * torch.maximum(torch.minimum(sign_y * dpsi, dpsi_lim_hi), dpsi_lim_lo)
 
     # 1. Step-to-step longitudinal velocity continuity (prevents physically uncapturable full-speed reversals).
     if enforce_vel_continuity and t_prev_dur is not None:
@@ -1019,18 +1288,33 @@ def enforce_step_feasibility(
         else:
             dx_out = dx_cont
 
-    # 2. Lengthen t_dur within [STEP_T_MIN, STEP_T_MAX] for 3D-LIPM DCM offset & swing speed feasibility.
-    omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
-    step_len = torch.sqrt(dx_out * dx_out + dy_out * dy_out + 1.0e-12)
-    end_len = torch.where(is_closing_stop, 0.5 * step_len, step_len) if is_closing_stop is not None else step_len
-    t_dcm_req = torch.log((end_len / DCM_CAP_OFFSET_MAX).clamp(min=1.0)) / omega_0
+    # 1b. Enforce box ∩ reverse F_land anti-crossover ∩ coupled reachability ellipsoid.
+    dx_out, dy_out, dpsi_out = _project_rel_step_feasible(
+        dx_out,
+        dy_out,
+        dpsi_out,
+        sign_y,
+        dx_lo=dx_lo,
+        dx_hi=dx_hi,
+        lat_lo=lat_lo,
+        lat_hi=lat_hi,
+        dpsi_signed_lo=dpsi_lim_lo,
+        dpsi_signed_hi=dpsi_lim_hi,
+    )
+    lat_out = sign_y * dy_out
 
+    # 2. Lengthen t_dur within [STEP_T_MIN, STEP_T_MAX] for 3D-LIPM DCM offset & swing speed feasibility.
     v_lim = V_SWING_MAX - 1.0e-4
     dist_prev = torch.sqrt((dx_out - x0) ** 2 + (dy_out - y0) ** 2 + 1.0e-12)
-    t_sw_req = dist_prev / v_lim
-    t_out = torch.maximum(t_out, torch.maximum(t_dcm_req, t_sw_req)).clamp(STEP_T_MIN, STEP_T_MAX)
+    if _allow_lengthen_t:
+        omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
+        step_len = torch.sqrt(dx_out * dx_out + dy_out * dy_out + 1.0e-12)
+        end_len = torch.where(is_closing_stop, 0.5 * step_len, step_len) if is_closing_stop is not None else step_len
+        t_dcm_req = torch.log((end_len / DCM_CAP_OFFSET_MAX).clamp(min=1.0)) / omega_0
+        t_sw_req = dist_prev / v_lim
+        t_out = torch.maximum(t_out, torch.maximum(t_dcm_req, t_sw_req)).clamp(STEP_T_MIN, STEP_T_MAX)
 
-    # 3. If dist_prev still exceeds V_SWING_MAX * t_out at t_out == STEP_T_MAX, clamp (dx, dy) inside disk + box.
+    # 3. If dist_prev still exceeds V_SWING_MAX * t_out, clamp (dx, dy) inside disk ∩ box.
     rad = v_lim * t_out
     over = dist_prev > rad
     y0_signed = sign_y * y0
@@ -1044,10 +1328,38 @@ def enforce_step_feasibility(
 
     dx_out = torch.where(over, dx_fix, dx_out)
     dy_out = torch.where(over, dy_fix, dy_out)
+    lat_out = sign_y * dy_out
 
-    dpsi_lim_lo = torch.where(is_closing_stop, ones * -0.08, ones * -0.22) if is_closing_stop is not None else ones * -0.22
-    dpsi_lim_hi = torch.where(is_closing_stop, ones * 0.08, ones * STEP_DYAW_MAX) if is_closing_stop is not None else ones * STEP_DYAW_MAX
-    dpsi_out = sign_y * torch.maximum(torch.minimum(sign_y * dpsi, dpsi_lim_hi), dpsi_lim_lo)
+    # 4. Post-disk safety pass: keep (dx_out, dy_out) inside ell_xy <= ELLIPSOID_LIMIT (without leaving the disk)
+    #    and shrink |dpsi| toward 0 via closed-form acos so reverse F_land & ellipsoid hold simultaneously.
+    dx_lim = torch.where(
+        dx_out >= 0.0,
+        torch.full_like(dx_out, G1_MAX_DX_FWD),
+        torch.full_like(dx_out, G1_MAX_DX_BWD),
+    )
+    dy_off = lat_out - NOMINAL_STANCE_WIDTH
+    ell_xy = (dx_out / dx_lim) ** 2 + (dy_off / 0.16) ** 2
+    over_xy = over & (ell_xy > ELLIPSOID_LIMIT)
+    sc_xy = torch.sqrt((ELLIPSOID_LIMIT / ell_xy.clamp(min=1.0e-12)).clamp(max=1.0)) * (1.0 - 1.0e-5)
+    dx_sh = dx_out * sc_xy
+    lat_sh = NOMINAL_STANCE_WIDTH + dy_off * sc_xy
+    dy_sh = sign_y * lat_sh
+    dist_sh = torch.sqrt((dx_sh - x0) ** 2 + (dy_sh - y0) ** 2 + 1.0e-12)
+    # If neutral-shrunk point fell outside disk (only possible for extreme synthetic p_prev), step from (x0, y0)
+    # along the chord toward neutral stance (0, sign_y * NOMINAL_STANCE_WIDTH) to the disk boundary.
+    y_nom = sign_y * NOMINAL_STANCE_WIDTH
+    d_nom = torch.sqrt(x0 * x0 + (y_nom - y0) ** 2 + 1.0e-12)
+    frac_nom = (rad / d_nom).clamp(max=1.0)
+    dx_ch = torch.maximum(torch.minimum(x0 * (1.0 - frac_nom), dx_hi), dx_lo)
+    lat_ch = torch.maximum(torch.minimum(sign_y * (y0 + frac_nom * (y_nom - y0)), lat_hi), lat_lo)
+    use_sh = dist_sh <= rad
+    dx_out = torch.where(over_xy, torch.where(use_sh, dx_sh, dx_ch), dx_out)
+    lat_out = torch.where(over_xy, torch.where(use_sh, lat_sh, lat_ch), lat_out)
+    dy_out = sign_y * lat_out
+
+    dpsi_out = _clamp_dpsi_rev_and_ell(
+        dx_out, lat_out, dpsi_out, sign_y, dpsi_lim_lo, dpsi_lim_hi
+    )
     return dx_out, dy_out, dz, dpsi_out, t_out
 
 
@@ -1121,20 +1433,26 @@ def maybe_retarget_mid_swing(
     retarget_mask: torch.Tensor,
     step_scale: float | torch.Tensor = 1.0,
     stop_flag_1: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    t2_dur: torch.Tensor | None = None,
+    stand_pelvis_z: float = G1_COM_HEIGHT,
+    return_t2_dur: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Apply online mid-swing re-target perturbation ONLY when ``phi <= 0.65`` and ``mode != DS_STOP``.
 
     Strictly enforces the hardware safety lock: ZERO modification for any row with ``phi > 0.70`` (in fact ``> 0.65``),
-    and clamps ``u_1_new`` inside the shrinking reachability disk ``||u1_new - p_swing(phi)||_xy <= v_max*(1-phi)*T_1``
-    plus the no-crossover stance-relative feasible box.
+    clamps ``u_1_new`` inside the shrinking reachability disk ``||u1_new - p_swing(phi)||_xy <= v_max*(1-phi)*T_1``
+    plus box ∩ reverse-``F_land`` ∩ reach ellipsoid, and enforces ``||p2 - p0||_xy / t2_dur <= V_SWING_MAX``
+    (lengthening ``t2_dur`` within ``[STEP_T_MIN, STEP_T_MAX]`` when ``return_t2_dur=True``, then clamping inside
+    disk ∩ box ∩ reverse-``F_land`` ∩ ellipsoid) on shifted lookahead ``u_2``.
     """
     eligible = retarget_mask & (mode != MODE_DS_STOP) & (phi <= RETARGET_PHI_MAX)
 
     dev = p1_w.device
     dtype = p1_w.dtype
     n = p1_w.shape[0]
+    ones = torch.ones(n, device=dev, dtype=dtype)
     swing_is_left = mode == MODE_LEFT_SWING
-    sign_y = torch.where(swing_is_left, 1.0, -1.0).to(dtype)
+    sign_y = torch.where(swing_is_left, ones, -ones)
 
     # Estimate current swing-foot XY if live FK not passed: linear interpolation from opposite side
     if p_swing_curr_w is None:
@@ -1146,12 +1464,16 @@ def maybe_retarget_mid_swing(
         p_sw_est = p_swing_curr_w
 
     raw_rad = V_SWING_MAX * (1.0 - phi).clamp(min=0.0) * t1_dur
-    if isinstance(step_scale, torch.Tensor):
-        step_scale_t = step_scale.to(device=dev, dtype=dtype)
-        pert_rad = torch.minimum(raw_rad, 0.14 * step_scale_t.clamp(min=0.3))
+    s_clamped = _clamp_step_scale(step_scale, dev, dtype)
+    if isinstance(s_clamped, torch.Tensor):
+        step_scale_t: torch.Tensor | None = s_clamped
+        pert_rad = torch.minimum(raw_rad, RETARGET_PERT_CAP * s_clamped.clamp(min=0.3))
+        s_stop: torch.Tensor | float = s_clamped.clamp(min=0.4)
     else:
         step_scale_t = None
-        pert_rad = raw_rad.clamp(max=0.14 * max(0.3, float(step_scale)))
+        pert_rad = raw_rad.clamp(max=RETARGET_PERT_CAP * max(0.3, float(s_clamped)))
+        s_stop = max(0.4, float(s_clamped))
+
     # Sample perturbation around original target p1_w within pert_rad, then clamp total remaining
     # distance from current swing foot p_sw_est using raw_rad (NOT pert_rad! Audit §2 P0 #5).
     ang = (2.0 * math.pi) * torch.rand(n, device=dev, dtype=dtype)
@@ -1159,75 +1481,101 @@ def maybe_retarget_mid_swing(
     cand_xy = p1_w[:, :2] + torch.stack([r_draw * torch.cos(ang), r_draw * torch.sin(ang)], dim=-1)
     delta_from_sw = cand_xy - p_sw_est[:, :2]
     dist = torch.sqrt((delta_from_sw ** 2).sum(-1) + 1.0e-12)
-    scale = torch.minimum(torch.ones_like(dist), raw_rad / dist)
+    scale = torch.minimum(ones, raw_rad / dist)
     new_xy_w = p_sw_est[:, :2] + delta_from_sw * scale.unsqueeze(-1)
-
-    # Project into F_stance (p0_w, psi0_w) to enforce strict no-crossover & kinematic reach bounds
-    c0, s0 = torch.cos(psi0_w), torch.sin(psi0_w)
-    rel_xy = _rot2d_inv(c0, s0, new_xy_w - p0_w[:, :2])
-    dx_clamped = rel_xy[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
-    signed_y = (sign_y * rel_xy[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
-    is_stop1 = None if stop_flag_1 is None else (stop_flag_1 > 0.5)
-    if is_stop1 is not None:
-        if step_scale_t is not None:
-            dx_stop_lim = 0.08 * step_scale_t.clamp(0.4, 1.0)
-            dx_stop_c = torch.maximum(torch.minimum(rel_xy[:, 0], dx_stop_lim), -dx_stop_lim)
-        else:
-            s_eff = float(max(0.0, min(1.0, step_scale)))
-            dx_stop_lim_f = 0.08 * max(0.4, s_eff)
-            dx_stop_c = rel_xy[:, 0].clamp(-dx_stop_lim_f, dx_stop_lim_f)
-        dx_clamped = torch.where(is_stop1, dx_stop_c, dx_clamped)
-        signed_y = torch.where(is_stop1, (sign_y * rel_xy[:, 1]).clamp(0.22, 0.26), signed_y)
-    dy_clamped = sign_y * signed_y
-    wx_c, wy_c = _rot2d_fwd(psi0_w, dx_clamped, dy_clamped)
-    cand_c_xy = torch.stack([p0_w[:, 0] + wx_c, p0_w[:, 1] + wy_c], dim=-1)
-
-    # Re-verify shrinking reachability radius raw_rad after box projection (if outside, keep old p1_w)
-    reach_ok = ((cand_c_xy - p_sw_est[:, :2]) ** 2).sum(-1) <= (raw_rad + 1.0e-5) ** 2
-    apply_mask = eligible & reach_ok
 
     # Per-env phase scaling (no phi.mean() cross-env coupling! Audit §4 P2)
     dpsi_pert = (2.0 * torch.rand(n, device=dev, dtype=dtype) - 1.0) * (0.12 * (1.0 - 0.5 * phi.clamp(0.0, 1.0)))
-    rel_yaw = _wrap_angle(psi1_w - psi0_w + dpsi_pert)
-    rel_yaw = sign_y * (sign_y * rel_yaw).clamp(-0.22, STEP_DYAW_MAX)
+    rel_yaw_raw = _wrap_angle(psi1_w - psi0_w + dpsi_pert)
+
+    # Project into F_stance (p0_w, psi0_w) enforcing box ∩ reverse F_land ∩ ellipsoid reach.
+    c0, s0 = torch.cos(psi0_w), torch.sin(psi0_w)
+    rel_xy = _rot2d_inv(c0, s0, new_xy_w - p0_w[:, :2])
+    dx_lo = ones * STEP_DX_BACK_MAX
+    dx_hi = ones * STEP_DX_FWD_MAX
+    lat_lo = ones * MIN_LATERAL_CLEARANCE
+    lat_hi = ones * MAX_LATERAL_REACH
+    dpsi_lo = ones * STEP_DYAW_INWARD_MAX
+    dpsi_hi = ones * STEP_DYAW_MAX
+    is_stop1 = None if stop_flag_1 is None else (stop_flag_1 > 0.5)
     if is_stop1 is not None:
-        rel_yaw = torch.where(is_stop1, rel_yaw.clamp(-0.08, 0.08), rel_yaw)
+        stop_dx_lim = ones * (DS_MAX_STAGGER_X * s_stop)
+        dx_lo = torch.where(is_stop1, -stop_dx_lim, dx_lo)
+        dx_hi = torch.where(is_stop1, stop_dx_lim, dx_hi)
+        lat_lo = torch.where(is_stop1, ones * 0.22, lat_lo)
+        lat_hi = torch.where(is_stop1, ones * 0.26, lat_hi)
+        dpsi_lo = torch.where(is_stop1, ones * -0.08, dpsi_lo)
+        dpsi_hi = torch.where(is_stop1, ones * 0.08, dpsi_hi)
+    dx_clamped, dy_clamped, rel_yaw = _project_rel_step_feasible(
+        rel_xy[:, 0],
+        rel_xy[:, 1],
+        rel_yaw_raw,
+        sign_y,
+        dx_lo=dx_lo,
+        dx_hi=dx_hi,
+        lat_lo=lat_lo,
+        lat_hi=lat_hi,
+        dpsi_signed_lo=dpsi_lo,
+        dpsi_signed_hi=dpsi_hi,
+    )
+    wx_c, wy_c = _rot2d_fwd(psi0_w, dx_clamped, dy_clamped)
+    cand_c_xy = torch.stack([p0_w[:, 0] + wx_c, p0_w[:, 1] + wy_c], dim=-1)
+
+    # Re-verify shrinking reachability radius raw_rad (and pert_rad when old p1_w was reachable) after projection.
+    reach_ok = ((cand_c_xy - p_sw_est[:, :2]) ** 2).sum(-1) <= (raw_rad + 1.0e-5) ** 2
+    p1_in_reach = ((p1_w[:, :2] - p_sw_est[:, :2]) ** 2).sum(-1) <= (raw_rad + 1.0e-5) ** 2
+    pert_ok = (~p1_in_reach) | (((cand_c_xy - p1_w[:, :2]) ** 2).sum(-1) <= (pert_rad + 1.0e-5) ** 2)
+    apply_mask = eligible & reach_ok & pert_ok
+
     psi1_cand = _wrap_angle(psi0_w + rel_yaw)
     p1_cand = torch.cat([cand_c_xy, p1_w[:, 2:3]], dim=-1)
 
     p1_out = torch.where(apply_mask.unsqueeze(-1), p1_cand, p1_w)
     psi1_out = torch.where(apply_mask, psi1_cand, psi1_w)
 
-    # Smoothly adjust lookahead u_2 from p1_out preserving old relative displacement (clamped to feasible bounds)
-    # instead of i.i.d. teleporting u_2 (Audit §4 P2).
-    next_sign_y = -sign_y
+    # Smoothly adjust lookahead u_2 from p1_out preserving old relative displacement, then enforce
+    # ||p2 - p0||_xy / t2_dur <= V_SWING_MAX (lengthening t2_dur when returned), reverse F_land, and ellipsoid.
     c1_old, s1_old = torch.cos(psi1_w), torch.sin(psi1_w)
     rel2_xy = _rot2d_inv(c1_old, s1_old, p2_w[:, :2] - p1_w[:, :2])
-    dx2 = rel2_xy[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
-    lat2 = (next_sign_y * rel2_xy[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
     dpsi2_raw = _wrap_angle(psi2_w - psi1_w)
-    dpsi2 = next_sign_y * (next_sign_y * dpsi2_raw).clamp(-0.22, STEP_DYAW_MAX)
+    dz2_in = p2_w[:, 2] - p1_w[:, 2]
     is_stop2 = stop_flag_2 > 0.5
     if is_stop1 is not None:
         is_stop2 = is_stop2 | is_stop1
-    if step_scale_t is not None:
-        dx2_stop_lim = 0.08 * step_scale_t.clamp(0.4, 1.0)
-        dx2_stop = torch.maximum(torch.minimum(rel2_xy[:, 0], dx2_stop_lim), -dx2_stop_lim)
-    else:
-        s_eff2 = float(max(0.0, min(1.0, step_scale)))
-        dx2_stop_lim_f = 0.08 * max(0.4, s_eff2)
-        dx2_stop = rel2_xy[:, 0].clamp(-dx2_stop_lim_f, dx2_stop_lim_f)
-    dx2 = torch.where(is_stop2, dx2_stop, dx2)
-    lat2 = torch.where(is_stop2, (next_sign_y * rel2_xy[:, 1]).clamp(0.22, 0.26), lat2)
-    dpsi2 = torch.where(is_stop2, dpsi2_raw.clamp(-0.08, 0.08), dpsi2)
-    dy2 = next_sign_y * lat2
-    dz2 = p2_w[:, 2] - p1_w[:, 2]
-    p2_cand, psi2_cand = apply_world_rel_step(p1_out, psi1_out, dx2, dy2, dz2, dpsi2)
+    t2_in = (
+        torch.full((n,), STEP_T_MAX, device=dev, dtype=dtype)
+        if t2_dur is None
+        else t2_dur.to(device=dev, dtype=dtype)
+    )
+    dx2_f, dy2_f, dz2_f, dpsi2_f, t2_cand = enforce_step_feasibility(
+        p0_w,
+        psi0_w,
+        p1_out,
+        psi1_out,
+        rel2_xy[:, 0],
+        rel2_xy[:, 1],
+        dz2_in,
+        dpsi2_raw,
+        t2_in,
+        ~swing_is_left,
+        t_prev_dur=t1_dur,
+        is_closing_stop=is_stop2,
+        step_scale=s_clamped if step_scale_t is None else step_scale_t,
+        stand_pelvis_z=stand_pelvis_z,
+        enforce_vel_continuity=False,
+        _allow_lengthen_t=bool(return_t2_dur or t2_dur is None),
+    )
+    p2_cand, psi2_cand = apply_world_rel_step(p1_out, psi1_out, dx2_f, dy2_f, dz2_f, dpsi2_f)
     if is_stop1 is not None:
         p2_cand = torch.where(is_stop1.unsqueeze(-1), p0_w, p2_cand)
         psi2_cand = torch.where(is_stop1, psi0_w, psi2_cand)
+        t2_cand = torch.where(is_stop1, t2_in, t2_cand)
     p2_out = torch.where(apply_mask.unsqueeze(-1), p2_cand, p2_w)
     psi2_out = torch.where(apply_mask, psi2_cand, psi2_w)
+    if return_t2_dur:
+        t2_out_base = t2_in if t2_dur is None else t2_dur.to(device=dev, dtype=t2_dur.dtype)
+        t2_out = torch.where(apply_mask, t2_cand.to(dtype=t2_out_base.dtype), t2_out_base)
+        return p1_out, psi1_out, p2_out, psi2_out, t2_out
     return p1_out, psi1_out, p2_out, psi2_out
 
 
@@ -1508,7 +1856,7 @@ def _advance_plan_one_tick(
         rp_thresh = (rp / (k_tot - rp * k_done).clamp(min=1.0e-6)).clamp(0.0, 1.0)
         in_win = is_step & (~retarget_done) & (phi >= phi_lo_win) & (phi <= RETARGET_PHI_MAX)
         trig = in_win & (torch.rand(n, device=dev, dtype=phi.dtype) < rp_thresh)
-        p1_w, psi1_w, p2_w, psi2_w = maybe_retarget_mid_swing(
+        p1_w, psi1_w, p2_w, psi2_w, t2_dur = maybe_retarget_mid_swing(
             mode=mode,
             phi=phi,
             t1_dur=t1_dur,
@@ -1523,6 +1871,8 @@ def _advance_plan_one_tick(
             retarget_mask=trig,
             step_scale=step_scale,
             stop_flag_1=stop_flag_1,
+            t2_dur=t2_dur,
+            return_t2_dur=True,
         )
         stop_flag_2 = torch.where(trig & (stop_flag_1 > 0.5), torch.ones_like(stop_flag_2), stop_flag_2)
         retarget_done = retarget_done | trig
@@ -1857,10 +2207,11 @@ def replan_footstep_plan_on_push(
     p_r: torch.Tensor,
     psi_r: torch.Tensor,
     *,
-    stand_pelvis_z: float = 0.757,
+    stand_pelvis_z: float = G1_COM_HEIGHT,
     step_scale: float | torch.Tensor = 1.0,
     ds_exit_vel_deadband: float = 0.12,
     ds_exit_dcm_deadband: float = 0.06,
+    dt: float = 0.02,
 ) -> dict[str, torch.Tensor]:
     """Synchronous 3D-LIPM capture-point replanning on external velocity impulses (Audit §3.1 P1 #3).
 
@@ -1869,9 +2220,10 @@ def replan_footstep_plan_on_push(
         exits ``DS-stop`` into an outward recovery swing step (left swings if pushed left, right if pushed right,
         never crossing legs!) aimed at the extrapolated touchdown capture point, clamped to feasible bounds and
         ``V_SWING_MAX * t_rec``.
-      * In swing: shifts ``p1_w`` toward the extrapolated touchdown capture point ``xi_td`` clamped to stance-relative
-        feasible bounds ``(dx, dy, dpsi)`` and remaining reachability ``V_SWING_MAX * t_rem``; releases a closing
-        stop if pushed outside the terminal stance box; updates ``p2_w`` smoothly relative to ``p1_new``.
+      * In swing (strictly gated by ``phi <= FREEZE_PHI_LOCK`` [0.70] and ``t_rem > dt + 1e-5``): shifts ``p1_w``
+        toward the extrapolated touchdown capture point ``xi_td`` clamped to stance-relative feasible bounds
+        (box ∩ reverse ``F_land`` ∩ reach ellipsoid) and remaining reachability ``V_SWING_MAX * t_rem``; releases a
+        closing stop if pushed outside the terminal stance box; updates ``p2_w`` smoothly relative to ``p1_new``.
     """
     mode = plan["mode"]
     p0_w = plan["p0_w"]
@@ -1947,11 +2299,22 @@ def replan_footstep_plan_on_push(
     d_sw_ds = cand_ds_xy - rec_sw_xy
     dist_ds = torch.sqrt((d_sw_ds ** 2).sum(-1) + 1.0e-12)
     cand_ds_xy = rec_sw_xy + d_sw_ds * torch.minimum(ones, rad_ds / dist_ds).unsqueeze(-1)
-    # Re-project inside stance-relative no-crossover box
+    # Re-project inside stance-relative box ∩ reverse F_land ∩ reach ellipsoid (dpsi == 0).
     rel_ds2 = _rot2d_inv(c0_r, s0_r, cand_ds_xy - rec_p0_xy)
-    dx_ds2 = rel_ds2[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
-    dy_ds2 = rec_sign_y * (rec_sign_y * rel_ds2[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
-    rec_p1, rec_psi1 = apply_world_rel_step(rec_p0, rec_psi0, dx_ds2, dy_ds2, torch.zeros_like(dx_ds2), torch.zeros_like(dx_ds2))
+    zeros_n = torch.zeros_like(rel_ds2[:, 0])
+    dx_ds2, dy_ds2, _ = _project_rel_step_feasible(
+        rel_ds2[:, 0],
+        rel_ds2[:, 1],
+        zeros_n,
+        rec_sign_y,
+        dx_lo=ones * STEP_DX_BACK_MAX,
+        dx_hi=ones * STEP_DX_FWD_MAX,
+        lat_lo=ones * MIN_LATERAL_CLEARANCE,
+        lat_hi=ones * MAX_LATERAL_REACH,
+        dpsi_signed_lo=zeros_n,
+        dpsi_signed_hi=zeros_n,
+    )
+    rec_p1, rec_psi1 = apply_world_rel_step(rec_p0, rec_psi0, dx_ds2, dy_ds2, zeros_n, zeros_n)
     # Smooth closing step u_2 beside recovery u_1
     rec_p2, rec_psi2 = apply_world_rel_step(
         rec_p1,
@@ -1992,20 +2355,32 @@ def replan_footstep_plan_on_push(
     dist_sw = torch.sqrt((d_from_sw ** 2).sum(-1) + 1.0e-12)
     clamped_sw_xy = p_sw_live[:, :2] + d_from_sw * torch.minimum(ones, raw_rad / dist_sw).unsqueeze(-1)
     rel_sw2 = _rot2d_inv(c0_s, s0_s, clamped_sw_xy - p0_w[:, :2])
-    dx_sw2 = rel_sw2[:, 0].clamp(STEP_DX_BACK_MAX, STEP_DX_FWD_MAX)
-    lat_sw2 = (sw_sign_y * rel_sw2[:, 1]).clamp(MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH)
-    dx_sw2 = torch.where(keep_stop1, torch.maximum(torch.minimum(rel_sw2[:, 0], dx_stop_lim), -dx_stop_lim), dx_sw2)
-    lat_sw2 = torch.where(keep_stop1, (sw_sign_y * rel_sw2[:, 1]).clamp(0.22, 0.26), lat_sw2)
-    wx_s2, wy_s2 = _rot2d_fwd(psi0_w, dx_sw2, sw_sign_y * lat_sw2)
+    dx_lo_sw = torch.where(keep_stop1, -dx_stop_lim, ones * STEP_DX_BACK_MAX)
+    dx_hi_sw = torch.where(keep_stop1, dx_stop_lim, ones * STEP_DX_FWD_MAX)
+    lat_lo_sw = torch.where(keep_stop1, ones * 0.22, ones * MIN_LATERAL_CLEARANCE)
+    lat_hi_sw = torch.where(keep_stop1, ones * 0.26, ones * MAX_LATERAL_REACH)
+    dpsi_lo_sw = torch.where(keep_stop1, ones * -0.08, ones * STEP_DYAW_INWARD_MAX)
+    dpsi_hi_sw = torch.where(keep_stop1, ones * 0.08, ones * STEP_DYAW_MAX)
+    dx_sw2, dy_sw2, rel_yaw_sw = _project_rel_step_feasible(
+        rel_sw2[:, 0],
+        rel_sw2[:, 1],
+        _wrap_angle(psi1_w - psi0_w),
+        sw_sign_y,
+        dx_lo=dx_lo_sw,
+        dx_hi=dx_hi_sw,
+        lat_lo=lat_lo_sw,
+        lat_hi=lat_hi_sw,
+        dpsi_signed_lo=dpsi_lo_sw,
+        dpsi_signed_hi=dpsi_hi_sw,
+    )
+    wx_s2, wy_s2 = _rot2d_fwd(psi0_w, dx_sw2, dy_sw2)
     cand_sw_xy = torch.stack([p0_w[:, 0] + wx_s2, p0_w[:, 1] + wy_s2], dim=-1)
 
     reach_ok = ((cand_sw_xy - p_sw_live[:, :2]) ** 2).sum(-1) <= (raw_rad + 1.0e-5) ** 2
-    push_sw = pm & is_sw & (t_rem > 0.02) & reach_ok
+    dt_guard = max(0.0, float(dt)) + 1.0e-5
+    push_sw = pm & is_sw & (phi <= FREEZE_PHI_LOCK) & (t_rem > dt_guard) & reach_ok
 
     p1_sw_new = torch.cat([cand_sw_xy, p1_w[:, 2:3]], dim=-1)
-    rel_yaw_sw = _wrap_angle(psi1_w - psi0_w)
-    rel_yaw_sw = sw_sign_y * (sw_sign_y * rel_yaw_sw).clamp(-0.22, STEP_DYAW_MAX)
-    rel_yaw_sw = torch.where(keep_stop1, rel_yaw_sw.clamp(-0.08, 0.08), rel_yaw_sw)
     psi1_sw_new = _wrap_angle(psi0_w + rel_yaw_sw)
 
     # Smoothly adjust u_2 relative to updated u_1 (preserving relative displacement, clamped + feasible)
@@ -2477,6 +2852,7 @@ class FootstepWalkCommand(CommandTerm):
             psi_r,
             stand_pelvis_z=self.stand_pelvis_z,
             step_scale=self.step_scale,
+            dt=float(getattr(self._env, "step_dt", 0.02)),
         )
         for k, v in upd.items():
             if k in self.plan:
@@ -2743,12 +3119,13 @@ class FootstepWalkCommand(CommandTerm):
             dim=-1,
         )
         with torch.no_grad():
-            p_l, psi_l, p_r, psi_r = fk_sole_centers_and_yaw(
-                qpos_local,
-                self._fk,
-                left_body_idx=self._fk_left_ankle_idx,
-                right_body_idx=self._fk_right_ankle_idx,
-            )
+            fk_out = self._fk(qpos_local)
+            pos_l = fk_out["pos"][:, self._fk_left_ankle_idx, :]
+            quat_l = fk_out["quat"][:, self._fk_left_ankle_idx, :]
+            pos_r = fk_out["pos"][:, self._fk_right_ankle_idx, :]
+            quat_r = fk_out["quat"][:, self._fk_right_ankle_idx, :]
+            p_l, _, _, psi_l = sole_center_and_heading_from_ankle(pos_l, quat_l)
+            p_r, _, _, psi_r = sole_center_and_heading_from_ankle(pos_r, quat_r)
             foot_sep = torch.norm(p_l[:, :2] - p_r[:, :2], dim=-1)
             too_close = foot_sep < MIN_LATERAL_CLEARANCE
             if hi > lo:
@@ -2766,20 +3143,38 @@ class FootstepWalkCommand(CommandTerm):
                     ],
                     dim=-1,
                 )
-                p_l2, psi_l2, p_r2, psi_r2 = fk_sole_centers_and_yaw(
-                    qpos_local2,
-                    self._fk,
-                    left_body_idx=self._fk_left_ankle_idx,
-                    right_body_idx=self._fk_right_ankle_idx,
-                )
-                p_l = torch.where(too_close.unsqueeze(-1), p_l2, p_l)
+                fk_out2 = self._fk(qpos_local2)
+                pos_l2 = fk_out2["pos"][:, self._fk_left_ankle_idx, :]
+                quat_l2 = fk_out2["quat"][:, self._fk_left_ankle_idx, :]
+                pos_r2 = fk_out2["pos"][:, self._fk_right_ankle_idx, :]
+                quat_r2 = fk_out2["quat"][:, self._fk_right_ankle_idx, :]
+                p_l2, _, _, psi_l2 = sole_center_and_heading_from_ankle(pos_l2, quat_l2)
+                p_r2, _, _, psi_r2 = sole_center_and_heading_from_ankle(pos_r2, quat_r2)
+                tc3 = too_close.unsqueeze(-1)
+                pos_l = torch.where(tc3, pos_l2, pos_l)
+                quat_l = torch.where(tc3, quat_l2, quat_l)
+                pos_r = torch.where(tc3, pos_r2, pos_r)
+                quat_r = torch.where(tc3, quat_r2, quat_r)
+                p_l = torch.where(tc3, p_l2, p_l)
                 psi_l = torch.where(too_close, psi_l2, psi_l)
-                p_r = torch.where(too_close.unsqueeze(-1), p_r2, p_r)
+                p_r = torch.where(tc3, p_r2, p_r)
                 psi_r = torch.where(too_close, psi_r2, psi_r)
-            min_sole_z = torch.minimum(p_l[:, 2], p_r[:, 2])
-            z_lift = (float(self.cfg.reset_z_offset) - min_sole_z).clamp(min=0.0)
-            # Only lift rows where sole penetrated below 0.0 (avoid shifting rows already above floor).
-            root_pos[:, 2] = root_pos[:, 2] + torch.where(min_sole_z < 0.0, (-min_sole_z).clamp(max=0.08), torch.zeros_like(z_lift))
+
+            # Check all 3 sole keypoints [heel, center, toe] on both feet and lift root_pos.z to preserve
+            # at least max(reset_z_offset, max_roughness_m + 0.002) (prevents pitched heel/toe penetration
+            # and guarantees command_manager.reset() never wipes out rough-terrain Z clearance).
+            z_pts_l = _sole_3pt_z_from_ankle(pos_l, quat_l)
+            z_pts_r = _sole_3pt_z_from_ankle(pos_r, quat_r)
+            min_sole_z = torch.minimum(z_pts_l.amin(dim=-1), z_pts_r.amin(dim=-1))
+            target_z_clear = float(self.cfg.reset_z_offset)
+            terrain = getattr(self._env.scene, "terrain", None)
+            if terrain is not None and getattr(getattr(terrain, "cfg", None), "terrain_type", "plane") == "generator":
+                trib = getattr(self._env, "_sm_tribology", None)
+                max_r = float(getattr(trib, "max_roughness_m", 0.0) or 0.0) if trib is not None else 0.0
+                if max_r > 0.0:
+                    target_z_clear = max(target_z_clear, max_r + 0.002)
+            z_lift = (target_z_clear - min_sole_z).clamp(min=0.0, max=0.15).to(dtype=root_pos.dtype)
+            root_pos[:, 2] = root_pos[:, 2] + z_lift
 
         self._write_state_to_sim(
             env_ids, root_pos, root_ori, root_lin_vel, root_ang_vel, joint_pos, joint_vel
@@ -2869,6 +3264,9 @@ class FootstepWalkCommand(CommandTerm):
 
     def compute(self, dt: float | torch.Tensor, env_ids: torch.Tensor | None = None) -> None:
         """Forward ``dt`` transiently to ``_update_command`` so ``dt == 0`` calls refresh metrics without advancing plan."""
+        contact_tracker = getattr(self._env, "_sm_foot_contact_tracker", None)
+        if contact_tracker is not None:
+            contact_tracker.update(env_ids)
         self._clear_step_caches()
         prev_dt = getattr(self, "_compute_dt", None)
         self._compute_dt = dt

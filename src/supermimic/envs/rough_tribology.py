@@ -32,6 +32,7 @@ import torch
 from mjlab.envs.mdp import dr
 from mjlab.managers.event_manager import requires_model_fields
 from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.terrains import (
     BoxFlatTerrainCfg,
     HfDiscreteObstaclesTerrainCfg,
@@ -45,7 +46,124 @@ if TYPE_CHECKING:
     from mjlab.envs import ManagerBasedRlEnv
 
 FOOT_GEOM_REGEX = r"^(left|right)_foot[1-7]_collision$"
+FEET_GROUND_CONTACT_SENSOR_NAME = "feet_ground_contact"
 RESET_Z_CLEARANCE_M = 0.009
+ROUGHNESS_CLEARANCE_MARGIN_M = 0.002
+
+
+def compute_roughness_reset_z_clearance(
+    max_roughness_m: float,
+    base_offset_m: float = RESET_Z_CLEARANCE_M,
+) -> float:
+    """Return reset Z-clearance preserving at least ``max(base_offset_m, max_roughness_m + 0.002)``."""
+    return float(max(float(base_offset_m), max(0.0, float(max_roughness_m)) + ROUGHNESS_CLEARANCE_MARGIN_M))
+
+
+def build_feet_ground_contact_sensor_cfg(
+    name: str = FEET_GROUND_CONTACT_SENSOR_NAME,
+    entity_name: str = "robot",
+    terrain_body_name: str = "terrain",
+) -> ContactSensorCfg:
+    """Build native MuJoCo ``mjSENS_CONTACT`` sensor tracking left/right foot-ground contacts."""
+    return ContactSensorCfg(
+        name=name,
+        primary=ContactMatch(
+            mode="subtree",
+            pattern=r"^(left_ankle_roll_link|right_ankle_roll_link)$",
+            entity=entity_name,
+        ),
+        secondary=ContactMatch(mode="body", pattern=terrain_body_name),
+        fields=("found",),
+        reduce="none",
+        num_slots=1,
+    )
+
+
+class FootGroundContactTracker:
+    """Zero-sync GPU tracker populating ``env._sm_foot_contacts`` ``(num_envs, 2)`` ``[L, R]`` in ``{0.0, 1.0}``.
+
+    Reads directly from MuJoCo Warp's live ``sensordata`` views bound to the native
+    ``feet_ground_contact`` ``ContactSensor`` (bypassing ``Sensor.data``'s per-step cache so
+    post-``sim.forward()`` refreshes observe fresh contacts with zero GPU->CPU sync).
+    """
+
+    def __init__(self, cfg, env: ManagerBasedRlEnv):
+        p = cfg.params
+        self.env = env
+        self.sensor_name: str = str(p.get("sensor_name", FEET_GROUND_CONTACT_SENSOR_NAME))
+        self.sensor = env.scene[self.sensor_name]
+        n, dev = int(env.num_envs), env.device
+
+        pnames = list(getattr(self.sensor, "primary_names", ()))
+        left_idx = next((i for i, nm in enumerate(pnames) if "left" in nm), None)
+        right_idx = next((i for i, nm in enumerate(pnames) if "right" in nm), None)
+        if left_idx is None or right_idx is None:
+            raise ValueError(
+                f"FootGroundContactTracker expected left & right primary names on sensor {self.sensor_name!r}, got {pnames}"
+            )
+        self.left_idx: int = int(left_idx)
+        self.right_idx: int = int(right_idx)
+        self.num_slots: int = int(getattr(getattr(self.sensor, "cfg", None), "num_slots", 1))
+
+        self._left_view: torch.Tensor | None = None
+        self._right_view: torch.Tensor | None = None
+        sim = getattr(env, "sim", None)
+        mj_model = getattr(sim, "mj_model", None)
+        sim_data = getattr(sim, "data", None)
+        sensordata = getattr(sim_data, "sensordata", None)
+        if mj_model is not None and sensordata is not None:
+            l_s = mj_model.sensor(f"{self.sensor_name}_{pnames[self.left_idx]}_found")
+            r_s = mj_model.sensor(f"{self.sensor_name}_{pnames[self.right_idx]}_found")
+            l_adr, l_dim = int(l_s.adr[0]), int(l_s.dim[0])
+            r_adr, r_dim = int(r_s.adr[0]), int(r_s.dim[0])
+            self._left_view = sensordata[:, l_adr : l_adr + l_dim]
+            self._right_view = sensordata[:, r_adr : r_adr + r_dim]
+
+        self.contacts = torch.zeros((n, 2), dtype=torch.float32, device=dev)
+        env._sm_foot_contacts = self.contacts
+        env._sm_foot_contact_tracker = self
+
+    def _read_found_lr(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._left_view is not None and self._right_view is not None:
+            lv = self._left_view[:, 0] if self._left_view.shape[-1] == 1 else self._left_view.amax(dim=-1)
+            rv = self._right_view[:, 0] if self._right_view.shape[-1] == 1 else self._right_view.amax(dim=-1)
+            return lv, rv
+        extract = getattr(self.sensor, "_extract_sensor_data", None)
+        cdata = extract() if callable(extract) else self.sensor.data
+        found = cdata.found
+        if found is None:
+            z = torch.zeros(self.contacts.shape[0], dtype=torch.float32, device=self.contacts.device)
+            return z, z
+        if self.num_slots > 1:
+            found = found.view(found.shape[0], -1, self.num_slots).amax(dim=-1)
+        return found[:, self.left_idx], found[:, self.right_idx]
+
+    def update(self, env_ids: torch.Tensor | None = None) -> torch.Tensor:
+        """Refresh ``env._sm_foot_contacts`` from live MuJoCo foot-ground contact counts (zero CPU sync)."""
+        found_l, found_r = self._read_found_lr()
+        dev = self.contacts.device
+        if env_ids is None:
+            self.contacts[:, 0] = (found_l > 0.0).to(device=dev, dtype=torch.float32)
+            self.contacts[:, 1] = (found_r > 0.0).to(device=dev, dtype=torch.float32)
+        else:
+            ids = env_ids.to(device=dev, dtype=torch.long)
+            if ids.numel() > 0:
+                self.contacts[ids, 0] = (found_l[ids] > 0.0).to(device=dev, dtype=torch.float32)
+                self.contacts[ids, 1] = (found_r[ids] > 0.0).to(device=dev, dtype=torch.float32)
+        self.env._sm_foot_contacts = self.contacts
+        return self.contacts
+
+    def reset(self, env_ids: torch.Tensor | None = None) -> None:
+        if env_ids is None:
+            self.contacts.zero_()
+        else:
+            ids = env_ids.to(device=self.contacts.device, dtype=torch.long)
+            if ids.numel() > 0:
+                self.contacts[ids] = 0.0
+        self.env._sm_foot_contacts = self.contacts
+
+    def __call__(self, env: ManagerBasedRlEnv, env_ids: torch.Tensor | None = None, **_) -> None:
+        self.update(env_ids)
 
 
 def apply_foot_elliptic_condim6(
@@ -401,7 +519,11 @@ def roughness_reset_z_clearance(
     z_clearance_m: float = RESET_Z_CLEARANCE_M,
     entity_name: str = "robot",
 ) -> None:
-    """Lift root spawn Z by ``+z_clearance_m`` (+9 mm default) on reset so foot capsules clear +-8 mm floor roughness."""
+    """Lift root spawn Z by residual clearance on reset so foot capsules clear floor roughness without double-lifting.
+
+    When the active ``motion`` command already declares ``cfg.reset_z_offset`` (e.g. ``FootstepWalkCommand``),
+    that offset is subtracted so reset clearance is never double-applied.
+    """
     if hasattr(env, "command_manager") and "motion" in env.command_manager.active_terms:
         cmd = env.command_manager.get_term("motion")
         cmd_off = float(getattr(getattr(cmd, "cfg", None), "reset_z_offset", 0.0) or 0.0)
