@@ -12,6 +12,7 @@ from supermimic.envs.mdp.rewards import TrackingRewardCfg
 from supermimic.imagination.policy_trainer import PolicyTrainerCfg
 from supermimic.policy.nets import CriticCfg, PolicyCfg
 from supermimic.training.schedule import FootstepCurriculumCfg, FreeWalkCurriculumCfg
+from supermimic.world_model.landability import LandabilityCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg
 from supermimic.world_model.world_model import WorldModelCfg
 
@@ -223,6 +224,7 @@ class TrainConfig:
     env: EnvCfg = field(default_factory=EnvCfg)
     world_model: WorldModelCfg = field(default_factory=WorldModelCfg)
     wm_trainer: WMTrainerCfg = field(default_factory=WMTrainerCfg)
+    landability: LandabilityCfg = field(default_factory=LandabilityCfg)
     policy: PolicyCfg = field(default_factory=PolicyCfg)
     critic: CriticCfg = field(default_factory=CriticCfg)
     policy_trainer: PolicyTrainerCfg = field(default_factory=PolicyTrainerCfg)
