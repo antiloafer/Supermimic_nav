@@ -81,7 +81,48 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 
 import g1_common as gc  # noqa: E402
-from supermimic.deploy.core import Clip, DeployConfig, DeployCore, FreeVelGoalSource, OmniVelGoalSource, OnnxPolicy, SafetyCfg, interpolate_pose, projected_gravity  # noqa: E402
+from supermimic.deploy.core import (  # noqa: E402
+    Clip,
+    DeployConfig,
+    DeployCore,
+    FootstepGoalSource,
+    FreeVelGoalSource,
+    OmniVelGoalSource,
+    OnnxPolicy,
+    SafetyCfg,
+    interpolate_pose,
+    projected_gravity,
+)
+from supermimic.deploy.stance_estimator import (  # noqa: E402
+    FOOT_LEFT,
+    FOOT_RIGHT,
+    GRAVITY as FS_GRAVITY,
+    MODE_DS_STOP,
+    MODE_L_SWING,
+    MODE_R_SWING,
+    OMEGA_0 as FS_OMEGA_0,
+    SOLE_CENTER_OFFSET,
+    quat_apply_inverse_np,
+)
+from supermimic.planner.types import (  # noqa: E402
+    DynamicObstacleTube,
+    FootstepTarget,
+    G1_MAX_DPSI_INWARD,
+    G1_MAX_DPSI_OUTWARD,
+    G1_MAX_DX_BWD,
+    G1_MAX_DX_FWD,
+    G1_MAX_LATERAL_Y,
+    G1_MIN_ANTI_CROSSOVER_Y,
+    G1_NOMINAL_STANCE_WIDTH,
+    G1_STEP_T_MAX,
+    G1_STEP_T_MIN,
+    clamp_u1_local_np,
+    decode_g_step_np,
+    encode_g_step_np,
+    local_to_world_pose_np,
+    world_to_local_pose_np,
+    wrap_to_pi_np,
+)
 from supermimic.deploy.imu_model import ENV_VAR as IMU_MODEL_ENV, ImuModel, imu_model_from_env  # noqa: E402
 from supermimic.deploy.waist_coupling import ENV_VAR as WAIST_COUPLING_ENV, WAIST_COUPLING_C, WAIST_COUPLING_K, add_waist_coupling, coupling_from_env  # noqa: E402
 from supermimic.deploy.waist_roll import ENV_VAR as WAIST_ROLL_ENV, apply_actuator_model, set_waist_roll_range, waist_roll_from_env  # noqa: E402
@@ -3110,9 +3151,1619 @@ def vel_gate(
     return res
 
 
+# ====================================================================================== Footstep-Walk Gate
+
+FOOTSTEP_DEFAULT_PROFILES: tuple[str, ...] = (
+    "standby",
+    "fwd",
+    "bwd",
+    "side_L",
+    "side_R",
+    "turn_L",
+    "turn_R",
+    "sequence",
+    "planner_goal",
+    "planner_obstacle",
+)
+FOOTSTEP_SOLE_HALF_SIZE = np.array([0.08, 0.035, 0.003], dtype=np.float64)
+FOOTSTEP_TOE_HALF_SIZE = np.array([0.012, 0.036, 0.0045], dtype=np.float64)
+
+
+def _fs_sole_pose_mj(d: mujoco.MjData, body_id: int) -> tuple[np.ndarray, float]:
+    """World-frame canonical sole center ``(3,)`` and heading yaw ``psi`` of an ``ankle_roll_link``."""
+    rmat = d.xmat[body_id].reshape(3, 3)
+    pos = d.xpos[body_id] + rmat @ SOLE_CENTER_OFFSET
+    q = d.xquat[body_id]
+    yaw = math.atan2(2.0 * (q[0] * q[3] + q[1] * q[2]), 1.0 - 2.0 * (q[2] * q[2] + q[3] * q[3]))
+    return pos.astype(np.float64, copy=True), float(yaw)
+
+
+def _fs_mj_add_footprint(
+    scn: mujoco.MjvScene,
+    pos: np.ndarray,
+    yaw: float,
+    rgba: tuple[float, float, float, float],
+    *,
+    z_offset: float = 0.003,
+    with_toe_bar: bool = True,
+) -> None:
+    """Append a decorative sole rectangle (plus optional front toe-direction strip) to a MuJoCo scene."""
+    if scn.ngeom >= scn.maxgeom:
+        return
+    c, s = math.cos(yaw), math.sin(yaw)
+    rot = np.array([c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    p = np.array([float(pos[0]), float(pos[1]), float(pos[2]) + z_offset], dtype=np.float64)
+    g = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(
+        g,
+        mujoco.mjtGeom.mjGEOM_BOX,
+        FOOTSTEP_SOLE_HALF_SIZE,
+        p,
+        rot,
+        np.asarray(rgba, dtype=np.float32),
+    )
+    g.category = mujoco.mjtCatBit.mjCAT_DECOR
+    scn.ngeom += 1
+    if with_toe_bar and scn.ngeom < scn.maxgeom:
+        p_toe = np.array(
+            [p[0] + 0.068 * c, p[1] + 0.068 * s, p[2] + 0.0015],
+            dtype=np.float64,
+        )
+        toe_rgba = np.array(
+            [min(1.0, rgba[0] * 1.15 + 0.15), min(1.0, rgba[1] * 1.15 + 0.15), min(1.0, rgba[2] * 1.15 + 0.15), min(1.0, rgba[3] + 0.15)],
+            dtype=np.float32,
+        )
+        gt = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(gt, mujoco.mjtGeom.mjGEOM_BOX, FOOTSTEP_TOE_HALF_SIZE, p_toe, rot, toe_rgba)
+        gt.category = mujoco.mjtCatBit.mjCAT_DECOR
+        scn.ngeom += 1
+
+
+def _fs_mj_add_cylinder(
+    scn: mujoco.MjvScene,
+    pos_xy: np.ndarray,
+    radius: float,
+    height: float,
+    rgba: tuple[float, float, float, float],
+    *,
+    z_base: float = 0.0,
+) -> None:
+    """Append a decorative vertical cylinder (dynamic obstacle or manipulation goal marker)."""
+    if scn.ngeom >= scn.maxgeom or radius <= 0.0 or height <= 0.0:
+        return
+    p = np.array([float(pos_xy[0]), float(pos_xy[1]), float(z_base) + 0.5 * float(height)], dtype=np.float64)
+    sz = np.array([float(radius), 0.5 * float(height), 0.0], dtype=np.float64)
+    g = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(
+        g,
+        mujoco.mjtGeom.mjGEOM_CYLINDER,
+        sz,
+        p,
+        np.eye(3, dtype=np.float64).reshape(-1),
+        np.asarray(rgba, dtype=np.float32),
+    )
+    g.category = mujoco.mjtCatBit.mjCAT_DECOR
+    scn.ngeom += 1
+
+
+def _fs_turn_rel(swing_foot: int, dpsi: float, width: float = G1_NOMINAL_STANCE_WIDTH) -> tuple[float, float]:
+    """Relative ``(dx, dy)`` in stance frame that rotates the dual-foot pair by ``dpsi`` about its midpoint."""
+    sign = 1.0 if swing_foot == FOOT_LEFT else -1.0
+    hw = 0.5 * width
+    return float(-sign * hw * math.sin(dpsi)), float(sign * hw * (1.0 + math.cos(dpsi)))
+
+
+def _fs_alternating_steps(
+    n_steps: int,
+    dx: float,
+    dpsi: float = 0.0,
+    *,
+    first_foot: int = FOOT_LEFT,
+    width: float = G1_NOMINAL_STANCE_WIDTH,
+    step_duration: float = 0.42,
+    ds_duration: float = 0.05,
+    close_stop: bool = True,
+) -> list[dict]:
+    """Generate alternating relative step specs ``(dx, dy, dz, dpsi)`` expressed in the supporting foot frame."""
+    specs: list[dict] = []
+    foot = int(first_foot)
+    for _ in range(max(0, int(n_steps))):
+        tx, ty = _fs_turn_rel(foot, dpsi, width=width)
+        specs.append({
+            "foot": foot,
+            "dx": float(dx + tx),
+            "dy": float(ty),
+            "dz": 0.0,
+            "dpsi": float(dpsi),
+            "step_duration": float(step_duration),
+            "ds_duration": float(ds_duration),
+            "is_stop": False,
+        })
+        foot = 1 - foot
+    if close_stop:
+        sign = 1.0 if foot == FOOT_LEFT else -1.0
+        specs.append({
+            "foot": foot,
+            "dx": 0.0,
+            "dy": float(sign * width),
+            "dz": 0.0,
+            "dpsi": 0.0,
+            "step_duration": float(step_duration),
+            "ds_duration": 0.25,
+            "is_stop": True,
+        })
+    return specs
+
+
+def _fs_lateral_steps(
+    n_pairs: int,
+    direction: int,
+    *,
+    outward_y: float = 0.34,
+    close_y: float = 0.22,
+    step_duration: float = 0.44,
+    ds_duration: float = 0.05,
+    close_stop: bool = True,
+) -> list[dict]:
+    """Generate anti-crossover lateral crab-walk pairs (``direction=+1`` left, ``-1`` right)."""
+    lead = FOOT_LEFT if direction > 0 else FOOT_RIGHT
+    trail = 1 - lead
+    s_lead = 1.0 if lead == FOOT_LEFT else -1.0
+    s_trail = -s_lead
+    specs: list[dict] = []
+    for k in range(max(1, int(n_pairs))):
+        specs.append({
+            "foot": lead,
+            "dx": 0.0,
+            "dy": float(s_lead * outward_y),
+            "dz": 0.0,
+            "dpsi": 0.0,
+            "step_duration": float(step_duration),
+            "ds_duration": float(ds_duration),
+            "is_stop": False,
+        })
+        is_last = close_stop and (k == n_pairs - 1)
+        specs.append({
+            "foot": trail,
+            "dx": 0.0,
+            "dy": float(s_trail * (G1_NOMINAL_STANCE_WIDTH if is_last else close_y)),
+            "dz": 0.0,
+            "dpsi": 0.0,
+            "step_duration": float(step_duration),
+            "ds_duration": 0.25 if is_last else float(ds_duration),
+            "is_stop": bool(is_last),
+        })
+    return specs
+
+
+def _parse_foot_token(tok: object) -> int:
+    if isinstance(tok, (int, np.integer)):
+        iv = int(tok)
+        if iv in (FOOT_LEFT, FOOT_RIGHT):
+            return iv
+    s = str(tok).strip().lower()
+    if s in ("l", "left", "0"):
+        return FOOT_LEFT
+    if s in ("r", "right", "1"):
+        return FOOT_RIGHT
+    raise ValueError(f"Invalid foot token {tok!r}; expected L/R, left/right, or 0/1")
+
+
+def parse_footstep_file(path: Path, default_duration_s: float = 12.0) -> dict:
+    """Parse a custom footstep scenario file (``.json`` or plain text ``L|R dx dy dz dpsi T_1 [T_DS [stop]]``)."""
+    txt = Path(path).read_text().strip()
+    if not txt:
+        raise ValueError(f"Empty footstep file: {path}")
+    if path.suffix.lower() == ".json" or txt.startswith(("{", "[")):
+        data = json.loads(txt)
+        if isinstance(data, list):
+            if not data:
+                raise ValueError(f"Empty step list in {path}")
+            is_world = ("pos" in data[0]) or ("x" in data[0])
+            data = {"kind": "world_queue" if is_world else "rel_queue", "steps": data}
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object or list in {path}, got {type(data).__name__}")
+        kind = str(data.get("kind", "rel_queue")).strip().lower()
+        if kind in ("planner", "terminal_stance"):
+            obs_raw = []
+            for idx, ob in enumerate(data.get("obstacles", [])):
+                obs_raw.append({
+                    "pos_xy": [float(ob["pos_xy"][0]), float(ob["pos_xy"][1])],
+                    "vel_xy": [float(ob.get("vel_xy", [0.0, 0.0])[0]), float(ob.get("vel_xy", [0.0, 0.0])[1])],
+                    "radius": float(ob.get("radius", 0.25)),
+                    "sigma_v": float(ob.get("sigma_v", 0.05)),
+                    "t0": float(ob.get("t0", 0.0)),
+                    "height": float(ob.get("height", 1.70)),
+                    "obs_id": int(ob.get("obs_id", idx)),
+                })
+            out = {
+                "kind": kind,
+                "duration_s": float(data.get("duration_s", default_duration_s)),
+                "init_dwell_s": float(data.get("init_dwell_s", 0.20)),
+                "post_stop_hold_s": float(data.get("post_stop_hold_s", 1.50)),
+                "obstacles": obs_raw,
+                "use_visual_reproj": bool(data.get("use_visual_reproj", False)),
+            }
+            if kind == "planner":
+                out["obj_pos_xy"] = [float(data["obj_pos_xy"][0]), float(data["obj_pos_xy"][1])]
+                out["obj_yaw"] = float(data.get("obj_yaw", 0.0))
+            else:
+                out["p_left"] = [float(v) for v in data["p_left"]]
+                out["psi_left"] = float(data.get("psi_left", 0.0))
+                out["p_right"] = [float(v) for v in data["p_right"]]
+                out["psi_right"] = float(data.get("psi_right", 0.0))
+            return out
+        steps_in = data.get("steps", [])
+        if not steps_in:
+            raise ValueError(f"No steps defined in {path}")
+        if kind == "world_queue":
+            steps = []
+            for s in steps_in:
+                p = s["pos"] if "pos" in s else [s["x"], s["y"], s.get("z", 0.0)]
+                steps.append({
+                    "foot": _parse_foot_token(s["foot"]),
+                    "pos": [float(p[0]), float(p[1]), float(p[2] if len(p) > 2 else 0.0)],
+                    "yaw": float(s.get("yaw", 0.0)),
+                    "step_duration": float(s.get("step_duration", 0.42)),
+                    "ds_duration": float(s.get("ds_duration", 0.05)),
+                    "is_stop": bool(s.get("is_stop", False)),
+                })
+            est_dur = sum(st["step_duration"] + st["ds_duration"] for st in steps) + 2.5
+            return {
+                "kind": "world_queue",
+                "steps": steps,
+                "duration_s": float(data.get("duration_s", max(default_duration_s, est_dur))),
+                "init_dwell_s": float(data.get("init_dwell_s", 0.40)),
+                "post_stop_hold_s": float(data.get("post_stop_hold_s", 1.50)),
+            }
+        if kind == "rel_queue":
+            steps = []
+            for s in steps_in:
+                ft = _parse_foot_token(s["foot"])
+                default_y = G1_NOMINAL_STANCE_WIDTH if ft == FOOT_LEFT else -G1_NOMINAL_STANCE_WIDTH
+                steps.append({
+                    "foot": ft,
+                    "dx": float(s.get("dx", 0.0)),
+                    "dy": float(s.get("dy", default_y)),
+                    "dz": float(s.get("dz", 0.0)),
+                    "dpsi": float(s.get("dpsi", 0.0)),
+                    "step_duration": float(s.get("step_duration", 0.42)),
+                    "ds_duration": float(s.get("ds_duration", 0.05)),
+                    "is_stop": bool(s.get("is_stop", False)),
+                })
+            est_dur = sum(st["step_duration"] + st["ds_duration"] for st in steps) + 2.5
+            return {
+                "kind": "rel_queue",
+                "steps": steps,
+                "duration_s": float(data.get("duration_s", max(default_duration_s, est_dur))),
+                "init_dwell_s": float(data.get("init_dwell_s", 0.40)),
+                "post_stop_hold_s": float(data.get("post_stop_hold_s", 1.50)),
+            }
+        raise ValueError(f"Unsupported footstep file kind {kind!r} in {path}")
+
+    # Plain-text relative step schedule: L|R dx dy dz dpsi T_1 [T_DS [stop]]
+    steps = []
+    for lineno, raw_ln in enumerate(txt.splitlines(), 1):
+        ln = raw_ln.split("#", 1)[0].strip()
+        if not ln:
+            continue
+        parts = ln.split()
+        if len(parts) < 6:
+            raise ValueError(f"{path}:{lineno}: expected 'L|R dx dy dz dpsi T_1 [T_DS [stop]]', got {raw_ln!r}")
+        ft = _parse_foot_token(parts[0])
+        dx, dy, dz, dpsi, t1 = (float(parts[i]) for i in range(1, 6))
+        t_ds = float(parts[6]) if len(parts) >= 7 else 0.05
+        is_stop = parts[7].lower() in ("1", "true", "stop", "yes") if len(parts) >= 8 else False
+        steps.append({
+            "foot": ft,
+            "dx": dx,
+            "dy": dy,
+            "dz": dz,
+            "dpsi": dpsi,
+            "step_duration": t1,
+            "ds_duration": t_ds,
+            "is_stop": is_stop,
+        })
+    if not steps:
+        raise ValueError(f"No valid footstep rows found in {path}")
+    est_dur = sum(st["step_duration"] + st["ds_duration"] for st in steps) + 2.5
+    return {
+        "kind": "rel_queue",
+        "steps": steps,
+        "duration_s": float(max(default_duration_s, est_dur)),
+        "init_dwell_s": 0.40,
+        "post_stop_hold_s": 1.50,
+    }
+
+
+def _queue_steps_for_duration(duration_s: float, step_s: float, min_steps: int = 4) -> int:
+    usable = max(0.0, float(duration_s) - 2.0)
+    return max(min_steps, int(usable // max(step_s, 0.30)))
+
+
+def build_footstep_profiles(
+    duration_s: float = 8.0,
+    seq_duration_s: float | None = None,
+    profiles_filter: list[str] | None = None,
+    footstep_file: Path | None = None,
+    record_all: bool = False,
+) -> tuple[dict[str, dict], list[str]]:
+    """Build standard ``footstep_walk`` Sim2Sim gate scenarios and choose which profile(s) to record."""
+    if footstep_file is not None:
+        custom = parse_footstep_file(footstep_file, default_duration_s=duration_s)
+        return {"custom": custom}, ["custom"]
+
+    n_fwd = _queue_steps_for_duration(duration_s, 0.47, min_steps=6)
+    n_bwd = _queue_steps_for_duration(duration_s, 0.49, min_steps=6)
+    n_lat_pairs = max(3, _queue_steps_for_duration(duration_s, 0.49, min_steps=6) // 2)
+    n_turn = _queue_steps_for_duration(duration_s, 0.49, min_steps=6)
+
+    seq_steps: list[dict] = []
+    seq_steps.extend(_fs_alternating_steps(4, dx=0.25, dpsi=0.0, first_foot=FOOT_LEFT, step_duration=0.42, close_stop=False))
+    seq_steps.extend(_fs_alternating_steps(4, dx=0.22, dpsi=0.18, first_foot=FOOT_LEFT, step_duration=0.44, close_stop=False))
+    seq_steps.extend(_fs_lateral_steps(2, direction=1, step_duration=0.44, close_stop=False))
+    seq_steps.extend(_fs_alternating_steps(4, dx=0.0, dpsi=-0.18, first_foot=FOOT_LEFT, step_duration=0.44, close_stop=False))
+    seq_steps.extend(_fs_alternating_steps(4, dx=-0.15, dpsi=0.0, first_foot=FOOT_LEFT, step_duration=0.44, close_stop=True))
+    seq_default_dur = sum(s["step_duration"] + s["ds_duration"] for s in seq_steps) + 4.0
+    seq_dur = float(seq_duration_s) if seq_duration_s is not None else float(round(seq_default_dur, 2))
+
+    all_profiles: dict[str, dict] = {
+        "standby": {
+            "kind": "standby",
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.0,
+            "post_stop_hold_s": 0.0,
+        },
+        "fwd": {
+            "kind": "rel_queue",
+            "steps": _fs_alternating_steps(n_fwd, dx=0.26, dpsi=0.0, step_duration=0.42, close_stop=True),
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "bwd": {
+            "kind": "rel_queue",
+            "steps": _fs_alternating_steps(n_bwd, dx=-0.16, dpsi=0.0, step_duration=0.44, close_stop=True),
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "side_L": {
+            "kind": "rel_queue",
+            "steps": _fs_lateral_steps(n_lat_pairs, direction=1, step_duration=0.44, close_stop=True),
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "side_R": {
+            "kind": "rel_queue",
+            "steps": _fs_lateral_steps(n_lat_pairs, direction=-1, step_duration=0.44, close_stop=True),
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "turn_L": {
+            "kind": "rel_queue",
+            "steps": _fs_alternating_steps(n_turn, dx=0.0, dpsi=0.18, step_duration=0.44, close_stop=True),
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "turn_R": {
+            "kind": "rel_queue",
+            "steps": _fs_alternating_steps(n_turn, dx=0.0, dpsi=-0.18, step_duration=0.44, close_stop=True),
+            "duration_s": float(duration_s),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "sequence": {
+            "kind": "rel_queue",
+            "steps": seq_steps,
+            "duration_s": seq_dur,
+            "init_dwell_s": 1.00,
+            "post_stop_hold_s": 2.00,
+        },
+        "planner_goal": {
+            "kind": "planner",
+            "obj_pos_xy": [2.00, 0.22],
+            "obj_yaw": float(math.radians(12.0)),
+            "obstacles": [],
+            "use_visual_reproj": False,
+            "duration_s": float(max(duration_s, 12.0)),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+        "planner_obstacle": {
+            "kind": "planner",
+            "obj_pos_xy": [2.15, 0.12],
+            "obj_yaw": float(math.radians(6.0)),
+            "obstacles": [
+                {
+                    "pos_xy": [0.98, -0.60],
+                    "vel_xy": [0.0, 0.52],
+                    "radius": 0.20,
+                    "sigma_v": 0.03,
+                    "t0": 0.0,
+                    "height": 1.70,
+                    "obs_id": 0,
+                }
+            ],
+            "use_visual_reproj": False,
+            "duration_s": float(max(duration_s, 14.0)),
+            "init_dwell_s": 0.40,
+            "post_stop_hold_s": 1.50,
+        },
+    }
+
+    if profiles_filter:
+        selected: dict[str, dict] = {}
+        for p in profiles_filter:
+            if p == "all":
+                selected = dict(all_profiles)
+                break
+            if p not in all_profiles:
+                raise ValueError(f"Unknown footstep profile {p!r}; available: {list(all_profiles.keys())}")
+            selected[p] = all_profiles[p]
+        rec_list = list(selected.keys()) if (record_all or "all" not in profiles_filter) else ["sequence"]
+        return selected, rec_list
+
+    rec_list = list(all_profiles.keys()) if record_all else ["sequence"]
+    return all_profiles, rec_list
+
+
+def _materialize_rel_queue(
+    rel_specs: list[dict],
+    p_l0: np.ndarray,
+    psi_l0: float,
+    p_r0: np.ndarray,
+    psi_r0: float,
+    *,
+    cmd_scale: float = 1.0,
+) -> tuple[list[FootstepTarget], tuple[np.ndarray, float, np.ndarray, float]]:
+    """Roll relative step specs into collision/crossover-safe world ``FootstepTarget``s."""
+    cur_l = np.array([float(p_l0[0]), float(p_l0[1]), 0.0], dtype=np.float64)
+    cur_r = np.array([float(p_r0[0]), float(p_r0[1]), 0.0], dtype=np.float64)
+    cur_psi_l = float(psi_l0)
+    cur_psi_r = float(psi_r0)
+    targets: list[FootstepTarget] = []
+    min_y = max(0.16, G1_MIN_ANTI_CROSSOVER_Y + 0.02)
+
+    for s in rel_specs:
+        ft = int(s["foot"])
+        is_stop = bool(s.get("is_stop", False))
+        sign = 1.0 if ft == FOOT_LEFT else -1.0
+        p_st, psi_st = (cur_r, cur_psi_r) if ft == FOOT_LEFT else (cur_l, cur_psi_l)
+        dx = float(s["dx"])
+        dy = float(s["dy"])
+        dz = float(s.get("dz", 0.0))
+        dpsi = float(s.get("dpsi", 0.0))
+        if is_stop:
+            dx_s = float(np.clip(dx, -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
+            dpsi_s = sign * float(np.clip(sign * dpsi, -G1_MAX_DPSI_INWARD, G1_MAX_DPSI_OUTWARD))
+            abs_y = float(np.clip(abs(dy), min_y, G1_MAX_LATERAL_Y))
+        else:
+            dx_s = float(np.clip(dx * cmd_scale, -G1_MAX_DX_BWD, G1_MAX_DX_FWD))
+            dpsi_s = sign * float(np.clip(sign * (dpsi * cmd_scale), -G1_MAX_DPSI_INWARD, G1_MAX_DPSI_OUTWARD))
+            extra_y = abs(dy) - G1_NOMINAL_STANCE_WIDTH
+            abs_y = float(np.clip(G1_NOMINAL_STANCE_WIDTH + extra_y * cmd_scale, min_y, G1_MAX_LATERAL_Y))
+        dy_s = sign * abs_y
+        sw_mode = MODE_L_SWING if ft == FOOT_LEFT else MODE_R_SWING
+        pw, psiw = local_to_world_pose_np(np.array([dx_s, dy_s, dz], dtype=np.float64), dpsi_s, p_st, psi_st)
+        pw[2] = float(dz)
+        # Ensure bidirectional anti-crossover (with safety margin) & ellipsoid reach even under DR scaling
+        rev_p, _ = world_to_local_pose_np(p_st, psi_st, pw, psiw)
+        if (-sign * rev_p[1]) < (G1_MIN_ANTI_CROSSOVER_Y + 0.01):
+            dpsi_s = sign * float(np.clip(sign * dpsi_s, -G1_MAX_DPSI_INWARD, min(0.32, G1_MAX_DPSI_OUTWARD)))
+            dy_s = sign * max(abs_y, G1_NOMINAL_STANCE_WIDTH)
+        loc_c, dpsi_s = clamp_u1_local_np(sw_mode, np.array([dx_s, dy_s, dz], dtype=np.float64), dpsi_s)
+        pw, psiw = local_to_world_pose_np(loc_c, dpsi_s, p_st, psi_st)
+        pw[2] = float(dz)
+        t1 = float(np.clip(float(s.get("step_duration", 0.42)), G1_STEP_T_MIN, G1_STEP_T_MAX))
+        t_ds = float(max(0.0, float(s.get("ds_duration", 0.05))))
+        targets.append(FootstepTarget(foot=ft, pos=pw, yaw=float(psiw), step_duration=t1, ds_duration=t_ds, is_stop=is_stop))
+        if ft == FOOT_LEFT:
+            cur_l, cur_psi_l = pw.copy(), float(psiw)
+        else:
+            cur_r, cur_psi_r = pw.copy(), float(psiw)
+    return targets, (cur_l, cur_psi_l, cur_r, cur_psi_r)
+
+
+def _footstep_run_trial(job: dict) -> dict:
+    """Run one independent 1 kHz torque-PD Unitree G1 Sim2Sim trial for ``footstep_walk``."""
+    ckpt = str(job["ckpt"])
+    name = str(job["profile"])
+    prof = job["prof_spec"]
+    kind = str(prof["kind"])
+    trial = int(job["trial"])
+    base_seed = int(job["seed"])
+    duration_s = float(prof["duration_s"])
+    init_dwell_s = float(prof.get("init_dwell_s", 0.40))
+    post_stop_hold_s = float(prof.get("post_stop_hold_s", 1.50))
+    lock = bool(job["lock"])
+    feedback = str(job.get("feedback", "estimator"))
+    dorsal_imu = bool(job.get("dorsal_imu", False))
+    push_spec = job.get("push")
+    rec_cfg = job.get("record")
+
+    roughness = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    friction_patches = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+
+    cfg = load_cfg(ckpt)
+    if not cfg.footstep_walk:
+        raise ValueError(
+            f"--cmd footstep requires a footstep_walk bundle (ckpt={ckpt!r} has footstep_walk=False, goal_dim={cfg.goal_dim})"
+        )
+    policy = load_policy(ckpt)
+    dr = sample_vel_dr(base_seed, name, trial, len(cfg.joint_names), roughness, friction_patches)
+    cmd_scale = 1.0 if kind in ("standby", "world_queue", "planner", "terminal_stance") else float(dr["cmd_scale"])
+
+    m = unitree_model(dr["extra_mass"], dr["model_friction"], lock, roughness_seed=dr["roughness_seed"])
+    rob = Robot(m, cfg.joint_names)
+    pose0 = np.clip(cfg.default_joint_pos + dr["init_q_noise"], cfg.soft_lower, cfg.soft_upper)
+    quat0 = _euler_zyx_to_quat(dr["init_roll_rad"], dr["init_pitch_rad"], dr["init_yaw_rad"])
+    rob.set_state(np.array([0.0, 0.0, 0.757], dtype=np.float64), quat0, pose0)
+    rob.place_on_ground()
+
+    l_ankle_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "left_ankle_roll_link")
+    r_ankle_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "right_ankle_roll_link")
+    torso_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
+    if l_ankle_id < 0 or r_ankle_id < 0:
+        raise RuntimeError("Unitree MJCF missing left_ankle_roll_link / right_ankle_roll_link bodies")
+
+    p_l0, psi_l0 = _fs_sole_pose_mj(rob.d, l_ankle_id)
+    p_r0, psi_r0 = _fs_sole_pose_mj(rob.d, r_ankle_id)
+    mid0_xy = np.zeros(2, dtype=np.float64) if dr["nominal"] else 0.5 * (p_l0[:2] + p_r0[:2])
+    yaw0 = 0.0 if dr["nominal"] else float(dr["init_yaw_rad"])
+    c_y0, s_y0 = math.cos(yaw0), math.sin(yaw0)
+    rot_y0 = np.array([[c_y0, -s_y0], [s_y0, c_y0]], dtype=np.float64)
+
+    sim = PDSim(rob, cfg, cfg.effort_limit)
+    imu = sim.imu = make_imu(rob, {})
+    sim.command(pose0, 0, cfg.kp * dr["kp_scale"], cfg.kd.copy())
+
+    src = FootstepGoalSource(
+        cfg,
+        stand_joint_pos=cfg.default_joint_pos.copy(),
+        stand_height=0.757,
+        enable_slip_compensation=(feedback == "estimator"),
+        enable_mid_swing_lock=(feedback == "estimator"),
+        initial_stance_foot=FOOT_LEFT,
+        initial_stance_pos_xy=(float(p_l0[0]), float(p_l0[1])),
+        initial_stance_yaw=float(psi_l0),
+        name=f"footstep_{name}",
+    )
+    core = DeployCore(cfg, policy, src)
+    core.reset(0)
+
+    # Configure scenario targets (world coordinates aligned with trial initial pose)
+    scripted_targets: list[FootstepTarget] = []
+    terminal_ref: tuple[np.ndarray, float, np.ndarray, float] | None = None
+    obj_marker: tuple[np.ndarray, float] | None = None
+    obstacles: list[DynamicObstacleTube] = []
+    oracle_planner = None
+
+    if kind == "rel_queue":
+        scripted_targets, terminal_ref = _materialize_rel_queue(
+            prof["steps"], p_l0, psi_l0, p_r0, psi_r0, cmd_scale=cmd_scale
+        )
+        if feedback == "estimator":
+            src.set_footstep_queue(scripted_targets)
+    elif kind == "world_queue":
+        cur_l, cur_psi_l = np.array([p_l0[0], p_l0[1], 0.0]), float(psi_l0)
+        cur_r, cur_psi_r = np.array([p_r0[0], p_r0[1], 0.0]), float(psi_r0)
+        for s in prof["steps"]:
+            ft = int(s["foot"])
+            pw_rel = np.asarray(s["pos"], dtype=np.float64)
+            pw = np.array([mid0_xy[0] + rot_y0[0] @ pw_rel[:2], mid0_xy[1] + rot_y0[1] @ pw_rel[:2], pw_rel[2]], dtype=np.float64)
+            psiw = float(wrap_to_pi_np(yaw0 + float(s["yaw"])))
+            t1 = float(np.clip(float(s["step_duration"]), 0.30, 0.55))
+            t_ds = float(max(0.0, float(s["ds_duration"])))
+            scripted_targets.append(
+                FootstepTarget(foot=ft, pos=pw, yaw=psiw, step_duration=t1, ds_duration=t_ds, is_stop=bool(s["is_stop"]))
+            )
+            if ft == FOOT_LEFT:
+                cur_l, cur_psi_l = pw.copy(), psiw
+            else:
+                cur_r, cur_psi_r = pw.copy(), psiw
+        terminal_ref = (cur_l, cur_psi_l, cur_r, cur_psi_r)
+        if feedback == "estimator":
+            src.set_footstep_queue(scripted_targets)
+    elif kind in ("planner", "terminal_stance"):
+        from supermimic.planner.dcm_dcbf_qp import HierarchicalFootstepPlanner  # noqa: PLC0415
+
+        for ob in prof.get("obstacles", []):
+            op = mid0_xy + rot_y0 @ np.asarray(ob["pos_xy"], dtype=np.float64)
+            ov = rot_y0 @ np.asarray(ob["vel_xy"], dtype=np.float64)
+            obstacles.append(
+                DynamicObstacleTube(
+                    pos_xy=op,
+                    vel_xy=ov,
+                    radius=float(ob["radius"]),
+                    sigma_v=float(ob["sigma_v"]),
+                    t0=float(ob["t0"]),
+                    height=float(ob["height"]),
+                    obs_id=int(ob.get("obs_id", 0)),
+                )
+            )
+        target_holder = src
+        if feedback == "oracle":
+            oracle_planner = HierarchicalFootstepPlanner(pos_stop_tol=0.035, yaw_stop_tol=math.radians(4.0))
+            target_holder = oracle_planner
+        if kind == "planner":
+            obj_xy = mid0_xy + rot_y0 @ np.asarray(prof["obj_pos_xy"], dtype=np.float64)
+            obj_yaw = float(wrap_to_pi_np(yaw0 + float(prof["obj_yaw"])))
+            ts = target_holder.set_manipulation_goal(obj_xy, obj_yaw, approach_pos_xy=mid0_xy)
+            terminal_ref = (ts.p_left.copy(), float(ts.psi_left), ts.p_right.copy(), float(ts.psi_right))
+            obj_marker = (obj_xy.copy(), obj_yaw)
+        else:
+            pl_rel = np.asarray(prof["p_left"], dtype=np.float64)
+            pr_rel = np.asarray(prof["p_right"], dtype=np.float64)
+            pl = np.array([mid0_xy[0] + rot_y0[0] @ pl_rel[:2], mid0_xy[1] + rot_y0[1] @ pl_rel[:2], pl_rel[2] if pl_rel.size > 2 else 0.0])
+            pr = np.array([mid0_xy[0] + rot_y0[0] @ pr_rel[:2], mid0_xy[1] + rot_y0[1] @ pr_rel[:2], pr_rel[2] if pr_rel.size > 2 else 0.0])
+            psil = float(wrap_to_pi_np(yaw0 + float(prof["psi_left"])))
+            psir = float(wrap_to_pi_np(yaw0 + float(prof["psi_right"])))
+            target_holder.set_terminal_stance(pl, psil, pr, psir)
+            terminal_ref = (pl.copy(), psil, pr.copy(), psir)
+        if obstacles:
+            target_holder.set_obstacles(obstacles)
+
+    # Oracle open-loop phase clock state (used only when feedback == "oracle")
+    orc_q_idx = 0
+    orc_phi = 0.0
+    orc_ds_rem = 0.0
+    orc_mode = MODE_DS_STOP
+    orc_step_id = 0
+    orc_t_active = 0.0
+    orc_t1 = 0.42
+    orc_done = False
+    if feedback == "oracle" and scripted_targets:
+        orc_mode = MODE_L_SWING if scripted_targets[0].foot == FOOT_LEFT else MODE_R_SWING
+        orc_t1 = scripted_targets[0].step_duration
+        orc_step_id = 1
+    elif feedback == "oracle" and oracle_planner is not None:
+        orc_mode = MODE_R_SWING
+        orc_step_id = 1
+
+    # 1 kHz body velocity buffers for finite-diff accelerometer readings
+    dt_ms = float(m.opt.timestep)
+    v6_tmp = np.zeros(6, dtype=np.float64)
+    mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, rob.pelvis, v6_tmp, 0)
+    prev_v_pelvis = v6_tmp[3:6].copy()
+    mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, l_ankle_id, v6_tmp, 0)
+    prev_v_l = v6_tmp[3:6].copy()
+    mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, r_ankle_id, v6_tmp, 0)
+    prev_v_r = v6_tmp[3:6].copy()
+    last_acc_pelvis = quat_apply_inverse_np(rob.d.qpos[rob.fq + 3 : rob.fq + 7], np.array([0.0, 0.0, FS_GRAVITY]))
+    last_tau_mean: np.ndarray | None = None
+    imu_seq = 0
+
+    n_steps = max(1, int(round(duration_s / cfg.control_dt)))
+    dwell_steps = max(0, int(round(init_dwell_s / cfg.control_dt)))
+    post_hold_steps = max(0, int(round(post_stop_hold_s / cfg.control_dt)))
+    push_step = int(round(float(push_spec["time_s"]) / cfg.control_dt)) if push_spec is not None else -1
+
+    elbow_ids = [i for i, jn in enumerate(cfg.joint_names) if jn in ("left_elbow_joint", "right_elbow_joint")]
+    max_tilt_deg = float(np.degrees(tilt_of(rob.d.qpos[rob.fq + 3 : rob.fq + 7])))
+    min_pelvis_z = float(rob.d.qpos[rob.fq + 2])
+    max_elbow_rad = float(np.max(rob.jq()[elbow_ids])) if elbow_ids else -math.inf
+    torso_wxy_sqs: list[float] = []
+    aborts: list[tuple[int, str]] = []
+    fall_step = -1
+
+    # Touchdown / stance-slip / clearance / obstacle trackers
+    td_records: list[dict] = []
+    td_local_xy_errs: list[float] = []
+    td_local_yaw_errs_deg: list[float] = []
+    td_world_xy_errs: list[float] = []
+    td_world_yaw_errs_deg: list[float] = []
+    td_z_errs: list[float] = []
+    slip_xy_vals: list[float] = []
+    slip_yaw_deg_vals: list[float] = []
+    peak_clear_vals: list[float] = []
+    anti_cross_vals: list[float] = []
+    dorsal_active_ticks = 0
+    min_obs_foot_clr = math.inf
+    min_obs_body_clr = math.inf
+
+    prev_sw_mode: int = MODE_DS_STOP
+    prev_sw_phi: float = 1.0
+    sw_u1_local: np.ndarray | None = None
+    sw_u1_dpsi: float = 0.0
+    sw_world_tgt_p: np.ndarray | None = None
+    sw_world_tgt_yaw: float = 0.0
+    sw_st_start_p: np.ndarray | None = None
+    sw_st_start_yaw: float = 0.0
+    sw_peak_z: float = 0.0
+
+    ds_converged = False
+    ds_converge_time_s: float | None = None
+    ds_hold_count = 0
+
+    def _record_touchdown(step_idx: int, mode_done: int, p_l: np.ndarray, psi_l: float, p_r: np.ndarray, psi_r: float) -> None:
+        if mode_done not in (MODE_L_SWING, MODE_R_SWING) or sw_u1_local is None or sw_st_start_p is None:
+            return
+        p_sw, psi_sw = (p_l, psi_l) if mode_done == MODE_L_SWING else (p_r, psi_r)
+        p_st, psi_st = (p_r, psi_r) if mode_done == MODE_L_SWING else (p_l, psi_l)
+        # Local error vs commanded u_1 in true live stance frame
+        rel_p, rel_yaw = world_to_local_pose_np(p_sw, psi_sw, p_st, psi_st)
+        loc_xy = float(math.hypot(rel_p[0] - sw_u1_local[0], rel_p[1] - sw_u1_local[1]))
+        loc_yaw = float(math.degrees(abs(wrap_to_pi_np(rel_yaw - sw_u1_dpsi))))
+        td_local_xy_errs.append(loc_xy)
+        td_local_yaw_errs_deg.append(loc_yaw)
+        # World error vs scripted/planned target pose
+        w_xy = float("nan")
+        w_yaw = float("nan")
+        if sw_world_tgt_p is not None:
+            w_xy = float(math.hypot(p_sw[0] - sw_world_tgt_p[0], p_sw[1] - sw_world_tgt_p[1]))
+            w_yaw = float(math.degrees(abs(wrap_to_pi_np(psi_sw - sw_world_tgt_yaw))))
+            td_world_xy_errs.append(w_xy)
+            td_world_yaw_errs_deg.append(w_yaw)
+        z_err = float(abs(p_sw[2] - (sw_world_tgt_p[2] if sw_world_tgt_p is not None else 0.0)))
+        td_z_errs.append(z_err)
+        slip_xy = float(math.hypot(p_st[0] - sw_st_start_p[0], p_st[1] - sw_st_start_p[1]))
+        slip_yaw = float(math.degrees(abs(wrap_to_pi_np(psi_st - sw_st_start_yaw))))
+        slip_xy_vals.append(slip_xy)
+        slip_yaw_deg_vals.append(slip_yaw)
+        peak_clear_vals.append(float(sw_peak_z))
+        lr_p, _ = world_to_local_pose_np(p_l, psi_l, p_r, psi_r)
+        rl_p, _ = world_to_local_pose_np(p_r, psi_r, p_l, psi_l)
+        anti_y = float(min(lr_p[1], -rl_p[1]))
+        anti_cross_vals.append(anti_y)
+        td_records.append({
+            "step": int(step_idx),
+            "t": round(step_idx * cfg.control_dt, 4),
+            "foot": "L" if mode_done == MODE_L_SWING else "R",
+            "actual_xy": [round(float(p_sw[0]), 4), round(float(p_sw[1]), 4)],
+            "actual_yaw_deg": round(math.degrees(psi_sw), 2),
+            "target_world_xy": None if sw_world_tgt_p is None else [round(float(sw_world_tgt_p[0]), 4), round(float(sw_world_tgt_p[1]), 4)],
+            "target_world_yaw_deg": None if sw_world_tgt_p is None else round(math.degrees(sw_world_tgt_yaw), 2),
+            "local_xy_err_m": round(loc_xy, 4),
+            "local_yaw_err_deg": round(loc_yaw, 2),
+            "world_xy_err_m": round(w_xy, 4) if math.isfinite(w_xy) else None,
+            "world_yaw_err_deg": round(w_yaw, 2) if math.isfinite(w_yaw) else None,
+            "stance_slip_xy_m": round(slip_xy, 4),
+            "stance_slip_yaw_deg": round(slip_yaw, 2),
+            "peak_clearance_m": round(float(sw_peak_z), 4),
+            "anti_crossover_y_m": round(anti_y, 4),
+        })
+
+    # Optional video recorder (isolated d_vis -> bit-exact physics parity vs record_dir=None)
+    renderer = None
+    d_vis = None
+    cam = None
+    opt = None
+    look = None
+    stride = 1
+    actual_fps = 25.0
+    mp4_path: Path | None = None
+    json_path: Path | None = None
+    traj_t: list[float] = []
+    traj_mode: list[int] = []
+    traj_phi: list[float] = []
+    traj_g_step: list[list[float]] = []
+    traj_pelvis_z: list[float] = []
+    traj_tilt_deg: list[float] = []
+    traj_l_sole: list[list[float]] = []
+    traj_r_sole: list[list[float]] = []
+    traj_u1_w: list[list[float]] = []
+
+    try:
+        if rec_cfg is not None:
+            import imageio.v2 as imageio  # noqa: PLC0415
+
+            _ensure_headless_gl()
+            rec_w, rec_h, rec_fps = int(rec_cfg["width"]), int(rec_cfg["height"]), int(rec_cfg["fps"])
+            mp4_path = Path(rec_cfg["mp4_path"])
+            json_path = Path(rec_cfg["json_path"])
+            mp4_path.parent.mkdir(parents=True, exist_ok=True)
+            m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), rec_w)
+            m.vis.global_.offheight = max(int(m.vis.global_.offheight), rec_h)
+            stride = max(int(round(1.0 / (cfg.control_dt * rec_fps))), 1)
+            actual_fps = 1.0 / (cfg.control_dt * stride)
+            renderer = mujoco.Renderer(m, height=rec_h, width=rec_w)
+            d_vis = mujoco.MjData(m)
+            cam = mujoco.MjvCamera()
+            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+            cam.azimuth = 135.0
+            cam.elevation = -22.0
+            cam.distance = 3.1
+            opt = mujoco.MjvOption()
+            writer_ctx = imageio.get_writer(
+                mp4_path,
+                fps=actual_fps,
+                codec="libx264",
+                quality=7,
+                macro_block_size=8,
+                pixelformat="yuv420p",
+                ffmpeg_params=["-movflags", "+faststart"],
+            )
+        else:
+            writer_ctx = nullcontext(None)
+
+        st = 0
+        with writer_ctx as writer:
+            for st in range(n_steps):
+                if push_spec is not None and st == push_step:
+                    rad = math.radians(float(push_spec["angle_deg"]))
+                    spd = float(push_spec["speed"])
+                    rob.d.qvel[rob.fv] += spd * math.cos(rad)
+                    rob.d.qvel[rob.fv + 1] += spd * math.sin(rad)
+
+                p_l_pre, psi_l_pre = _fs_sole_pose_mj(rob.d, l_ankle_id)
+                p_r_pre, psi_r_pre = _fs_sole_pose_mj(rob.d, r_ankle_id)
+
+                q, dq, gyro, quat = rob.state()
+                if imu is not None:
+                    gyro, quat = imu.observe(gyro, quat, core.frame)
+
+                advance_now = (kind != "standby") and (st >= dwell_steps)
+                g_override: np.ndarray | None = None
+                cur_world_u1: tuple[np.ndarray, float] | None = None
+                cur_world_u2: tuple[np.ndarray, float] | None = None
+                upcoming_vis: list[FootstepTarget] = []
+                obs_eval_t = float(src.t_now)
+
+                if feedback == "oracle":
+                    if not advance_now or orc_done or kind == "standby":
+                        rel_r, rel_ry = world_to_local_pose_np(p_r_pre, psi_r_pre, p_l_pre, psi_l_pre)
+                        g_override = FootstepGoalSource._canonical_ds_stop_g_step(rel_r, rel_ry)
+                        cur_world_u1 = (p_r_pre.copy(), psi_r_pre)
+                    elif scripted_targets:
+                        s1 = scripted_targets[orc_q_idx]
+                        orc_t1 = float(np.clip(s1.step_duration, G1_STEP_T_MIN, G1_STEP_T_MAX))
+                        if orc_ds_rem > 1e-6:
+                            # Active DS dwell (T_DS >= ds_dwell_min_s): emit canonical MODE_DS_STOP
+                            # (never OOD swing e_mode with phi=1.0, t_rem=0.0).
+                            rel_r, rel_ry = world_to_local_pose_np(p_r_pre, psi_r_pre, p_l_pre, psi_l_pre)
+                            g_override = FootstepGoalSource._canonical_ds_stop_g_step(rel_r, rel_ry)
+                            cur_world_u1 = (p_r_pre.copy(), psi_r_pre)
+                            upcoming_vis = scripted_targets[orc_q_idx + 1 : orc_q_idx + 11]
+                            orc_ds_rem = max(0.0, orc_ds_rem - cfg.control_dt)
+                            if orc_ds_rem <= 1e-6:
+                                orc_q_idx += 1
+                                if orc_q_idx >= len(scripted_targets) or s1.is_stop:
+                                    orc_done = True
+                                    orc_mode = MODE_DS_STOP
+                                    orc_phi = 1.0
+                                else:
+                                    orc_mode = MODE_L_SWING if scripted_targets[orc_q_idx].foot == FOOT_LEFT else MODE_R_SWING
+                                    orc_phi = 0.0
+                                    orc_step_id += 1
+                        else:
+                            p_st, psi_st = (p_r_pre, psi_r_pre) if orc_mode == MODE_L_SWING else (p_l_pre, psi_l_pre)
+                            if orc_q_idx + 1 < len(scripted_targets):
+                                s2 = scripted_targets[orc_q_idx + 1]
+                                p_u2, psi_u2 = s2.pos, s2.yaw
+                                stop2 = 1.0 if (s1.is_stop or s2.is_stop) else 0.0
+                                cur_world_u2 = (s2.pos.copy(), float(s2.yaw))
+                            else:
+                                p_u2, psi_u2 = None, None
+                                stop2 = 1.0
+                            g_override = encode_g_step_np(
+                                orc_mode, p_st, psi_st, s1.pos, s1.yaw,
+                                phi=orc_phi, T_1=orc_t1, p_u2=p_u2, psi_u2=psi_u2, stop_flag_2=stop2,
+                            )
+                            cur_world_u1 = (s1.pos.copy(), float(s1.yaw))
+                            upcoming_vis = scripted_targets[orc_q_idx + 2 : orc_q_idx + 12]
+                            # Advance oracle phase clock (matching FootstepGoalSource ds_dwell_min_s)
+                            phi_nxt = orc_phi + cfg.control_dt / orc_t1
+                            if phi_nxt >= 1.0 - 1e-9:
+                                if s1.ds_duration >= float(src.ds_dwell_min_s):
+                                    orc_ds_rem = float(s1.ds_duration)
+                                    orc_phi = 1.0
+                                else:
+                                    orc_q_idx += 1
+                                    if orc_q_idx >= len(scripted_targets) or s1.is_stop:
+                                        orc_done = True
+                                        orc_mode = MODE_DS_STOP
+                                        orc_phi = 1.0
+                                    else:
+                                        orc_mode = MODE_L_SWING if scripted_targets[orc_q_idx].foot == FOOT_LEFT else MODE_R_SWING
+                                        orc_phi = 0.0
+                                        orc_step_id += 1
+                            else:
+                                orc_phi = phi_nxt
+                        orc_t_active += cfg.control_dt
+                    elif oracle_planner is not None:
+                        obs_eval_t = orc_t_active
+                        com_xy = rob.d.subtree_com[rob.pelvis, :2].copy()
+                        mujoco.mj_subtreeVel(m, rob.d)
+                        v_com_xy = rob.d.subtree_linvel[rob.pelvis, :2].copy()
+                        xi_dcm_true = com_xy + v_com_xy / FS_OMEGA_0
+                        p_sw_true = p_l_pre if orc_mode == MODE_L_SWING else p_r_pre
+                        orc_plan = oracle_planner.plan_step(
+                            orc_mode, p_l_pre, psi_l_pre, p_r_pre, psi_r_pre,
+                            phi=orc_phi, xi_dcm=xi_dcm_true, t_now=orc_t_active,
+                            p_swing_est=p_sw_true, step_id=orc_step_id, ds_canonical_u2=True,
+                        )
+                        g_override = orc_plan.g_step.copy()
+                        if orc_plan.mode == MODE_DS_STOP:
+                            orc_done = True
+                            orc_mode = MODE_DS_STOP
+                            orc_phi = 1.0
+                            cur_world_u1 = (p_r_pre.copy(), psi_r_pre)
+                        else:
+                            s1 = orc_plan.steps[0]
+                            orc_t1 = float(np.clip(s1.step_duration, 0.30, 0.55))
+                            cur_world_u1 = (s1.pos.copy(), float(s1.yaw))
+                            if len(orc_plan.steps) >= 2:
+                                cur_world_u2 = (orc_plan.steps[1].pos.copy(), float(orc_plan.steps[1].yaw))
+                                upcoming_vis = list(orc_plan.steps[2:10])
+                            phi_nxt = orc_phi + cfg.control_dt / orc_t1
+                            if phi_nxt >= 1.0 - 1e-9:
+                                orc_mode = MODE_R_SWING if orc_mode == MODE_L_SWING else MODE_L_SWING
+                                orc_phi = 0.0
+                                orc_step_id += 1
+                            else:
+                                orc_phi = phi_nxt
+                        orc_t_active += cfg.control_dt
+
+                    src._external_in_touchdown_frame = False
+                    r = core.step(
+                        q, dq, gyro, quat,
+                        advance=advance_now,
+                        g_step=g_override,
+                        tau_est=last_tau_mean,
+                        acc_b=last_acc_pelvis,
+                        t_now=float(rob.d.time),
+                    )
+                else:
+                    # True onboard deployment stack: StanceStateEstimator (+ optional 1 kHz dorsal IMU) + FootstepGoalSource
+                    vis_rel = None
+                    vis_valid = None
+                    if prof.get("use_visual_reproj", False) and obj_marker is not None and advance_now:
+                        obj_xy_t, obj_yaw_t = obj_marker
+                        p_st_v, psi_st_v = (p_r_pre, psi_r_pre) if src.active_mode == MODE_L_SWING else (p_l_pre, psi_l_pre)
+                        dist_fh = max(0.0, float(math.hypot(obj_xy_t[0] - p_st_v[0], obj_xy_t[1] - p_st_v[1])) - 0.44)
+                        if dist_fh > 0.35:
+                            vis_rel = world_to_local_pose_np(np.array([obj_xy_t[0], obj_xy_t[1], 0.0]), obj_yaw_t, p_st_v, psi_st_v)
+                            vis_valid = True
+                        else:
+                            vis_valid = False
+                    r = core.step(
+                        q, dq, gyro, quat,
+                        advance=advance_now,
+                        tau_est=last_tau_mean,
+                        acc_b=last_acc_pelvis,
+                        vis_obj_rel_stance=vis_rel,
+                        vis_valid=vis_valid,
+                        t_now=float(rob.d.time),
+                    )
+                    obs_eval_t = float(src.t_now)
+                    if src._scripted_queue:
+                        s1 = src._scripted_queue[0]
+                        cur_world_u1 = (s1.pos.copy(), float(s1.yaw))
+                        if len(src._scripted_queue) >= 2:
+                            cur_world_u2 = (src._scripted_queue[1].pos.copy(), float(src._scripted_queue[1].yaw))
+                            upcoming_vis = src._scripted_queue[2:12]
+                    elif src.last_plan is not None and src.last_plan.steps:
+                        s1 = src.last_plan.steps[0]
+                        cur_world_u1 = (s1.pos.copy(), float(s1.yaw))
+                        if len(src.last_plan.steps) >= 2:
+                            cur_world_u2 = (src.last_plan.steps[1].pos.copy(), float(src.last_plan.steps[1].yaw))
+                            upcoming_vis = list(src.last_plan.steps[2:10])
+
+                g_cur = np.asarray(r.g_step, dtype=np.float64) if r.g_step is not None else src.last_g_step.copy()
+                dec = decode_g_step_np(g_cur)
+                exec_mode = int(dec["mode"])
+                exec_phi = float(dec["phi"])
+
+                est = src.last_estimate
+                if est is not None and bool(np.all(est.dorsal_imu_active)):
+                    dorsal_active_ticks += 1
+
+                # Detect swing-step switch -> record touchdown metrics for completed swing step
+                is_switch = (exec_mode != prev_sw_mode) or (
+                    exec_mode in (MODE_L_SWING, MODE_R_SWING) and exec_phi < prev_sw_phi - 0.25
+                )
+                if is_switch:
+                    if prev_sw_mode in (MODE_L_SWING, MODE_R_SWING):
+                        _record_touchdown(st, prev_sw_mode, p_l_pre, psi_l_pre, p_r_pre, psi_r_pre)
+                    if exec_mode in (MODE_L_SWING, MODE_R_SWING):
+                        sw_st_start_p, sw_st_start_yaw = (
+                            (p_r_pre.copy(), psi_r_pre) if exec_mode == MODE_L_SWING else (p_l_pre.copy(), psi_l_pre)
+                        )
+                        sw_peak_z = float(p_l_pre[2] if exec_mode == MODE_L_SWING else p_r_pre[2])
+                    else:
+                        sw_st_start_p = None
+                        sw_u1_local = None
+                        sw_world_tgt_p = None
+                        sw_peak_z = 0.0
+
+                if exec_mode in (MODE_L_SWING, MODE_R_SWING):
+                    sw_u1_local = g_cur[3:6].copy()
+                    sw_u1_dpsi = float(math.atan2(float(g_cur[7]), float(g_cur[6])))
+                    if cur_world_u1 is not None:
+                        sw_world_tgt_p, sw_world_tgt_yaw = cur_world_u1[0].copy(), float(cur_world_u1[1])
+                    else:
+                        p_st_ref, psi_st_ref = (p_r_pre, psi_r_pre) if exec_mode == MODE_L_SWING else (p_l_pre, psi_l_pre)
+                        tw_p, tw_psi = local_to_world_pose_np(sw_u1_local, sw_u1_dpsi, p_st_ref, psi_st_ref)
+                        sw_world_tgt_p, sw_world_tgt_yaw = tw_p, float(tw_psi)
+                prev_sw_mode = exec_mode
+                prev_sw_phi = exec_phi
+
+                sim.frame = st
+                sim.command(r.q_target, dr["latency_ms"])
+                if r.abort:
+                    aborts.append((st, r.abort))
+
+                tau_sum = np.zeros(29, dtype=np.float64)
+                acc_pelvis_sum = np.zeros(3, dtype=np.float64)
+                for sub in range(20):
+                    sim.step_ms()
+                    tau_sum += sim.tau_prev
+                    # Pelvis specific force
+                    mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, rob.pelvis, v6_tmp, 0)
+                    a_p_w = (v6_tmp[3:6] - prev_v_pelvis) / dt_ms
+                    prev_v_pelvis[:] = v6_tmp[3:6]
+                    r_p = rob.d.xmat[rob.pelvis].reshape(3, 3)
+                    acc_p_b = np.clip(r_p.T @ (a_p_w + np.array([0.0, 0.0, FS_GRAVITY])), -157.0, 157.0)
+                    acc_pelvis_sum += acc_p_b
+                    if dorsal_imu:
+                        imu_seq += 1
+                        t_rx = float(rob.d.time)
+                        ts_ns = int(t_rx * 1e9)
+                        for fid, bid, prev_v in ((FOOT_LEFT, l_ankle_id, prev_v_l), (FOOT_RIGHT, r_ankle_id, prev_v_r)):
+                            mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, bid, v6_tmp, 0)
+                            a_f_w = (v6_tmp[3:6] - prev_v) / dt_ms
+                            prev_v[:] = v6_tmp[3:6]
+                            r_f = rob.d.xmat[bid].reshape(3, 3)
+                            gyro_f = r_f.T @ v6_tmp[:3]
+                            acc_f = np.clip(r_f.T @ (a_f_w + np.array([0.0, 0.0, FS_GRAVITY])), -157.0, 157.0)
+                            src.ingest_foot_imu(fid, gyro_f, acc_f, dt=dt_ms, t_rx=t_rx, timestamp_ns=ts_ns, seq=imu_seq)
+                last_tau_mean = tau_sum / 20.0
+                last_acc_pelvis = acc_pelvis_sum / 20.0
+
+                p_l_now, psi_l_now = _fs_sole_pose_mj(rob.d, l_ankle_id)
+                p_r_now, psi_r_now = _fs_sole_pose_mj(rob.d, r_ankle_id)
+                if exec_mode == MODE_L_SWING:
+                    sw_peak_z = max(sw_peak_z, float(p_l_now[2]))
+                elif exec_mode == MODE_R_SWING:
+                    sw_peak_z = max(sw_peak_z, float(p_r_now[2]))
+
+                if obstacles:
+                    com_xy_now = rob.d.qpos[rob.fq : rob.fq + 2]
+                    for ob in obstacles:
+                        oc = ob.center_at(obs_eval_t)
+                        min_obs_foot_clr = min(
+                            min_obs_foot_clr,
+                            float(np.linalg.norm(p_l_now[:2] - oc)) - ob.radius,
+                            float(np.linalg.norm(p_r_now[:2] - oc)) - ob.radius,
+                        )
+                        min_obs_body_clr = min(
+                            min_obs_body_clr,
+                            float(np.linalg.norm(com_xy_now - oc)) - ob.radius,
+                        )
+
+                quat_now = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
+                pelvis_z = float(rob.d.qpos[rob.fq + 2])
+                tilt_deg = float(np.degrees(tilt_of(quat_now)))
+                max_tilt_deg = max(max_tilt_deg, tilt_deg)
+                min_pelvis_z = min(min_pelvis_z, pelvis_z)
+                elbow_step = float(np.max(rob.jq()[elbow_ids])) if elbow_ids else float("nan")
+                if math.isfinite(elbow_step):
+                    max_elbow_rad = max(max_elbow_rad, elbow_step)
+                if torso_id >= 0:
+                    mujoco.mj_objectVelocity(m, rob.d, mujoco.mjtObj.mjOBJ_XBODY, torso_id, v6_tmp, 1)
+                    torso_wxy_sqs.append(float(v6_tmp[0] * v6_tmp[0] + v6_tmp[1] * v6_tmp[1]))
+
+                did_fall = fell(rob)
+                step_done = bool(orc_done and exec_mode == MODE_DS_STOP) if feedback == "oracle" else bool(r.done)
+                if kind != "standby" and advance_now and step_done and not did_fall:
+                    if not ds_converged:
+                        ds_converged = True
+                        ds_converge_time_s = round((st + 1) * cfg.control_dt, 4)
+                    ds_hold_count += 1
+
+                # Compute world u_1 marker for recording / sidecar
+                p_st_now, psi_st_now = (p_r_now, psi_r_now) if exec_mode == MODE_L_SWING else (p_l_now, psi_l_now)
+                if cur_world_u1 is not None and exec_mode in (MODE_L_SWING, MODE_R_SWING):
+                    vis_u1_p, vis_u1_yaw = cur_world_u1
+                else:
+                    u1_dpsi_cur = float(math.atan2(float(g_cur[7]), float(g_cur[6])))
+                    vis_u1_p, vis_u1_yaw = local_to_world_pose_np(g_cur[3:6], u1_dpsi_cur, p_st_now, psi_st_now)
+
+                stop_hold_finished = ds_converged and ds_hold_count >= post_hold_steps
+                if writer is not None and (st % stride == 0 or did_fall or stop_hold_finished):
+                    d_vis.qpos[:] = rob.d.qpos
+                    d_vis.time = rob.d.time
+                    mujoco.mj_kinematics(m, d_vis)
+                    mujoco.mj_camlight(m, d_vis)
+                    target = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1]), 0.72], dtype=np.float64)
+                    look = target if look is None else 0.78 * look + 0.22 * target
+                    cam.lookat[:] = look
+                    renderer.update_scene(d_vis, camera=cam, scene_option=opt)
+                    scn = renderer.scene
+                    # Live stance sole highlight (soft white/yellow)
+                    _fs_mj_add_footprint(scn, np.array([p_st_now[0], p_st_now[1], 0.0]), psi_st_now, (0.95, 0.92, 0.35, 0.35), z_offset=0.002, with_toe_bar=False)
+                    # Upcoming queue / plan trail
+                    for ft_step in upcoming_vis:
+                        col = (0.15, 0.65, 1.0, 0.20) if ft_step.foot == FOOT_LEFT else (1.0, 0.48, 0.12, 0.20)
+                        _fs_mj_add_footprint(scn, ft_step.pos, ft_step.yaw, col, z_offset=0.0025, with_toe_bar=False)
+                    # Terminal stance target (for planner scenarios)
+                    if kind in ("planner", "terminal_stance") and terminal_ref is not None:
+                        _fs_mj_add_footprint(scn, terminal_ref[0], terminal_ref[1], (0.20, 0.85, 0.35, 0.32), z_offset=0.0025, with_toe_bar=True)
+                        _fs_mj_add_footprint(scn, terminal_ref[2], terminal_ref[3], (0.20, 0.85, 0.35, 0.32), z_offset=0.0025, with_toe_bar=True)
+                    if obj_marker is not None:
+                        _fs_mj_add_cylinder(scn, obj_marker[0], 0.10, 0.85, (0.70, 0.25, 0.90, 0.55))
+                    # Lookahead u_2 foothold
+                    if exec_mode in (MODE_L_SWING, MODE_R_SWING):
+                        if cur_world_u2 is not None:
+                            u2_p, u2_yaw = cur_world_u2
+                        else:
+                            u2_dpsi = float(math.atan2(float(g_cur[15]), float(g_cur[14])))
+                            u2_p, u2_yaw = local_to_world_pose_np(g_cur[11:14], u2_dpsi, vis_u1_p, vis_u1_yaw)
+                        u2_rgba = (1.0, 0.48, 0.12, 0.40) if exec_mode == MODE_L_SWING else (0.15, 0.65, 1.0, 0.40)
+                        _fs_mj_add_footprint(scn, np.array([u2_p[0], u2_p[1], 0.0]), float(u2_yaw), u2_rgba, z_offset=0.003, with_toe_bar=True)
+                    # Active u_1 target foothold
+                    if exec_mode == MODE_L_SWING:
+                        u1_rgba = (0.15, 0.65, 1.0, 0.80)
+                    elif exec_mode == MODE_R_SWING:
+                        u1_rgba = (1.0, 0.48, 0.12, 0.80)
+                    else:
+                        u1_rgba = (0.20, 0.85, 0.35, 0.65)
+                    _fs_mj_add_footprint(scn, np.array([vis_u1_p[0], vis_u1_p[1], 0.0]), float(vis_u1_yaw), u1_rgba, z_offset=0.004, with_toe_bar=True)
+                    # Dynamic obstacle cylinders
+                    for ob in obstacles:
+                        _fs_mj_add_cylinder(scn, ob.center_at(obs_eval_t), ob.radius, ob.height, (0.95, 0.18, 0.18, 0.55))
+                    writer.append_data(renderer.render())
+                    traj_t.append(round((st + 1) * cfg.control_dt, 4))
+                    traj_mode.append(exec_mode)
+                    traj_phi.append(round(exec_phi, 4))
+                    traj_g_step.append([round(float(x), 4) for x in g_cur])
+                    traj_pelvis_z.append(round(pelvis_z, 4))
+                    traj_tilt_deg.append(round(tilt_deg, 2))
+                    traj_l_sole.append([round(float(p_l_now[0]), 4), round(float(p_l_now[1]), 4), round(float(p_l_now[2]), 4), round(math.degrees(psi_l_now), 2)])
+                    traj_r_sole.append([round(float(p_r_now[0]), 4), round(float(p_r_now[1]), 4), round(float(p_r_now[2]), 4), round(math.degrees(psi_r_now), 2)])
+                    traj_u1_w.append([round(float(vis_u1_p[0]), 4), round(float(vis_u1_p[1]), 4), round(math.degrees(float(vis_u1_yaw)), 2)])
+
+                if did_fall:
+                    fall_step = st
+                    break
+                if stop_hold_finished:
+                    break
+    finally:
+        if renderer is not None:
+            renderer.close()
+
+    # Final terminal dual-foot accuracy
+    p_l_end, psi_l_end = _fs_sole_pose_mj(rob.d, l_ankle_id)
+    p_r_end, psi_r_end = _fs_sole_pose_mj(rob.d, r_ankle_id)
+    term_err_xy = float("nan")
+    term_err_yaw_deg = float("nan")
+    if terminal_ref is not None:
+        tl_p, tl_y, tr_p, tr_y = terminal_ref
+        term_err_xy = 0.5 * (
+            float(math.hypot(p_l_end[0] - tl_p[0], p_l_end[1] - tl_p[1]))
+            + float(math.hypot(p_r_end[0] - tr_p[0], p_r_end[1] - tr_p[1]))
+        )
+        term_err_yaw_deg = 0.5 * (
+            float(math.degrees(abs(wrap_to_pi_np(psi_l_end - tl_y))))
+            + float(math.degrees(abs(wrap_to_pi_np(psi_r_end - tr_y))))
+        )
+
+    n_run = st + 1
+    dr_summary = {
+        "nominal": bool(dr["nominal"]),
+        "trial_seed": int(dr["trial_seed"]),
+        "latency_ms": int(dr["latency_ms"]),
+        "kp_scale": round(float(dr["kp_scale"]), 6),
+        "extra_mass": round(float(dr["extra_mass"]), 6),
+        "friction": round(float(dr["friction"]), 6) if dr["friction"] is not None else None,
+        "init_yaw_rad": round(float(dr["init_yaw_rad"]), 6),
+        "init_roll_rad": round(float(dr["init_roll_rad"]), 6),
+        "init_pitch_rad": round(float(dr["init_pitch_rad"]), 6),
+        "cmd_scale": round(float(cmd_scale), 6),
+        "roughness_seed": int(dr["roughness_seed"]),
+    }
+
+    row: dict = {
+        "profile": name,
+        "kind": kind,
+        "trial": trial,
+        "feedback": feedback,
+        "dorsal_imu": dorsal_imu,
+        "duration_s": duration_s,
+        "dr": dr_summary,
+        "steps": n_run,
+        "fall": fall_step >= 0,
+        "fall_step": fall_step,
+        "n_aborts": len(aborts),
+        "first_abort": list(aborts[0]) if aborts else None,
+        "steps_commanded": len(scripted_targets) if scripted_targets else None,
+        "steps_completed": len(td_records),
+        "ds_converged": bool(ds_converged) if kind != "standby" else (fall_step < 0),
+        "ds_converge_time_s": ds_converge_time_s,
+        "td_xy_err_mean_m": float(np.mean(td_local_xy_errs)) if td_local_xy_errs else float("nan"),
+        "td_xy_err_p95_m": float(np.percentile(td_local_xy_errs, 95)) if td_local_xy_errs else float("nan"),
+        "td_xy_err_max_m": float(np.max(td_local_xy_errs)) if td_local_xy_errs else float("nan"),
+        "td_yaw_err_mean_deg": float(np.mean(td_local_yaw_errs_deg)) if td_local_yaw_errs_deg else float("nan"),
+        "td_yaw_err_max_deg": float(np.max(td_local_yaw_errs_deg)) if td_local_yaw_errs_deg else float("nan"),
+        "world_td_xy_err_mean_m": float(np.mean(td_world_xy_errs)) if td_world_xy_errs else float("nan"),
+        "world_td_xy_err_max_m": float(np.max(td_world_xy_errs)) if td_world_xy_errs else float("nan"),
+        "world_td_yaw_err_mean_deg": float(np.mean(td_world_yaw_errs_deg)) if td_world_yaw_errs_deg else float("nan"),
+        "td_z_err_mean_m": float(np.mean(td_z_errs)) if td_z_errs else float("nan"),
+        "stance_slip_xy_rms_m": float(np.sqrt(np.mean(np.square(slip_xy_vals)))) if slip_xy_vals else float("nan"),
+        "stance_slip_xy_max_m": float(np.max(slip_xy_vals)) if slip_xy_vals else float("nan"),
+        "stance_slip_yaw_max_deg": float(np.max(slip_yaw_deg_vals)) if slip_yaw_deg_vals else float("nan"),
+        "swing_clearance_peak_mean_m": float(np.mean(peak_clear_vals)) if peak_clear_vals else float("nan"),
+        "anti_crossover_min_y_m": float(np.min(anti_cross_vals)) if anti_cross_vals else float("nan"),
+        "crossover_violation": bool(anti_cross_vals and float(np.min(anti_cross_vals)) < G1_MIN_ANTI_CROSSOVER_Y),
+        "terminal_err_xy_m": term_err_xy,
+        "terminal_err_yaw_deg": term_err_yaw_deg,
+        "min_obs_foot_clearance_m": min_obs_foot_clr if math.isfinite(min_obs_foot_clr) else None,
+        "min_obs_body_clearance_m": min_obs_body_clr if math.isfinite(min_obs_body_clr) else None,
+        "dorsal_imu_active_frac": float(dorsal_active_ticks / max(1, n_run)),
+        "max_tilt_deg": max_tilt_deg,
+        "min_pelvis_z": min_pelvis_z,
+        "max_elbow_rad": max_elbow_rad if math.isfinite(max_elbow_rad) else float("nan"),
+        "elbow_hyperext": bool(math.isfinite(max_elbow_rad) and max_elbow_rad > 1.57),
+        "torso_ang_vel_xy_rms": float(np.sqrt(np.mean(torso_wxy_sqs))) if torso_wxy_sqs else float("nan"),
+        "max_vfrac": float(sim.vmax),
+        "final_xy": [float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1])],
+        "push": push_spec,
+    }
+
+    if mp4_path is not None and json_path is not None:
+        row["video"] = str(mp4_path)
+        row["sidecar"] = str(json_path)
+        row["video_frames"] = len(traj_t)
+        row["video_fps"] = actual_fps
+        sidecar = {
+            "tag": str(rec_cfg["tag"]),
+            "ckpt": ckpt,
+            "footstep_walk": True,
+            "roughness": roughness,
+            "friction_patches": friction_patches,
+            "fps": actual_fps,
+            "width": int(rec_cfg["width"]),
+            "height": int(rec_cfg["height"]),
+            "num_frames": len(traj_t),
+            "legend": {
+                "cyan_box": "left_foot_target_u1 (faint=u2/trail)",
+                "orange_box": "right_foot_target_u1 (faint=u2/trail)",
+                "green_box": "ds_stop_or_terminal_stance",
+                "yellow_box": "live_stance_sole",
+                **({"red_cylinder": "dynamic_obstacle"} if obstacles else {}),
+                **({"purple_cylinder": "manipulation_object"} if obj_marker is not None else {}),
+            },
+            **row,
+            "touchdowns": td_records,
+            "t": traj_t,
+            "mode": traj_mode,
+            "phi": traj_phi,
+            "pelvis_z": traj_pelvis_z,
+            "tilt_deg": traj_tilt_deg,
+            "left_sole_w": traj_l_sole,
+            "right_sole_w": traj_r_sole,
+            "target_u1_w": traj_u1_w,
+            "g_step": traj_g_step,
+        }
+        json_path.write_text(json.dumps(strip(sidecar), indent=1))
+
+    return row
+
+
+def _aggregate_footstep_profile(name: str, prof: dict, trs: list[dict]) -> dict:
+    n = len(trs)
+    n_surv = sum(1 for r in trs if not r["fall"])
+    n_ab_free = sum(1 for r in trs if r["n_aborts"] == 0)
+    n_conv = sum(1 for r in trs if r["ds_converged"] and not r["fall"])
+    nom = next((r for r in trs if r["trial"] == 0), trs[0])
+
+    td_xy = _stat_dist([r["td_xy_err_mean_m"] for r in trs])
+    td_yaw = _stat_dist([r["td_yaw_err_mean_deg"] for r in trs])
+    w_xy = _stat_dist([r["world_td_xy_err_mean_m"] for r in trs])
+    slip = _stat_dist([r["stance_slip_xy_rms_m"] for r in trs])
+    clr = _stat_dist([r["swing_clearance_peak_mean_m"] for r in trs])
+    term_xy = _stat_dist([r["terminal_err_xy_m"] for r in trs])
+    term_yaw = _stat_dist([r["terminal_err_yaw_deg"] for r in trs])
+    tilt = _stat_dist([r["max_tilt_deg"] for r in trs])
+    minz = _stat_dist([r["min_pelvis_z"] for r in trs], include_min=True, include_p05=True)
+    elbow = _stat_dist([r["max_elbow_rad"] for r in trs])
+    wxy = _stat_dist([r["torso_ang_vel_xy_rms"] for r in trs])
+    vfrac = _stat_dist([r["max_vfrac"] for r in trs])
+    anti_min = _stat_dist([r["anti_crossover_min_y_m"] for r in trs], include_min=True)
+    obs_f = _stat_dist([r["min_obs_foot_clearance_m"] for r in trs], include_min=True)
+    obs_b = _stat_dist([r["min_obs_body_clearance_m"] for r in trs], include_min=True)
+
+    out = {
+        "profile": name,
+        "kind": str(prof["kind"]),
+        "duration_s": float(prof["duration_s"]),
+        "n_trials": n,
+        "n_survived": n_surv,
+        "survival_rate": float(n_surv / max(1, n)),
+        "n_abort_free": n_ab_free,
+        "abort_free_rate": float(n_ab_free / max(1, n)),
+        "n_converged": n_conv,
+        "converge_rate": float(n_conv / max(1, n)),
+        "steps_completed_mean": _finite_mean([r["steps_completed"] for r in trs]),
+        "steps_commanded": nom.get("steps_commanded"),
+        "td_xy_err_mean_m": td_xy["mean"],
+        "td_xy_err_std_m": td_xy["std"],
+        "td_xy_err_p95_m": td_xy["p95"],
+        "td_yaw_err_mean_deg": td_yaw["mean"],
+        "td_yaw_err_p95_deg": td_yaw["p95"],
+        "world_td_xy_err_mean_m": w_xy["mean"],
+        "stance_slip_xy_rms_mean_m": slip["mean"],
+        "swing_clearance_peak_mean_m": clr["mean"],
+        "anti_crossover_min_y_m": anti_min["min"],
+        "crossover_violations": sum(1 for r in trs if r.get("crossover_violation")),
+        "terminal_err_xy_mean_m": term_xy["mean"],
+        "terminal_err_yaw_mean_deg": term_yaw["mean"],
+        "min_obs_foot_clearance_m": obs_f["min"],
+        "min_obs_body_clearance_m": obs_b["min"],
+        "max_tilt_deg_mean": tilt["mean"],
+        "max_tilt_deg_p95": tilt["p95"],
+        "max_tilt_deg_max": tilt["max"],
+        "min_pelvis_z_p05": minz["p05"],
+        "min_pelvis_z_min": minz["min"],
+        "max_elbow_rad_max": elbow["max"],
+        "elbow_hyperext_trials": sum(1 for r in trs if r.get("elbow_hyperext")),
+        "torso_ang_vel_xy_rms_mean": wxy["mean"],
+        "max_vfrac_p95": vfrac["p95"],
+        "max_vfrac_max": vfrac["max"],
+        "nominal_fall": bool(nom["fall"]),
+        "nominal_steps_completed": int(nom["steps_completed"]),
+    }
+    if "video" in nom:
+        out["video"] = nom["video"]
+        out["sidecar"] = nom["sidecar"]
+    return out
+
+
+def _print_footstep_summary(res: dict, elapsed_s: float) -> None:
+    s = res["summary"]
+    print(
+        f"\n  FOOTSTEP SUMMARY {res['ckpt']} | feedback={res['feedback']} dorsal_imu={res['dorsal_imu']} "
+        f"| roughness={res['roughness']} friction_patches={res['friction_patches']} "
+        f"| trials={res['trials']}/profile ({s['total_trials']} total, seed={res['seed']}) | elapsed={elapsed_s:.1f}s",
+        flush=True,
+    )
+    print(
+        f"  {'profile':16s} | {'surv':>14s} | {'conv':>5s} | {'steps':>7s} | {'td_xy [m]':>12s} | "
+        f"{'td_yaw[deg]':>11s} | {'w_xy [m]':>8s} | {'slip [m]':>8s} | {'clr [m]':>7s} | "
+        f"{'tilt m/max':>10s} | {'min_z':>6s}",
+        flush=True,
+    )
+    print("  " + "-" * 134, flush=True)
+    for r in res["rows"]:
+        surv_str = f"{r['n_survived']:2d}/{r['n_trials']:<2d} ({100 * r['survival_rate']:5.1f}%)"
+        conv_str = f"{100 * r['converge_rate']:4.0f}%"
+        sc_m = r["steps_completed_mean"]
+        sc_t = r["steps_commanded"]
+        step_str = f"{0 if sc_m is None else sc_m:4.1f}/{sc_t:<2d}" if sc_t is not None else f"{0 if sc_m is None else sc_m:7.1f}"
+        td_xy_s = f"{fmt(r['td_xy_err_mean_m'], 3)}({fmt(r['td_xy_err_p95_m'], 3)})"
+        td_y_s = f"{fmt(r['td_yaw_err_mean_deg'], 1)}({fmt(r['td_yaw_err_p95_deg'], 1)})"
+        tilt_s = f"{fmt(r['max_tilt_deg_mean'], 1)}/{fmt(r['max_tilt_deg_max'], 1)}"
+        print(
+            f"  {r['profile']:16s} | {surv_str:>14s} | {conv_str:>5s} | {step_str:>7s} | {td_xy_s:>12s} | "
+            f"{td_y_s:>11s} | {fmt(r['world_td_xy_err_mean_m'], 3):>8s} | {fmt(r['stance_slip_xy_rms_mean_m'], 3):>8s} | "
+            f"{fmt(r['swing_clearance_peak_mean_m'], 3):>7s} | {tilt_s:>10s} | {fmt(r['min_pelvis_z_min'], 3):>6s}",
+            flush=True,
+        )
+        if r.get("min_obs_foot_clearance_m") is not None:
+            print(
+                f"    -> obstacle clearance: foot_min={fmt(r['min_obs_foot_clearance_m'], 3)}m "
+                f"body_min={fmt(r['min_obs_body_clearance_m'], 3)}m | "
+                f"terminal err: xy={fmt(r['terminal_err_xy_mean_m'], 3)}m yaw={fmt(r['terminal_err_yaw_mean_deg'], 1)}deg",
+                flush=True,
+            )
+    print(
+        f"  OVERALL: {s['total_survived']}/{s['total_trials']} survived ({100 * s['overall_survival_rate']:.1f}%), "
+        f"converged {s['total_converged']}/{s['total_trials']}, abort-free {100 * s['overall_abort_free_rate']:.1f}%, "
+        f"td_xy mean={fmt(s['overall_td_xy_err_mean_m'], 3)}m, td_yaw mean={fmt(s['overall_td_yaw_err_mean_deg'], 1)}deg, "
+        f"world_xy mean={fmt(s['overall_world_td_xy_err_mean_m'], 3)}m, slip={fmt(s['overall_stance_slip_xy_rms_mean_m'], 3)}m, "
+        f"tilt max={fmt(s['overall_max_tilt_deg_max'], 1)}deg, elbow max={fmt(s['overall_max_elbow_rad_max'], 3)}rad, "
+        f"survived_all={s['survived_all']}",
+        flush=True,
+    )
+
+
+def footstep_gate(
+    ckpt: str,
+    *,
+    profiles_filter: list[str] | None = None,
+    footstep_file: Path | None = None,
+    duration_s: float = 8.0,
+    seq_duration_s: float | None = None,
+    lock: bool = False,
+    feedback: str = "estimator",
+    dorsal_imu: bool = False,
+    record_dir: Path | str | None = None,
+    record_tag: str = "footstep",
+    record_all: bool = False,
+    record_fps: int = 25,
+    record_width: int = 800,
+    record_height: int = 450,
+    trials: int = 4,
+    workers: int = 8,
+    seed: int = 0,
+    push_time_s: float | None = None,
+    push_speed: float = 1.0,
+    push_angle_deg: float = 90.0,
+) -> dict:
+    """Discrete 17-D ``footstep_walk`` 1 kHz torque-PD Unitree G1 Sim2Sim gate & EGL video recorder.
+
+    Runs through ``DeployCore`` + ``FootstepGoalSource`` (+ ``StanceStateEstimator`` and optional 1 kHz dorsal
+    foot IMU in ``feedback='estimator'`` mode, or ground-truth MuJoCo sole reprojection in ``feedback='oracle'``).
+    When ``record_dir`` is provided, renders decorative target ``u_1``/``u_2`` sole rectangles, upcoming trail,
+    terminal stance, and moving dynamic obstacle cylinders onto an isolated ``d_vis`` scene (bit-exact physics).
+    """
+    if trials < 1:
+        raise ValueError(f"trials must be >= 1, got {trials}")
+    if duration_s <= 0.0:
+        raise ValueError(f"duration_s must be positive, got {duration_s}")
+    if seq_duration_s is not None and seq_duration_s <= 0.0:
+        raise ValueError(f"seq_duration_s must be positive, got {seq_duration_s}")
+    if feedback not in ("estimator", "oracle"):
+        raise ValueError(f"feedback must be 'estimator' or 'oracle', got {feedback!r}")
+
+    cfg = load_cfg(ckpt)
+    if not cfg.footstep_walk:
+        raise ValueError(
+            f"--cmd footstep requires a footstep_walk bundle (ckpt={ckpt!r} has footstep_walk=False, goal_dim={cfg.goal_dim})"
+        )
+
+    rec_dir = Path(record_dir) if record_dir is not None else None
+    if rec_dir is not None:
+        if record_fps <= 0 or record_width <= 0 or record_height <= 0:
+            raise ValueError(f"record_fps/width/height must be positive, got {record_fps}/{record_width}x{record_height}")
+        rec_dir.mkdir(parents=True, exist_ok=True)
+
+    push_spec = None
+    if push_time_s is not None:
+        if push_time_s < 0.0:
+            raise ValueError(f"push_time_s must be non-negative, got {push_time_s}")
+        push_spec = {"time_s": float(push_time_s), "speed": float(push_speed), "angle_deg": float(push_angle_deg)}
+
+    roughness = os.environ.get(ROUGHNESS_ENV, "flat") or "flat"
+    friction_patches = os.environ.get(FRICTION_PATCHES_ENV, "none") or "none"
+    profiles, record_profiles = build_footstep_profiles(
+        duration_s=duration_s,
+        seq_duration_s=seq_duration_s,
+        profiles_filter=profiles_filter,
+        footstep_file=footstep_file,
+        record_all=record_all,
+    )
+    profile_order = list(profiles.keys())
+    rec_set = set(record_profiles)
+
+    pool_jobs: list[dict] = []
+    rec_jobs: list[dict] = []
+    for name in profile_order:
+        prof = profiles[name]
+        for trial in range(int(trials)):
+            rec_cfg = None
+            if rec_dir is not None and name in rec_set and trial == 0:
+                rec_cfg = {
+                    "mp4_path": str(rec_dir / f"{record_tag}__{ckpt}__{name}.mp4"),
+                    "json_path": str(rec_dir / f"{record_tag}__{ckpt}__{name}.json"),
+                    "tag": record_tag,
+                    "fps": int(record_fps),
+                    "width": int(record_width),
+                    "height": int(record_height),
+                }
+            job = {
+                "ckpt": ckpt,
+                "profile": name,
+                "prof_spec": prof,
+                "trial": trial,
+                "seed": int(seed),
+                "lock": bool(lock),
+                "feedback": feedback,
+                "dorsal_imu": bool(dorsal_imu),
+                "push": push_spec,
+                "record": rec_cfg,
+            }
+            if rec_cfg is not None:
+                rec_jobs.append(job)
+            else:
+                pool_jobs.append(job)
+
+    total_jobs = len(pool_jobs) + len(rec_jobs)
+    t0 = time.time()
+    raw_results: list[dict] = []
+    use_pool = int(workers) > 1 and len(pool_jobs) > 1
+    progress_every = max(1, total_jobs // 6) if total_jobs >= 12 else total_jobs + 1
+
+    if use_pool:
+        n_workers = min(int(workers), len(pool_jobs))
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=_vel_mp_context()) as ex:
+            futures = [ex.submit(_footstep_run_trial, job) for job in pool_jobs]
+            try:
+                for rj in rec_jobs:
+                    r_rec = _footstep_run_trial(rj)
+                    raw_results.append(r_rec)
+                    print(
+                        f"  FOOTSTEP video -> {r_rec['video']} ({r_rec.get('video_frames', '?')} frames @ {r_rec.get('video_fps', record_fps):.1f} fps)",
+                        flush=True,
+                    )
+                for fut in as_completed(futures):
+                    raw_results.append(fut.result())
+                    done = len(raw_results)
+                    if done % progress_every == 0 or done == total_jobs:
+                        print(f"  FOOTSTEP [{time.time() - t0:.0f} s] {done}/{total_jobs} trials done", flush=True)
+            except Exception:
+                for fut in futures:
+                    fut.cancel()
+                raise
+    else:
+        for job in rec_jobs + pool_jobs:
+            r = _footstep_run_trial(job)
+            raw_results.append(r)
+            if "video" in r:
+                print(
+                    f"  FOOTSTEP video -> {r['video']} ({r.get('video_frames', '?')} frames @ {r.get('video_fps', record_fps):.1f} fps)",
+                    flush=True,
+                )
+
+    prof_idx = {name: i for i, name in enumerate(profile_order)}
+    trial_rows = sorted(raw_results, key=lambda r: (prof_idx[r["profile"]], int(r["trial"])))
+    by_prof: dict[str, list[dict]] = {name: [] for name in profile_order}
+    for r in trial_rows:
+        by_prof[r["profile"]].append(r)
+
+    rows = [_aggregate_footstep_profile(name, profiles[name], by_prof[name]) for name in profile_order]
+    total_trials = len(trial_rows)
+    total_survived = sum(1 for r in trial_rows if not r["fall"])
+    total_converged = sum(1 for r in trial_rows if r["ds_converged"] and not r["fall"])
+    total_ab_free = sum(1 for r in trial_rows if r["n_aborts"] == 0)
+    tilt_all = _stat_dist([r["max_tilt_deg"] for r in trial_rows])
+    elbow_all = _stat_dist([r["max_elbow_rad"] for r in trial_rows])
+
+    summary = {
+        "total_trials": total_trials,
+        "total_survived": total_survived,
+        "overall_survival_rate": float(total_survived / max(1, total_trials)),
+        "total_converged": total_converged,
+        "overall_converge_rate": float(total_converged / max(1, total_trials)),
+        "overall_abort_free_rate": float(total_ab_free / max(1, total_trials)),
+        "overall_td_xy_err_mean_m": _finite_mean([r["td_xy_err_mean_m"] for r in trial_rows]),
+        "overall_td_yaw_err_mean_deg": _finite_mean([r["td_yaw_err_mean_deg"] for r in trial_rows]),
+        "overall_world_td_xy_err_mean_m": _finite_mean([r["world_td_xy_err_mean_m"] for r in trial_rows]),
+        "overall_stance_slip_xy_rms_mean_m": _finite_mean([r["stance_slip_xy_rms_m"] for r in trial_rows]),
+        "overall_swing_clearance_peak_mean_m": _finite_mean([r["swing_clearance_peak_mean_m"] for r in trial_rows]),
+        "overall_max_tilt_deg_p95": tilt_all["p95"],
+        "overall_max_tilt_deg_max": tilt_all["max"],
+        "overall_max_elbow_rad_max": elbow_all["max"],
+        "crossover_violations": sum(1 for r in trial_rows if r.get("crossover_violation")),
+        "survived_all": bool(total_survived == total_trials),
+    }
+
+    res: dict = {
+        "ckpt": ckpt,
+        "footstep_walk": True,
+        "feedback": feedback,
+        "dorsal_imu": bool(dorsal_imu),
+        "duration_s": float(duration_s),
+        "trials": int(trials),
+        "seed": int(seed),
+        "roughness": roughness,
+        "friction_patches": friction_patches,
+        "push": push_spec,
+        "profiles": profile_order,
+        "summary": summary,
+        "rows": rows,
+        "trial_rows": trial_rows,
+        "survived_all": summary["survived_all"],
+    }
+    if rec_dir is not None:
+        res["record_dir"] = str(rec_dir)
+        vids = {r["profile"]: r["video"] for r in rows if "video" in r}
+        if vids:
+            res["videos"] = vids
+            first_k = next(iter(vids))
+            res["video"] = vids[first_k]
+
+    _print_footstep_summary(res, time.time() - t0)
+    return res
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cmd", default="all", help="g1 | g2 | g3 | g5 | vel | margins | compare | report | all (comma-separated) | standby (alone)")
+    ap.add_argument("--cmd", default="all", help="g1 | g2 | g3 | g5 | vel | footstep | margins | compare | report | all (comma-separated) | standby (alone)")
     ap.add_argument("--ckpt", nargs="+", default=list(CKPTS))
     ap.add_argument("--g2", nargs="+", default=list(G2_VARIANTS), help="G2 variant keys")
     ap.add_argument("--g1", nargs="+", default=None, help="G1 variant keys (default: all for the recommended ckpt, g1/g1_noclamp otherwise)")
@@ -3176,14 +4827,39 @@ def main() -> None:
     ap.add_argument("--vel-seed", type=int, default=0,
                     help="--cmd vel: base RNG seed for multi-trial domain randomization (default: 0)")
     ap.add_argument("--record-dir", type=Path, default=None,
-                    help="--cmd vel: directory to save headless EGL .mp4 video and .json sidecar for the choreographed 'sequence' profile "
-                         "(or 'custom' with --cmd-vel-file), nominal trial 0 only")
+                    help="--cmd vel / footstep: directory to save headless EGL .mp4 video and .json sidecar "
+                         "(nominal trial 0; default 'sequence' or selected --footstep-profiles / 'custom')")
     ap.add_argument("--record-fps", type=int, default=25,
-                    help="--cmd vel --record-dir: target video frame rate (default: 25)")
+                    help="--cmd vel / footstep --record-dir: target video frame rate (default: 25)")
     ap.add_argument("--record-width", type=int, default=800,
-                    help="--cmd vel --record-dir: video frame width in pixels (default: 800)")
+                    help="--cmd vel / footstep --record-dir: video frame width in pixels (default: 800)")
     ap.add_argument("--record-height", type=int, default=450,
-                    help="--cmd vel --record-dir: video frame height in pixels (default: 450)")
+                    help="--cmd vel / footstep --record-dir: video frame height in pixels (default: 450)")
+    ap.add_argument("--footstep-profiles", nargs="+", default=None,
+                    help=f"--cmd footstep: subset of profiles to run (choices: {', '.join(FOOTSTEP_DEFAULT_PROFILES)}, all)")
+    ap.add_argument("--footstep-file", type=Path, default=None,
+                    help="--cmd footstep: custom scenario file (.json or text lines 'L|R dx dy dz dpsi T_1 [T_DS [stop]]')")
+    ap.add_argument("--footstep-duration", type=float, default=8.0,
+                    help="--cmd footstep: duration in seconds per individual footstep profile (default: 8.0)")
+    ap.add_argument("--footstep-seq-duration", type=float, default=None,
+                    help="--cmd footstep: total duration in seconds for the choreographed 'sequence' profile")
+    ap.add_argument("--footstep-trials", type=int, default=4,
+                    help="--cmd footstep: independent trials per profile; trial 0 is nominal, trials 1..N-1 use seeded DR (default: 4)")
+    ap.add_argument("--footstep-seed", type=int, default=0,
+                    help="--cmd footstep: base RNG seed for multi-trial domain randomization (default: 0)")
+    ap.add_argument("--footstep-feedback", choices=("estimator", "oracle"), default="estimator",
+                    help="--cmd footstep: 'estimator' (onboard StanceStateEstimator + FootstepGoalSource, default) or "
+                         "'oracle' (ground-truth MuJoCo sole reprojection + open-loop phase clock)")
+    ap.add_argument("--footstep-dorsal-imu", action="store_true",
+                    help="--cmd footstep: feed simulated 1 kHz left/right ankle-roll-link 6-axis IMU readings (Mode B fusion)")
+    ap.add_argument("--footstep-record-all", action="store_true",
+                    help="--cmd footstep --record-dir: record nominal trial 0 of every evaluated profile (not only 'sequence')")
+    ap.add_argument("--footstep-push-time", type=float, default=None,
+                    help="--cmd footstep: optional horizontal pelvis velocity impulse time [s]")
+    ap.add_argument("--footstep-push-speed", type=float, default=1.0,
+                    help="--cmd footstep: horizontal push velocity impulse magnitude [m/s] (default: 1.0)")
+    ap.add_argument("--footstep-push-angle", type=float, default=90.0,
+                    help="--cmd footstep: horizontal push direction angle [deg] in world XY (default: 90.0)")
     a = ap.parse_args()
     if a.roughness:
         os.environ[ROUGHNESS_ENV] = a.roughness
@@ -3268,6 +4944,37 @@ def main() -> None:
             )
             mark(res)
             f = REPORTS / f"sim2sim_vel_{a.tag}{wcs}_{c}.json"
+            f.write_text(json.dumps(strip(res), indent=1))
+            print(f"  wrote {f}")
+        return
+    if "footstep" in cmds:
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        rec_tag = "footstep" if a.tag == "clips" else a.tag
+        for c in a.ckpt:
+            res = footstep_gate(
+                c,
+                profiles_filter=a.footstep_profiles,
+                footstep_file=a.footstep_file,
+                duration_s=a.footstep_duration,
+                seq_duration_s=a.footstep_seq_duration,
+                lock=a.lock_waist,
+                feedback=a.footstep_feedback,
+                dorsal_imu=a.footstep_dorsal_imu,
+                record_dir=a.record_dir,
+                record_tag=rec_tag,
+                record_all=a.footstep_record_all,
+                record_fps=a.record_fps,
+                record_width=a.record_width,
+                record_height=a.record_height,
+                trials=a.footstep_trials,
+                workers=a.workers,
+                seed=a.footstep_seed,
+                push_time_s=a.footstep_push_time,
+                push_speed=a.footstep_push_speed,
+                push_angle_deg=a.footstep_push_angle,
+            )
+            mark(res)
+            f = REPORTS / f"sim2sim_footstep_{a.tag}{wcs}_{c}.json"
             f.write_text(json.dumps(strip(res), indent=1))
             print(f"  wrote {f}")
         return
