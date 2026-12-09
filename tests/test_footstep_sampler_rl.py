@@ -3238,3 +3238,627 @@ def test_cli_top_level_import_isolation() -> None:
         "for bad in ('mjlab', 'mujoco'):\n"
         "    assert bad not in sys.modules, f'forbidden eager import in train RL CLI: {bad}'\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# 12. Regression Tests for M3 Audit Fixes (#13)
+# ---------------------------------------------------------------------------
+
+
+def _load_rl_cli_module_for_test() -> Any:
+    import importlib.util
+
+    assert TRAIN_RL_SCRIPT.is_file(), f"Missing CLI script: {TRAIN_RL_SCRIPT}"
+    mod_name = "_sm_test_train_footstep_sampler_rl"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, TRAIN_RL_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pack_obs_hist_term_major(frames: torch.Tensor) -> torch.Tensor:
+    """Pack time-first ``(H, B, 93)`` frames into term-major ``(B, H * 93)`` layout."""
+    term_dims = (29, 29, 3, 3, 29)
+    h_len, bsz, _ = frames.shape
+    chunks: list[torch.Tensor] = []
+    off = 0
+    for dim in term_dims:
+        blk = frames[:, :, off : off + dim].permute(1, 0, 2).reshape(bsz, h_len * dim)
+        chunks.append(blk)
+        off += dim
+    return torch.cat(chunks, dim=-1)
+
+
+def _bias_sampler_stop_logits_negative(actor: FootstepSamplerNet, val: float = -8.0) -> None:
+    """Set final linear head weights to 0 and ``stop_logits`` bias entries to ``val``."""
+    last_lin = [m for m in actor.modules() if isinstance(m, nn.Linear)][-1]
+    assert last_lin.out_features == actor.raw_output_dim
+    m_cnt = actor.num_modes
+    k_cnt = actor.horizon_steps
+    stop_start = m_cnt + 2 * m_cnt * k_cnt * 4
+    stop_end = stop_start + m_cnt * k_cnt
+    with torch.no_grad():
+        last_lin.weight.zero_()
+        last_lin.bias.zero_()
+        last_lin.bias[stop_start:stop_end] = float(val)
+
+
+def test_real_sim_backend_live_scene_obs_hist_target_critic_and_metrics() -> None:
+    """Regression (#13): __getitem__-only Scene, 8-tuple soles, cache clear, obs_hist shift, v_h & metrics."""
+    num_envs = 4
+    bsz = 2
+    horizon = 3
+    h_hist = 3
+    gamma = 0.8
+
+    def _roll_state(tilt_vals: list[float]) -> torch.Tensor:
+        s = torch.zeros((num_envs, PRIV_STATE_DIM), dtype=torch.float32)
+        s[:, 2] = G1_COM_HEIGHT
+        for i, th in enumerate(tilt_vals):
+            s[i, 3] = math.cos(0.5 * th)
+            s[i, 4] = math.sin(0.5 * th)
+        return s
+
+    class _GetItemOnlyScene:
+        """Mimics mjlab.Scene: supports scene['robot'] only; NO __contains__ or __iter__."""
+
+        def __init__(self, robot_obj: Any) -> None:
+            self._entities = {"robot": robot_obj}
+            self.env_origins = torch.zeros((num_envs, 3), dtype=torch.float32)
+
+        def __getitem__(self, key: Any) -> Any:
+            if key in self._entities:
+                return self._entities[key]
+            raise KeyError(key)
+
+    eff_lim = torch.full((num_envs, 29), 80.0, dtype=torch.float32)
+    bpos = torch.zeros((num_envs, 3, 3), dtype=torch.float32)
+    bpos[:, 1, 1] = 0.24
+    bquat = torch.zeros((num_envs, 3, 4), dtype=torch.float32)
+    bquat[:, :, 0] = 1.0
+    robot_data = SimpleNamespace(
+        actuator_force=torch.zeros((num_envs, 29), dtype=torch.float32),
+        applied_torque=torch.zeros((num_envs, 29), dtype=torch.float32),
+        joint_effort_limits=eff_lim,
+        body_link_pos_w=bpos,
+        body_link_quat_w=bquat,
+    )
+    robot = SimpleNamespace(
+        data=robot_data,
+        body_names=["pelvis", "left_ankle_roll_link", "right_ankle_roll_link"],
+    )
+    scene = _GetItemOnlyScene(robot)
+    # Confirm Python's `in` operator raises KeyError on this __getitem__-only mock.
+    with pytest.raises(KeyError):
+        _ = "robot" in scene
+
+    clear_calls = {"count": 0}
+    sole_state = {
+        "p_l": torch.tensor(
+            [[0.10, 0.24, 0.0], [0.15, 0.26, 0.0], [9.0, 9.0, 0.0], [8.0, 8.0, 0.0]],
+            dtype=torch.float32,
+        ),
+        "psi_l": torch.tensor([0.11, -0.09, 2.0, -2.0], dtype=torch.float32),
+        "p_r": torch.tensor(
+            [[0.02, -0.01, 0.0], [0.05, 0.01, 0.0], [7.0, 7.0, 0.0], [6.0, 6.0, 0.0]],
+            dtype=torch.float32,
+        ),
+        "psi_r": torch.tensor([0.04, -0.03, 1.5, -1.5], dtype=torch.float32),
+    }
+
+    class _MockCmdTerm:
+        def __init__(self) -> None:
+            self.plan = _make_plan_dict(num_envs, mode=MODE_LEFT_SWING, phi=0.20, t1_dur=0.40)
+
+        def _clear_step_caches(self) -> None:
+            clear_calls["count"] += 1
+
+        def _live_sole_poses_local_w(self) -> tuple[torch.Tensor, ...]:
+            p_l = sole_state["p_l"].clone().requires_grad_(True)
+            psi_l = sole_state["psi_l"].clone().requires_grad_(True)
+            p_r = sole_state["p_r"].clone().requires_grad_(True)
+            psi_r = sole_state["psi_r"].clone().requires_grad_(True)
+            return (
+                p_l,
+                torch.cos(psi_l),
+                torch.sin(psi_l),
+                psi_l,
+                p_r,
+                torch.cos(psi_r),
+                torch.sin(psi_r),
+                psi_r,
+            )
+
+    cmd_term = _MockCmdTerm()
+    state_holder = {"s": _roll_state([0.05, 0.05, 0.0, 0.0])}
+
+    class _MockStateIO:
+        def write(self, env_ids: torch.Tensor, state_b: torch.Tensor, *, forward: bool = True) -> None:
+            _ = forward
+            state_holder["s"][env_ids] = state_b
+
+        def read(self) -> torch.Tensor:
+            return state_holder["s"]
+
+    # Per-tick script:
+    # tick 0: alive=[1,1], rew=[1.0, 1.0], term=[F, F], tilt=[0.12, 0.14], act_force_ratio=0.60 (applied=0.20)
+    # tick 1: row 1 terminates! rew=[2.0, 2.0], term=[F, T], tilt=[0.20, 1.40], act_force_ratio=0.75 (applied=0.25)
+    # tick 2: row 0 alive, row 1 dead. rew=[3.0, 9.0], term=[F, T], tilt=[0.10, 1.45], act_force_ratio=0.50 (applied=0.95)
+    tick_script = [
+        ([1.0, 1.0, 0.0, 0.0], [False, False, False, False], [0.12, 0.14, 0.0, 0.0], 0.60, 0.20),
+        ([2.0, 2.0, 0.0, 0.0], [False, True, False, False], [0.20, 1.40, 0.0, 0.0], 0.75, 0.25),
+        ([3.0, 9.0, 0.0, 0.0], [False, True, False, False], [0.10, 1.45, 0.0, 0.0], 0.50, 0.95),
+    ]
+    step_idx = {"t": 0}
+
+    class _MockEnv:
+        device = "cpu"
+
+        def __init__(self) -> None:
+            self.num_envs = num_envs
+            self.scene = scene
+            self.command_manager = SimpleNamespace(get_term=lambda name: cmd_term)
+
+        def step(self, action: torch.Tensor) -> tuple[Any, ...]:
+            _ = action
+            t = step_idx["t"]
+            rew_l, term_l, tilt_l, af_ratio, at_ratio = tick_script[t]
+            state_holder["s"] = _roll_state(tilt_l)
+            robot_data.actuator_force.zero_()
+            robot_data.actuator_force[:, 0] = af_ratio * 80.0
+            robot_data.applied_torque.zero_()
+            robot_data.applied_torque[:, 0] = at_ratio * 80.0
+            # Poison prior history frames [0, 1] with 999.0; only newest frame [2] holds 10.0 + t.
+            stale = torch.full((h_hist, num_envs, 93), 999.0, dtype=torch.float32)
+            stale[-1] = float(10.0 + t)
+            obs_dict = {"policy": _pack_obs_hist_term_major(stale)}
+            step_idx["t"] += 1
+            return (
+                obs_dict,
+                torch.tensor(rew_l, dtype=torch.float32),
+                torch.tensor(term_l, dtype=torch.bool),
+                torch.zeros(num_envs, dtype=torch.bool),
+                {},
+            )
+
+    seen_obs_hists: list[torch.Tensor] = []
+
+    class _RecPolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def forward(self, obs_h: torch.Tensor, g_step: torch.Tensor) -> torch.Tensor:
+            _ = g_step
+            seen_obs_hists.append(obs_h.clone())
+            return torch.full((obs_h.shape[0], 29), float(len(seen_obs_hists)), dtype=torch.float32)
+
+    heads_calls: list[tuple[float, float]] = []
+
+    class _MockHeads(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.register_buffer("default_joint_pos", torch.zeros(29, dtype=torch.float32))
+            self.w = nn.Parameter(torch.ones(1))
+
+        def footstep_error_features(
+            self,
+            s: torch.Tensor,
+            targets_t: Any,
+            *,
+            stand_pelvis_z: float,
+            prev_action: torch.Tensor,
+            prev_prev_action: torch.Tensor,
+            roughness_amp: torch.Tensor,
+        ) -> torch.Tensor:
+            _ = (targets_t, stand_pelvis_z, roughness_amp)
+            pa = float(prev_action[0, 0].item())
+            ppa = float(prev_prev_action[0, 0].item())
+            heads_calls.append((pa, ppa))
+            return torch.full((s.shape[0], PRIV_ERR_DIM), 100.0 * pa + ppa, dtype=torch.float32)
+
+    class _MockStateSpec:
+        @staticmethod
+        def canonical(s: torch.Tensor) -> torch.Tensor:
+            return s + 1.0
+
+        @staticmethod
+        def normalize_xi(xi: torch.Tensor) -> torch.Tensor:
+            return xi * 0.5
+
+    tc_received_err: list[torch.Tensor] = []
+
+    class _MockTwinCritic(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def forward_both(
+            self,
+            feat: torch.Tensor,
+            g_t: torch.Tensor,
+            xi_norm: torch.Tensor,
+            e_priv: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            _ = (feat, g_t, xi_norm)
+            tc_received_err.append(e_priv.clone())
+            return torch.tensor([4.0, 1.2]), torch.tensor([1.8, 6.0])
+
+    pol = _RecPolicy()
+    heads = _MockHeads()
+    tc = _MockTwinCritic()
+    backend = RealSimRolloutBackend(
+        env=_MockEnv(),
+        policy=pol,
+        target_critic=tc,
+        heads=heads,
+        state_spec=_MockStateSpec(),
+        gamma=gamma,
+        dt=0.02,
+        state_io=_MockStateIO(),
+    )
+
+    # Also check _read_live_soles scene['robot'] fallback works on __getitem__-only Scene.
+    pl_fb, psil_fb, pr_fb, psir_fb = backend._read_live_soles(
+        None, torch.arange(bsz), _make_plan_dict(bsz)
+    )
+    assert pl_fb.shape == (bsz, 3) and pr_fb.shape == (bsz, 3)
+    assert not pl_fb.requires_grad and not psil_fb.requires_grad and not psir_fb.requires_grad
+
+    sb = _make_start_batch(bsz, mode=MODE_LEFT_SWING, phi=0.20, active_t1=0.40, hist_len=h_hist)
+    sb.state = _roll_state([0.05, 0.05, 0.0, 0.0])[:bsz]
+    init_frames = torch.stack(
+        [
+            torch.full((bsz, 93), 1.0),
+            torch.full((bsz, 93), 2.0),
+            torch.full((bsz, 93), 3.0),
+        ],
+        dim=0,
+    )
+    sb.obs_hist = _pack_obs_hist_term_major(init_frames)
+    sb.prev_action = torch.full((bsz, 29), 0.5)
+    sb.prev_prev_action = torch.full((bsz, 29), 0.25)
+    sb.e_step_priv = torch.full((bsz, PRIV_ERR_DIM), -777.0)
+
+    steps_4 = torch.tensor(
+        [[[0.20, 0.24, 0.0, 0.40], [0.20, -0.24, 0.0, 0.40], [0.20, 0.24, 0.0, 0.40], [0.20, -0.24, 0.0, 0.40]]]
+    ).repeat(bsz, 1, 1)
+    p4 = Plan4Step(steps_4=steps_4, stop_4=torch.zeros((bsz, 4)), first_swing_is_left=torch.ones(bsz, dtype=torch.bool))
+
+    out = backend.evaluate(sb, p4, horizon=horizon)
+
+    # 1) _clear_step_caches called on init + each tick (1 + horizon = 4).
+    assert clear_calls["count"] == 1 + horizon
+
+    # 2) 8-tuple _live_sole_poses_local_w sliced to env_ids=[0,1] and detached.
+    assert torch.allclose(out["final_sole_l_xy"], sole_state["p_l"][:bsz, :2], atol=1e-6)
+    assert torch.allclose(out["final_sole_r_xy"], sole_state["p_r"][:bsz, :2], atol=1e-6)
+    assert torch.allclose(out["final_sole_l_yaw"], sole_state["psi_l"][:bsz], atol=1e-6)
+    assert torch.allclose(out["final_sole_r_yaw"], sole_state["psi_r"][:bsz], atol=1e-6)
+    for k, v in out.items():
+        if isinstance(v, torch.Tensor):
+            assert not v.requires_grad, f"out[{k!r}] leaked gradient"
+    for k, v in out["final_plan"].items():
+        if isinstance(v, torch.Tensor):
+            assert not v.requires_grad, f"final_plan[{k!r}] leaked gradient"
+
+    # 3) obs_hist incremental 93-D shift immune to stale 999.0 frames.
+    assert len(seen_obs_hists) == horizon
+    exp_h0 = _pack_obs_hist_term_major(
+        torch.stack([torch.full((bsz, 93), v) for v in (1.0, 2.0, 3.0)], dim=0)
+    )
+    exp_h1 = _pack_obs_hist_term_major(
+        torch.stack([torch.full((bsz, 93), v) for v in (2.0, 3.0, 10.0)], dim=0)
+    )
+    exp_h2 = _pack_obs_hist_term_major(
+        torch.stack([torch.full((bsz, 93), v) for v in (3.0, 10.0, 11.0)], dim=0)
+    )
+    assert torch.equal(seen_obs_hists[0], exp_h0)
+    assert torch.equal(seen_obs_hists[1], exp_h1)
+    assert torch.equal(seen_obs_hists[2], exp_h2)
+
+    # 4) heads computed start & final e_step_priv with tracked (a_prev, a_prev_prev) and twin min(v1, v2).
+    assert heads_calls == [(0.5, 0.25), (3.0, 2.0)]
+    assert torch.allclose(out["start_e_step_priv"], torch.full((bsz, PRIV_ERR_DIM), 50.25))
+    assert torch.allclose(out["final_e_step_priv"], torch.full((bsz, PRIV_ERR_DIM), 302.0))
+    assert len(tc_received_err) == 1 and torch.equal(tc_received_err[0], out["final_e_step_priv"])
+    assert torch.allclose(out["v_h"], torch.tensor([1.8, 1.2]), atol=1e-6)
+    assert torch.allclose(
+        out["discounted_v_h"], torch.tensor([(gamma**horizon) * 1.0 * 1.8, 0.0]), atol=1e-6
+    )
+
+    # 5) Undiscounted rew_mean = rew_sum / horizon vs discounted wm_return.
+    assert torch.allclose(
+        out["wm_return"],
+        torch.tensor([1.0 + 0.8 * 2.0 + 0.64 * 3.0, 1.0 + 0.8 * 2.0]),
+        atol=1e-6,
+    )
+    assert torch.allclose(out["rew_mean"], torch.tensor([6.0 / 3.0, 3.0 / 3.0]), atol=1e-6)
+    assert torch.allclose(out["survival_final"], torch.tensor([1.0, 0.0]), atol=1e-6)
+
+    # 6) alive-gated peak_tilt (row 1 ignores post-termination 1.40 / 1.45 rad tilts).
+    assert torch.allclose(out["peak_tilt_rad"], torch.tensor([0.20, 0.14]), atol=1e-5)
+
+    # 7) actuator_force priority over applied_torque + alive gating.
+    assert torch.allclose(out["max_torque_ratio"], torch.tensor([0.75, 0.60]), atol=1e-6)
+    backend.assert_frozen()
+
+
+def test_active_u1_plan_fallback_at_phi_locked_in_trainer() -> None:
+    """Regression (#13): collect_step & run_sim_correlation_check fall back to sb.plan when active_* is None."""
+    bsz = 4
+    actor = _make_compact_sampler(seed=17)
+    _bias_sampler_stop_logits_negative(actor, val=-8.0)
+
+    recorded_wm: list[Plan4Step] = []
+    recorded_sim: list[Plan4Step] = []
+
+    class _RecordingBackend(_DirectionalStubBackend):
+        def __init__(self, sink: list[Plan4Step]) -> None:
+            super().__init__()
+            self._sink = sink
+
+        @torch.no_grad()
+        def evaluate(
+            self,
+            start_batch: RolloutStartBatch | Mapping[str, Any],
+            plan_4step: Plan4Step | Mapping[str, Any],
+            *,
+            horizon: int = 36,
+        ) -> dict[str, Any]:
+            p4 = plan_4step if isinstance(plan_4step, Plan4Step) else Plan4Step.from_mapping(plan_4step)
+            self._sink.append(p4)
+            return super().evaluate(start_batch, p4, horizon=horizon)
+
+    wm_be = _RecordingBackend(recorded_wm)
+    sim_be = _RecordingBackend(recorded_sim)
+    cfg = FootstepSamplerRLCfg(horizon=6, critic_hidden=(64, 32), use_landability=False)
+    trainer = SamplerRLTrainer(actor, wm_be, cfg, sim_backend=sim_be)
+
+    sb = _make_start_batch(bsz, mode=MODE_LEFT_SWING, phi=0.80, active_t1=0.40, seed=17)
+    sb.active_stop_1 = None
+    sb.active_u1_t_dur = None
+    sb.plan["stop_flag_1"] = torch.ones(bsz, dtype=torch.float32)
+    sb.plan["t1_dur"] = torch.full((bsz,), 0.47, dtype=torch.float32)
+
+    with torch.no_grad():
+        raw_chk = actor.forward_raw(sb.obs_state, sb.path_waypoints, sb.obs_tubes, apply_xi_aug=False)
+        assert torch.all(decode_sampler_dist_params(raw_chk, cfg).stop_logits == -8.0)
+
+    step_b = trainer.collect_step(sb, deterministic=True)
+    assert torch.all(step_b.action.u1_locked)
+    assert torch.all(step_b.action.stop_mono[:, 0] == 1.0)
+    assert torch.all(step_b.action.stop_mono == 1.0)
+    assert torch.allclose(step_b.action.steps_4[:, 0, 3], torch.full((bsz,), 0.47), atol=1e-6)
+    assert step_b.active_stop_1 is not None
+    assert torch.all(step_b.active_stop_1 == 1.0)
+    assert len(recorded_wm) == 1
+    assert torch.all(recorded_wm[0].stop_4[:, 0] == 1.0)
+
+    recorded_wm.clear()
+    recorded_sim.clear()
+    trainer.run_sim_correlation_check(sb, num_candidates=3, deterministic_modes=True)
+    assert len(recorded_wm) == 3 and len(recorded_sim) == 3
+    for p4 in (*recorded_wm, *recorded_sim):
+        assert torch.all(p4.stop_4[:, 0] == 1.0)
+        assert torch.allclose(p4.steps_4[:, 0, 3], torch.full((bsz,), 0.47), atol=1e-6)
+
+
+def test_cli_evaluate_actor_batches_active_stop1_fallback() -> None:
+    """Regression (#13): CLI _evaluate_actor_batches falls back to sb.plan & supports non-default M/K."""
+    mod = _load_rl_cli_module_for_test()
+    bsz = 4
+    recorded: list[Plan4Step] = []
+
+    class _RecStub(_DirectionalStubBackend):
+        @torch.no_grad()
+        def evaluate(
+            self,
+            start_batch: RolloutStartBatch | Mapping[str, Any],
+            plan_4step: Plan4Step | Mapping[str, Any],
+            *,
+            horizon: int = 36,
+        ) -> dict[str, Any]:
+            p4 = plan_4step if isinstance(plan_4step, Plan4Step) else Plan4Step.from_mapping(plan_4step)
+            recorded.append(p4)
+            return super().evaluate(start_batch, p4, horizon=horizon)
+
+    torch.manual_seed(29)
+    actor = FootstepSamplerNet(
+        FootstepSamplerNetCfg(
+            num_modes=2,
+            horizon_steps=3,
+            step_weights=(1.5, 1.2, 1.0),
+            trunk_hidden_dims=(32,),
+        )
+    ).eval()
+    _bias_sampler_stop_logits_negative(actor, val=-8.0)
+
+    sb = _make_start_batch(bsz, mode=MODE_LEFT_SWING, phi=0.80, active_t1=0.40, seed=29)
+    sb.active_stop_1 = None
+    sb.active_u1_t_dur = None
+    sb.plan["stop_flag_1"] = torch.ones(bsz, dtype=torch.float32)
+    sb.plan["t1_dur"] = torch.full((bsz,), 0.47, dtype=torch.float32)
+
+    cfg = FootstepSamplerRLCfg(horizon=6, use_landability=False)
+    rep = mod._evaluate_actor_batches(
+        actor,
+        [sb],
+        _RecStub(),
+        cfg,
+        ref_actor=None,
+        landability_head=None,
+        horizon=6,
+        deterministic=True,
+        seed=29,
+    )
+    assert len(recorded) == 1
+    assert recorded[0].stop_4.shape == (bsz, 3)
+    assert torch.all(recorded[0].stop_4[:, 0] == 1.0)
+    assert torch.allclose(recorded[0].steps_4[:, 0, 3], torch.full((bsz,), 0.47), atol=1e-6)
+    assert 1.0 - 1e-5 <= float(rep["eff_modes_pi"]) <= 2.0 + 1e-5
+
+
+def test_multimodal_diagnostics_non_default_modes_and_horizon() -> None:
+    """Regression (#13): _compute_multimodal_diagnostics supports num_modes=2, horizon_steps=3 (57-D)."""
+    from supermimic.imagination.sampler_rl_trainer import _compute_multimodal_diagnostics
+
+    torch.manual_seed(41)
+    s_cfg = FootstepSamplerNetCfg(
+        num_modes=2,
+        horizon_steps=3,
+        step_weights=(1.5, 1.2, 1.0),
+        trunk_hidden_dims=(32,),
+    )
+    assert s_cfg.raw_output_dim == 57
+    actor = FootstepSamplerNet(s_cfg)
+    sb = _make_start_batch(6, num_valid_obs=2, obs_far=False, seed=41)
+    rl_cfg = FootstepSamplerRLCfg(
+        horizon=4, ppo_epochs=1, num_minibatches=2, critic_hidden=(32,), use_landability=False
+    )
+
+    with torch.no_grad():
+        raw = actor.forward_raw(sb.obs_state, sb.path_waypoints, sb.obs_tubes, apply_xi_aug=False)
+    assert raw.shape == (6, 57)
+    diag = _compute_multimodal_diagnostics(
+        raw, sb.obs_state, sb.path_waypoints, sb.obs_tubes, rl_cfg, num_modes=2, horizon_steps=3
+    )
+    assert 1.0 - 1e-5 <= diag["eff_modes_pi"] <= 2.0 + 1e-5
+    assert 1.0 - 1e-5 <= diag["eff_modes_sample"] <= 2.0 + 1e-5
+    assert 0.0 <= diag["bilateral_bifurcation_rate"] <= 1.0
+
+    trainer = SamplerRLTrainer(actor, _DirectionalStubBackend(), rl_cfg)
+    m = trainer.train_step(sb, generator=torch.Generator().manual_seed(41))
+    assert math.isfinite(m["actor_loss"]) and math.isfinite(m["eff_modes_pi"])
+    assert 1.0 - 1e-5 <= m["eff_modes_pi"] <= 2.0 + 1e-5
+
+
+def test_all_zero_replan_mask_no_metric_dilution_or_kl_decay() -> None:
+    """Regression (#13): all-zero replan_mask minibatches neither dilute actor metrics nor decay w_kl_bc."""
+    backend = _DirectionalStubBackend()
+
+    # Case A: completely masked batch -> w_kl_bc is NOT decayed by adaptive KL.
+    cfg_a = FootstepSamplerRLCfg(
+        algo="ppo",
+        horizon=6,
+        ppo_epochs=2,
+        num_minibatches=2,
+        w_kl_bc=0.40,
+        kl_bc_target=0.15,
+        kl_bc_min=0.02,
+        kl_bc_adaptive=True,
+        kl_bc_adapt_factor=2.0,
+        critic_hidden=(64, 32),
+        use_landability=False,
+    )
+    t_zero = SamplerRLTrainer(_make_compact_sampler(seed=71), backend, cfg_a)
+    a_snap = snapshot_module_checksums(t_zero.actor)
+    c_snap = snapshot_module_checksums(t_zero.critic)
+    sb_zero = _make_start_batch(8, seed=71)
+    sb_zero.replan_mask = torch.zeros(8, dtype=torch.bool)
+    b_zero = t_zero.collect_step(sb_zero, generator=torch.Generator().manual_seed(71))
+    m_zero = t_zero.update(b_zero, generator=torch.Generator().manual_seed(72))
+    assert m_zero["active_frac"] == 0.0
+    assert t_zero.w_kl_bc == pytest.approx(0.40, abs=1e-12)
+    assert m_zero["w_kl_bc"] == pytest.approx(0.40, abs=1e-12)
+    assert verify_module_unchanged(t_zero.actor, a_snap, raise_on_diff=False) == []
+    assert len(verify_module_unchanged(t_zero.critic, c_snap, raise_on_diff=False)) > 0
+
+    # Case B: 1 active minibatch (4 rows) + 1 all-zero minibatch (4 rows) matches 4-row-only metrics.
+    perm_seed = 1234
+    perm = torch.randperm(8, generator=torch.Generator().manual_seed(perm_seed))
+    active_idx = perm[:4]
+    mask_8 = torch.zeros(8, dtype=torch.bool)
+    mask_8[active_idx] = True
+
+    def _make_perturbed_trainer(num_mb: int) -> SamplerRLTrainer:
+        ref = _make_compact_sampler(seed=73)
+        act = _make_compact_sampler(seed=73)
+        with torch.no_grad():
+            for p in act.parameters():
+                p.add_(0.05)
+        cfg_b = FootstepSamplerRLCfg(
+            algo="ppo",
+            horizon=6,
+            ppo_epochs=1,
+            num_minibatches=num_mb,
+            target_kl=None,
+            w_kl_bc=0.40,
+            kl_bc_target=0.15,
+            kl_bc_adaptive=True,
+            kl_bc_adapt_factor=1.5,
+            critic_hidden=(64, 32),
+            use_landability=False,
+        )
+        return SamplerRLTrainer(act, backend, cfg_b, ref_actor=ref)
+
+    t_mixed = _make_perturbed_trainer(num_mb=2)
+    t_only = _make_perturbed_trainer(num_mb=1)
+    # Match initial critic weights so value baselines and advantages agree identically.
+    t_only.critic.load_state_dict(t_mixed.critic.state_dict())
+
+    sb_8 = _make_start_batch(8, seed=73)
+    sb_8.replan_mask = mask_8
+    b_8 = t_mixed.collect_step(sb_8, generator=torch.Generator().manual_seed(73))
+
+    from supermimic.imagination.sampler_rl_trainer import RolloutStepBatch
+
+    b_4 = RolloutStepBatch(
+        obs_state=b_8.obs_state[active_idx],
+        path_waypoints=b_8.path_waypoints[active_idx],
+        obs_tubes=b_8.obs_tubes[active_idx],
+        state=b_8.state[active_idx],
+        xi=b_8.xi[active_idx],
+        e_step_priv=b_8.e_step_priv[active_idx],
+        action=b_8.action.slice(active_idx),
+        old_log_prob=b_8.old_log_prob[active_idx],
+        ref_raw=b_8.ref_raw[active_idx],
+        reward=b_8.reward[active_idx],
+        value=b_8.value[active_idx],
+        active_stop_1=None if b_8.active_stop_1 is None else b_8.active_stop_1[active_idx],
+        replan_mask=torch.ones(4, dtype=torch.bool),
+    )
+
+    m_mixed = t_mixed.update(b_8, generator=torch.Generator().manual_seed(perm_seed))
+    m_only = t_only.update(b_4)
+    assert m_mixed["active_frac"] == pytest.approx(0.5)
+    assert m_only["kl_bc_total"] > 0.0
+    for key in ("kl_bc_total", "ent_pi", "ent_cont", "actor_loss", "policy_loss", "actor_grad_norm"):
+        assert m_mixed[key] == pytest.approx(m_only[key], rel=1e-5, abs=1e-5), (
+            f"All-zero minibatch diluted {key!r}: mixed={m_mixed[key]} vs only={m_only[key]}"
+        )
+    assert t_mixed.w_kl_bc == pytest.approx(t_only.w_kl_bc, abs=1e-12)
+
+
+def test_cli_v3_bundle_imag_reward_min_and_load_heads() -> None:
+    """Regression (#13): load_v3_models_from_checkpoint wires imag_reward_min=-0.25 & load_heads=True."""
+    mod = _load_rl_cli_module_for_test()
+    if V3_CKPT.is_file():
+        mtime_before = V3_CKPT.stat().st_mtime_ns
+        b_wm = mod.load_v3_models_from_checkpoint(
+            V3_CKPT, device="cpu", strict_v3=True, load_wm=True
+        )
+        assert b_wm["wm"] is not None
+        assert b_wm["heads"] is not None
+        assert b_wm["state_spec"] is b_wm["wm"].spec
+        assert b_wm["imag_step"] is not None
+        assert b_wm["imag_step"].footstep_walk is True
+        assert b_wm["imag_step"].imag_reward_min == pytest.approx(-0.25)
+        assert b_wm["imag_reward_min"] == pytest.approx(-0.25)
+
+        b_sim = mod.load_v3_models_from_checkpoint(
+            V3_CKPT, device="cpu", strict_v3=True, load_wm=False, load_heads=True
+        )
+        assert b_sim["wm"] is None
+        assert b_sim["imag_step"] is None
+        assert b_sim["heads"] is not None
+        assert b_sim["state_spec"] is not None
+        assert b_sim["state_spec"].xi_dim == 41
+        assert b_sim["policy"] is not None
+        assert b_sim["target_critic"] is not None
+        assert b_sim["q0_full_np"] is not None and b_sim["q0_full_np"].shape == (29,)
+        assert V3_CKPT.stat().st_mtime_ns == mtime_before
