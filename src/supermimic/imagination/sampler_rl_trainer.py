@@ -1160,17 +1160,126 @@ def _extract_tilt_rad_from_state(state: torch.Tensor) -> torch.Tensor:
     return torch.acos(neg_gz)
 
 
+_OBS_TERM_DIMS_DEFAULT: tuple[int, ...] = (29, 29, 3, 3, 29)  # matches heads.OBS_TERMS (93-D)
+
+
+def _get_scene_robot(scene: Any) -> Any:
+    """Safely fetch ``scene['robot']`` without ``'robot' in scene`` (``mjlab.Scene`` lacks ``__contains__``)."""
+    if scene is None:
+        return None
+    try:
+        return scene["robot"]
+    except (KeyError, TypeError, IndexError):
+        return None
+
+
+def _sync_plan_to_cmd_term(
+    cmd_term: Any,
+    q_plan: Mapping[str, Any],
+    env_ids: torch.Tensor,
+) -> None:
+    """Mirror ``q_plan`` tensors into ``cmd_term.plan[k][env_ids]`` and invalidate step caches."""
+    if cmd_term is None or not isinstance(getattr(cmd_term, "plan", None), dict):
+        return
+    for k, v in q_plan.items():
+        if k in cmd_term.plan and isinstance(v, torch.Tensor):
+            cmd_term.plan[k][env_ids] = v.to(
+                device=cmd_term.plan[k].device, dtype=cmd_term.plan[k].dtype
+            )
+    clear_fn = getattr(cmd_term, "_clear_step_caches", None)
+    if callable(clear_fn):
+        clear_fn()
+
+
 def _extract_policy_obs_from_env_obs(obs: Any, env_ids: torch.Tensor) -> torch.Tensor:
+    raw_t: torch.Tensor | None = None
     if isinstance(obs, Mapping):
         for key in ("policy", "actor", "obs"):
             if key in obs and isinstance(obs[key], torch.Tensor):
-                return obs[key][env_ids]
-        first = next(iter(obs.values()))
-        if isinstance(first, torch.Tensor):
-            return first[env_ids]
-    if isinstance(obs, torch.Tensor):
-        return obs[env_ids]
-    raise TypeError(f"Unsupported env observation container type: {type(obs).__name__}.")
+                raw_t = obs[key]
+                break
+        if raw_t is None and obs:
+            first = next(iter(obs.values()))
+            if isinstance(first, torch.Tensor):
+                raw_t = first
+    elif isinstance(obs, torch.Tensor):
+        raw_t = obs
+    if raw_t is None:
+        raise TypeError(f"Unsupported env observation container type: {type(obs).__name__}.")
+    if raw_t.ndim == 3:
+        return raw_t[:, env_ids]
+    return raw_t[env_ids]
+
+
+def _extract_latest_obs_frame_term_major(
+    obs_b: torch.Tensor,
+    *,
+    term_dims: tuple[int, ...] = _OBS_TERM_DIMS_DEFAULT,
+) -> torch.Tensor | None:
+    """Extract only the newest 93-D frame from ``(B, H*93)`` term-major, ``(B, 93)``, or ``(H, B, 93)``."""
+    frame_dim = sum(term_dims)
+    if obs_b.ndim == 3 and obs_b.shape[-1] == frame_dim and obs_b.shape[0] >= 1:
+        return obs_b[-1]
+    if obs_b.ndim != 2:
+        return None
+    width = int(obs_b.shape[1])
+    if width == frame_dim:
+        return obs_b
+    if width < frame_dim or (width % frame_dim) != 0:
+        return None
+    h_len = width // frame_dim
+    parts: list[torch.Tensor] = []
+    off = 0
+    for dim in term_dims:
+        blk = h_len * dim
+        parts.append(obs_b[:, off + (h_len - 1) * dim : off + blk])
+        off += blk
+    return torch.cat(parts, dim=-1)
+
+
+def _shift_obs_hist_term_major(
+    obs_hist: torch.Tensor,
+    obs_new: torch.Tensor,
+    *,
+    term_dims: tuple[int, ...] = _OBS_TERM_DIMS_DEFAULT,
+) -> torch.Tensor:
+    """Drop the oldest frame and append ``obs_new (B, 93)`` matching ``compiled._shift_obs_hist``."""
+    if obs_hist.ndim == 3:
+        return torch.cat([obs_hist[1:], obs_new.unsqueeze(0)], dim=0)
+    frame_dim = sum(term_dims)
+    h_len = int(obs_hist.shape[1]) // frame_dim
+    if h_len <= 1:
+        return obs_new
+    chunks: list[torch.Tensor] = []
+    hist_off = 0
+    obs_off = 0
+    for dim in term_dims:
+        blk = h_len * dim
+        chunks.append(obs_hist[:, hist_off + dim : hist_off + blk])
+        chunks.append(obs_new[:, obs_off : obs_off + dim])
+        hist_off += blk
+        obs_off += dim
+    return torch.cat(chunks, dim=-1)
+
+
+def _parse_forcerange_limits(fr: torch.Tensor, env_ids: torch.Tensor) -> torch.Tensor | None:
+    """Extract positive per-actuator force limit magnitude from MuJoCo ``actuator_forcerange``."""
+    if fr.ndim == 2:
+        return fr.abs().amax(dim=-1)
+    if fr.ndim == 3 and fr.shape[0] == 1:
+        return fr[0].abs().amax(dim=-1)
+    if fr.ndim == 3:
+        return fr[env_ids].abs().amax(dim=-1)
+    return None
+
+
+def _resolve_active_u1_meta(
+    sb: RolloutStartBatch,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Return ``(eff_t1, eff_s1)`` falling back to ``sb.plan['t1_dur']`` / ``sb.plan['stop_flag_1']``."""
+    eff_t1 = sb.active_u1_t_dur if sb.active_u1_t_dur is not None else sb.plan.get("t1_dur")
+    eff_s1 = sb.active_stop_1 if sb.active_stop_1 is not None else sb.plan.get("stop_flag_1")
+    return eff_t1, eff_s1
 
 
 class RealSimRolloutBackend(RolloutBackend):
@@ -1188,6 +1297,8 @@ class RealSimRolloutBackend(RolloutBackend):
         policy: nn.Module | None = None,
         *,
         target_critic: nn.Module | None = None,
+        heads: Any = None,
+        state_spec: Any = None,
         gamma: float = 0.99,
         dt: float = 0.02,
         default_ds_hold_s: float = 0.60,
@@ -1203,6 +1314,8 @@ class RealSimRolloutBackend(RolloutBackend):
         self.env = env
         self.policy = policy
         self.target_critic = target_critic
+        self.heads = heads
+        self.state_spec = state_spec
         self.gamma = float(gamma)
         self.dt = float(dt)
         self.default_ds_hold_s = float(default_ds_hold_s)
@@ -1212,7 +1325,12 @@ class RealSimRolloutBackend(RolloutBackend):
         self.command_name = str(command_name)
 
         self._frozen_modules: list[tuple[str, nn.Module]] = []
-        for mod_name, mod in (("policy", policy), ("target_critic", target_critic)):
+        for mod_name, mod in (
+            ("policy", policy),
+            ("target_critic", target_critic),
+            ("heads", heads),
+            ("state_spec", state_spec),
+        ):
             if isinstance(mod, nn.Module):
                 freeze_module(mod)
                 self._frozen_modules.append((mod_name, mod))
@@ -1255,6 +1373,21 @@ class RealSimRolloutBackend(RolloutBackend):
         fallback_plan: Mapping[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if cmd_term is not None:
+            # Native FootstepWalkCommand helper returning 8-tuple:
+            # (p_l, cos_l, sin_l, psi_l, p_r, cos_r, sin_r, psi_r).
+            live_fn = getattr(cmd_term, "_live_sole_poses_local_w", None)
+            if callable(live_fn):
+                res8 = live_fn()
+                if isinstance(res8, tuple) and len(res8) == 8:
+                    p_l, _cl, _sl, psi_l, p_r, _cr, _sr, psi_r = res8
+                    if p_l.shape[0] != env_ids.shape[0]:
+                        return (
+                            p_l[env_ids].detach(),
+                            psi_l[env_ids].detach(),
+                            p_r[env_ids].detach(),
+                            psi_r[env_ids].detach(),
+                        )
+                    return p_l.detach(), psi_l.detach(), p_r.detach(), psi_r.detach()
             for attr in ("_read_sole_poses_origin_free", "read_sole_poses_origin_free", "_foot_sole_poses"):
                 fn = getattr(cmd_term, attr, None)
                 if callable(fn):
@@ -1262,15 +1395,20 @@ class RealSimRolloutBackend(RolloutBackend):
                     if isinstance(res, tuple) and len(res) == 4:
                         p_l, psi_l, p_r, psi_r = res
                         if p_l.shape[0] != env_ids.shape[0]:
-                            return p_l[env_ids], psi_l[env_ids], p_r[env_ids], psi_r[env_ids]
-                        return p_l, psi_l, p_r, psi_r
-        # Fallback from robot body pose tensor if available.
+                            return (
+                                p_l[env_ids].detach(),
+                                psi_l[env_ids].detach(),
+                                p_r[env_ids].detach(),
+                                psi_r[env_ids].detach(),
+                            )
+                        return p_l.detach(), psi_l.detach(), p_r.detach(), psi_r.detach()
+        # Fallback from robot body pose tensor if available (never use `'robot' in scene`).
         scene = getattr(self.env, "scene", None)
-        if scene is not None and "robot" in scene:
+        robot = _get_scene_robot(scene)
+        if robot is not None:
             from supermimic.kinematics.rotations import heading_yaw, quat_apply
             from supermimic.planner.types import SOLE_CENTER_OFFSET
 
-            robot = scene["robot"]
             bnames = list(robot.body_names)
             l_name = next((n for n in ("left_ankle_roll_link", "left_foot_link") if n in bnames), None)
             r_name = next((n for n in ("right_ankle_roll_link", "right_foot_link") if n in bnames), None)
@@ -1293,6 +1431,148 @@ class RealSimRolloutBackend(RolloutBackend):
         p1 = fallback_plan.get("p1_w", p0)
         psi1 = fallback_plan.get("psi1_w", psi0)
         return p0.detach(), psi0.detach(), p1.detach(), psi1.detach()
+
+    def _read_live_torque_ratio(
+        self,
+        scene: Any,
+        env_ids: torch.Tensor,
+        *,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """Probe ``actuator_force`` first (native ``mjlab``), then ``applied_torque`` / ``sim.data``."""
+        sim = getattr(self.env, "sim", None)
+        sim_model = getattr(sim, "model", None)
+        fr_raw = getattr(sim_model, "actuator_forcerange", None)
+
+        robot = _get_scene_robot(scene)
+        if robot is not None:
+            rdata = getattr(robot, "data", None)
+            tau_raw = getattr(rdata, "actuator_force", None)
+            if tau_raw is None:
+                tau_raw = getattr(rdata, "applied_torque", None)
+            if tau_raw is not None:
+                tau = tau_raw[:][env_ids]
+                lim: torch.Tensor | None = None
+                lim_raw = getattr(rdata, "joint_effort_limits", None)
+                if lim_raw is not None:
+                    lim_all = lim_raw[:]
+                    lim = lim_all[env_ids] if lim_all.ndim >= 2 else lim_all
+                elif fr_raw is not None:
+                    lim = _parse_forcerange_limits(fr_raw[:], env_ids)
+                if lim is not None and lim.shape[-1] == tau.shape[-1]:
+                    lim_t = lim.to(device=tau.device, dtype=tau.dtype)
+                    ratios = torch.where(
+                        lim_t > 1.0e-6,
+                        tau.abs() / lim_t.clamp_min(1.0e-6),
+                        torch.zeros_like(tau),
+                    )
+                    return ratios.amax(dim=-1).to(device=device, dtype=torch.float32)
+
+        sim_data = getattr(sim, "data", None)
+        af_raw = getattr(sim_data, "actuator_force", None)
+        if af_raw is not None and fr_raw is not None:
+            tau = af_raw[:][env_ids]
+            lim = _parse_forcerange_limits(fr_raw[:], env_ids)
+            if lim is not None and lim.shape[-1] == tau.shape[-1]:
+                lim_t = lim.to(device=tau.device, dtype=tau.dtype)
+                ratios = torch.where(
+                    lim_t > 1.0e-6,
+                    tau.abs() / lim_t.clamp_min(1.0e-6),
+                    torch.zeros_like(tau),
+                )
+                return ratios.amax(dim=-1).to(device=device, dtype=torch.float32)
+        return None
+
+    def _compute_e_step_priv_from_heads(
+        self,
+        state_b: torch.Tensor,
+        targets_b: Any,
+        *,
+        prev_action: torch.Tensor,
+        prev_prev_action: torch.Tensor,
+        xi_b: torch.Tensor,
+        fallback: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute privileged ``e_step_priv`` via frozen ``self.heads`` (falls back when unset)."""
+        if self.heads is None:
+            return fallback.detach()
+        err_fn = getattr(self.heads, "footstep_error_features", None)
+        if not callable(err_fn):
+            return fallback.detach()
+
+        import inspect
+
+        q0 = getattr(self.heads, "default_joint_pos", None)
+        h_dev = q0.device if isinstance(q0, torch.Tensor) else state_b.device
+        s_h = state_b.to(device=h_dev, dtype=torch.float32)
+
+        def _mv_targets(tgt: Any, target_dev: torch.device) -> Any:
+            if not hasattr(tgt, "__dataclass_fields__"):
+                return tgt
+            vals = {}
+            for fname in tgt.__dataclass_fields__:
+                fv = getattr(tgt, fname)
+                vals[fname] = fv.to(device=target_dev) if isinstance(fv, torch.Tensor) else fv
+            return type(tgt)(**vals)
+
+        tgt_h = _mv_targets(targets_b, h_dev)
+        sig_params = inspect.signature(err_fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        kw: dict[str, Any] = {}
+        if has_var_kw or "stand_pelvis_z" in sig_params:
+            kw["stand_pelvis_z"] = self.stand_pelvis_z
+        if has_var_kw or "prev_action" in sig_params:
+            kw["prev_action"] = prev_action.to(device=h_dev, dtype=torch.float32)
+        if has_var_kw or "prev_prev_action" in sig_params:
+            kw["prev_prev_action"] = prev_prev_action.to(device=h_dev, dtype=torch.float32)
+        if (has_var_kw or "roughness_amp" in sig_params) and xi_b.shape[-1] >= 6:
+            kw["roughness_amp"] = xi_b[:, 5].to(device=h_dev, dtype=torch.float32)
+
+        return err_fn(s_h, tgt_h, **kw).detach().to(device=fallback.device, dtype=torch.float32)
+
+    def _eval_target_critic_vh(
+        self,
+        final_state: torch.Tensor,
+        g_final: torch.Tensor,
+        xi_b: torch.Tensor,
+        final_e_step_priv: torch.Tensor,
+        *,
+        out_device: torch.device,
+    ) -> torch.Tensor:
+        """Evaluate frozen twin ``target_critic`` ``min(v1, v2)`` matching WM closed-loop rollout."""
+        bsz = int(final_state.shape[0])
+        if self.target_critic is None or (self.state_spec is None and self.heads is None):
+            return torch.zeros((bsz,), device=out_device, dtype=torch.float32)
+
+        tc = self.target_critic
+        first_p = next(tc.parameters(), None) if isinstance(tc, nn.Module) else None
+        tc_dev = first_p.device if first_p is not None else out_device
+
+        spec = self.state_spec
+        if spec is None:
+            from supermimic.world_model.state_spec import OMNI_XI_DIM, StateSpec, StateSpecCfg
+
+            spec = StateSpec(
+                StateSpecCfg(omni_walk=(int(xi_b.shape[-1]) == OMNI_XI_DIM)), device=tc_dev
+            )
+
+        spec_off = getattr(spec, "xi_offset", None)
+        spec_dev = spec_off.device if isinstance(spec_off, torch.Tensor) else tc_dev
+        feat_h = spec.canonical(final_state.to(device=spec_dev, dtype=torch.float32)).to(
+            device=tc_dev, dtype=torch.float32
+        )
+        xi_norm = spec.normalize_xi(xi_b.to(device=spec_dev, dtype=torch.float32)).to(
+            device=tc_dev, dtype=torch.float32
+        )
+        g_tc = g_final.to(device=tc_dev, dtype=torch.float32)
+        e_tc = final_e_step_priv.to(device=tc_dev, dtype=torch.float32)
+
+        if hasattr(tc, "forward_both"):
+            v1, v2 = tc.forward_both(feat_h, g_tc, xi_norm, e_tc)
+            v_h = torch.minimum(v1, v2)
+        else:
+            v_h = tc(feat_h, g_tc, xi_norm, e_tc)
+        return v_h.reshape(bsz).detach().to(device=out_device, dtype=torch.float32)
 
     @torch.no_grad()
     def _eval_env_chunk(
@@ -1336,23 +1616,44 @@ class RealSimRolloutBackend(RolloutBackend):
             stand_pelvis_z=self.stand_pelvis_z,
         )
 
-        # Mirror initialized plan into command term so env rewards/terminations see the exact queue.
-        if cmd_term is not None and isinstance(getattr(cmd_term, "plan", None), dict):
-            for k, v in q_plan.items():
-                if k in cmd_term.plan and isinstance(v, torch.Tensor):
-                    cmd_term.plan[k][env_ids] = v.to(
-                        device=cmd_term.plan[k].device, dtype=cmd_term.plan[k].dtype
-                    )
+        # Mirror initialized plan into command term and clear step caches so rewards/terminations stay aligned.
+        _sync_plan_to_cmd_term(cmd_term, q_plan, env_ids)
 
         obs_hist = sb.obs_hist.to(device=env_dev).clone()
+        xi_env = sb.xi.to(device=env_dev, dtype=torch.float32)
+        a_prev = sb.prev_action.to(device=env_dev, dtype=torch.float32).clone()
+        a_prev_prev = (
+            a_prev.clone()
+            if sb.prev_prev_action is None
+            else sb.prev_prev_action.to(device=env_dev, dtype=torch.float32).clone()
+        )
+        start_state_env = sb.state.to(device=env_dev, dtype=torch.float32)
+        start_e_step_priv = self._compute_e_step_priv_from_heads(
+            start_state_env,
+            footstep_plan_to_targets(q_plan),
+            prev_action=a_prev,
+            prev_prev_action=a_prev_prev,
+            xi_b=xi_env,
+            fallback=sb.e_step_priv,
+        )
+
+        # Lazily fetch canonical OBS_TERMS tuple without forcing top-level mjlab import.
+        try:
+            from supermimic.world_model.heads import OBS_TERMS as _HEADS_OBS_TERMS
+
+            term_dims = tuple(int(d) for _, d in _HEADS_OBS_TERMS)
+        except ImportError:
+            term_dims = _OBS_TERM_DIMS_DEFAULT
+
         num_env_total = int(getattr(self.env, "num_envs", bsz))
         act_dim = int(sb.prev_action.shape[-1])
         full_action = torch.zeros((num_env_total, act_dim), device=env_dev, dtype=torch.float32)
 
         sim_return = torch.zeros((bsz,), device=env_dev, dtype=torch.float32)
+        rew_sum = torch.zeros((bsz,), device=env_dev, dtype=torch.float32)
         alive = torch.ones((bsz,), device=env_dev, dtype=torch.float32)
         surv_sum = torch.zeros((bsz,), device=env_dev, dtype=torch.float32)
-        peak_tilt = _extract_tilt_rad_from_state(sb.state.to(device=env_dev))
+        peak_tilt = _extract_tilt_rad_from_state(start_state_env)
         e_land_xy_sum = torch.zeros((bsz,), device=env_dev, dtype=torch.float32)
         e_land_yaw_sum = torch.zeros((bsz,), device=env_dev, dtype=torch.float32)
         td_count = torch.zeros((bsz,), device=env_dev, dtype=torch.float32)
@@ -1366,33 +1667,38 @@ class RealSimRolloutBackend(RolloutBackend):
         disc = 1.0
         assert self.policy is not None
 
+        def _encode_goal_from_live(plan_d: Mapping[str, torch.Tensor], pl: torch.Tensor, psil: torch.Tensor, pr: torch.Tensor, psir: torch.Tensor) -> tuple[Any, torch.Tensor]:
+            tgts = footstep_plan_to_targets(plan_d)
+            is_l = plan_d["mode"] == MODE_LEFT_SWING
+            pst = torch.where(is_l.unsqueeze(-1), pr, pl)
+            psist = torch.where(is_l, psir, psil)
+            g_enc = encode_g_step_torch(
+                mode=tgts.mode,
+                p_stance_w=pst,
+                psi_stance_w=psist,
+                p1_w=tgts.p1_w,
+                psi1_w=tgts.psi1_w,
+                phi=tgts.phi,
+                t_rem=tgts.t_rem,
+                p2_w=tgts.p2_w,
+                psi2_w=tgts.psi2_w,
+                stop_flag_2=tgts.stop_flag_2,
+                dz1_override=tgts.p1_w[:, 2] - tgts.p0_w[:, 2],
+            )
+            return tgts, g_enc
+
         for _ in range(horizon):
             cur_mode = q_plan["mode"]
             cur_phi = q_plan["phi"]
             cur_t1 = q_plan["t1_dur"].clamp_min(G1_STEP_T_MIN)
             cur_p1 = q_plan["p1_w"]
             cur_psi1 = q_plan["psi1_w"]
-            targets = footstep_plan_to_targets(q_plan)
-            is_l_sw = cur_mode == MODE_LEFT_SWING
-            p_st = torch.where(is_l_sw.unsqueeze(-1), p_r, p_l)
-            psi_st = torch.where(is_l_sw, psi_r, psi_l)
-            g_step = encode_g_step_torch(
-                mode=targets.mode,
-                p_stance_w=p_st,
-                psi_stance_w=psi_st,
-                p1_w=targets.p1_w,
-                psi1_w=targets.psi1_w,
-                phi=targets.phi,
-                t_rem=targets.t_rem,
-                p2_w=targets.p2_w,
-                psi2_w=targets.psi2_w,
-                stop_flag_2=targets.stop_flag_2,
-                dz1_override=targets.p1_w[:, 2] - targets.p0_w[:, 2],
-            )
+            _targets, g_step = _encode_goal_from_live(q_plan, p_l, psi_l, p_r, psi_r)
 
             act = self.policy(obs_hist, g_step)
+            act_f = act.to(device=env_dev, dtype=torch.float32)
             full_action.zero_()
-            full_action[env_ids] = act.to(dtype=full_action.dtype)
+            full_action[env_ids] = act_f
 
             step_res = self.env.step(full_action)
             if len(step_res) == 5:
@@ -1403,6 +1709,7 @@ class RealSimRolloutBackend(RolloutBackend):
             rew_b = rew[env_ids].to(device=env_dev, dtype=torch.float32)
             term_b = terminated[env_ids].to(device=env_dev, dtype=torch.bool)
             sim_return = sim_return + disc * alive * rew_b
+            rew_sum = rew_sum + alive * rew_b
             alive = torch.where(term_b, torch.zeros_like(alive), alive)
             surv_sum = surv_sum + alive
             disc *= self.gamma
@@ -1411,7 +1718,7 @@ class RealSimRolloutBackend(RolloutBackend):
             p_l, psi_l, p_r, psi_r = self._read_live_soles(cmd_term, env_ids, q_plan)
 
             tilt_t = _extract_tilt_rad_from_state(s_next)
-            peak_tilt = torch.maximum(peak_tilt, tilt_t)
+            peak_tilt = torch.maximum(peak_tilt, tilt_t * alive)
 
             # Stance foot slip estimate from sole XY displacement over alive ticks.
             dl = (p_l[:, :2] - prev_p_l[:, :2]).norm(dim=-1)
@@ -1427,7 +1734,7 @@ class RealSimRolloutBackend(RolloutBackend):
             # Pre-pop touchdown error when swing reaches phi_next >= 1.0 - 1e-6.
             is_sw = cur_mode != MODE_DS_STOP
             phi_next = cur_phi + self.dt / cur_t1
-            td_mask = is_sw & (phi_next >= 1.0 - 1.0e-6) & (alive > 0.5)
+            td_mask = is_sw & (phi_next >= 1.0 - 1e-6) & (alive > 0.5)
             sw_xy = torch.where((cur_mode == MODE_LEFT_SWING).unsqueeze(-1), p_l[:, :2], p_r[:, :2])
             sw_psi = torch.where(cur_mode == MODE_LEFT_SWING, psi_l, psi_r)
             exy = (sw_xy - cur_p1[:, :2]).norm(dim=-1)
@@ -1446,14 +1753,12 @@ class RealSimRolloutBackend(RolloutBackend):
             e_dcm_sum = e_dcm_sum + e_dcm_t
             e_dcm_td_sum = e_dcm_td_sum + e_dcm_t * td_f
 
-            # Optional torque ratio from robot actuator telemetry when exposed.
-            scene = getattr(self.env, "scene", None)
-            if scene is not None and "robot" in scene:
-                rdata = scene["robot"].data
-                if hasattr(rdata, "applied_torque") and hasattr(rdata, "joint_effort_limits"):
-                    lim = rdata.joint_effort_limits[env_ids].clamp_min(1.0e-3)
-                    tr = (rdata.applied_torque[env_ids].abs() / lim).amax(dim=-1)
-                    max_trq = torch.maximum(max_trq, tr.to(dtype=torch.float32) * alive)
+            # Optional torque ratio (probes actuator_force first, never `'robot' in scene`).
+            tr = self._read_live_torque_ratio(
+                getattr(self.env, "scene", None), env_ids, device=env_dev
+            )
+            if tr is not None:
+                max_trq = torch.maximum(max_trq, tr * alive)
 
             # Advance closed-loop external K=4 queue with real sim live sole poses.
             q_plan = step_footstep_plan_queue_closed_loop(
@@ -1466,25 +1771,52 @@ class RealSimRolloutBackend(RolloutBackend):
                 stand_pelvis_z=self.stand_pelvis_z,
                 default_ds_hold_s=self.default_ds_hold_s,
             )
-            if cmd_term is not None and isinstance(getattr(cmd_term, "plan", None), dict):
-                for k, v in q_plan.items():
-                    if k in cmd_term.plan and isinstance(v, torch.Tensor):
-                        cmd_term.plan[k][env_ids] = v.to(
-                            device=cmd_term.plan[k].device, dtype=cmd_term.plan[k].dtype
-                        )
+            _sync_plan_to_cmd_term(cmd_term, q_plan, env_ids)
 
+            # Shift obs_hist by appending ONLY the newest 93-D frame (never overwrite prior history
+            # with stale env.observation_manager ring buffer frames from earlier candidates!).
+            new_frame: torch.Tensor | None = None
             try:
                 obs_next_b = _extract_policy_obs_from_env_obs(next_obs, env_ids)
-                if obs_next_b.shape[-1] == obs_hist.shape[-1]:
-                    obs_hist = obs_next_b.to(device=env_dev, dtype=obs_hist.dtype)
-            except (TypeError, KeyError, IndexError):
-                pass
+                new_frame = _extract_latest_obs_frame_term_major(obs_next_b, term_dims=term_dims)
+            except (TypeError, KeyError, IndexError, ValueError):
+                new_frame = None
+            if new_frame is None and self.heads is not None:
+                q0 = getattr(self.heads, "default_joint_pos", None)
+                if isinstance(q0, torch.Tensor):
+                    from supermimic.world_model.heads import analytic_observation
 
-        final_state = sio.read()[env_ids].to(device=dev, dtype=torch.float32)
+                    new_frame = analytic_observation(
+                        s_next, act_f, xi_env, q0.to(device=env_dev, dtype=torch.float32)
+                    )
+            if new_frame is not None:
+                obs_hist = _shift_obs_hist_term_major(
+                    obs_hist,
+                    new_frame.to(device=env_dev, dtype=obs_hist.dtype),
+                    term_dims=term_dims,
+                )
+
+            a_prev_prev = a_prev
+            a_prev = act_f
+
+        final_state_env = sio.read()[env_ids].to(device=env_dev, dtype=torch.float32)
+        final_state = final_state_env.to(device=dev, dtype=torch.float32)
+        final_targets, g_final = _encode_goal_from_live(q_plan, p_l, psi_l, p_r, psi_r)
+        final_e_step_priv = self._compute_e_step_priv_from_heads(
+            final_state_env,
+            final_targets,
+            prev_action=a_prev,
+            prev_prev_action=a_prev_prev,
+            xi_b=xi_env,
+            fallback=sb.e_step_priv,
+        )
         td_denom = td_count.clamp_min(1.0)
         sim_ret_d = sim_return.to(device=dev)
+        rew_mean_d = (rew_sum / float(horizon)).to(device=dev)
         surv_final_d = alive.to(device=dev)
-        v_h_d = torch.zeros((bsz,), device=dev, dtype=torch.float32)
+        v_h_d = self._eval_target_critic_vh(
+            final_state_env, g_final, xi_env, final_e_step_priv, out_device=dev
+        )
         disc_v_h_d = (self.gamma**horizon) * surv_final_d * v_h_d
         raw = {
             "wm_return": sim_ret_d,
@@ -1495,7 +1827,7 @@ class RealSimRolloutBackend(RolloutBackend):
             "v_h": v_h_d,
             "discounted_v_h": disc_v_h_d,
             "total_return": sim_ret_d + disc_v_h_d,
-            "rew_mean": sim_ret_d / float(horizon),
+            "rew_mean": rew_mean_d,
             "fall_prob": (1.0 - surv_final_d).clamp(0.0, 1.0),
             "e_land_xy": torch.where(has_td, e_land_xy_sum / td_denom, torch.zeros_like(td_count)).to(
                 device=dev
@@ -1516,8 +1848,8 @@ class RealSimRolloutBackend(RolloutBackend):
                 "queue_len", torch.zeros((bsz,), device=env_dev, dtype=torch.int64)
             ).to(device=dev),
             "final_state": final_state,
-            "final_e_step_priv": sb.e_step_priv.detach(),
-            "start_e_step_priv": sb.e_step_priv.detach(),
+            "final_e_step_priv": final_e_step_priv,
+            "start_e_step_priv": start_e_step_priv,
             "final_sole_l_xy": p_l[:, :2].to(device=dev),
             "final_sole_r_xy": p_r[:, :2].to(device=dev),
             "final_sole_l_yaw": psi_l.to(device=dev),
@@ -3724,9 +4056,14 @@ def _compute_multimodal_diagnostics(
     path_waypoints: torch.Tensor,
     obs_tubes: torch.Tensor,
     cfg: FootstepSamplerRLCfg,
+    *,
+    num_modes: int = SAMPLER_NUM_MODES,
+    horizon_steps: int = SAMPLER_HORIZON_STEPS,
 ) -> dict[str, float]:
     """Compute effective mode perplexity and bilateral obstacle bifurcation rate."""
-    params = decode_sampler_dist_params(actor_raw, cfg)
+    params = decode_sampler_dist_params(
+        actor_raw, cfg, num_modes=int(num_modes), horizon_steps=int(horizon_steps)
+    )
     pi_probs = torch.softmax(params.pi_logits, dim=-1)  # (B, M)
     log_pi = F.log_softmax(params.pi_logits, dim=-1)
     pi_ent_mean = float((-(pi_probs * log_pi).sum(dim=-1)).mean().item())
@@ -4057,13 +4394,14 @@ class SamplerRLTrainer:
             actor_raw = self.actor.forward_raw(obs, path, tubes, apply_xi_aug=False)
             ref_raw = self.ref_actor.forward_raw(obs, path, tubes, apply_xi_aug=False)
 
+            eff_t1, eff_s1 = _resolve_active_u1_meta(sb)
             action = sample_hybrid_action(
                 actor_raw,
                 obs,
                 deterministic=deterministic,
                 cfg=self.cfg,
-                active_u1_t_dur=sb.active_u1_t_dur,
-                active_stop_1=sb.active_stop_1,
+                active_u1_t_dur=eff_t1,
+                active_stop_1=eff_s1,
                 phi_lock_threshold=self.cfg.phi_lock_threshold,
                 generator=generator,
                 num_modes=self.actor.num_modes,
@@ -4078,7 +4416,7 @@ class SamplerRLTrainer:
                 obs,
                 cfg=self.cfg,
                 phi=action.phi,
-                active_stop_1=sb.active_stop_1,
+                active_stop_1=eff_s1,
                 phi_lock_threshold=self.cfg.phi_lock_threshold,
                 stop_mask_mode=self.cfg.kl_stop_mask_mode,
                 num_modes=self.actor.num_modes,
@@ -4105,7 +4443,15 @@ class SamplerRLTrainer:
             value = self.critic(obs, path, tubes, sb.state, sb.xi, sb.e_step_priv)
 
             # Anti-collapse & safety diagnostics.
-            mm_diag = _compute_multimodal_diagnostics(actor_raw, obs, path, tubes, self.cfg)
+            mm_diag = _compute_multimodal_diagnostics(
+                actor_raw,
+                obs,
+                path,
+                tubes,
+                self.cfg,
+                num_modes=self.actor.num_modes,
+                horizon_steps=self.actor.horizon_steps,
+            )
             tilt_thr_rad = math.radians(float(self.cfg.max_tilt_warn_deg))
             peak_tilt = rollout_out["peak_tilt_rad"].to(dtype=torch.float32)
             fall_prob = rollout_out["fall_prob"].to(dtype=torch.float32)
@@ -4147,7 +4493,7 @@ class SamplerRLTrainer:
             value=value.detach(),
             done=None,
             next_value=None,
-            active_stop_1=None if sb.active_stop_1 is None else sb.active_stop_1.detach(),
+            active_stop_1=None if eff_s1 is None else eff_s1.detach(),
             replan_mask=None if sb.replan_mask is None else sb.replan_mask.detach(),
             reward_breakdown=breakdown,
             rollout_out=rollout_out,
@@ -4278,7 +4624,9 @@ class SamplerRLTrainer:
             "critic_grad_norm",
         )
         acc = {k: 0.0 for k in acc_keys}
-        n_updates = 0
+        critic_metric_keys = frozenset(("critic_loss", "critic_grad_norm"))
+        n_actor_updates = 0
+        n_critic_updates = 0
         epochs_ran = 0
         early_stopped = False
 
@@ -4427,31 +4775,33 @@ class SamplerRLTrainer:
                     cg_norm = 0.0
                 self.critic_opt.step()
 
-                acc["actor_loss"] += float(actor_loss.detach().item())
-                acc["policy_loss"] += float(pol_loss.detach().item())
-                acc["kl_loss"] += float(kl_loss.detach().item())
-                acc["ent_loss"] += float(ent_loss.detach().item())
                 acc["critic_loss"] += float(c_loss_raw.detach().item())
-                acc["approx_kl"] += approx_kl_val
-                acc["clip_frac"] += clip_frac_val
-                acc["kl_bc_total"] += float(kl_mean.detach().item())
-                acc["kl_pi"] += float(((kl_d["kl_pi"] * rm_m).sum() / denom).detach().item())
-                acc["kl_cont"] += float(((kl_d["kl_cont"] * rm_m).sum() / denom).detach().item())
-                acc["kl_stop"] += float(((kl_d["kl_stop"] * rm_m).sum() / denom).detach().item())
-                acc["kl_first_swing"] += float(
-                    ((kl_d["kl_first_swing"] * rm_m).sum() / denom).detach().item()
-                )
-                acc["ent_pi"] += float(((ev.ent_pi * rm_m).sum() / denom).detach().item())
-                acc["ent_cont"] += float(((ev.ent_cont * rm_m).sum() / denom).detach().item())
-                acc["ent_stop"] += float(((ev.ent_stop * rm_m).sum() / denom).detach().item())
-                acc["ent_first_swing"] += float(
-                    ((ev.ent_first_swing * rm_m).sum() / denom).detach().item()
-                )
-                acc["actor_grad_norm"] += ag_norm
                 acc["critic_grad_norm"] += cg_norm
-                n_updates += 1
-                ep_kl_sum += approx_kl_val
-                ep_mb_cnt += 1
+                n_critic_updates += 1
+                if has_act:
+                    acc["actor_loss"] += float(actor_loss.detach().item())
+                    acc["policy_loss"] += float(pol_loss.detach().item())
+                    acc["kl_loss"] += float(kl_loss.detach().item())
+                    acc["ent_loss"] += float(ent_loss.detach().item())
+                    acc["approx_kl"] += approx_kl_val
+                    acc["clip_frac"] += clip_frac_val
+                    acc["kl_bc_total"] += float(kl_mean.detach().item())
+                    acc["kl_pi"] += float(((kl_d["kl_pi"] * rm_m).sum() / denom).detach().item())
+                    acc["kl_cont"] += float(((kl_d["kl_cont"] * rm_m).sum() / denom).detach().item())
+                    acc["kl_stop"] += float(((kl_d["kl_stop"] * rm_m).sum() / denom).detach().item())
+                    acc["kl_first_swing"] += float(
+                        ((kl_d["kl_first_swing"] * rm_m).sum() / denom).detach().item()
+                    )
+                    acc["ent_pi"] += float(((ev.ent_pi * rm_m).sum() / denom).detach().item())
+                    acc["ent_cont"] += float(((ev.ent_cont * rm_m).sum() / denom).detach().item())
+                    acc["ent_stop"] += float(((ev.ent_stop * rm_m).sum() / denom).detach().item())
+                    acc["ent_first_swing"] += float(
+                        ((ev.ent_first_swing * rm_m).sum() / denom).detach().item()
+                    )
+                    acc["actor_grad_norm"] += ag_norm
+                    n_actor_updates += 1
+                    ep_kl_sum += approx_kl_val
+                    ep_mb_cnt += 1
 
             epochs_ran += 1
             if (
@@ -4463,8 +4813,12 @@ class SamplerRLTrainer:
                 early_stopped = True
                 break
 
-        denom_u = float(max(1, n_updates))
-        metrics = {k: v / denom_u for k, v in acc.items()}
+        denom_actor = float(max(1, n_actor_updates))
+        denom_critic = float(max(1, n_critic_updates))
+        metrics = {
+            k: v / (denom_critic if k in critic_metric_keys else denom_actor)
+            for k, v in acc.items()
+        }
         metrics["step"] = float(self.step + 1)
         metrics["epochs_ran"] = float(epochs_ran)
         metrics["early_stopped_kl"] = 1.0 if early_stopped else 0.0
@@ -4477,7 +4831,8 @@ class SamplerRLTrainer:
         metrics["active_frac"] = active_count / float(n_total)
 
         self.step += 1
-        self._adapt_kl_weight(metrics["kl_bc_total"])
+        if n_actor_updates > 0:
+            self._adapt_kl_weight(metrics["kl_bc_total"])
         metrics["w_kl_bc"] = float(self.w_kl_bc)
         return metrics
 
@@ -4550,6 +4905,7 @@ class SamplerRLTrainer:
         wm_ret_mat: list[torch.Tensor] = []
         sim_ret_mat: list[torch.Tensor] = []
 
+        eff_t1, eff_s1 = _resolve_active_u1_meta(sb)
         use_det_modes = bool(deterministic_modes) and (m_cand == self.actor.num_modes)
         for c_idx in range(m_cand):
             act_c = sample_hybrid_action(
@@ -4558,8 +4914,8 @@ class SamplerRLTrainer:
                 deterministic=use_det_modes,
                 forced_mode_idx=c_idx if use_det_modes else None,
                 cfg=self.cfg,
-                active_u1_t_dur=sb.active_u1_t_dur,
-                active_stop_1=sb.active_stop_1,
+                active_u1_t_dur=eff_t1,
+                active_stop_1=eff_s1,
                 phi_lock_threshold=self.cfg.phi_lock_threshold,
                 generator=generator,
                 num_modes=self.actor.num_modes,
