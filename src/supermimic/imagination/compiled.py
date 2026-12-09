@@ -171,19 +171,19 @@ def _call_footstep_reward(
     t1_dur: torch.Tensor | None = None,
     imag_reward_min: float | None = None,
 ) -> dict[str, torch.Tensor]:
-    kw: dict[str, Any] = dict(
-        mode=mode,
-        p0_w=p0_w,
-        psi0_w=psi0_w,
-        p1_w=p1_w,
-        psi1_w=psi1_w,
-        phi=phi,
-        p2_w=p2_w,
-        stop_flag_2=stop_flag_2,
-        t2_dur=t2_dur,
-        prev_prev_action=prev_prev_action,
-        roughness_amp=roughness_amp,
-    )
+    kw: dict[str, Any] = {
+        "mode": mode,
+        "p0_w": p0_w,
+        "psi0_w": psi0_w,
+        "p1_w": p1_w,
+        "psi1_w": psi1_w,
+        "phi": phi,
+        "p2_w": p2_w,
+        "stop_flag_2": stop_flag_2,
+        "t2_dur": t2_dur,
+        "prev_prev_action": prev_prev_action,
+        "roughness_amp": roughness_amp,
+    }
     if "stop_flag_1" in _FS_REW_PARAMS:
         kw["stop_flag_1"] = stop_flag_1
     if "t1_dur" in _FS_REW_PARAMS:
@@ -205,11 +205,11 @@ def call_footstep_error_features(
     prev_prev_action: torch.Tensor | None = None,
     roughness_amp: torch.Tensor | float | None = None,
 ) -> torch.Tensor:
-    kw: dict[str, Any] = dict(
-        stand_pelvis_z=stand_pelvis_z,
-        bodies=bodies,
-        ankle_poses=ankle_poses,
-    )
+    kw: dict[str, Any] = {
+        "stand_pelvis_z": stand_pelvis_z,
+        "bodies": bodies,
+        "ankle_poses": ankle_poses,
+    }
     if "prev_action" in _FS_ERR_PARAMS:
         kw["prev_action"] = prev_action
     if "prev_prev_action" in _FS_ERR_PARAMS:
@@ -983,19 +983,19 @@ class ImagStep:
             ankle_poses=ankle_poses,
         )
         obs_clean = analytic_observation(s_next, a, xi, self.q0)
-        tgt_kw: dict[str, Any] = dict(
-            mode=mode_n,
-            p0_w=p0_n,
-            psi0_w=psi0_n,
-            p1_w=p1_n,
-            psi1_w=psi1_n,
-            phi=phi_n,
-            t_rem=trem_n,
-            p2_w=p2_n,
-            psi2_w=psi2_n,
-            stop_flag_2=stop2_n,
-            t2_dur=t2_n,
-        )
+        tgt_kw: dict[str, Any] = {
+            "mode": mode_n,
+            "p0_w": p0_n,
+            "psi0_w": psi0_n,
+            "p1_w": p1_n,
+            "psi1_w": psi1_n,
+            "phi": phi_n,
+            "t_rem": trem_n,
+            "p2_w": p2_n,
+            "psi2_w": psi2_n,
+            "stop_flag_2": stop2_n,
+            "t2_dur": t2_n,
+        }
         if "stop_flag_1" in _FS_TARGET_FIELDS:
             tgt_kw["stop_flag_1"] = stop1_n
         if "t1_dur" in _FS_TARGET_FIELDS:

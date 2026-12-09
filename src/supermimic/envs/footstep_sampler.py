@@ -1655,25 +1655,25 @@ def init_plan_state_from_robot_state(
     stop_flag_2 = (is_ds | stop2).to(p0_w.dtype)
     retarget_done = torch.zeros(n, dtype=torch.bool, device=dev)
 
-    return dict(
-        mode=mode.to(torch.long),
-        p0_w=p0_w,
-        psi0_w=psi0_w,
-        p1_w=p1_w,
-        psi1_w=psi1_w,
-        p2_w=p2_w,
-        psi2_w=psi2_w,
-        phi=phi,
-        t1_dur=t1_dur,
-        t2_dur=t2_dur,
-        stop_flag_1=stop_flag_1,
-        stop_flag_2=stop_flag_2,
-        ds_hold_rem=ds_hold_rem,
-        retarget_done=retarget_done,
-        bout_type=bt2,
-        bout_rem=br2,
-        bout_cmd=bc2,
-    )
+    return {
+        "mode": mode.to(torch.long),
+        "p0_w": p0_w,
+        "psi0_w": psi0_w,
+        "p1_w": p1_w,
+        "psi1_w": psi1_w,
+        "p2_w": p2_w,
+        "psi2_w": psi2_w,
+        "phi": phi,
+        "t1_dur": t1_dur,
+        "t2_dur": t2_dur,
+        "stop_flag_1": stop_flag_1,
+        "stop_flag_2": stop_flag_2,
+        "ds_hold_rem": ds_hold_rem,
+        "retarget_done": retarget_done,
+        "bout_type": bt2,
+        "bout_rem": br2,
+        "bout_cmd": bc2,
+    }
 
 
 def _normalize_dt_tensor(
@@ -1768,50 +1768,50 @@ def _advance_plan_one_tick(
             dt_step, dt_pos_norm = _normalize_dt_tensor(dt, n, dev, phi.dtype)
             dt_pos = dt_pos_norm if _mask_inactive else None
         orig_plan: dict[str, torch.Tensor] | None = (
-            dict(
-                mode=mode,
-                p0_w=p0_w,
-                psi0_w=psi0_w,
-                p1_w=p1_w,
-                psi1_w=psi1_w,
-                p2_w=p2_w,
-                psi2_w=psi2_w,
-                phi=phi,
-                t1_dur=t1_dur,
-                t2_dur=t2_dur,
-                stop_flag_1=stop_flag_1,
-                stop_flag_2=stop_flag_2,
-                ds_hold_rem=ds_hold_rem,
-                retarget_done=retarget_done,
-                bout_type=bout_type,
-                bout_rem=bout_rem,
-                bout_cmd=bout_cmd,
-            )
+            {
+                "mode": mode,
+                "p0_w": p0_w,
+                "psi0_w": psi0_w,
+                "p1_w": p1_w,
+                "psi1_w": psi1_w,
+                "p2_w": p2_w,
+                "psi2_w": psi2_w,
+                "phi": phi,
+                "t1_dur": t1_dur,
+                "t2_dur": t2_dur,
+                "stop_flag_1": stop_flag_1,
+                "stop_flag_2": stop_flag_2,
+                "ds_hold_rem": ds_hold_rem,
+                "retarget_done": retarget_done,
+                "bout_type": bout_type,
+                "bout_rem": bout_rem,
+                "bout_cmd": bout_cmd,
+            }
             if dt_pos is not None
             else None
         )
     else:
         dt_f = float(dt)
         if not (dt_f > 0.0):
-            return dict(
-                mode=mode,
-                p0_w=p0_w,
-                psi0_w=psi0_w,
-                p1_w=p1_w,
-                psi1_w=psi1_w,
-                p2_w=p2_w,
-                psi2_w=psi2_w,
-                phi=phi,
-                t1_dur=t1_dur,
-                t2_dur=t2_dur,
-                stop_flag_1=stop_flag_1,
-                stop_flag_2=stop_flag_2,
-                ds_hold_rem=ds_hold_rem,
-                retarget_done=retarget_done,
-                bout_type=bout_type,
-                bout_rem=bout_rem,
-                bout_cmd=bout_cmd,
-            )
+            return {
+                "mode": mode,
+                "p0_w": p0_w,
+                "psi0_w": psi0_w,
+                "p1_w": p1_w,
+                "psi1_w": psi1_w,
+                "p2_w": p2_w,
+                "psi2_w": psi2_w,
+                "phi": phi,
+                "t1_dur": t1_dur,
+                "t2_dur": t2_dur,
+                "stop_flag_1": stop_flag_1,
+                "stop_flag_2": stop_flag_2,
+                "ds_hold_rem": ds_hold_rem,
+                "retarget_done": retarget_done,
+                "bout_type": bout_type,
+                "bout_rem": bout_rem,
+                "bout_cmd": bout_cmd,
+            }
         dt_step = dt_f
         dt_pos = None
         orig_plan = None
@@ -2047,25 +2047,25 @@ def _advance_plan_one_tick(
     bout_rem = torch.where(exit_ds, ex_br2, bout_rem)
     bout_cmd = torch.where(exit_ds.unsqueeze(-1), ex_bc2, bout_cmd)
 
-    out = dict(
-        mode=mode,
-        p0_w=p0_w,
-        psi0_w=psi0_w,
-        p1_w=p1_w,
-        psi1_w=psi1_w,
-        p2_w=p2_w,
-        psi2_w=psi2_w,
-        phi=phi.clamp(0.0, 1.0),
-        t1_dur=t1_dur,
-        t2_dur=t2_dur,
-        stop_flag_1=stop_flag_1,
-        stop_flag_2=stop_flag_2,
-        ds_hold_rem=ds_hold_rem,
-        retarget_done=retarget_done,
-        bout_type=bout_type,
-        bout_rem=bout_rem,
-        bout_cmd=bout_cmd,
-    )
+    out = {
+        "mode": mode,
+        "p0_w": p0_w,
+        "psi0_w": psi0_w,
+        "p1_w": p1_w,
+        "psi1_w": psi1_w,
+        "p2_w": p2_w,
+        "psi2_w": psi2_w,
+        "phi": phi.clamp(0.0, 1.0),
+        "t1_dur": t1_dur,
+        "t2_dur": t2_dur,
+        "stop_flag_1": stop_flag_1,
+        "stop_flag_2": stop_flag_2,
+        "ds_hold_rem": ds_hold_rem,
+        "retarget_done": retarget_done,
+        "bout_type": bout_type,
+        "bout_rem": bout_rem,
+        "bout_cmd": bout_cmd,
+    }
     if dt_pos is not None and orig_plan is not None:
         return {
             k: torch.where(dt_pos.unsqueeze(-1) if v.dim() == 2 else dt_pos, v, orig_plan[k])
@@ -3293,7 +3293,7 @@ def _get_open_loop_step_fn(use_retarget: bool, device_type: str, compile_mode: s
             os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/inductor_cache")
         mode = None if compile_mode == "default" else compile_mode
         compiled_fn = torch.compile(eager_fn, mode=mode, dynamic=False)
-    except Exception:
+    except Exception:  # noqa: BLE001 - torch.compile backends raise arbitrary compiler/runtime errors
         compiled_fn = eager_fn
     _COMPILED_OPEN_LOOP_STEP_CACHE[key] = compiled_fn
     return compiled_fn, eager_fn, key
@@ -3421,10 +3421,10 @@ def rollout_footstep_horizon(
 class FootstepWalkCommand(CommandTerm):
     """Procedural discrete 2-step footstep command term for ``ManagerBasedRlEnv`` (``footstep_walk=True``)."""
 
-    cfg: "FootstepWalkCommandCfg"
-    _env: "ManagerBasedRlEnv"
+    cfg: FootstepWalkCommandCfg
+    _env: ManagerBasedRlEnv
 
-    def __init__(self, cfg: "FootstepWalkCommandCfg", env: "ManagerBasedRlEnv"):
+    def __init__(self, cfg: FootstepWalkCommandCfg, env: ManagerBasedRlEnv):
         super().__init__(cfg, env)
         self.robot: Entity = env.scene[cfg.entity_name]
         self.robot_anchor_body_index = self.robot.body_names.index(cfg.anchor_body_name)
@@ -3484,25 +3484,25 @@ class FootstepWalkCommand(CommandTerm):
         self._sole_cache_refs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         self._sole_cache_vers: tuple[int, int, int] | None = None
 
-        self.plan: dict[str, torch.Tensor] = dict(
-            mode=torch.full((n,), MODE_DS_STOP, dtype=torch.long, device=dev),
-            p0_w=torch.zeros((n, 3), dtype=torch.float32, device=dev),
-            psi0_w=torch.zeros((n,), dtype=torch.float32, device=dev),
-            p1_w=torch.zeros((n, 3), dtype=torch.float32, device=dev),
-            psi1_w=torch.zeros((n,), dtype=torch.float32, device=dev),
-            p2_w=torch.zeros((n, 3), dtype=torch.float32, device=dev),
-            psi2_w=torch.zeros((n,), dtype=torch.float32, device=dev),
-            phi=torch.ones((n,), dtype=torch.float32, device=dev),
-            t1_dur=torch.full((n,), 0.42, dtype=torch.float32, device=dev),
-            t2_dur=torch.full((n,), 0.42, dtype=torch.float32, device=dev),
-            stop_flag_1=torch.ones((n,), dtype=torch.float32, device=dev),
-            stop_flag_2=torch.ones((n,), dtype=torch.float32, device=dev),
-            ds_hold_rem=torch.full((n,), 0.50, dtype=torch.float32, device=dev),
-            retarget_done=torch.zeros((n,), dtype=torch.bool, device=dev),
-            bout_type=torch.full((n,), BOUT_MIXED_RANDOM, dtype=torch.long, device=dev),
-            bout_rem=torch.zeros((n,), dtype=torch.long, device=dev),
-            bout_cmd=torch.zeros((n, 4), dtype=torch.float32, device=dev),
-        )
+        self.plan: dict[str, torch.Tensor] = {
+            "mode": torch.full((n,), MODE_DS_STOP, dtype=torch.long, device=dev),
+            "p0_w": torch.zeros((n, 3), dtype=torch.float32, device=dev),
+            "psi0_w": torch.zeros((n,), dtype=torch.float32, device=dev),
+            "p1_w": torch.zeros((n, 3), dtype=torch.float32, device=dev),
+            "psi1_w": torch.zeros((n,), dtype=torch.float32, device=dev),
+            "p2_w": torch.zeros((n, 3), dtype=torch.float32, device=dev),
+            "psi2_w": torch.zeros((n,), dtype=torch.float32, device=dev),
+            "phi": torch.ones((n,), dtype=torch.float32, device=dev),
+            "t1_dur": torch.full((n,), 0.42, dtype=torch.float32, device=dev),
+            "t2_dur": torch.full((n,), 0.42, dtype=torch.float32, device=dev),
+            "stop_flag_1": torch.ones((n,), dtype=torch.float32, device=dev),
+            "stop_flag_2": torch.ones((n,), dtype=torch.float32, device=dev),
+            "ds_hold_rem": torch.full((n,), 0.50, dtype=torch.float32, device=dev),
+            "retarget_done": torch.zeros((n,), dtype=torch.bool, device=dev),
+            "bout_type": torch.full((n,), BOUT_MIXED_RANDOM, dtype=torch.long, device=dev),
+            "bout_rem": torch.zeros((n,), dtype=torch.long, device=dev),
+            "bout_cmd": torch.zeros((n, 4), dtype=torch.float32, device=dev),
+        }
 
         # Shared per-env reset sole XY cache for SpatialFootTribology step-0 accuracy before sim.forward().
         self._reset_foot_xy_l = torch.zeros((n, 2), dtype=torch.float32, device=dev)
@@ -4171,5 +4171,5 @@ class FootstepWalkCommandCfg(CommandTermCfg):
     locked_joint_ids: tuple[int, ...] = ()
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
 
-    def build(self, env: "ManagerBasedRlEnv") -> FootstepWalkCommand:
+    def build(self, env: ManagerBasedRlEnv) -> FootstepWalkCommand:
         return FootstepWalkCommand(self, env)

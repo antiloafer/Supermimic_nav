@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 from supermimic.data.replay_buffer import StartBatch
 from supermimic.envs.footstep_sampler import (
