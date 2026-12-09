@@ -15,21 +15,28 @@ Supports four modes:
   4. Discrete 17-D Footstep-Walk mode (``FootstepGoalSource``, ``obs_history=15`` -> 1395-D,
      ``goal=17-D`` ``g_step`` in gravity-leveled ``F_stance`` with zero body velocity variable,
      integrating ``StanceStateEstimator`` + 1 kHz dorsal-foot IMU ZUPT/tilt/yaw-slip compensation +
-     ``HierarchicalFootstepPlanner`` + ``phi > 0.70`` mid-swing target freeze).
+     ``HierarchicalFootstepPlanner`` or opt-in ``HybridFootstepPlanner`` + ``phi > 0.65/0.70``
+     mid-swing target lock/freeze).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 
 from supermimic.deploy.stance_estimator import (
+    _BODY_POS_T,
+    _BODY_ROT_T,
+    _JNT_AXIS_CODE,
+    _SOLE_CX,
+    _SOLE_CZ,
     FOOT_LEFT,
     FOOT_RIGHT,
     GRAVITY,
@@ -39,6 +46,7 @@ from supermimic.deploy.stance_estimator import (
     StanceEstimate,
     StanceEstimatorCfg,
     StanceStateEstimator,
+    _quat_to_rot9,
     compensate_u1_slip,
     compute_static_leg_torque_np,
 )
@@ -55,6 +63,7 @@ from supermimic.planner.types import (
     encode_g_step_np,
     local_to_world_pose_np,
     parse_foot,
+    parse_mode,
     world_to_local_pose_np,
     wrap_to_pi_np,
 )
@@ -68,6 +77,22 @@ CMD_VEL_DIM = 12
 OMNI_GOAL_DIM = FUTURE * GOAL_FEAT_DIM + CMD_VEL_DIM  # 692
 FREE_GOAL_DIM = 3
 FOOTSTEP_GOAL_DIM = 17
+CONTACT_XI_DIM = 6
+# Canonical 12-DoF leg joint ordering matching LandabilityHead / StepOutcomeBuffer / G1 29-DoF [:12].
+G1_LEG_JOINT_NAMES: tuple[str, ...] = (
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+)
 # (name, dim) of the policy observation terms, in training order.
 OBS_TERMS = (("joint_pos", 29), ("joint_vel", 29), ("base_ang_vel", 3), ("projected_gravity", 3), ("actions", 29))
 
@@ -100,6 +125,193 @@ def world_yaw_rate(quat_wxyz: np.ndarray, gyro_b: np.ndarray) -> float:
     if not np.isfinite(n) or n < 0.5:
         return float(gyro_b[2])
     return float(quat_rotate(q / n, np.asarray(gyro_b, dtype=np.float64))[2])
+
+
+def _normalize_quat_wxyz(quat_wxyz: np.ndarray) -> np.ndarray:
+    q = np.asarray(quat_wxyz, dtype=np.float64).reshape(-1)
+    if q.size < 4:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    q4 = q[:4]
+    n = float(np.linalg.norm(q4))
+    if not np.isfinite(n) or n <= 0.5:
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    return q4 / n
+
+
+def _is_valid_npz_arg(path: str | Path | None) -> bool:
+    if path is None:
+        return False
+    if isinstance(path, Path):
+        s = str(path).strip()
+    else:
+        s = str(path).strip()
+    return bool(s) and s.lower() not in ("none", "null")
+
+
+def _coerce_xi_contact_6(xi: Any) -> np.ndarray | None:
+    if xi is None:
+        return None
+    try:
+        arr = np.asarray(xi, dtype=np.float32).reshape(-1)
+    except Exception:  # noqa: BLE001
+        return None
+    if arr.size < CONTACT_XI_DIM:
+        return None
+    out = arr[:CONTACT_XI_DIM]
+    if not bool(np.all(np.isfinite(out))):
+        return None
+    return out.astype(np.float32, copy=True)
+
+
+def _extract_policy_xi_contact(policy: Any) -> np.ndarray | None:
+    """Opportunistically read 6-D contact context from a policy object if exposed; never raises."""
+    if policy is None:
+        return None
+    try:
+        for attr in ("last_xi_contact", "last_xi_contact_hat"):
+            val = getattr(policy, attr, None)
+            if val is not None:
+                coerced = _coerce_xi_contact_6(val)
+                if coerced is not None:
+                    return coerced
+        aux = getattr(policy, "aux_contact_head", None)
+        if aux is not None:
+            for attr in ("last_xi_contact", "last_xi_contact_hat", "last_output"):
+                val = getattr(aux, attr, None)
+                if val is not None:
+                    coerced = _coerce_xi_contact_6(val)
+                    if coerced is not None:
+                        return coerced
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _resolve_leg_joint_indices(joint_names: list[str] | tuple[str, ...]) -> tuple[np.ndarray, bool]:
+    """Map canonical 12-DoF ``G1_LEG_JOINT_NAMES`` into ``DeployConfig.joint_names``."""
+    name_to_idx = {str(name): idx for idx, name in enumerate(joint_names)}
+    found = [n for n in G1_LEG_JOINT_NAMES if n in name_to_idx]
+    if len(found) == len(G1_LEG_JOINT_NAMES):
+        indices = np.array([name_to_idx[n] for n in G1_LEG_JOINT_NAMES], dtype=np.intp)
+        is_contiguous = bool(np.array_equal(indices, np.arange(len(G1_LEG_JOINT_NAMES), dtype=np.intp)))
+        return indices, is_contiguous
+    if len(found) == 0 and len(joint_names) >= len(G1_LEG_JOINT_NAMES):
+        # Synthetic unit-test configs using generic joint names (e.g. "j0".."j28").
+        return np.arange(len(G1_LEG_JOINT_NAMES), dtype=np.intp), True
+    missing = [n for n in G1_LEG_JOINT_NAMES if n not in name_to_idx]
+    raise ValueError(
+        f"DeployConfig.joint_names is missing canonical G1 leg joints required for LandabilityHead: {missing}"
+    )
+
+
+def _pelvis_pose_in_stance_fast(
+    q_legs: np.ndarray,
+    quat_wxyz: np.ndarray,
+    stance_foot: int,
+) -> tuple[np.ndarray, float]:
+    """Exact 6-joint scalar FK for pelvis pose ``(pos_local(3), yaw_local)`` in gravity-leveled ``F_stance``.
+
+    Matches ``step_outcome_buffer.build_landability_snapshot`` and ``g1_leg_fk_np`` to ``< 1e-15``
+    in float64 at ~7 microseconds per call (zero torch/mjlab/mujoco).
+    """
+    qw = float(quat_wxyz[0])
+    qx = float(quat_wxyz[1])
+    qy = float(quat_wxyz[2])
+    qz = float(quat_wxyz[3])
+    qn = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if qn > 1e-8:
+        inv_qn = 1.0 / qn
+        qw *= inv_qn
+        qx *= inv_qn
+        qy *= inv_qn
+        qz *= inv_qn
+    else:
+        qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
+
+    # Tilt-only pelvis rotation R_tilt_p = R_z(-psi_pelvis) @ R(quat_pelvis) (pelvis heading == 0).
+    psi_p = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    hp = -0.5 * psi_p
+    ch, sh = math.cos(hp), math.sin(hp)
+    r00, r01, r02, r10, r11, r12, r20, r21, r22 = _quat_to_rot9(
+        ch * qw - sh * qz,
+        ch * qx - sh * qy,
+        ch * qy + sh * qx,
+        ch * qz + sh * qw,
+    )
+
+    px = 0.0
+    py = 0.0
+    pz = 0.0
+    base_b = 1 if stance_foot == FOOT_LEFT else 7
+    base_j = 0 if stance_foot == FOOT_LEFT else 6
+    _cos = math.cos
+    _sin = math.sin
+    b_pos = _BODY_POS_T
+    b_rot = _BODY_ROT_T
+    ax_code = _JNT_AXIS_CODE
+
+    for k in range(6):
+        bi = base_b + k
+        ox, oy, oz = b_pos[bi]
+        px += r00 * ox + r01 * oy + r02 * oz
+        py += r10 * ox + r11 * oy + r12 * oz
+        pz += r20 * ox + r21 * oy + r22 * oz
+
+        br = b_rot[bi]
+        if br is not None:
+            b00, b01, b02, b10, b11, b12, b20, b21, b22 = br
+            m00 = r00 * b00 + r01 * b10 + r02 * b20
+            m01 = r00 * b01 + r01 * b11 + r02 * b21
+            m02 = r00 * b02 + r01 * b12 + r02 * b22
+            m10 = r10 * b00 + r11 * b10 + r12 * b20
+            m11 = r10 * b01 + r11 * b11 + r12 * b21
+            m12 = r10 * b02 + r11 * b12 + r12 * b22
+            m20 = r20 * b00 + r21 * b10 + r22 * b20
+            m21 = r20 * b01 + r21 * b11 + r22 * b21
+            m22 = r20 * b02 + r21 * b12 + r22 * b22
+        else:
+            m00, m01, m02, m10, m11, m12, m20, m21, m22 = r00, r01, r02, r10, r11, r12, r20, r21, r22
+
+        ang = float(q_legs[base_j + k])
+        c = _cos(ang)
+        s = _sin(ang)
+        ac = ax_code[bi]
+        if ac == 0:  # X axis
+            r00, r10, r20 = m00, m10, m20
+            r01 = m01 * c + m02 * s
+            r11 = m11 * c + m12 * s
+            r21 = m21 * c + m22 * s
+            r02 = -m01 * s + m02 * c
+            r12 = -m11 * s + m12 * c
+            r22 = -m21 * s + m22 * c
+        elif ac == 1:  # Y axis
+            r01, r11, r21 = m01, m11, m21
+            r00 = m00 * c - m02 * s
+            r10 = m10 * c - m12 * s
+            r20 = m20 * c - m22 * s
+            r02 = m00 * s + m02 * c
+            r12 = m10 * s + m12 * c
+            r22 = m20 * s + m22 * c
+        else:  # Z axis
+            r02, r12, r22 = m02, m12, m22
+            r00 = m00 * c + m01 * s
+            r10 = m10 * c + m11 * s
+            r20 = m20 * c + m21 * s
+            r01 = -m00 * s + m01 * c
+            r11 = -m10 * s + m11 * c
+            r21 = -m20 * s + m21 * c
+
+    sx = px + r00 * _SOLE_CX + r02 * _SOLE_CZ
+    sy = py + r10 * _SOLE_CX + r12 * _SOLE_CZ
+    sz = pz + r20 * _SOLE_CX + r22 * _SOLE_CZ
+    psi_st = math.atan2(r10, r00)
+    cs = math.cos(psi_st)
+    ss = math.sin(psi_st)
+    pel_x = -(cs * sx + ss * sy)
+    pel_y = -(-ss * sx + cs * sy)
+    pel_z = -sz
+    pel_yaw = math.atan2(-ss, cs)
+    return np.array([pel_x, pel_y, pel_z], dtype=np.float64), pel_yaw
 
 
 # ------------------------------------------------------------------ Passive mu_min=0.25 Feasible Cone Pi_F (Pure NumPy)
@@ -290,7 +502,7 @@ class OmniVelGoalSource:
 
     def __init__(
         self,
-        cfg: "DeployConfig",
+        cfg: DeployConfig,
         stand_joint_pos: np.ndarray,
         stand_height: float = 0.757,
         table_data: dict[str, np.ndarray] | None = None,
@@ -308,12 +520,12 @@ class OmniVelGoalSource:
         self.reset()
 
     @classmethod
-    def from_stand_pose(cls, cfg: "DeployConfig", stand_joint_pos: np.ndarray | None = None, height: float = 0.757) -> "OmniVelGoalSource":
+    def from_stand_pose(cls, cfg: DeployConfig, stand_joint_pos: np.ndarray | None = None, height: float = 0.757) -> OmniVelGoalSource:
         q_stand = cfg.default_joint_pos.copy() if stand_joint_pos is None else np.asarray(stand_joint_pos, dtype=np.float64)
         return cls(cfg=cfg, stand_joint_pos=q_stand, stand_height=height, name="omni_vel_stand")
 
     @classmethod
-    def load(cls, path: str | Path, cfg: "DeployConfig") -> "OmniVelGoalSource":
+    def load(cls, path: str | Path, cfg: DeployConfig) -> OmniVelGoalSource:
         p = Path(path)
         with np.load(p, allow_pickle=False) as z:
             data = {k: z[k] for k in z.files}
@@ -359,14 +571,12 @@ class OmniVelGoalSource:
         self._stop_ramp_v0 = np.zeros(3, dtype=np.float64)
         self._cur_frame_idx = 0
         if self.external_synth is not None and hasattr(self.external_synth, "reset"):
-            try:
+            with contextlib.suppress(Exception):
                 self.external_synth.reset()
-            except Exception:  # noqa: BLE001
-                pass
 
     def request_stop_ramp(self, duration_s: float = 0.8) -> None:
         """Start a smooth cosine velocity ramp to ``[0, 0, 0]`` over ``duration_s`` seconds (e.g. ``[R1+Y]``)."""
-        steps = max(1, int(round(duration_s / max(self.cfg.control_dt, 1e-6))))
+        steps = max(1, round(duration_s / max(self.cfg.control_dt, 1e-6)))
         self._stop_ramp_total = steps
         self._stop_ramp_rem = steps
         self._stop_ramp_v0 = self.last_c_cmd[:3].copy()
@@ -464,7 +674,7 @@ class OmniVelGoalSource:
         self.last_c_cmd = c_cmd
 
         if self.external_synth is not None:
-            try:
+            with contextlib.suppress(Exception):
                 if hasattr(self.external_synth, "step"):
                     out = self.external_synth.step(c_cmd)
                     if isinstance(out, tuple) and len(out) == 3:
@@ -477,8 +687,6 @@ class OmniVelGoalSource:
                             return g
                     elif isinstance(out, np.ndarray) and out.size == OMNI_GOAL_DIM:
                         return out.astype(np.float32).reshape(-1)
-            except Exception:  # noqa: BLE001
-                pass
 
         g_kin = self._synth_g_kin_fallback(c_cmd)
         return np.concatenate([g_kin, c_cmd], axis=-1).astype(np.float32)
@@ -494,7 +702,7 @@ class FreeVelGoalSource:
 
     def __init__(
         self,
-        cfg: "DeployConfig",
+        cfg: DeployConfig,
         stand_joint_pos: np.ndarray | None = None,
         max_vel: tuple[float, float, float, float] = (-0.80, 1.40, 0.60, 1.60),
         name: str = "free_vel",
@@ -516,11 +724,11 @@ class FreeVelGoalSource:
     @classmethod
     def from_stand_pose(
         cls,
-        cfg: "DeployConfig",
+        cfg: DeployConfig,
         stand_joint_pos: np.ndarray | None = None,
         height: float = 0.757,
         max_vel: tuple[float, float, float, float] = (-0.80, 1.40, 0.60, 1.60),
-    ) -> "FreeVelGoalSource":
+    ) -> FreeVelGoalSource:
         return cls(cfg=cfg, stand_joint_pos=stand_joint_pos, max_vel=max_vel, name="free_vel_stand", stand_height=height)
 
     @property
@@ -543,7 +751,7 @@ class FreeVelGoalSource:
 
     def request_stop_ramp(self, duration_s: float = 0.8) -> None:
         """Start a smooth cosine velocity ramp to ``[0, 0, 0]`` over ``duration_s`` seconds."""
-        steps = max(1, int(round(duration_s / max(self.cfg.control_dt, 1e-6))))
+        steps = max(1, round(duration_s / max(self.cfg.control_dt, 1e-6)))
         self._stop_ramp_total = steps
         self._stop_ramp_rem = steps
         self._stop_ramp_v0 = self.last_c_cmd[:3].copy()
@@ -595,12 +803,14 @@ class FootstepGoalSource:
         dorsal-foot 6-axis MEMS IMU ZUPT, ground-tilt horizon leveling ``R_tilt_foot``, and real-time
         stance yaw-slip integration ``dpsi_slip``);
       * ``HierarchicalFootstepPlanner`` (hybrid ``FAST-LIO2`` / ``<=1.5 m`` D435i visual anchor +
-        Anytime Spatiotemporal A* + 4-step DCM-DCBF Convex QP + 2-step Capture-Stop fallback);
+        Anytime Spatiotemporal A* + 4-step DCM-DCBF Convex QP + 2-step Capture-Stop fallback) OR
+        opt-in ``HybridFootstepPlanner`` (SE(2) path resampler + multimodal ``NumpyFootstepSampler``
+        + ``NumpyLandabilityHead`` mode ranking + ``DCMFootstepQP`` -> A* -> Capture-Stop chain);
       * Deterministic Sim2Sim gate-test support via direct external 17-D ``g_step`` injection or
         scripted ``FootstepTarget`` queues;
-      * Mid-swing shrinking reachability box (``phi <= 0.65``), real-time dorsal-IMU yaw-slip
-        counter-rotation ``u_1 <- R_z(-dpsi_slip) u_1``, and hardware-level strict ``u_1`` freeze
-        for ``phi > 0.70``.
+      * Mid-swing shrinking reachability box (``phi <= 0.65``), zero-drift ``phi > 0.65`` lock of
+        ``(u_1, T_1, stop_1)``, real-time dorsal-IMU yaw-slip counter-rotation ``u_1 <- R_z(-dpsi_slip) u_1``,
+        and hardware-level strict ``u_1`` freeze for ``phi > 0.70``.
     """
 
     def __init__(
@@ -627,6 +837,11 @@ class FootstepGoalSource:
         async_astar: bool = False,
         ds_dwell_min_s: float = 0.15,
         name: str = "footstep_walk",
+        use_hybrid_planner: bool = False,
+        hybrid_sampler_npz: str | Path | None = None,
+        hybrid_landability_npz: str | Path | None = None,
+        hybrid_planner_cfg: Any | None = None,
+        xi_contact_prior: np.ndarray | None = None,
     ):
         self.cfg = cfg
         self.name = name
@@ -655,11 +870,35 @@ class FootstepGoalSource:
         self.async_astar = bool(async_astar)
         self.ds_dwell_min_s = float(max(0.0, ds_dwell_min_s))
 
+        self.hybrid_sampler_npz = hybrid_sampler_npz
+        self.hybrid_landability_npz = hybrid_landability_npz
+        self.hybrid_planner_cfg = hybrid_planner_cfg
+        self.use_hybrid_planner = bool(
+            use_hybrid_planner
+            or _is_valid_npz_arg(hybrid_sampler_npz)
+            or _is_valid_npz_arg(hybrid_landability_npz)
+            or hybrid_planner_cfg is not None
+        )
+        self._neutral_xi_contact = np.zeros(CONTACT_XI_DIM, dtype=np.float32)
+        if xi_contact_prior is not None:
+            raw_prior = np.asarray(xi_contact_prior, dtype=np.float32).reshape(-1)
+            if raw_prior.size != CONTACT_XI_DIM or not bool(np.all(np.isfinite(raw_prior))):
+                raise ValueError(
+                    f"xi_contact_prior must be a finite {CONTACT_XI_DIM}-D vector, got shape {raw_prior.shape}."
+                )
+            self.xi_contact_prior: np.ndarray | None = raw_prior.astype(np.float32, copy=True)
+        else:
+            self.xi_contact_prior = None
+
+        self._leg_joint_indices, self._leg_indices_contiguous = _resolve_leg_joint_indices(cfg.joint_names)
+
         self.target_lock = MidSwingTargetLock(
             phi_retarget_max=self.phi_retarget_max,
             phi_freeze_hard=self.phi_freeze_hard,
             v_swing_max=self.v_swing_max,
         )
+        if self.planner is None and self.use_hybrid_planner:
+            self.planner = self._build_hybrid_planner()
         self.reset()
 
     @classmethod
@@ -672,28 +911,88 @@ class FootstepGoalSource:
     ) -> FootstepGoalSource:
         return cls(cfg=cfg, stand_joint_pos=stand_joint_pos, stand_height=height, **kwargs)
 
+    def _build_hybrid_planner(self, *, force_no_sampler: bool = False) -> Any:
+        from supermimic.planner.hybrid_planner import HybridFootstepPlanner
+
+        sampler_arg = None if force_no_sampler else self.hybrid_sampler_npz
+        land_arg = None if force_no_sampler else self.hybrid_landability_npz
+        kwargs: dict[str, Any] = {}
+        if self.hybrid_planner_cfg is None:
+            kwargs["async_astar"] = self.async_astar
+            kwargs["v_swing_max"] = self.v_swing_max
+            kwargs["phi_retarget_max"] = self.phi_retarget_max
+            kwargs["phi_freeze_hard"] = self.phi_freeze_hard
+        elif self.async_astar:
+            kwargs["async_astar"] = True
+        if force_no_sampler or (not _is_valid_npz_arg(sampler_arg) and self.hybrid_planner_cfg is None):
+            kwargs["use_sampler"] = False
+        return HybridFootstepPlanner.from_npz(
+            sampler_npz=sampler_arg,
+            landability_npz=land_arg,
+            cfg=self.hybrid_planner_cfg,
+            **kwargs,
+        )
+
     def _ensure_planner(self) -> Any:
         if self.planner is None:
-            from supermimic.planner.dcm_dcbf_qp import HierarchicalFootstepPlanner
+            if self.use_hybrid_planner:
+                self.planner = self._build_hybrid_planner()
+            else:
+                from supermimic.planner.dcm_dcbf_qp import HierarchicalFootstepPlanner
 
-            self.planner = HierarchicalFootstepPlanner(
-                v_swing_max=self.v_swing_max,
-                pos_stop_tol=0.035,
-                yaw_stop_tol=math.radians(4.0),
-                async_astar=self.async_astar,
+                self.planner = HierarchicalFootstepPlanner(
+                    v_swing_max=self.v_swing_max,
+                    pos_stop_tol=0.035,
+                    yaw_stop_tol=math.radians(4.0),
+                    async_astar=self.async_astar,
+                )
+        return self.planner
+
+    def _ensure_path_planner(self) -> Any:
+        if self.planner is None:
+            self.planner = self._build_hybrid_planner(force_no_sampler=(not self.use_hybrid_planner))
+        if not hasattr(self.planner, "set_path"):
+            raise TypeError(
+                f"Configured planner {type(self.planner).__name__} does not support set_path(); "
+                "pass a HybridFootstepPlanner / PathFollowingAStarPlanner or set use_hybrid_planner=True."
             )
         return self.planner
 
+    @staticmethod
+    def _planner_accepts_hybrid_state(planner: Any) -> bool:
+        return bool(getattr(planner, "accepts_hybrid_state", False))
+
+    def _default_xi_contact(self) -> np.ndarray:
+        return self.xi_contact_prior if self.xi_contact_prior is not None else self._neutral_xi_contact
+
+    def _resolve_xi_contact(self, xi_contact_hat: np.ndarray | None) -> np.ndarray:
+        coerced = _coerce_xi_contact_6(xi_contact_hat)
+        if coerced is not None:
+            return coerced
+        return self._default_xi_contact()
+
+    def _extract_leg_state(self, q_arr: np.ndarray, dq_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._leg_indices_contiguous:
+            return q_arr[:12], dq_arr[:12]
+        return q_arr[self._leg_joint_indices], dq_arr[self._leg_joint_indices]
+
     def stop(self) -> None:
         """Stop any background A* planning worker thread cleanly."""
-        if self.planner is not None and hasattr(self.planner, "stop"):
-            self.planner.stop()
+        if self.planner is not None:
+            if hasattr(self.planner, "stop"):
+                self.planner.stop()
+            elif hasattr(self.planner, "close"):
+                self.planner.close()
 
     def close(self) -> None:
         """Alias for ``stop()`` for deterministic teardown."""
-        self.stop()
+        if self.planner is not None:
+            if hasattr(self.planner, "close"):
+                self.planner.close()
+            elif hasattr(self.planner, "stop"):
+                self.planner.stop()
 
-    def __enter__(self) -> "FootstepGoalSource":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -761,6 +1060,8 @@ class FootstepGoalSource:
         self._ds_hold_steps: int = 0
 
         self._u1_hard_lock: np.ndarray | None = None
+        self._u1_td_lock: np.ndarray | None = None
+        self._u1_locked_stop1: bool = False
         self._ext_nominal_u1: np.ndarray | None = None
         self._t1_hard_lock: float = self.default_step_duration
         self._slip_at_planner_lock: float = 0.0
@@ -776,29 +1077,40 @@ class FootstepGoalSource:
         self._stop_capture_planned: bool = False
         self.last_plan: FootstepPlan | None = None
         self.last_g_step: np.ndarray = self._canonical_ds_stop_g_step()
+        self.last_xi_contact_hat: np.ndarray = self._default_xi_contact().copy()
 
         if not keep_goal:
             self._has_finite_goal = False
+            self._has_path = False
             self._scripted_queue = []
             self._external_g_step = None
             self._external_in_touchdown_frame = True
-            if self.planner is not None:
+            if self.planner is not None and hasattr(self.planner, "reset"):
                 self.planner.reset()
         else:
             if not hasattr(self, "_has_finite_goal"):
                 self._has_finite_goal: bool = False
+            if not hasattr(self, "_has_path"):
+                self._has_path: bool = False
             if not hasattr(self, "_scripted_queue"):
                 self._scripted_queue: list[FootstepTarget] = []
             if not hasattr(self, "_external_g_step"):
                 self._external_g_step: np.ndarray | None = None
                 self._external_in_touchdown_frame: bool = True
             if self.planner is not None:
-                if hasattr(self.planner, "target_lock"):
-                    self.planner.target_lock.reset()
-                self.planner._cached_astar_steps = []
-                self.planner._last_astar_time = -1e9
-                self.planner._last_stance_foot = None
-                self.planner._in_ds_stop = False
+                if hasattr(self.planner, "reset_runtime_state"):
+                    self.planner.reset_runtime_state()
+                else:
+                    if hasattr(self.planner, "target_lock"):
+                        self.planner.target_lock.reset()
+                    if hasattr(self.planner, "_cached_astar_steps"):
+                        self.planner._cached_astar_steps = []
+                    if hasattr(self.planner, "_last_astar_time"):
+                        self.planner._last_astar_time = -1e9
+                    if hasattr(self.planner, "_last_stance_foot"):
+                        self.planner._last_stance_foot = None
+                    if hasattr(self.planner, "_in_ds_stop"):
+                        self.planner._in_ds_stop = False
 
     @staticmethod
     def _canonical_ds_stop_g_step(right_in_left_pos: np.ndarray | None = None, right_in_left_yaw: float = 0.0) -> np.ndarray:
@@ -812,6 +1124,9 @@ class FootstepGoalSource:
             T_rem=0.0,
         )
 
+    def _has_active_path(self) -> bool:
+        return bool(self._has_path or (self.planner is not None and getattr(self.planner, "path", None) is not None))
+
     @property
     def last_estimate(self) -> StanceEstimate | None:
         return self.estimator.last_estimate
@@ -822,11 +1137,40 @@ class FootstepGoalSource:
 
     @property
     def stopping(self) -> bool:
-        return bool(self._stop_requested or self._has_finite_goal)
+        return bool(self._stop_requested or self._has_finite_goal or self._has_active_path())
 
     @property
     def stop_done(self) -> bool:
-        return bool((self._stop_requested or self._has_finite_goal) and self.active_mode == MODE_DS_STOP and self._ds_hold_steps >= 1)
+        return bool(self.stopping and self.active_mode == MODE_DS_STOP and self._ds_hold_steps >= 1)
+
+    @property
+    def goal_reached(self) -> bool:
+        """True once an active finite goal or SE(2) path has converged to canonical ``MODE_DS_STOP``."""
+        return bool(
+            (self._has_finite_goal or self._has_active_path())
+            and not self._stop_requested
+            and self.active_mode == MODE_DS_STOP
+            and self._ds_hold_steps >= 1
+        )
+
+    @property
+    def path_done(self) -> bool:
+        """True once an active SE(2) path has converged to terminal ``MODE_DS_STOP``."""
+        return bool(
+            self._has_active_path()
+            and not self._stop_requested
+            and self.active_mode == MODE_DS_STOP
+            and self._ds_hold_steps >= 1
+        )
+
+    @property
+    def last_planner_diagnostics(self) -> Any | None:
+        """Most recent per-step diagnostics object from a hybrid planner, if available."""
+        if self.planner is not None and hasattr(self.planner, "last_diagnostics"):
+            return self.planner.last_diagnostics
+        if self.last_plan is not None and hasattr(self.last_plan, "diagnostics"):
+            return self.last_plan.diagnostics
+        return None
 
     @property
     def nominal_yaw_rate(self) -> float:
@@ -975,9 +1319,12 @@ class FootstepGoalSource:
         self._external_g_step = None
         self._last_fk_step_delta = None
         self._has_finite_goal = True
+        self._has_path = False
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
+        self._u1_td_lock = None
+        self._u1_locked_stop1 = False
         return res
 
     def set_terminal_stance(
@@ -994,9 +1341,83 @@ class FootstepGoalSource:
         self._external_g_step = None
         self._last_fk_step_delta = None
         self._has_finite_goal = True
+        self._has_path = False
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
+        self._u1_td_lock = None
+        self._u1_locked_stop1 = False
+
+    def set_path(
+        self,
+        path: Any,
+        *,
+        s_cursor: float = 0.0,
+        reset_state: bool = True,
+        terminal_stance_width: float = G1_NOMINAL_STANCE_WIDTH,
+        **kwargs: Any,
+    ) -> Any:
+        """Set a decoupled SE(2) reference path for closed-loop hybrid/A* path-following planning."""
+        planner = self._ensure_path_planner()
+        res = planner.set_path(
+            path,
+            s_cursor=s_cursor,
+            reset_state=reset_state,
+            terminal_stance_width=terminal_stance_width,
+            **kwargs,
+        )
+        self._scripted_queue = []
+        self._external_g_step = None
+        self._last_fk_step_delta = None
+        self._has_finite_goal = True
+        self._has_path = True
+        self._stop_requested = False
+        self._stop_capture_planned = False
+        self._ds_hold_steps = 0
+        if reset_state:
+            self._pending_next_mode = None
+            self._ds_rem = 0.0
+            self._ds_dwell_active = False
+            self._late_td_wait_s = 0.0
+            self._u1_hard_lock = None
+            self._u1_td_lock = None
+            self._u1_locked_stop1 = False
+            self._t1_hard_lock = self.default_step_duration
+            self.target_lock.reset()
+        return res
+
+    def clear_path(self) -> None:
+        """Clear any active SE(2) path and return to standby ``MODE_DS_STOP``."""
+        self._has_path = False
+        self._has_finite_goal = False
+        self._stop_requested = False
+        self._stop_capture_planned = False
+        self._ds_hold_steps = 0
+        self._pending_next_mode = None
+        self._ds_rem = 0.0
+        self._ds_dwell_active = False
+        self._late_td_wait_s = 0.0
+        self._u1_hard_lock = None
+        self._u1_td_lock = None
+        self._u1_locked_stop1 = False
+        self._t1_hard_lock = self.default_step_duration
+        self.target_lock.reset()
+        if self.planner is not None:
+            if hasattr(self.planner, "clear_path"):
+                self.planner.clear_path()
+            elif hasattr(self.planner, "reset"):
+                self.planner.reset()
+
+    def get_planner_diagnostics(self) -> dict[str, Any] | None:
+        """Return cumulative diagnostics dictionary from the active planner, if supported."""
+        if self.planner is not None and hasattr(self.planner, "get_diagnostics"):
+            return self.planner.get_diagnostics()
+        return None
+
+    def reset_planner_diagnostics(self) -> None:
+        """Reset cumulative diagnostics counters on the active planner, if supported."""
+        if self.planner is not None and hasattr(self.planner, "reset_diagnostics"):
+            self.planner.reset_diagnostics()
 
     def set_obstacles(self, obstacles: list[DynamicObstacleTube]) -> None:
         """Update dynamic obstacle tubes ``O_i(t)`` for Anytime A* & 4-step DCM-DCBF QP."""
@@ -1013,16 +1434,17 @@ class FootstepGoalSource:
         self._scripted_queue = [s.copy() for s in steps]
         self._external_g_step = None
         self._has_finite_goal = True
+        self._has_path = False
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
         self.target_lock.reset()
         self._u1_hard_lock = None
+        self._u1_td_lock = None
+        self._u1_locked_stop1 = False
         if self._scripted_queue:
             first_foot = self._scripted_queue[0].foot
             if initial_mode is not None:
-                from supermimic.planner.types import parse_mode
-
                 self.active_mode = parse_mode(initial_mode)
             else:
                 self.active_mode = MODE_L_SWING if first_foot == FOOT_LEFT else MODE_R_SWING
@@ -1101,14 +1523,183 @@ class FootstepGoalSource:
 
         return out
 
-    def _choose_initial_swing_mode(self, est: StanceEstimate) -> int:
+    def _reconstruct_td_sole_poses(
+        self,
+        est: StanceEstimate,
+    ) -> tuple[np.ndarray, float, np.ndarray, float, np.ndarray, float]:
+        """Reconstruct pinned touchdown stance & swing sole poses in local odometry frame."""
+        psi_td = float(self.estimator.stance_yaw_odom)
+        p_td = self.estimator.stance_pos_odom.copy()
+        c_td, s_td = math.cos(psi_td), math.sin(psi_td)
+        sw = est.swing_pos_in_stance
+        sw_pos_td = np.array(
+            [
+                float(p_td[0]) + c_td * float(sw[0]) - s_td * float(sw[1]),
+                float(p_td[1]) + s_td * float(sw[0]) + c_td * float(sw[1]),
+                float(p_td[2]) + float(sw[2]),
+            ],
+            dtype=np.float64,
+        )
+        sw_yaw_td = float(wrap_to_pi_np(psi_td + est.swing_yaw_in_stance))
+        if est.stance_foot == FOOT_LEFT:
+            return p_td, psi_td, p_td, psi_td, sw_pos_td, sw_yaw_td
+        return p_td, psi_td, sw_pos_td, sw_yaw_td, p_td, psi_td
+
+    @staticmethod
+    def _compute_local_vels_for_frame(
+        est: StanceEstimate,
+        plan_st_foot: int,
+        psi_st_plan: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Express ``(v_com_local(2), swing_vel_local(3))`` in gravity-leveled ``(plan_st_foot, psi_st_plan)``."""
+        c_sp, s_sp = math.cos(psi_st_plan), math.sin(psi_st_plan)
+        vx_o, vy_o = float(est.com_vel_odom[0]), float(est.com_vel_odom[1])
+        v_com_local = np.array([c_sp * vx_o + s_sp * vy_o, -s_sp * vx_o + c_sp * vy_o], dtype=np.float64)
+
+        sv = est.swing_vel_in_stance
+        if est.stance_foot == plan_st_foot:
+            if abs(est.dpsi_slip) > 0.0:
+                c_sl, s_sl = math.cos(est.dpsi_slip), math.sin(est.dpsi_slip)
+                swing_vel_local = np.array(
+                    [
+                        c_sl * float(sv[0]) - s_sl * float(sv[1]),
+                        s_sl * float(sv[0]) + c_sl * float(sv[1]),
+                        float(sv[2]),
+                    ],
+                    dtype=np.float64,
+                )
+            else:
+                swing_vel_local = sv.copy()
+        else:
+            dyaw = float(est.stance_yaw_odom) - psi_st_plan
+            c_d, s_d = math.cos(dyaw), math.sin(dyaw)
+            swing_vel_local = np.array(
+                [
+                    -(c_d * float(sv[0]) - s_d * float(sv[1])),
+                    -(s_d * float(sv[0]) + c_d * float(sv[1])),
+                    -float(sv[2]),
+                ],
+                dtype=np.float64,
+            )
+        return v_com_local, swing_vel_local
+
+    def _align_estimator_stance_foot(
+        self,
+        est: StanceEstimate,
+        req_st: int,
+        q_arr: np.ndarray,
+        dq_arr: np.ndarray,
+        tau_est: np.ndarray | None,
+        quat_arr: np.ndarray,
+        gyro_arr: np.ndarray,
+        acc_b: np.ndarray | None,
+        est_t_now: float,
+        q_target_prev: np.ndarray | None,
+    ) -> StanceEstimate:
+        """Align estimator stance foot to ``req_st`` (promoting via ``force_stance_foot`` when needed)."""
+        if est.stance_foot == req_st:
+            return est
+        prev_pos = self.estimator.stance_pos_odom.copy()
+        prev_yaw = float(self.estimator.stance_yaw_odom)
+        if not bool(est.contact_state[req_st]):
+            self.estimator.force_stance_foot(req_st)
+            dp_loc, dpsi_loc = world_to_local_pose_np(
+                self.estimator.stance_pos_odom,
+                self.estimator.stance_yaw_odom,
+                prev_pos,
+                prev_yaw,
+            )
+            self._last_fk_step_delta = (dp_loc, float(dpsi_loc))
+        est = self.update_estimator(
+            q_arr,
+            dq_arr,
+            tau_est=tau_est,
+            quat_wxyz=quat_arr,
+            gyro_b=gyro_arr,
+            acc_b=acc_b,
+            dt=1e-4,
+            t_now=est_t_now,
+            mode=self.active_mode,
+            phi=0.0,
+            q_target=q_target_prev,
+            allow_stance_switch=True,
+        )
+        if est.stance_foot != req_st:
+            prev_pos2 = self.estimator.stance_pos_odom.copy()
+            prev_yaw2 = float(self.estimator.stance_yaw_odom)
+            self.estimator.force_stance_foot(req_st)
+            dp_loc2, dpsi_loc2 = world_to_local_pose_np(
+                self.estimator.stance_pos_odom,
+                self.estimator.stance_yaw_odom,
+                prev_pos2,
+                prev_yaw2,
+            )
+            self._last_fk_step_delta = (dp_loc2, float(dpsi_loc2))
+            est = self.update_estimator(
+                q_arr,
+                dq_arr,
+                tau_est=tau_est,
+                quat_wxyz=quat_arr,
+                gyro_b=gyro_arr,
+                acc_b=acc_b,
+                dt=1e-4,
+                t_now=est_t_now,
+                mode=self.active_mode,
+                phi=0.0,
+                q_target=q_target_prev,
+                allow_stance_switch=True,
+            )
+        self._estimator_updated_this_tick = False
+        return est
+
+    def _choose_initial_swing_mode(
+        self,
+        est: StanceEstimate,
+        *,
+        q_arr: np.ndarray | None = None,
+        dq_arr: np.ndarray | None = None,
+        quat_unit: np.ndarray | None = None,
+        gyro_arr: np.ndarray | None = None,
+        xi_eff: np.ndarray | None = None,
+        obstacles: list[DynamicObstacleTube] | None = None,
+    ) -> int:
         if self._scripted_queue:
             return MODE_L_SWING if self._scripted_queue[0].foot == FOOT_LEFT else MODE_R_SWING
+        if self.planner is not None and hasattr(self.planner, "choose_initial_swing_mode"):
+            _, _, l_pos_td, l_yaw_td, r_pos_td, r_yaw_td = self._reconstruct_td_sole_poses(est)
+            q_use = self.stand_joint_pos if q_arr is None else q_arr
+            dq_use = np.zeros(NUM_JOINTS, dtype=np.float64) if dq_arr is None else dq_arr
+            q_legs, _ = self._extract_leg_state(q_use, dq_use)
+            qu = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64) if quat_unit is None else quat_unit
+            gyro_use = np.zeros(3, dtype=np.float64) if gyro_arr is None else gyro_arr
+            pelvis_pos_local, pelvis_yaw_local = _pelvis_pose_in_stance_fast(q_legs, qu, FOOT_LEFT)
+            v_com_local, swing_vel_local = self._compute_local_vels_for_frame(est, FOOT_LEFT, l_yaw_td)
+            proj_grav_b = projected_gravity(qu)
+            chosen = self.planner.choose_initial_swing_mode(
+                l_pos_td,
+                l_yaw_td,
+                r_pos_td,
+                r_yaw_td,
+                xi_dcm=est.xi_dcm_odom,
+                com_pos_xy=est.com_pos_odom[:2],
+                com_vel_xy=est.com_vel_odom[:2],
+                t_now=self.t_now,
+                obstacles=obstacles,
+                pelvis_pos_local=pelvis_pos_local,
+                pelvis_yaw_local=pelvis_yaw_local,
+                v_com_local=v_com_local,
+                swing_vel_local=swing_vel_local,
+                proj_grav_b=proj_grav_b,
+                ang_vel_b=gyro_use,
+                xi_contact_hat=self._default_xi_contact() if xi_eff is None else xi_eff,
+            )
+            return int(parse_mode(chosen))
         # Default: keep current estimator stance foot planted on step 1 (Left stance -> Right swing).
         return MODE_R_SWING if est.stance_foot == FOOT_LEFT else MODE_L_SWING
 
     def _plan_emergency_stop_goal(self, est: StanceEstimate) -> None:
         planner = self._ensure_planner()
+        self._has_path = False
         if self.active_mode == MODE_DS_STOP:
             planner.set_terminal_stance(
                 est.left_sole_pos_odom,
@@ -1157,10 +1748,13 @@ class FootstepGoalSource:
         s1, s2 = fb_steps[0], fb_steps[1]
         pL_stop, psiL_stop = (s1.pos, s1.yaw) if s1.foot == FOOT_LEFT else (s2.pos, s2.yaw)
         pR_stop, psiR_stop = (s1.pos, s1.yaw) if s1.foot == FOOT_RIGHT else (s2.pos, s2.yaw)
-        planner._direct_goal_pair = (pL_stop.copy(), float(psiL_stop), pR_stop.copy(), float(psiR_stop))
-        planner._obj_goal_lio = None
-        planner._terminal_stance = None
-        planner._last_astar_time = -1e9
+        if hasattr(planner, "clear_path"):
+            planner.set_terminal_stance(pL_stop, float(psiL_stop), pR_stop, float(psiR_stop))
+        else:
+            planner._direct_goal_pair = (pL_stop.copy(), float(psiL_stop), pR_stop.copy(), float(psiR_stop))
+            planner._obj_goal_lio = None
+            planner._terminal_stance = None
+            planner._last_astar_time = -1e9
 
     def step_goal(
         self,
@@ -1182,6 +1776,7 @@ class FootstepGoalSource:
         fk_step_delta: tuple[np.ndarray, float] | None = None,
         obstacles: list[DynamicObstacleTube] | None = None,
         t_now: float | None = None,
+        xi_contact_hat: np.ndarray | None = None,
     ) -> np.ndarray:
         """Advance estimator + footstep planner/queue and return canonical ``g_step (17,)`` fp32."""
         dt = float(self.cfg.control_dt)
@@ -1191,6 +1786,9 @@ class FootstepGoalSource:
         dq_arr = np.zeros(NUM_JOINTS, dtype=np.float64) if dq is None else np.asarray(dq, dtype=np.float64)
         gyro_arr = np.zeros(3, dtype=np.float64) if gyro is None else np.asarray(gyro, dtype=np.float64)
         quat_arr = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64) if quat_wxyz is None else np.asarray(quat_wxyz, dtype=np.float64)
+        quat_unit = _normalize_quat_wxyz(quat_arr)
+        xi_eff = self._resolve_xi_contact(xi_contact_hat)
+        self.last_xi_contact_hat = xi_eff.copy()
 
         # ------------------------------------------------------------------ 1. Direct External 17-D g_step Mode
         if ext_g is not None and not self._stop_requested:
@@ -1263,7 +1861,12 @@ class FootstepGoalSource:
             return self._finalize_g_step(g_out)
 
         # ------------------------------------------------------------------ 2. Standby / No Goal Mode
-        if not advance or (not self._has_finite_goal and not self._stop_requested and not self._scripted_queue):
+        if not advance or (
+            not self._has_finite_goal
+            and not self._has_active_path()
+            and not self._stop_requested
+            and not self._scripted_queue
+        ):
             if not self._estimator_updated_this_tick:
                 est = self.update_estimator(
                     q_arr,
@@ -1376,52 +1979,73 @@ class FootstepGoalSource:
                     self.phi = 0.0
                     self.step_id += 1
                     self._u1_hard_lock = None
+                    self._u1_td_lock = None
+                    self._u1_locked_stop1 = False
+                    self._t1_hard_lock = self.default_step_duration
                     # Ensure estimator switches cleanly onto the supporting foot (incl. late-touchdown timeout)
                     req_st = FOOT_RIGHT if self.active_mode == MODE_L_SWING else FOOT_LEFT
                     if est.stance_foot != req_st:
-                        prev_pos = self.estimator.stance_pos_odom.copy()
-                        prev_yaw = float(self.estimator.stance_yaw_odom)
-                        if not bool(est.contact_state[req_st]):
-                            self.estimator.force_stance_foot(req_st)
-                            dp_loc, dpsi_loc = world_to_local_pose_np(
-                                self.estimator.stance_pos_odom,
-                                self.estimator.stance_yaw_odom,
-                                prev_pos,
-                                prev_yaw,
-                            )
-                            self._last_fk_step_delta = (dp_loc, float(dpsi_loc))
-                        est = self.update_estimator(
+                        est = self._align_estimator_stance_foot(
+                            est,
+                            req_st,
                             q_arr,
                             dq_arr,
-                            tau_est=tau_est,
-                            quat_wxyz=quat_arr,
-                            gyro_b=gyro_arr,
-                            acc_b=acc_b,
-                            dt=1e-4,
-                            t_now=est_t_now,
-                            mode=self.active_mode,
-                            phi=0.0,
-                            q_target=q_target_prev,
-                            allow_stance_switch=True,
+                            tau_est,
+                            quat_arr,
+                            gyro_arr,
+                            acc_b,
+                            est_t_now,
+                            q_target_prev,
                         )
-                        self._estimator_updated_this_tick = False
                     self._slip_at_planner_lock = est.dpsi_slip
                 self._pending_next_mode = None
                 self._late_td_wait_s = 0.0
 
-        # Start walking from initial DS-stop if goal/queue is active and not yet finished
+        # Start walking from initial DS-stop if goal/queue/path is active and not yet finished
         if self.active_mode == MODE_DS_STOP and not self.stop_done:
             if self._scripted_queue:
                 self.active_mode = MODE_L_SWING if self._scripted_queue[0].foot == FOOT_LEFT else MODE_R_SWING
                 self.phi = 0.0
                 self.step_id += 1
                 self._u1_hard_lock = None
+                self._u1_td_lock = None
+                self._u1_locked_stop1 = False
+                self._t1_hard_lock = self.default_step_duration
             elif self.planner is not None and not self._stop_requested:
-                self.active_mode = self._choose_initial_swing_mode(est)
-                self.phi = 0.0
-                self.step_id += 1
-                self._u1_hard_lock = None
-                self._slip_at_planner_lock = est.dpsi_slip
+                if obstacles is not None:
+                    self.planner.set_obstacles(obstacles)
+                init_mode = self._choose_initial_swing_mode(
+                    est,
+                    q_arr=q_arr,
+                    dq_arr=dq_arr,
+                    quat_unit=quat_unit,
+                    gyro_arr=gyro_arr,
+                    xi_eff=xi_eff,
+                    obstacles=obstacles,
+                )
+                if init_mode != MODE_DS_STOP:
+                    self.active_mode = init_mode
+                    self.phi = 0.0
+                    self.step_id += 1
+                    self._u1_hard_lock = None
+                    self._u1_td_lock = None
+                    self._u1_locked_stop1 = False
+                    self._t1_hard_lock = self.default_step_duration
+                    req_st = FOOT_RIGHT if self.active_mode == MODE_L_SWING else FOOT_LEFT
+                    if est.stance_foot != req_st:
+                        est = self._align_estimator_stance_foot(
+                            est,
+                            req_st,
+                            q_arr,
+                            dq_arr,
+                            tau_est,
+                            quat_arr,
+                            gyro_arr,
+                            acc_b,
+                            est_t_now,
+                            q_target_prev,
+                        )
+                    self._slip_at_planner_lock = est.dpsi_slip
 
         if self._stop_requested and not self._stop_capture_planned:
             self._scripted_queue = []
@@ -1433,18 +2057,7 @@ class FootstepGoalSource:
         # then apply real-time dorsal-IMU counter-rotation u_1 <- R_z(-dpsi_slip) u_1 and IMMEDIATELY
         # re-apply anti-crossing & training-aligned bound clamping so +0.15 rad slip cannot rotate
         # dy=0.15 m into crossed legs (< 0.15 m)!
-        psi_td = float(self.estimator.stance_yaw_odom)
-        p_td = self.estimator.stance_pos_odom.copy()
-        c_td, s_td = math.cos(psi_td), math.sin(psi_td)
-        r_z_td = np.array([[c_td, -s_td, 0.0], [s_td, c_td, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        sw_pos_td = p_td + r_z_td @ est.swing_pos_in_stance
-        sw_yaw_td = float(wrap_to_pi_np(psi_td + est.swing_yaw_in_stance))
-        if est.stance_foot == FOOT_LEFT:
-            l_pos_td, l_yaw_td = p_td, psi_td
-            r_pos_td, r_yaw_td = sw_pos_td, sw_yaw_td
-        else:
-            r_pos_td, r_yaw_td = p_td, psi_td
-            l_pos_td, l_yaw_td = sw_pos_td, sw_yaw_td
+        p_td, psi_td, l_pos_td, l_yaw_td, r_pos_td, r_yaw_td = self._reconstruct_td_sole_poses(est)
 
         l_pos_plan, l_yaw_plan = l_pos_td, l_yaw_td
         r_pos_plan, r_yaw_plan = r_pos_td, r_yaw_td
@@ -1522,7 +2135,7 @@ class FootstepGoalSource:
             self.t_now += dt
             return self._finalize_g_step(g_out)
 
-        # ------------------------------------------------------------------ 5. Closed-Loop HierarchicalFootstepPlanner Mode
+        # ------------------------------------------------------------------ 5. Closed-Loop Hierarchical / Hybrid Planner Mode
         planner = self._ensure_planner()
         if obstacles is not None:
             planner.set_obstacles(obstacles)
@@ -1535,23 +2148,59 @@ class FootstepGoalSource:
         self._last_fk_step_delta = None
 
         phi_plan = min(float(self.phi), 0.98) if (self._pending_next_mode is not None and self.active_mode != MODE_DS_STOP) else float(self.phi)
+        plan_kwargs: dict[str, Any] = {
+            "phi": phi_plan,
+            "xi_dcm": est.xi_dcm_odom,
+            "t_now": self.t_now,
+            "p_swing_est": p_sw_plan,
+            "vis_obj_rel_stance": vis_rel_for_plan,
+            "vis_obj_world": vis_obj_world,
+            "vis_valid": vis_valid,
+            "fk_step_delta": fk_delta_use,
+            "obstacles": obstacles,
+            "step_id": self.step_id,
+            "ds_canonical_u2": True,
+        }
+        if self._planner_accepts_hybrid_state(planner):
+            q_legs, dq_legs = self._extract_leg_state(q_arr, dq_arr)
+            psi_st_plan = r_yaw_plan if plan_st_foot == FOOT_RIGHT else l_yaw_plan
+            pelvis_pos_local, pelvis_yaw_local = _pelvis_pose_in_stance_fast(q_legs, quat_unit, plan_st_foot)
+            v_com_local, swing_vel_local = self._compute_local_vels_for_frame(est, plan_st_foot, psi_st_plan)
+            proj_grav_b = projected_gravity(quat_unit)
+            if self._u1_td_lock is not None and self.active_mode != MODE_DS_STOP:
+                active_u1_local: np.ndarray | None = self._u1_td_lock[:3]
+                active_u1_yaw: float | None = math.atan2(float(self._u1_td_lock[4]), float(self._u1_td_lock[3]))
+                active_stop_1: float | None = 1.0 if self._u1_locked_stop1 else 0.0
+                active_t1_dur: float | None = float(self._t1_hard_lock)
+            else:
+                active_u1_local = None
+                active_u1_yaw = None
+                active_stop_1 = None
+                active_t1_dur = None
+            plan_kwargs.update(
+                com_pos_xy=est.com_pos_odom[:2],
+                com_vel_xy=est.com_vel_odom[:2],
+                q_legs=q_legs,
+                dq_legs=dq_legs,
+                pelvis_pos_local=pelvis_pos_local,
+                pelvis_yaw_local=pelvis_yaw_local,
+                v_com_local=v_com_local,
+                swing_vel_local=swing_vel_local,
+                proj_grav_b=proj_grav_b,
+                ang_vel_b=gyro_arr,
+                xi_contact_hat=xi_eff,
+                active_u1_local=active_u1_local,
+                active_u1_yaw=active_u1_yaw,
+                active_stop_1=active_stop_1,
+                active_t1_dur=active_t1_dur,
+            )
         plan: FootstepPlan = planner.plan_step(
             self.active_mode,
             l_pos_plan,
             l_yaw_plan,
             r_pos_plan,
             r_yaw_plan,
-            phi=phi_plan,
-            xi_dcm=est.xi_dcm_odom,
-            t_now=self.t_now,
-            p_swing_est=p_sw_plan,
-            vis_obj_rel_stance=vis_rel_for_plan,
-            vis_obj_world=vis_obj_world,
-            vis_valid=vis_valid,
-            fk_step_delta=fk_delta_use,
-            obstacles=obstacles,
-            step_id=self.step_id,
-            ds_canonical_u2=True,
+            **plan_kwargs,
         )
         self.last_plan = plan
 
@@ -1562,24 +2211,47 @@ class FootstepGoalSource:
             self._ds_rem = 0.0
             self._ds_dwell_active = False
             self._u1_hard_lock = None
+            self._u1_td_lock = None
+            self._u1_locked_stop1 = False
             self._ds_hold_steps += 1
             self.t_now += dt
             return self._finalize_g_step(plan.g_step)
 
         s1 = plan.steps[0]
-        self.current_step_dur = float(np.clip(s1.step_duration, 0.30, 0.55))
+        if self.enable_mid_swing_lock and self.phi > self.phi_retarget_max and self._u1_td_lock is not None:
+            self.current_step_dur = float(self._t1_hard_lock)
+        else:
+            self.current_step_dur = float(np.clip(s1.step_duration, 0.30, 0.55))
         self.current_ds_dur = float(max(0.0, s1.ds_duration))
 
         # Apply real-time dorsal-IMU yaw-slip counter-rotation u_1 <- R_z(-dpsi_slip) u_1 (phi <= 0.70)
         # followed immediately by anti-crossing & training-bound projection so yaw slip can never cross legs!
+        # For phi > phi_retarget_max (0.65), freeze touchdown-frame (u_1, T_1, stop_1) with zero drift.
         g_out = plan.g_step.copy()
-        if self.phi <= self.phi_freeze_hard:
+        if self.phi <= self.phi_retarget_max or not self.enable_mid_swing_lock or self._u1_td_lock is None:
+            self._u1_td_lock = g_out[3:8].copy()
+            self._t1_hard_lock = self.current_step_dur
+            self._u1_locked_stop1 = bool(s1.is_stop)
+            if self.phi <= self.phi_freeze_hard:
+                if self.enable_slip_compensation and abs(est.dpsi_slip) > 0.0:
+                    g_out = compensate_u1_slip(g_out, est.dpsi_slip)
+                g_out = clamp_g_step_u1_bounds_np(g_out, self.active_mode)
+                self._u1_hard_lock = g_out[3:8].copy()
+            elif self.enable_mid_swing_lock and self._u1_hard_lock is not None:
+                g_out[3:8] = self._u1_hard_lock.copy()
+        elif self.phi <= self.phi_freeze_hard:
+            g_out[10] = max(0.0, (1.0 - phi_plan) * self._t1_hard_lock)
             if self.enable_slip_compensation and abs(est.dpsi_slip) > 0.0:
+                g_out[3:8] = self._u1_td_lock.copy()
                 g_out = compensate_u1_slip(g_out, est.dpsi_slip)
-            g_out = clamp_g_step_u1_bounds_np(g_out, self.active_mode)
-            self._u1_hard_lock = g_out[3:8].copy()
-        elif self.enable_mid_swing_lock and self._u1_hard_lock is not None:
-            g_out[3:8] = self._u1_hard_lock.copy()
+                g_out = clamp_g_step_u1_bounds_np(g_out, self.active_mode)
+                self._u1_hard_lock = g_out[3:8].copy()
+            elif self._u1_hard_lock is not None:
+                g_out[3:8] = self._u1_hard_lock.copy()
+        else:
+            g_out[10] = max(0.0, (1.0 - phi_plan) * self._t1_hard_lock)
+            if self._u1_hard_lock is not None:
+                g_out[3:8] = self._u1_hard_lock.copy()
 
         if self._pending_next_mode is None:
             phi_next = self.phi + dt / self.current_step_dur
@@ -1637,9 +2309,9 @@ class DeployConfig:
                 self.goal_dim = OMNI_GOAL_DIM
 
     @classmethod
-    def load(cls, path: str | Path) -> "DeployConfig":
+    def load(cls, path: str | Path) -> DeployConfig:
         d = json.loads(Path(path).read_text())
-        arr = lambda k: np.asarray(d[k], dtype=np.float64)  # noqa: E731
+        arr = lambda k: np.asarray(d[k], dtype=np.float64)
         footstep = bool(d.get("footstep_walk", False))
         free = (not footstep) and bool(d.get("free_walk", False))
         omni = (not footstep) and (not free) and bool(d.get("omni_walk", False))
@@ -1704,7 +2376,7 @@ class Clip:
     proj_grav: np.ndarray  # (T, 3) reference pelvis projected gravity (abort check)
 
     @classmethod
-    def load(cls, path: str | Path) -> "Clip":
+    def load(cls, path: str | Path) -> Clip:
         z = np.load(path)
         return cls(name=str(z["name"]), goal=z["goal"].astype(np.float32), joint_pos=z["joint_pos"].astype(np.float64), proj_grav=z["proj_grav"].astype(np.float64))
 
@@ -1749,15 +2421,27 @@ class OnnxPolicy:
             so.add_session_config_entry("session.intra_op.allow_spinning", "0")
             self.sess = ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
             self.backend = "onnxruntime"
+            self.output_names: list[str] = [o.name for o in self.sess.get_outputs()]
         except ImportError:
             import onnx as onnx_lib
             from onnx.reference import ReferenceEvaluator
 
             self.sess = ReferenceEvaluator(onnx_lib.load(str(path)))
             self.backend = "onnx.reference"
+            self.output_names = list(getattr(self.sess, "output_names", ["action"]))
+        self.last_xi_contact: np.ndarray | None = None
+        self._xi_output_name: str | None = next(
+            (n for n in ("xi_contact", "xi_contact_hat", "aux_contact") if n in self.output_names),
+            None,
+        )
 
     def __call__(self, obs: np.ndarray, goal: np.ndarray) -> np.ndarray:
-        out = self.sess.run(["action"], {"obs": obs[None].astype(np.float32), "goal": goal[None].astype(np.float32)})
+        feeds = {"obs": obs[None].astype(np.float32), "goal": goal[None].astype(np.float32)}
+        if self._xi_output_name is None:
+            out = self.sess.run(["action"], feeds)
+            return out[0][0].astype(np.float64)
+        out = self.sess.run(["action", self._xi_output_name], feeds)
+        self.last_xi_contact = _coerce_xi_contact_6(out[1][0])
         return out[0][0].astype(np.float64)
 
 
@@ -1789,6 +2473,7 @@ class DeployCore:
         self.frame = int(start_frame)
         self.last_action = np.zeros(NUM_JOINTS)
         self._last_q_target: np.ndarray | None = None
+        self._last_xi_contact: np.ndarray | None = None
         self.hist: np.ndarray | None = None  # (history_len, 93), oldest first
         self._yaw_div_steps = 0
         if isinstance(self.clip, (OmniVelGoalSource, FreeVelGoalSource, FootstepGoalSource)):
@@ -1833,6 +2518,12 @@ class DeployCore:
         if hasattr(self.clip, "close"):
             self.clip.close()
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def step(
         self,
         q,
@@ -1852,6 +2543,7 @@ class DeployCore:
         vis_valid: bool | None = None,
         obstacles: list[DynamicObstacleTube] | None = None,
         t_now: float | None = None,
+        xi_contact_hat: np.ndarray | None = None,
     ) -> StepResult:
         """advance=False keeps the reference fixed (standby on a static/zero-vel/DS-stop reference); done stays False."""
         q, dq, gyro = np.asarray(q, float), np.asarray(dq, float), np.asarray(gyro, float)
@@ -1860,6 +2552,10 @@ class DeployCore:
             ext_step = g_step
             if ext_step is None and cmd_vel is not None and np.asarray(cmd_vel).size == FOOTSTEP_GOAL_DIM:
                 ext_step = cmd_vel
+            xi_use = xi_contact_hat
+            if xi_use is None:
+                xi_pol = _extract_policy_xi_contact(self.policy)
+                xi_use = xi_pol if xi_pol is not None else self._last_xi_contact
             g_vec = self.clip.step_goal(
                 g_step=ext_step,
                 advance=advance,
@@ -1877,6 +2573,7 @@ class DeployCore:
                 vis_valid=vis_valid,
                 obstacles=obstacles,
                 t_now=t_now,
+                xi_contact_hat=xi_use,
             )
             active_cmd = None
             active_g_step = self.clip.last_g_step.copy()
@@ -1891,6 +2588,9 @@ class DeployCore:
         n = np.linalg.norm(quat_wxyz)
         obs = self.observation(q, dq, gyro, quat_wxyz / n if np.isfinite(n) and n > 0.5 else np.array([1.0, 0.0, 0.0, 0.0]))
         a = np.asarray(self.policy(obs, g_vec), float)
+        xi_after = _extract_policy_xi_contact(self.policy)
+        if xi_after is not None:
+            self._last_xi_contact = xi_after
         if not np.all(np.isfinite(a)):
             abort = abort or "non-finite action"
             a = np.zeros(NUM_JOINTS)
@@ -1962,7 +2662,7 @@ class DeployCore:
             yaw_err = abs(wz_w - wz_ref)
             if yaw_err > s.max_yaw_err:
                 self._yaw_div_steps += 1
-                need = max(1, int(round(s.max_yaw_err_s / max(self.cfg.control_dt, 1e-6))))
+                need = max(1, round(s.max_yaw_err_s / max(self.cfg.control_dt, 1e-6)))
                 if self._yaw_div_steps >= need:
                     return f"spin-out yaw divergence |wz={wz_w:.2f} - cmd={wz_ref:.2f}| = {yaw_err:.2f} rad/s"
             else:

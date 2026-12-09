@@ -13,7 +13,11 @@ from supermimic.imagination.policy_trainer import PolicyTrainerCfg
 from supermimic.imagination.sampler_rl_trainer import FootstepSamplerRLCfg
 from supermimic.policy.footstep_planner_net import FootstepSamplerNetCfg
 from supermimic.policy.nets import CriticCfg, PolicyCfg
-from supermimic.training.schedule import FootstepCurriculumCfg, FreeWalkCurriculumCfg
+from supermimic.training.schedule import (
+    FootstepCurriculumCfg,
+    FreeWalkCurriculumCfg,
+    Gen2MixedCmdCfg,
+)
 from supermimic.world_model.landability import LandabilityCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg
 from supermimic.world_model.world_model import WorldModelCfg
@@ -245,6 +249,7 @@ class TrainConfig:
     amp: AMPCfg = field(default_factory=AMPCfg)
     free_curriculum: FreeWalkCurriculumCfg = field(default_factory=FreeWalkCurriculumCfg)
     footstep_curriculum: FootstepCurriculumCfg = field(default_factory=FootstepCurriculumCfg)
+    gen2_mixed_cmd: Gen2MixedCmdCfg = field(default_factory=Gen2MixedCmdCfg)
     warmstart_wm_ckpt: Path | None = None
     warmstart_free_ckpt: Path | None = None
 
@@ -597,6 +602,11 @@ class TrainConfig:
             )
         if self.warmstart_free_ckpt is not None and not want_footstep:
             raise ValueError("--warmstart-free-ckpt requires footstep_walk=True (--footstep-walk)")
+        if self.gen2_mixed_cmd.enabled:
+            if not want_footstep:
+                raise ValueError("--gen2-mixed-cmd.enabled requires footstep_walk=True (--footstep-walk)")
+            if not self.gen2_mixed_cmd.sampler_ckpt:
+                raise ValueError("--gen2-mixed-cmd.enabled requires --gen2-mixed-cmd.sampler-ckpt")
         if want_footstep:
             self.apply_footstep_walk_preset()
         elif want_free:

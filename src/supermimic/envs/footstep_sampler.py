@@ -86,6 +86,31 @@ BOUT_STEPS_MAX: int = 12
 STEP_DV_MAX: float = 0.75
 DCM_CAP_OFFSET_MAX: float = 0.145
 
+# Gen 2+ per-env mixed-command bucket IDs (Decision D2, default OFF)
+GEN2_BUCKET_LEARNED_PATH: int = 0
+GEN2_BUCKET_BOUNDARY_EXPLORE: int = 1
+GEN2_BUCKET_RETARGET_STOP: int = 2
+_STANDARD_PLAN_KEYS: tuple[str, ...] = (
+    "mode",
+    "p0_w",
+    "psi0_w",
+    "p1_w",
+    "psi1_w",
+    "p2_w",
+    "psi2_w",
+    "phi",
+    "t1_dur",
+    "t2_dur",
+    "stop_flag_1",
+    "stop_flag_2",
+    "ds_hold_rem",
+    "retarget_done",
+    "bout_type",
+    "bout_rem",
+    "bout_cmd",
+)
+assert len(_STANDARD_PLAN_KEYS) == 17
+
 assert len(FOOTSTEP_CMD_SCALE) == FOOTSTEP_CMD_DIM == 17
 
 # Backward-compatible aliases backed by supermimic.planner.types (single source of truth).
@@ -270,6 +295,144 @@ def _rot2d_fwd(psi: torch.Tensor, dx: torch.Tensor, dy: torch.Tensor) -> tuple[t
 
 def _wrap_angle(a: torch.Tensor) -> torch.Tensor:
     return torch.atan2(torch.sin(a), torch.cos(a))
+
+
+def _quat_apply_inv(q_wxyz: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Rotate 3D vector(s) ``v`` by inverse of unit quaternion ``q_wxyz = (w, x, y, z)``."""
+    q = quat_normalize(q_wxyz)
+    q_conj = torch.cat([q[..., 0:1], -q[..., 1:4]], dim=-1)
+    return quat_apply(q_conj, v)
+
+
+def _projected_gravity_from_quat(q_wxyz: torch.Tensor) -> torch.Tensor:
+    """Gravity unit vector ``(0, 0, -1)`` in pelvis body frame (upright -> ``[0, 0, -1]``)."""
+    q = quat_normalize(q_wxyz)
+    w, x, y, z = q.unbind(-1)
+    gx = 2.0 * (w * y - x * z)
+    gy = -2.0 * (y * z + w * x)
+    gz = 2.0 * (x * x + y * y) - 1.0
+    return torch.stack([gx, gy, gz], dim=-1)
+
+
+def build_sampler_obs_state_torch(
+    *,
+    mode: torch.Tensor,
+    phi: torch.Tensor,
+    t1_dur: torch.Tensor,
+    p0_w: torch.Tensor,
+    p1_w: torch.Tensor,
+    psi1_w: torch.Tensor,
+    p_l: torch.Tensor,
+    psi_l: torch.Tensor,
+    p_r: torch.Tensor,
+    psi_r: torch.Tensor,
+    p_pel_loc: torch.Tensor,
+    q_pel_w: torch.Tensor,
+    v_pel_w: torch.Tensor,
+    ang_vel_b: torch.Tensor,
+    v_l: torch.Tensor | None = None,
+    v_r: torch.Tensor | None = None,
+    xi_contact: torch.Tensor | None = None,
+    use_contact_xi: bool = False,
+    stand_pelvis_z: float = G1_COM_HEIGHT,
+    use_target_dz: bool = True,
+) -> torch.Tensor:
+    """Build canonical 34-D (or 40-D with ``xi_contact``) ``FootstepSamplerNet`` ``obs_state`` in ``F_stance``.
+
+    Matches ``planner/footstep_sampler_np.py`` & ``data/step_outcome_buffer.py``:
+      - ``MODE_LEFT_SWING``: Right sole is ``F_stance``; Left sole is swing.
+      - ``MODE_RIGHT_SWING`` / ``MODE_DS_STOP``: Left sole is ``F_stance``; Right sole is stored in
+        ``sw_pose`` (``[6:11]``) and ``active_u1`` (``[14:19]``).
+      - ``proj_grav`` (``[28:31]``) is ``[0, 0, -1]`` when upright.
+    """
+    dev = p_l.device
+    dtype = torch.float32
+    mode_l = mode.to(device=dev, dtype=torch.long)
+    is_l_sw = mode_l == MODE_LEFT_SWING
+    is_ds = mode_l == MODE_DS_STOP
+    e_mode = F.one_hot(mode_l.clamp(0, 2), num_classes=3).to(dtype=dtype)
+
+    phi_f = phi.to(device=dev, dtype=dtype)
+    t1_f = t1_dur.to(device=dev, dtype=dtype)
+    phi_eff = torch.where(is_ds, torch.ones_like(phi_f), phi_f.clamp(0.0, 1.0))
+    t_rem = torch.where(is_ds, torch.zeros_like(phi_f), (1.0 - phi_eff) * t1_f.clamp(min=STEP_T_MIN))
+    timing = torch.stack([torch.sin(math.pi * phi_eff), torch.cos(math.pi * phi_eff), t_rem], dim=-1)
+
+    p_l_f = p_l.to(device=dev, dtype=dtype)
+    psi_l_f = psi_l.to(device=dev, dtype=dtype)
+    p_r_f = p_r.to(device=dev, dtype=dtype)
+    psi_r_f = psi_r.to(device=dev, dtype=dtype)
+    v_l_f = torch.zeros_like(p_l_f) if v_l is None else v_l.to(device=dev, dtype=dtype)
+    v_r_f = torch.zeros_like(p_r_f) if v_r is None else v_r.to(device=dev, dtype=dtype)
+
+    p_st = torch.where(is_l_sw.unsqueeze(-1), p_r_f, p_l_f)
+    psi_st = torch.where(is_l_sw, psi_r_f, psi_l_f)
+    p_sw = torch.where(is_l_sw.unsqueeze(-1), p_l_f, p_r_f)
+    psi_sw = torch.where(is_l_sw, psi_l_f, psi_r_f)
+    v_sw = torch.where(is_l_sw.unsqueeze(-1), v_l_f, v_r_f)
+
+    c_st = torch.cos(psi_st)
+    s_st = torch.sin(psi_st)
+
+    p_sw_loc = _rot3d_inv(c_st, s_st, p_sw - p_st)
+    c_sw, s_sw = torch.cos(psi_sw), torch.sin(psi_sw)
+    sw_pose = torch.cat(
+        [
+            p_sw_loc,
+            (c_sw * c_st + s_sw * s_st).unsqueeze(-1),
+            (s_sw * c_st - c_sw * s_st).unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+    sw_vel = _rot3d_inv(c_st, s_st, v_sw)
+
+    p0_f = p0_w.to(device=dev, dtype=dtype)
+    p1_f = p1_w.to(device=dev, dtype=dtype)
+    psi1_f = psi1_w.to(device=dev, dtype=dtype)
+    dp1 = _rot3d_inv(c_st, s_st, p1_f - p_st)
+    if use_target_dz:
+        dp1 = torch.stack([dp1[..., 0], dp1[..., 1], p1_f[..., 2] - p0_f[..., 2]], dim=-1)
+    c1, s1 = torch.cos(psi1_f), torch.sin(psi1_f)
+    active_u1 = torch.cat(
+        [
+            dp1,
+            (c1 * c_st + s1 * s_st).unsqueeze(-1),
+            (s1 * c_st - c1 * s_st).unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+
+    p_pel_f = p_pel_loc.to(device=dev, dtype=dtype)
+    q_pel_f = q_pel_w.to(device=dev, dtype=dtype)
+    v_pel_f = v_pel_w.to(device=dev, dtype=dtype)
+    ang_b_f = ang_vel_b.to(device=dev, dtype=dtype)
+
+    p_pel_rel = _rot3d_inv(c_st, s_st, p_pel_f - p_st)
+    c_pel, s_pel, _ = _heading_cos_sin_from_quat(q_pel_f)
+    pel_pose = torch.cat(
+        [
+            p_pel_rel,
+            (c_pel * c_st + s_pel * s_st).unsqueeze(-1),
+            (s_pel * c_st - c_pel * s_st).unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+    v_com_xy = _rot2d_inv(c_st, s_st, v_pel_f[..., 0:2])
+    omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
+    xi_dcm_xy = p_pel_rel[..., 0:2] + v_com_xy / omega_0
+    proj_grav = _projected_gravity_from_quat(q_pel_f)
+
+    obs_34 = torch.cat(
+        [e_mode, timing, sw_pose, sw_vel, active_u1, pel_pose, v_com_xy, xi_dcm_xy, proj_grav, ang_b_f],
+        dim=-1,
+    )
+    if not use_contact_xi:
+        return obs_34
+    if xi_contact is None:
+        xi_c = torch.zeros((*obs_34.shape[:-1], 6), device=dev, dtype=dtype)
+    else:
+        xi_c = xi_contact.to(device=dev, dtype=dtype)
+    return torch.cat([obs_34, xi_c], dim=-1)
 
 
 def _reanchor_se2_pose(
@@ -1204,6 +1367,136 @@ def sample_bout_relative_footstep(
         dpsi_signed_hi=dpsi_hi,
     )
     return dx, dy, dz_r, dpsi
+
+
+def sample_boundary_extreme_footstep(
+    swing_is_left: torch.Tensor,
+    *,
+    step_scale: float | torch.Tensor = 1.0,
+    is_closing_stop: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample extreme kinematically valid boundary steps along ``planner/types.py`` edges (Gen 2+ Bucket 1).
+
+    Biases draws toward all six kinematic/timing envelope boundaries (max forward stride, max backward
+    stride, max outward lateral reach, tight anti-crossover inner clearance, max outward/inward yaw spin,
+    and coupled ellipsoid-edge diagonal + fast/slow duration) while projecting onto exact B4 bounds
+    (bidirectional ``>= 0.15 m`` anti-crossover + coupled ellipsoid ``<= 1.35``) to supply hallucination-free
+    real marginal/negative samples for ``StepOutcomeBuffer``.
+    """
+    dev = swing_is_left.device
+    n = int(swing_is_left.shape[0])
+    dtype = torch.float32
+    s = _clamp_step_scale(step_scale, dev, dtype)
+    ones = torch.ones(n, device=dev, dtype=dtype)
+    sign_y = torch.where(swing_is_left, ones, -ones)
+
+    u = torch.rand(n, device=dev, dtype=dtype)
+    r0 = u < 0.20  # max forward stride
+    r1 = (u >= 0.20) & (u < 0.35)  # max backward stride
+    r2 = (u >= 0.35) & (u < 0.50)  # max outward lateral reach
+    r3 = (u >= 0.50) & (u < 0.65)  # tight anti-crossover inner edge
+    r4 = (u >= 0.65) & (u < 0.85)  # max outward / inward yaw spin
+    # r5 = u >= 0.85: coupled ellipsoid-edge diagonal + fast/slow duration
+
+    u1 = torch.rand(n, device=dev, dtype=dtype)
+    u2 = torch.rand(n, device=dev, dtype=dtype)
+    u3 = torch.rand(n, device=dev, dtype=dtype)
+    u4 = torch.rand(n, device=dev, dtype=dtype)
+
+    # Regime 0: max forward stride
+    dx_0 = 0.30 + (STEP_DX_FWD_MAX - 0.30) * u1
+    lat_0 = 0.18 + 0.12 * u2
+    yaw_s_0 = -0.10 + 0.28 * u3
+    t_0 = STEP_T_MIN + 0.08 * u4
+
+    # Regime 1: max backward stride
+    dx_1 = STEP_DX_BACK_MAX + (-0.16 - STEP_DX_BACK_MAX) * u1
+    lat_1 = 0.18 + 0.12 * u2
+    yaw_s_1 = -0.10 + 0.24 * u3
+    t_1 = STEP_T_MIN + 0.12 * u4
+
+    # Regime 2: max outward lateral reach
+    dx_2 = -0.14 + 0.38 * u1
+    lat_2 = 0.31 + (MAX_LATERAL_REACH - 0.31) * u2
+    yaw_s_2 = -0.12 + 0.37 * u3
+    t_2 = STEP_T_MIN + 0.14 * u4
+
+    # Regime 3: tight anti-crossover inner edge
+    dx_3 = -0.12 + 0.34 * u1
+    lat_3 = MIN_LATERAL_CLEARANCE + 0.025 * u2
+    yaw_s_3 = -0.18 + 0.33 * u3
+    t_3 = STEP_T_MIN + 0.14 * u4
+
+    # Regime 4: max outward (50%) / inward (50%) yaw spin
+    out_yaw = torch.rand(n, device=dev, dtype=dtype) < 0.5
+    dx_4 = -0.10 + 0.30 * u1
+    lat_4 = 0.18 + 0.14 * u2
+    yaw_s_4 = torch.where(
+        out_yaw,
+        0.34 + (STEP_DYAW_MAX - 0.34) * u3,
+        STEP_DYAW_INWARD_MAX + (-0.15 - STEP_DYAW_INWARD_MAX) * u3,
+    )
+    t_4 = STEP_T_MIN + 0.12 * u4
+
+    # Regime 5: combined ellipsoid-edge diagonal + extreme fast/slow duration
+    fwd_diag = torch.rand(n, device=dev, dtype=dtype) < 0.55
+    wide_diag = torch.rand(n, device=dev, dtype=dtype) < 0.55
+    out_diag = torch.rand(n, device=dev, dtype=dtype) < 0.55
+    fast_t = torch.rand(n, device=dev, dtype=dtype) < 0.5
+    dx_5 = torch.where(
+        fwd_diag,
+        0.28 + (STEP_DX_FWD_MAX - 0.28) * u1,
+        STEP_DX_BACK_MAX + (-0.15 - STEP_DX_BACK_MAX) * u1,
+    )
+    lat_5 = torch.where(
+        wide_diag,
+        0.31 + (MAX_LATERAL_REACH - 0.31) * u2,
+        MIN_LATERAL_CLEARANCE + 0.03 * u2,
+    )
+    yaw_s_5 = torch.where(
+        out_diag,
+        0.28 + (STEP_DYAW_MAX - 0.28) * u3,
+        STEP_DYAW_INWARD_MAX + (-0.14 - STEP_DYAW_INWARD_MAX) * u3,
+    )
+    t_5 = torch.where(fast_t, STEP_T_MIN + 0.04 * u4, 0.50 + (STEP_T_MAX - 0.50) * u4)
+
+    dx_raw = torch.where(
+        r0, dx_0, torch.where(r1, dx_1, torch.where(r2, dx_2, torch.where(r3, dx_3, torch.where(r4, dx_4, dx_5))))
+    )
+    lat_raw = torch.where(
+        r0, lat_0, torch.where(r1, lat_1, torch.where(r2, lat_2, torch.where(r3, lat_3, torch.where(r4, lat_4, lat_5))))
+    )
+    yaw_s_raw = torch.where(
+        r0,
+        yaw_s_0,
+        torch.where(r1, yaw_s_1, torch.where(r2, yaw_s_2, torch.where(r3, yaw_s_3, torch.where(r4, yaw_s_4, yaw_s_5)))),
+    )
+    t_raw = torch.where(
+        r0, t_0, torch.where(r1, t_1, torch.where(r2, t_2, torch.where(r3, t_3, torch.where(r4, t_4, t_5))))
+    )
+
+    # Scale excursions around neutral stance (0, NOMINAL_STANCE_WIDTH, 0) by step_scale.
+    dx_s = dx_raw * s
+    lat_s = (NOMINAL_STANCE_WIDTH + (lat_raw - NOMINAL_STANCE_WIDTH) * s).clamp(
+        MIN_LATERAL_CLEARANCE, MAX_LATERAL_REACH
+    )
+    dy_s = sign_y * lat_s
+    dpsi_s = sign_y * (yaw_s_raw * s)
+    t_dur = (0.42 + (t_raw - 0.42) * (0.35 + 0.65 * s)).clamp(STEP_T_MIN, STEP_T_MAX)
+
+    # Exact fp64 B4 projection guarantees bidirectional >= 0.15 m anti-crossover & ellipsoid <= 1.35.
+    dx_p, dy_p, dpsi_p = _project_queue_step_b4(dx_s, dy_s, dpsi_s, sign_y)
+
+    if is_closing_stop is not None:
+        dx_c, dy_c, _, dpsi_c = sample_relative_footstep(
+            swing_is_left, step_scale=step_scale, is_closing_stop=is_closing_stop
+        )
+        dx_p = torch.where(is_closing_stop, dx_c.to(dtype), dx_p)
+        dy_p = torch.where(is_closing_stop, dy_c.to(dtype), dy_p)
+        dpsi_p = torch.where(is_closing_stop, dpsi_c.to(dtype), dpsi_p)
+
+    dz = torch.zeros(n, device=dev, dtype=dtype)
+    return dx_p, dy_p, dz, dpsi_p, t_dur
 
 
 def enforce_step_feasibility(
@@ -3514,7 +3807,453 @@ class FootstepWalkCommand(CommandTerm):
             self.metrics[k] = torch.zeros(n, dtype=torch.float32, device=dev)
         self.metrics["step_scale"][:] = self.step_scale
 
+        # Opt-in Gen 2+ 70/20/10 mixed-command state (strictly default OFF -> 0 B GPU overhead).
+        self._gen2_enabled: bool = False
+        self._gen2_sampler: Any = None
+        self._gen2_cfg: Any = None
+        self._gen2_path_gen: Any = None
+        self._gen2_path_table: Any = None
+        self._gen2_env_bucket: torch.Tensor | None = None
+        self._gen2_replan_timer: torch.Tensor | None = None
+        self._gen2_ep_time: torch.Tensor | None = None
+        self._gen2_ratio_learned: float = 0.0
+        self._gen2_ratio_boundary: float = 1.0
+        self._gen2_ratio_retarget: float = 0.0
+        self._gen2_replan_count: torch.Tensor | None = None
+        self._gen2_u1_lock_count: torch.Tensor | None = None
+        self._gen2_ds_exit_count: torch.Tensor | None = None
+        self._gen2_boundary_extreme_steps: torch.Tensor | None = None
+        self._gen2_retarget_bucket_triggers: torch.Tensor | None = None
+        self._gen2_step_count: int = 0
+
     # ------------------------------------------------------------------ Public API
+
+    @property
+    def gen2_enabled(self) -> bool:
+        return bool(self._gen2_enabled)
+
+    @property
+    def env_cmd_bucket(self) -> torch.Tensor | None:
+        return self._gen2_env_bucket
+
+    @property
+    def path_episode_id(self) -> torch.Tensor | None:
+        return None if self._gen2_path_table is None else self._gen2_path_table.env_episode_id
+
+    @property
+    def path_s_cursor(self) -> torch.Tensor | None:
+        return None if self._gen2_path_table is None else self._gen2_path_table.env_s_cursor
+
+    def configure_gen2_mixed_cmd(
+        self,
+        sampler_net: Any,
+        cfg: Any = None,
+        path_generator: Any = None,
+        path_table: Any = None,
+    ) -> None:
+        """Enable opt-in Gen 2+ 70/20/10 mixed-command mode with a frozen ``FootstepSamplerNet``.
+
+        Keeps ``self.plan`` strictly at its 17 canonical keys; full SE(2) paths and obstacle tubes
+        live in ``EpisodePathTable`` (compact ``8 B/row`` per-env index, memory-decoupled from
+        ``ReplayBuffer.extra_state``).
+        """
+        from supermimic.envs.path_generator import (
+            EpisodePathTable,
+            PathGeneratorCfg,
+            RandomPathGenerator,
+        )
+        from supermimic.training.schedule import Gen2MixedCmdCfg, compute_gen2_mixed_cmd_ratios
+
+        if sampler_net is None or not callable(getattr(sampler_net, "predict", None)):
+            raise TypeError("configure_gen2_mixed_cmd requires a FootstepSamplerNet with a .predict() method")
+
+        gen2_cfg = Gen2MixedCmdCfg() if cfg is None else cfg
+        ratios = compute_gen2_mixed_cmd_ratios(0.0, gen2_cfg)
+
+        if hasattr(sampler_net, "to"):
+            sampler_net.to(self.device)
+        if hasattr(sampler_net, "eval"):
+            sampler_net.eval()
+        if hasattr(sampler_net, "requires_grad_"):
+            sampler_net.requires_grad_(False)
+
+        n = self.num_envs
+        dev = self.device
+        if path_generator is not None:
+            if path_table is not None and path_generator.table is not path_table:
+                raise ValueError("path_generator.table must match provided path_table")
+            if int(path_generator.num_envs) != n:
+                raise ValueError(
+                    f"path_generator.num_envs={path_generator.num_envs} must match command num_envs={n}"
+                )
+            path_generator.to(dev)
+            pg = path_generator
+            pt = path_generator.table
+        elif path_table is not None:
+            if int(path_table.num_envs) != n:
+                raise ValueError(f"path_table.num_envs={path_table.num_envs} must match command num_envs={n}")
+            pt = path_table.to(dev)
+            pg_cfg = PathGeneratorCfg(
+                capacity_episodes=int(pt.capacity_episodes),
+                num_knots=int(pt.num_knots),
+                max_obstacles=int(pt.max_obstacles),
+                obstacle_prob=float(gen2_cfg.obstacle_prob),
+            )
+            pg = RandomPathGenerator(num_envs=n, cfg=pg_cfg, table=pt, device=dev)
+        else:
+            pg_cfg = PathGeneratorCfg(
+                capacity_episodes=int(gen2_cfg.path_table_capacity),
+                num_knots=int(gen2_cfg.path_max_waypoints),
+                max_obstacles=int(gen2_cfg.path_max_obs),
+                obstacle_prob=float(gen2_cfg.obstacle_prob),
+            )
+            pt = EpisodePathTable(
+                capacity_episodes=pg_cfg.capacity_episodes,
+                num_knots=pg_cfg.num_knots,
+                max_obstacles=pg_cfg.max_obstacles,
+                num_envs=n,
+                device=dev,
+            )
+            pg = RandomPathGenerator(num_envs=n, cfg=pg_cfg, table=pt, device=dev)
+
+        self._gen2_sampler = sampler_net
+        self._gen2_cfg = gen2_cfg
+        self._gen2_path_gen = pg
+        self._gen2_path_table = pt
+        self._gen2_ratio_learned = float(ratios.learned_path_ratio)
+        self._gen2_ratio_boundary = float(ratios.boundary_explore_ratio)
+        self._gen2_ratio_retarget = float(ratios.retarget_stop_ratio)
+        self._gen2_env_bucket = torch.zeros((n,), dtype=torch.long, device=dev)
+        self._gen2_replan_timer = torch.zeros((n,), dtype=torch.float32, device=dev)
+        self._gen2_ep_time = torch.zeros((n,), dtype=torch.float32, device=dev)
+        self._gen2_replan_count = torch.zeros((), dtype=torch.long, device=dev)
+        self._gen2_u1_lock_count = torch.zeros((), dtype=torch.long, device=dev)
+        self._gen2_ds_exit_count = torch.zeros((), dtype=torch.long, device=dev)
+        self._gen2_boundary_extreme_steps = torch.zeros((), dtype=torch.long, device=dev)
+        self._gen2_retarget_bucket_triggers = torch.zeros((), dtype=torch.long, device=dev)
+        self._gen2_step_count = 0
+        self._gen2_enabled = True
+        self._assign_gen2_buckets(torch.arange(n, dtype=torch.long, device=dev))
+
+    def set_gen2_mix_ratios(self, learned: float, boundary: float, retarget_stop: float) -> None:
+        """Update active Gen 2+ per-env bucket mixture ratios (enforcing sum=1 and anti-collapse floor)."""
+        from supermimic.training.schedule import _validate_gen2_ratios
+
+        floor = (
+            float(self._gen2_cfg.min_boundary_explore_ratio)
+            if self._gen2_cfg is not None
+            else 1.0e-9
+        )
+        l_r, b_r, r_r, _ = _validate_gen2_ratios(learned, boundary, retarget_stop, floor)
+        self._gen2_ratio_learned = l_r
+        self._gen2_ratio_boundary = b_r
+        self._gen2_ratio_retarget = r_r
+
+    @torch.no_grad()
+    def gen2_mix_metrics(self) -> dict[str, float]:
+        """Return compact Gen 2+ telemetry dict for ``loop.py`` logging (empty dict when OFF)."""
+        if not self._gen2_enabled or self._gen2_env_bucket is None:
+            return {}
+        b = self._gen2_env_bucket
+        is_l = b == GEN2_BUCKET_LEARNED_PATH
+        is_b = b == GEN2_BUCKET_BOUNDARY_EXPLORE
+        is_r = b == GEN2_BUCKET_RETARGET_STOP
+        n_l = int(is_l.sum().item())
+        mean_s = 0.0
+        valid_frac = 0.0
+        if n_l > 0 and self._gen2_path_table is not None:
+            ep_l = self._gen2_path_table.env_episode_id[is_l]
+            sc_l = self._gen2_path_table.env_s_cursor[is_l]
+            valid_l = self._gen2_path_table.is_valid(ep_l)
+            valid_frac = float(valid_l.to(torch.float32).mean().item())
+            if bool(valid_l.any().item()):
+                mean_s = float(sc_l[valid_l].mean().item())
+        return {
+            "ratio_learned_target": float(self._gen2_ratio_learned),
+            "ratio_boundary_target": float(self._gen2_ratio_boundary),
+            "ratio_retarget_target": float(self._gen2_ratio_retarget),
+            "frac_learned_active": float(is_l.to(torch.float32).mean().item()),
+            "frac_boundary_active": float(is_b.to(torch.float32).mean().item()),
+            "frac_retarget_active": float(is_r.to(torch.float32).mean().item()),
+            "replan_count": float(self._gen2_replan_count.item()) if self._gen2_replan_count is not None else 0.0,
+            "u1_lock_count": float(self._gen2_u1_lock_count.item()) if self._gen2_u1_lock_count is not None else 0.0,
+            "ds_exit_count": float(self._gen2_ds_exit_count.item()) if self._gen2_ds_exit_count is not None else 0.0,
+            "boundary_extreme_steps": (
+                float(self._gen2_boundary_extreme_steps.item())
+                if self._gen2_boundary_extreme_steps is not None
+                else 0.0
+            ),
+            "retarget_bucket_triggers": (
+                float(self._gen2_retarget_bucket_triggers.item())
+                if self._gen2_retarget_bucket_triggers is not None
+                else 0.0
+            ),
+            "mean_path_s_cursor": mean_s,
+            "valid_path_frac": valid_frac,
+            "step_count": float(self._gen2_step_count),
+        }
+
+    def _assign_gen2_buckets(self, env_ids: torch.Tensor) -> torch.Tensor:
+        assert self._gen2_env_bucket is not None
+        m = int(env_ids.numel())
+        dev = self.device
+        u = torch.rand(m, device=dev, dtype=torch.float32)
+        t0 = float(self._gen2_ratio_learned)
+        t1 = t0 + float(self._gen2_ratio_boundary)
+        bucket = torch.where(
+            u < t0,
+            torch.full((m,), GEN2_BUCKET_LEARNED_PATH, dtype=torch.long, device=dev),
+            torch.where(
+                u < t1,
+                torch.full((m,), GEN2_BUCKET_BOUNDARY_EXPLORE, dtype=torch.long, device=dev),
+                torch.full((m,), GEN2_BUCKET_RETARGET_STOP, dtype=torch.long, device=dev),
+            ),
+        )
+        self._gen2_env_bucket[env_ids] = bucket
+        return bucket
+
+    @torch.no_grad()
+    def _read_gen2_contact_xi(self, env_ids: torch.Tensor) -> torch.Tensor:
+        """Read 6-D normalized contact ``xi[0:6]`` when available on env replay recorder, else zeros."""
+        m = int(env_ids.numel())
+        dev = self.device
+        rec_mgr = getattr(self._env, "recorder_manager", None)
+        if rec_mgr is not None and hasattr(rec_mgr, "get_term"):
+            try:
+                replay = rec_mgr.get_term("replay")
+                ctx = getattr(replay, "ctx", None)
+                if ctx is not None and getattr(ctx, "dim", 0) >= 6 and hasattr(ctx, "read"):
+                    from supermimic.data.step_outcome_buffer import normalize_contact_xi
+
+                    xi_raw = ctx.read()[env_ids]
+                    return normalize_contact_xi(xi_raw).to(device=dev, dtype=torch.float32)
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
+                return torch.zeros((m, 6), dtype=torch.float32, device=dev)
+        return torch.zeros((m, 6), dtype=torch.float32, device=dev)
+
+    @torch.no_grad()
+    def _read_gen2_robot_kinematics(
+        self,
+        env_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Read pelvis pose/velocity and optional sole linear velocities for ``env_ids`` with mock fallbacks."""
+        m = int(env_ids.numel())
+        dev = self.device
+        origins = self._env.scene.env_origins[env_ids]
+        rdata = self.robot.data
+
+        root_pos_w = getattr(rdata, "root_link_pos_w", None)
+        if root_pos_w is not None:
+            p_pel_loc = (root_pos_w[env_ids] - origins).to(device=dev, dtype=torch.float32)
+        else:
+            p_pel_loc = (rdata.body_link_pos_w[env_ids, self.robot_root_body_index, :] - origins).to(
+                device=dev, dtype=torch.float32
+            )
+
+        root_quat_w = getattr(rdata, "root_link_quat_w", None)
+        if root_quat_w is not None:
+            q_pel_w = root_quat_w[env_ids].to(device=dev, dtype=torch.float32)
+        else:
+            q_pel_w = rdata.body_link_quat_w[env_ids, self.robot_root_body_index, :].to(
+                device=dev, dtype=torch.float32
+            )
+
+        root_lin_w = getattr(rdata, "root_link_lin_vel_w", None)
+        body_lin_w = getattr(rdata, "body_link_lin_vel_w", None)
+        if root_lin_w is not None:
+            v_pel_w = root_lin_w[env_ids].to(device=dev, dtype=torch.float32)
+        elif body_lin_w is not None:
+            v_pel_w = body_lin_w[env_ids, self.robot_root_body_index, :].to(device=dev, dtype=torch.float32)
+        else:
+            v_pel_w = torch.zeros((m, 3), dtype=torch.float32, device=dev)
+
+        root_ang_b = getattr(rdata, "root_link_ang_vel_b", None)
+        root_ang_w = getattr(rdata, "root_link_ang_vel_w", None)
+        if root_ang_b is not None:
+            ang_vel_b = root_ang_b[env_ids].to(device=dev, dtype=torch.float32)
+        elif root_ang_w is not None:
+            ang_vel_b = _quat_apply_inv(q_pel_w, root_ang_w[env_ids].to(device=dev, dtype=torch.float32))
+        else:
+            ang_vel_b = torch.zeros((m, 3), dtype=torch.float32, device=dev)
+
+        v_l: torch.Tensor | None = None
+        v_r: torch.Tensor | None = None
+        if body_lin_w is not None:
+            v_l = body_lin_w[env_ids, self.left_ankle_idx, :].to(device=dev, dtype=torch.float32)
+            v_r = body_lin_w[env_ids, self.right_ankle_idx, :].to(device=dev, dtype=torch.float32)
+            body_ang_w = getattr(rdata, "body_link_ang_vel_w", None)
+            if body_ang_w is not None:
+                quat_w = rdata.body_link_quat_w[env_ids]
+                r_off = _get_sole_center_offset(dev, torch.float32).unsqueeze(0).expand(m, 3)
+                rl = quat_apply(quat_normalize(quat_w[:, self.left_ankle_idx, :].to(torch.float32)), r_off)
+                rr = quat_apply(quat_normalize(quat_w[:, self.right_ankle_idx, :].to(torch.float32)), r_off)
+                v_l = v_l + torch.cross(body_ang_w[env_ids, self.left_ankle_idx, :].to(torch.float32), rl, dim=-1)
+                v_r = v_r + torch.cross(body_ang_w[env_ids, self.right_ankle_idx, :].to(torch.float32), rr, dim=-1)
+        return p_pel_loc, q_pel_w, v_pel_w, ang_vel_b, v_l, v_r
+
+    @torch.no_grad()
+    def _replan_learned_path_envs(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        p_l: torch.Tensor,
+        psi_l: torch.Tensor,
+        p_r: torch.Tensor,
+        psi_r: torch.Tensor,
+        p_pel_loc: torch.Tensor | None = None,
+        q_pel_w: torch.Tensor | None = None,
+        v_pel_w: torch.Tensor | None = None,
+        ang_vel_b: torch.Tensor | None = None,
+        v_l: torch.Tensor | None = None,
+        v_r: torch.Tensor | None = None,
+        dt_f: float = 0.02,
+    ) -> None:
+        """Invoke frozen ``FootstepSamplerNet`` on learned-path ``env_ids`` and write 17-key ``self.plan``.
+
+        Preserves:
+          - ``phi > G1_RETARGET_PHI_MAX`` (``0.65``) exact bit-for-bit zero-drift lock on ``u_1``;
+          - ``MODE_DS_STOP`` ``L3`` right-foot anchor (``exit_ds=True``) via ``init_footstep_plan_from_queue``;
+          - B4 kinematic validity (bidirectional ``>= 0.15 m`` + ellipsoid ``<= 1.35``) & exact 17-key ``self.plan``.
+        """
+        m = int(env_ids.numel())
+        if m == 0:
+            return
+        assert self._gen2_sampler is not None
+        assert self._gen2_cfg is not None
+        assert self._gen2_path_gen is not None
+        assert self._gen2_path_table is not None
+        assert self._gen2_ep_time is not None
+
+        dev = self.device
+        sampler = self._gen2_sampler
+        cfg = self._gen2_cfg
+        pg = self._gen2_path_gen
+        pt = self._gen2_path_table
+
+        # Ensure every learned-path env has a resident EpisodePathTable entry (guards against ring eviction).
+        ep_ids = pt.env_episode_id[env_ids]
+        valid_ep = pt.is_valid(ep_ids)
+        if not bool(valid_ep.all().item()):
+            inv_local = (~valid_ep).nonzero(as_tuple=False).squeeze(-1)
+            inv_env_ids = env_ids[inv_local]
+            mid_xy = 0.5 * (p_l[inv_local, :2] + p_r[inv_local, :2])
+            mid_yaw = torch.atan2(
+                torch.sin(psi_l[inv_local]) + torch.sin(psi_r[inv_local]),
+                torch.cos(psi_l[inv_local]) + torch.cos(psi_r[inv_local]),
+            )
+            pg.sample_episodes(
+                inv_env_ids,
+                mid_xy,
+                mid_yaw,
+                difficulty=max(0.2, float(self.step_scale)),
+                obstacle_prob=float(cfg.obstacle_prob),
+            )
+            self._gen2_ep_time[inv_env_ids] = 0.0
+            ep_ids = pt.env_episode_id[env_ids]
+
+        s_cur = pt.env_s_cursor[env_ids]
+        t_el = self._gen2_ep_time[env_ids]
+        sub_plan = {k: self.plan[k][env_ids] for k in _STANDARD_PLAN_KEYS}
+
+        if p_pel_loc is None or q_pel_w is None or v_pel_w is None or ang_vel_b is None:
+            r_pel, r_quat, r_vel, r_ang, r_vl, r_vr = self._read_gen2_robot_kinematics(env_ids)
+            if p_pel_loc is None:
+                p_pel_loc = r_pel
+            if q_pel_w is None:
+                q_pel_w = r_quat
+            if v_pel_w is None:
+                v_pel_w = r_vel
+            if ang_vel_b is None:
+                ang_vel_b = r_ang
+            if v_l is None:
+                v_l = r_vl
+            if v_r is None:
+                v_r = r_vr
+
+        # Canonical reference F_stance: Right sole for L-swing; Left sole for R-swing and DS-stop.
+        is_l_sw = sub_plan["mode"] == MODE_LEFT_SWING
+        p_st = torch.where(is_l_sw.unsqueeze(-1), p_r, p_l)
+        psi_st = torch.where(is_l_sw, psi_r, psi_l)
+
+        n_wp = int(getattr(sampler, "num_waypoints", 10))
+        n_obs = int(getattr(sampler, "num_obs_slots", 6))
+        path_wp = pg.resample_local(ep_ids, s_cur, p_st[:, :2], psi_st, num_waypoints=n_wp)
+        obs_tubes = pg.encode_obstacles_local(ep_ids, t_el, p_st[:, :2], psi_st, num_slots=n_obs)
+
+        use_xi = bool(getattr(sampler, "use_contact_xi", False))
+        xi_c = self._read_gen2_contact_xi(env_ids) if use_xi else None
+        obs_state = build_sampler_obs_state_torch(
+            mode=sub_plan["mode"],
+            phi=sub_plan["phi"],
+            t1_dur=sub_plan["t1_dur"],
+            p0_w=sub_plan["p0_w"],
+            p1_w=sub_plan["p1_w"],
+            psi1_w=sub_plan["psi1_w"],
+            p_l=p_l,
+            psi_l=psi_l,
+            p_r=p_r,
+            psi_r=psi_r,
+            p_pel_loc=p_pel_loc,
+            q_pel_w=q_pel_w,
+            v_pel_w=v_pel_w,
+            ang_vel_b=ang_vel_b,
+            v_l=v_l,
+            v_r=v_r,
+            xi_contact=xi_c,
+            use_contact_xi=use_xi,
+            stand_pelvis_z=self.stand_pelvis_z,
+            use_target_dz=bool(getattr(self.cfg, "use_target_dz", True)),
+        )
+
+        det = bool(cfg.deterministic_sampler)
+        decoded = sampler.predict(
+            obs_state,
+            path_wp,
+            obs_tubes,
+            sample=not det,
+            quantize_duration=True,
+            project_kinematics=True,
+            enforce_u1_lock=True,
+            phi=sub_plan["phi"],
+            active_t1=sub_plan["t1_dur"],
+            active_stop1=sub_plan["stop_flag_1"],
+        )
+        if det:
+            mode_idx = torch.argmax(decoded.pi_logits, dim=-1)
+        else:
+            mode_idx = torch.multinomial(decoded.pi_probs.clamp(min=1.0e-8), num_samples=1).squeeze(-1)
+
+        k_steps = int(decoded.steps_raw.shape[-2])
+        gather_steps = mode_idx.view(m, 1, 1, 1).expand(m, 1, k_steps, 4)
+        gather_stop = mode_idx.view(m, 1, 1).expand(m, 1, k_steps)
+        steps_4 = torch.gather(decoded.steps_raw, dim=1, index=gather_steps).squeeze(1)
+        stop_4 = torch.gather(decoded.stop_flags, dim=1, index=gather_stop).squeeze(1)
+
+        q_plan = init_footstep_plan_from_queue(
+            sub_plan,
+            steps_4,
+            stop_4,
+            decoded.first_swing_is_left,
+            p_l_w=p_l,
+            psi_l_w=psi_l,
+            p_r_w=p_r,
+            psi_r_w=psi_r,
+            dt=max(1.0e-4, float(dt_f)),
+            relative=True,
+            stand_pelvis_z=self.stand_pelvis_z,
+        )
+
+        # Write ONLY the 17 canonical plan keys (never leak queue_* tensors into self.plan / ReplayBuffer).
+        for k in _STANDARD_PLAN_KEYS:
+            self.plan[k][env_ids] = q_plan[k].to(device=dev, dtype=self.plan[k].dtype)
+
+        if self._gen2_replan_count is not None:
+            self._gen2_replan_count.add_(m)
+        if self._gen2_u1_lock_count is not None:
+            self._gen2_u1_lock_count.add_(decoded.u1_locked.to(torch.long).sum())
+        if self._gen2_ds_exit_count is not None:
+            exited = (sub_plan["mode"] == MODE_DS_STOP) & (q_plan["mode"] != MODE_DS_STOP)
+            self._gen2_ds_exit_count.add_(exited.to(torch.long).sum())
 
     def set_curriculum(self, step_scale: float, retarget_prob: float) -> None:
         self.step_scale = float(max(0.0, min(1.0, step_scale)))
@@ -3591,6 +4330,8 @@ class FootstepWalkCommand(CommandTerm):
         for k, v in upd.items():
             if k in self.plan:
                 self.plan[k][ids] = v
+        if self._gen2_enabled and self._gen2_replan_timer is not None:
+            self._gen2_replan_timer[ids] = 0.0
 
     def current_step_targets(self) -> FootstepStepTargets:
         return footstep_plan_to_targets(self.plan)
@@ -3927,6 +4668,95 @@ class FootstepWalkCommand(CommandTerm):
             cur_step = getattr(self._env, "_sim_step_counter", None)
             self._reset_foot_step[env_ids] = -1 if cur_step is None else int(cur_step)
 
+        if not self._gen2_enabled:
+            is_ds = torch.rand(m, device=dev) < float(self.cfg.ds_spawn_prob)
+            is_l_sw = (~is_ds) & (torch.rand(m, device=dev) < 0.5)
+            mode = torch.where(is_ds, MODE_DS_STOP, torch.where(is_l_sw, MODE_LEFT_SWING, MODE_RIGHT_SWING)).to(torch.long)
+            p0_w = torch.where(is_l_sw.unsqueeze(-1), p_r, p_l)
+            psi0_w = torch.where(is_l_sw, psi_r, psi_l)
+            p_sw0 = torch.where(is_l_sw.unsqueeze(-1), p_l, p_r)
+            psi_sw0 = torch.where(is_l_sw, psi_l, psi_r)
+
+            bout_type, bout_rem, bout_cmd = sample_gait_bout(m, dev, dtype=torch.float32)
+            stop2 = (~is_ds) & (torch.rand(m, device=dev) < 0.12)
+            dx1, dy1, dz1, dpsi1, t1_dur = sample_next_step(
+                p_sw0,
+                psi_sw0,
+                p0_w,
+                psi0_w,
+                is_l_sw,
+                step_scale=self.step_scale,
+                bout_type=bout_type,
+                bout_cmd=bout_cmd,
+                stand_pelvis_z=self.stand_pelvis_z,
+                enforce_vel_continuity=False,
+            )
+            p1_step, psi1_step = apply_world_rel_step(p0_w, psi0_w, dx1, dy1, dz1, dpsi1)
+            p1_w = torch.where(is_ds.unsqueeze(-1), p_r, p1_step)
+            psi1_w = torch.where(is_ds, psi_r, psi1_step)
+
+            bt2, br2, bc2 = _advance_bout_state(bout_type, bout_rem, bout_cmd, ~is_ds)
+            dx2, dy2, dz2, dpsi2, t2_dur = sample_next_step(
+                p0_w,
+                psi0_w,
+                p1_w,
+                psi1_w,
+                ~is_l_sw,
+                t1_dur=t1_dur,
+                step_scale=self.step_scale,
+                is_closing_stop=stop2,
+                bout_type=bt2,
+                bout_cmd=bc2,
+                stand_pelvis_z=self.stand_pelvis_z,
+            )
+            p2_step, psi2_step = apply_world_rel_step(p1_w, psi1_w, dx2, dy2, dz2, dpsi2)
+            wx_ds, wy_ds = _rot2d_fwd(psi1_w, torch.zeros_like(psi1_w), torch.full_like(psi1_w, NOMINAL_STANCE_WIDTH))
+            p2_ds = torch.stack([p1_w[:, 0] + wx_ds, p1_w[:, 1] + wy_ds, p1_w[:, 2]], dim=-1)
+            p2_w = torch.where(is_ds.unsqueeze(-1), p2_ds, p2_step)
+            psi2_w = torch.where(is_ds, psi1_w, psi2_step)
+
+            self.plan["mode"][env_ids] = mode
+            self.plan["p0_w"][env_ids] = p0_w
+            self.plan["psi0_w"][env_ids] = psi0_w
+            self.plan["p1_w"][env_ids] = p1_w
+            self.plan["psi1_w"][env_ids] = psi1_w
+            self.plan["p2_w"][env_ids] = p2_w
+            self.plan["psi2_w"][env_ids] = psi2_w
+            self.plan["phi"][env_ids] = torch.where(is_ds, torch.ones(m, device=dev), torch.zeros(m, device=dev))
+            self.plan["t1_dur"][env_ids] = t1_dur
+            self.plan["t2_dur"][env_ids] = t2_dur
+            self.plan["stop_flag_1"][env_ids] = is_ds.to(torch.float32)
+            self.plan["stop_flag_2"][env_ids] = (is_ds | stop2).to(torch.float32)
+            self.plan["ds_hold_rem"][env_ids] = torch.where(is_ds, 0.35 + 0.65 * torch.rand(m, device=dev), torch.zeros(m, device=dev))
+            self.plan["retarget_done"][env_ids] = False
+            self.plan["bout_type"][env_ids] = bt2
+            self.plan["bout_rem"][env_ids] = br2
+            self.plan["bout_cmd"][env_ids] = bc2
+
+            self.metrics["error_td_xy"][env_ids] = 0.0
+            self.metrics["error_td_yaw"][env_ids] = 0.0
+            self.metrics["error_td_valid"][env_ids] = 0.0
+            self.metrics["step_scale"][env_ids] = self.step_scale
+            return
+
+        # Gen 2+ 70/20/10 mixed-command reset path
+        from supermimic.envs.path_generator import INVALID_EPISODE_ID
+
+        assert self._gen2_cfg is not None
+        assert self._gen2_path_gen is not None
+        assert self._gen2_path_table is not None
+        assert self._gen2_replan_timer is not None
+        assert self._gen2_ep_time is not None
+
+        cfg_g2 = self._gen2_cfg
+        bucket = self._assign_gen2_buckets(env_ids)
+        self._gen2_replan_timer[env_ids] = 0.0
+        self._gen2_ep_time[env_ids] = 0.0
+
+        is_b0 = bucket == GEN2_BUCKET_LEARNED_PATH
+        is_b1 = bucket == GEN2_BUCKET_BOUNDARY_EXPLORE
+        is_b2 = bucket == GEN2_BUCKET_RETARGET_STOP
+
         is_ds = torch.rand(m, device=dev) < float(self.cfg.ds_spawn_prob)
         is_l_sw = (~is_ds) & (torch.rand(m, device=dev) < 0.5)
         mode = torch.where(is_ds, MODE_DS_STOP, torch.where(is_l_sw, MODE_LEFT_SWING, MODE_RIGHT_SWING)).to(torch.long)
@@ -3936,7 +4766,12 @@ class FootstepWalkCommand(CommandTerm):
         psi_sw0 = torch.where(is_l_sw, psi_l, psi_r)
 
         bout_type, bout_rem, bout_cmd = sample_gait_bout(m, dev, dtype=torch.float32)
-        stop2 = (~is_ds) & (torch.rand(m, device=dev) < 0.12)
+        stop2_prob = torch.where(
+            is_b2,
+            torch.full((m,), float(cfg_g2.retarget_bucket_stop_prob), device=dev, dtype=torch.float32),
+            torch.full((m,), 0.12, device=dev, dtype=torch.float32),
+        )
+        stop2 = (~is_ds) & (torch.rand(m, device=dev) < stop2_prob)
         dx1, dy1, dz1, dpsi1, t1_dur = sample_next_step(
             p_sw0,
             psi_sw0,
@@ -3949,6 +4784,38 @@ class FootstepWalkCommand(CommandTerm):
             stand_pelvis_z=self.stand_pelvis_z,
             enforce_vel_continuity=False,
         )
+
+        # Bucket 1 (20%): bias boundary_extreme_prob of u_1 draws toward valid kinematic edges.
+        b_ext_prob = float(cfg_g2.boundary_extreme_prob)
+        if b_ext_prob > 0.0:
+            do_ext1 = is_b1 & (~is_ds) & (torch.rand(m, device=dev) < b_ext_prob)
+            if bool(do_ext1.any().item()):
+                dx1_e, dy1_e, dz1_e, dpsi1_e, t1_e = sample_boundary_extreme_footstep(
+                    is_l_sw, step_scale=self.step_scale
+                )
+                dx1_e, dy1_e, dz1_e, dpsi1_e, t1_e = enforce_step_feasibility(
+                    p_sw0,
+                    psi_sw0,
+                    p0_w,
+                    psi0_w,
+                    dx1_e,
+                    dy1_e,
+                    dz1_e,
+                    dpsi1_e,
+                    t1_e,
+                    is_l_sw,
+                    step_scale=self.step_scale,
+                    stand_pelvis_z=self.stand_pelvis_z,
+                    enforce_vel_continuity=False,
+                )
+                dx1 = torch.where(do_ext1, dx1_e, dx1)
+                dy1 = torch.where(do_ext1, dy1_e, dy1)
+                dz1 = torch.where(do_ext1, dz1_e, dz1)
+                dpsi1 = torch.where(do_ext1, dpsi1_e, dpsi1)
+                t1_dur = torch.where(do_ext1, t1_e, t1_dur)
+                if self._gen2_boundary_extreme_steps is not None:
+                    self._gen2_boundary_extreme_steps.add_(do_ext1.to(torch.long).sum())
+
         p1_step, psi1_step = apply_world_rel_step(p0_w, psi0_w, dx1, dy1, dz1, dpsi1)
         p1_w = torch.where(is_ds.unsqueeze(-1), p_r, p1_step)
         psi1_w = torch.where(is_ds, psi_r, psi1_step)
@@ -3967,6 +4834,35 @@ class FootstepWalkCommand(CommandTerm):
             bout_cmd=bc2,
             stand_pelvis_z=self.stand_pelvis_z,
         )
+        if b_ext_prob > 0.0:
+            do_ext2 = is_b1 & (~is_ds) & (~stop2) & (torch.rand(m, device=dev) < b_ext_prob)
+            if bool(do_ext2.any().item()):
+                dx2_e, dy2_e, dz2_e, dpsi2_e, t2_e = sample_boundary_extreme_footstep(
+                    ~is_l_sw, step_scale=self.step_scale
+                )
+                dx2_e, dy2_e, dz2_e, dpsi2_e, t2_e = enforce_step_feasibility(
+                    p0_w,
+                    psi0_w,
+                    p1_w,
+                    psi1_w,
+                    dx2_e,
+                    dy2_e,
+                    dz2_e,
+                    dpsi2_e,
+                    t2_e,
+                    ~is_l_sw,
+                    step_scale=self.step_scale,
+                    stand_pelvis_z=self.stand_pelvis_z,
+                    enforce_vel_continuity=False,
+                )
+                dx2 = torch.where(do_ext2, dx2_e, dx2)
+                dy2 = torch.where(do_ext2, dy2_e, dy2)
+                dz2 = torch.where(do_ext2, dz2_e, dz2)
+                dpsi2 = torch.where(do_ext2, dpsi2_e, dpsi2)
+                t2_dur = torch.where(do_ext2, t2_e, t2_dur)
+                if self._gen2_boundary_extreme_steps is not None:
+                    self._gen2_boundary_extreme_steps.add_(do_ext2.to(torch.long).sum())
+
         p2_step, psi2_step = apply_world_rel_step(p1_w, psi1_w, dx2, dy2, dz2, dpsi2)
         wx_ds, wy_ds = _rot2d_fwd(psi1_w, torch.zeros_like(psi1_w), torch.full_like(psi1_w, NOMINAL_STANCE_WIDTH))
         p2_ds = torch.stack([p1_w[:, 0] + wx_ds, p1_w[:, 1] + wy_ds, p1_w[:, 2]], dim=-1)
@@ -3990,6 +4886,48 @@ class FootstepWalkCommand(CommandTerm):
         self.plan["bout_type"][env_ids] = bt2
         self.plan["bout_rem"][env_ids] = br2
         self.plan["bout_cmd"][env_ids] = bc2
+
+        # Invalidate path indices for non-learned buckets (Buckets 1 & 2).
+        if not bool(is_b0.all().item()):
+            non_l = env_ids[~is_b0]
+            self._gen2_path_table.env_episode_id[non_l] = INVALID_EPISODE_ID
+            self._gen2_path_table.env_s_cursor[non_l] = 0.0
+
+        # Bucket 0 (70%): allocate SE(2) paths + obstacles and run frozen FootstepSamplerNet on post-reset FK poses.
+        if bool(is_b0.any().item()):
+            b0_local = is_b0.nonzero(as_tuple=False).squeeze(-1)
+            b0_ids = env_ids[b0_local]
+            p_l_b0 = p_l[b0_local]
+            p_r_b0 = p_r[b0_local]
+            psi_l_b0 = psi_l[b0_local]
+            psi_r_b0 = psi_r[b0_local]
+            start_xy = 0.5 * (p_l_b0[:, :2] + p_r_b0[:, :2])
+            _, _, start_psi = _heading_cos_sin_from_quat(root_ori[b0_local])
+            self._gen2_path_gen.sample_episodes(
+                b0_ids,
+                start_xy,
+                start_psi,
+                difficulty=max(0.2, float(self.step_scale)),
+                obstacle_prob=float(cfg_g2.obstacle_prob),
+            )
+            p_pel_b0 = (root_pos[b0_local] - origins[b0_local]).to(dtype=torch.float32)
+            q_pel_b0 = root_ori[b0_local].to(dtype=torch.float32)
+            v_pel_b0 = root_lin_vel[b0_local].to(dtype=torch.float32)
+            ang_b_b0 = _quat_apply_inv(q_pel_b0, root_ang_vel[b0_local].to(dtype=torch.float32))
+            self._replan_learned_path_envs(
+                b0_ids,
+                p_l=p_l_b0,
+                psi_l=psi_l_b0,
+                p_r=p_r_b0,
+                psi_r=psi_r_b0,
+                p_pel_loc=p_pel_b0,
+                q_pel_w=q_pel_b0,
+                v_pel_w=v_pel_b0,
+                ang_vel_b=ang_b_b0,
+                v_l=None,
+                v_r=None,
+                dt_f=float(getattr(self._env, "step_dt", 0.02)),
+            )
 
         self.metrics["error_td_xy"][env_ids] = 0.0
         self.metrics["error_td_yaw"][env_ids] = 0.0
@@ -4046,6 +4984,9 @@ class FootstepWalkCommand(CommandTerm):
             else:
                 self._clear_step_caches()
         p_l, cos_l, sin_l, psi_l, p_r, cos_r, sin_r, psi_r = soles
+        if self._gen2_enabled:
+            self._update_command_gen2(env_ids, dt_step, dt_pos, soles, cached_err)
+            return
         if env_ids is None:
             reset_buf = getattr(self._env, "reset_buf", None)
             active = None if reset_buf is None else (~reset_buf.to(dtype=torch.bool))
@@ -4135,6 +5076,332 @@ class FootstepWalkCommand(CommandTerm):
                 m = dt_pos_s.unsqueeze(-1) if v.dim() == 2 else dt_pos_s
                 self.plan[k][ids] = torch.where(m, v, self.plan[k][ids])
 
+    @torch.no_grad()
+    def _update_command_gen2(
+        self,
+        env_ids: torch.Tensor | None,
+        dt_step: float | torch.Tensor,
+        dt_pos: torch.Tensor | None,
+        soles: tuple[torch.Tensor, ...],
+        cached_err: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    ) -> None:
+        """Gen 2+ 70/20/10 per-env mixed-command tick update (zero overhead when default OFF)."""
+        assert self._gen2_cfg is not None
+        assert self._gen2_env_bucket is not None
+        assert self._gen2_replan_timer is not None
+        assert self._gen2_ep_time is not None
+        assert self._gen2_path_gen is not None
+        assert self._gen2_path_table is not None
+
+        dev = self.device
+        cfg = self._gen2_cfg
+        p_l, cos_l, sin_l, psi_l, p_r, cos_r, sin_r, psi_r = soles
+
+        if env_ids is None:
+            ids = torch.arange(self.num_envs, dtype=torch.long, device=dev)
+            sub = self.plan
+            dt_step_s = dt_step
+            dt_pos_s = dt_pos
+            reset_buf = getattr(self._env, "reset_buf", None)
+            active: torch.Tensor | None = None if reset_buf is None else (~reset_buf.to(dtype=torch.bool))
+            if dt_pos_s is not None:
+                active = dt_pos_s if active is None else (active & dt_pos_s)
+            p_l_s, cos_l_s, sin_l_s, psi_l_s = p_l, cos_l, sin_l, psi_l
+            p_r_s, cos_r_s, sin_r_s, psi_r_s = p_r, cos_r, sin_r, psi_r
+        else:
+            ids = env_ids
+            sub = {k: v[ids] for k, v in self.plan.items()}
+            dt_step_s = dt_step[ids] if isinstance(dt_step, torch.Tensor) else dt_step
+            dt_pos_s = None if dt_pos is None else dt_pos[ids]
+            active = dt_pos_s
+            p_l_s, cos_l_s, sin_l_s, psi_l_s = p_l[ids], cos_l[ids], sin_l[ids], psi_l[ids]
+            p_r_s, cos_r_s, sin_r_s, psi_r_s = p_r[ids], cos_r[ids], sin_r[ids], psi_r[ids]
+
+        m = int(ids.numel())
+        active_b = torch.ones((m,), dtype=torch.bool, device=dev) if active is None else active
+
+        prev_mode = sub["mode"]
+        prev_sf1 = sub["stop_flag_1"]
+        prev_ret = sub["retarget_done"]
+        prev_is_ds = prev_mode == MODE_DS_STOP
+        is_step = ~prev_is_ds
+        phi_next = sub["phi"] + dt_step_s / sub["t1_dur"].clamp(min=STEP_T_MIN)
+        td_mask = is_step & (phi_next >= 1.0 - 1.0e-6) & active_b
+
+        if cached_err is not None:
+            p_sw, td_xy, td_yaw = (
+                (cached_err[0], cached_err[1], cached_err[2])
+                if env_ids is None
+                else (cached_err[0][ids], cached_err[1][ids], cached_err[2][ids])
+            )
+        else:
+            p_sw, td_xy, td_yaw = self._compute_foot_error(
+                prev_mode, sub["p1_w"], sub["psi1_w"], p_l_s, cos_l_s, sin_l_s, p_r_s, cos_r_s, sin_r_s
+            )
+        if env_ids is None:
+            self.metrics["error_td_xy"].copy_(torch.where(td_mask, td_xy, self.metrics["error_td_xy"]))
+            self.metrics["error_td_yaw"].copy_(torch.where(td_mask, td_yaw, self.metrics["error_td_yaw"]))
+            self.metrics["error_td_valid"].copy_(
+                torch.where(td_mask, torch.ones_like(self.metrics["error_td_valid"]), self.metrics["error_td_valid"])
+            )
+        else:
+            self.metrics["error_td_xy"][ids] = torch.where(td_mask, td_xy, self.metrics["error_td_xy"][ids])
+            self.metrics["error_td_yaw"][ids] = torch.where(td_mask, td_yaw, self.metrics["error_td_yaw"][ids])
+            self.metrics["error_td_valid"][ids] = torch.where(
+                td_mask, torch.ones_like(td_xy), self.metrics["error_td_valid"][ids]
+            )
+
+        bucket_s = self._gen2_env_bucket[ids]
+        is_b0 = bucket_s == GEN2_BUCKET_LEARNED_PATH
+        is_b1 = bucket_s == GEN2_BUCKET_BOUNDARY_EXPLORE
+        is_b2 = bucket_s == GEN2_BUCKET_RETARGET_STOP
+
+        # Per-env retarget and stop probabilities by bucket:
+        #   Bucket 0: 0.0 procedural retarget / 0.0 procedural stop (driven by frozen FootstepSamplerNet)
+        #   Bucket 1: standard v3 curriculum retarget_prob & 0.18 stop_trans_prob + boundary_extreme_prob edges
+        #   Bucket 2: elevated mid-swing retarget [0.20, 0.65] & elevated closing/emergency stop transitions
+        b2_rp = max(float(self.retarget_prob), float(cfg.retarget_bucket_retarget_prob))
+        retarget_vec = torch.where(
+            is_b0,
+            torch.zeros((m,), dtype=torch.float32, device=dev),
+            torch.where(
+                is_b2,
+                torch.full((m,), b2_rp, dtype=torch.float32, device=dev),
+                torch.full((m,), float(self.retarget_prob), dtype=torch.float32, device=dev),
+            ),
+        )
+        stop_vec = torch.where(
+            is_b0,
+            torch.zeros((m,), dtype=torch.float32, device=dev),
+            torch.where(
+                is_b2,
+                torch.full((m,), float(cfg.retarget_bucket_stop_prob), dtype=torch.float32, device=dev),
+                torch.full((m,), 0.18, dtype=torch.float32, device=dev),
+            ),
+        )
+
+        # Protect Bucket 0 DS-stop envs from random procedural exit_ds; FootstepSamplerNet governs DS exit.
+        plan_in = dict(sub)
+        dt_guard_val = float(dt_step_s.max().item()) if isinstance(dt_step_s, torch.Tensor) else float(dt_step_s)
+        b0_in_ds = is_b0 & prev_is_ds
+        if bool(b0_in_ds.any().item()):
+            plan_in["ds_hold_rem"] = torch.where(
+                b0_in_ds,
+                sub["ds_hold_rem"].clamp(min=dt_guard_val + 1.0),
+                sub["ds_hold_rem"],
+            )
+
+        nxt = _advance_plan_one_tick(
+            plan_in,
+            dt_step_s,
+            step_scale=self.step_scale,
+            retarget_prob=retarget_vec,
+            stop_trans_prob=stop_vec,
+            p_swing_curr_w=p_sw,
+            p_l_curr_w=p_l_s,
+            psi_l_curr_w=psi_l_s,
+            p_r_curr_w=p_r_s,
+            psi_r_curr_w=psi_r_s,
+            _mask_inactive=False,
+            _dt_pos=dt_pos_s,
+        )
+        if bool(b0_in_ds.any().item()):
+            nxt["ds_hold_rem"] = torch.where(
+                b0_in_ds,
+                (sub["ds_hold_rem"] - dt_step_s).clamp(min=0.0),
+                nxt["ds_hold_rem"],
+            )
+
+        just_enter_ds = (~prev_is_ds) & td_mask & (prev_sf1 > 0.5)
+        just_cont_step = (~prev_is_ds) & td_mask & (prev_sf1 <= 0.5)
+        just_exit_ds = prev_is_ds & active_b & (nxt["mode"] != MODE_DS_STOP)
+
+        # Bucket 1 (20%): bias boundary_extreme_prob of newly sampled steps toward valid kinematic edges.
+        b_ext_prob = float(cfg.boundary_extreme_prob)
+        if b_ext_prob > 0.0:
+            b1_cont = is_b1 & just_cont_step & (nxt["stop_flag_1"] <= 0.5) & (nxt["stop_flag_2"] <= 0.5)
+            do_ext_c = b1_cont & (torch.rand(m, device=dev) < b_ext_prob)
+            if bool(do_ext_c.any().item()):
+                next_sw_l = ~(nxt["mode"] == MODE_LEFT_SWING)
+                dx_e, dy_e, dz_e, dpsi_e, t_e = sample_boundary_extreme_footstep(
+                    next_sw_l, step_scale=self.step_scale
+                )
+                dx_e, dy_e, dz_e, dpsi_e, t_e = enforce_step_feasibility(
+                    nxt["p0_w"],
+                    nxt["psi0_w"],
+                    nxt["p1_w"],
+                    nxt["psi1_w"],
+                    dx_e,
+                    dy_e,
+                    dz_e,
+                    dpsi_e,
+                    t_e,
+                    next_sw_l,
+                    step_scale=self.step_scale,
+                    stand_pelvis_z=self.stand_pelvis_z,
+                    enforce_vel_continuity=False,
+                )
+                p2_e, psi2_e = apply_world_rel_step(nxt["p1_w"], nxt["psi1_w"], dx_e, dy_e, dz_e, dpsi_e)
+                nxt["p2_w"] = torch.where(do_ext_c.unsqueeze(-1), p2_e, nxt["p2_w"])
+                nxt["psi2_w"] = torch.where(do_ext_c, psi2_e, nxt["psi2_w"])
+                nxt["t2_dur"] = torch.where(do_ext_c, t_e.to(nxt["t2_dur"].dtype), nxt["t2_dur"])
+                if self._gen2_boundary_extreme_steps is not None:
+                    self._gen2_boundary_extreme_steps.add_(do_ext_c.to(torch.long).sum())
+
+            b1_exit = is_b1 & just_exit_ds
+            do_ext_ex = b1_exit & (torch.rand(m, device=dev) < b_ext_prob)
+            if bool(do_ext_ex.any().item()):
+                ex_sw_l = nxt["mode"] == MODE_LEFT_SWING
+                sw_live_p = torch.where(ex_sw_l.unsqueeze(-1), p_l_s, p_r_s)
+                sw_live_psi = torch.where(ex_sw_l, psi_l_s, psi_r_s)
+                dx1_e, dy1_e, dz1_e, dpsi1_e, t1_e = sample_boundary_extreme_footstep(
+                    ex_sw_l, step_scale=self.step_scale
+                )
+                dx1_e, dy1_e, dz1_e, dpsi1_e, t1_e = enforce_step_feasibility(
+                    sw_live_p,
+                    sw_live_psi,
+                    nxt["p0_w"],
+                    nxt["psi0_w"],
+                    dx1_e,
+                    dy1_e,
+                    dz1_e,
+                    dpsi1_e,
+                    t1_e,
+                    ex_sw_l,
+                    step_scale=self.step_scale,
+                    stand_pelvis_z=self.stand_pelvis_z,
+                    enforce_vel_continuity=False,
+                )
+                p1_e, psi1_e = apply_world_rel_step(nxt["p0_w"], nxt["psi0_w"], dx1_e, dy1_e, dz1_e, dpsi1_e)
+                nxt["p1_w"] = torch.where(do_ext_ex.unsqueeze(-1), p1_e, nxt["p1_w"])
+                nxt["psi1_w"] = torch.where(do_ext_ex, psi1_e, nxt["psi1_w"])
+                nxt["t1_dur"] = torch.where(do_ext_ex, t1_e.to(nxt["t1_dur"].dtype), nxt["t1_dur"])
+                # Re-sync lookahead u_2 wrt updated extreme u_1.
+                dx2_s, dy2_s, dz2_s, dpsi2_s, t2_s = sample_next_step(
+                    nxt["p0_w"],
+                    nxt["psi0_w"],
+                    nxt["p1_w"],
+                    nxt["psi1_w"],
+                    ~ex_sw_l,
+                    t1_dur=nxt["t1_dur"],
+                    step_scale=self.step_scale,
+                    is_closing_stop=nxt["stop_flag_2"] > 0.5,
+                    bout_type=nxt["bout_type"],
+                    bout_cmd=nxt["bout_cmd"],
+                    stand_pelvis_z=self.stand_pelvis_z,
+                )
+                p2_s, psi2_s = apply_world_rel_step(nxt["p1_w"], nxt["psi1_w"], dx2_s, dy2_s, dz2_s, dpsi2_s)
+                nxt["p2_w"] = torch.where(do_ext_ex.unsqueeze(-1), p2_s, nxt["p2_w"])
+                nxt["psi2_w"] = torch.where(do_ext_ex, psi2_s, nxt["psi2_w"])
+                nxt["t2_dur"] = torch.where(do_ext_ex, t2_s.to(nxt["t2_dur"].dtype), nxt["t2_dur"])
+                if self._gen2_boundary_extreme_steps is not None:
+                    self._gen2_boundary_extreme_steps.add_(do_ext_ex.to(torch.long).sum())
+
+        # Bucket 2 (10%): elevate mid-bout emergency closing-stop transitions & shorten DS hold dwell.
+        b2_stop_p = float(cfg.retarget_bucket_stop_prob)
+        if b2_stop_p > 0.0:
+            b2_cont_open = is_b2 & just_cont_step & (nxt["stop_flag_1"] <= 0.5) & (nxt["stop_flag_2"] <= 0.5)
+            p_mid_already = 0.25 * b2_stop_p
+            p_extra = max(0.0, (b2_stop_p - p_mid_already) / max(1.0 - p_mid_already, 1.0e-6))
+            do_emg = b2_cont_open & (torch.rand(m, device=dev) < p_extra)
+            if bool(do_emg.any().item()):
+                next_sw_l = ~(nxt["mode"] == MODE_LEFT_SWING)
+                dx2_st, dy2_st, dz2_st, dpsi2_st, t2_st = sample_next_step(
+                    nxt["p0_w"],
+                    nxt["psi0_w"],
+                    nxt["p1_w"],
+                    nxt["psi1_w"],
+                    next_sw_l,
+                    t1_dur=nxt["t1_dur"],
+                    step_scale=self.step_scale,
+                    is_closing_stop=torch.ones((m,), dtype=torch.bool, device=dev),
+                    stand_pelvis_z=self.stand_pelvis_z,
+                    enforce_vel_continuity=False,
+                )
+                p2_st, psi2_st = apply_world_rel_step(nxt["p1_w"], nxt["psi1_w"], dx2_st, dy2_st, dz2_st, dpsi2_st)
+                nxt["p2_w"] = torch.where(do_emg.unsqueeze(-1), p2_st, nxt["p2_w"])
+                nxt["psi2_w"] = torch.where(do_emg, psi2_st, nxt["psi2_w"])
+                nxt["t2_dur"] = torch.where(do_emg, t2_st.to(nxt["t2_dur"].dtype), nxt["t2_dur"])
+                nxt["stop_flag_2"] = torch.where(do_emg, torch.ones_like(nxt["stop_flag_2"]), nxt["stop_flag_2"])
+            b2_enter = is_b2 & just_enter_ds
+            if bool(b2_enter.any().item()):
+                short_hold = 0.30 + 0.45 * torch.rand(m, device=dev, dtype=nxt["ds_hold_rem"].dtype)
+                nxt["ds_hold_rem"] = torch.where(b2_enter, short_hold, nxt["ds_hold_rem"])
+
+        if self._gen2_retarget_bucket_triggers is not None:
+            b2_ret_hit = is_b2 & active_b & (~prev_ret) & nxt["retarget_done"]
+            self._gen2_retarget_bucket_triggers.add_(b2_ret_hit.to(torch.long).sum())
+
+        # Write all 17 canonical plan keys back to self.plan (strictly preserving 17-key layout).
+        if env_ids is None:
+            if active is None:
+                self.plan = {k: nxt[k] for k in _STANDARD_PLAN_KEYS}
+            else:
+                for k in _STANDARD_PLAN_KEYS:
+                    v = nxt[k]
+                    mask = active.unsqueeze(-1) if v.dim() == 2 else active
+                    self.plan[k] = torch.where(mask, v, self.plan[k])
+        else:
+            for k in _STANDARD_PLAN_KEYS:
+                v = nxt[k]
+                if active is None:
+                    self.plan[k][ids] = v
+                else:
+                    mask = active.unsqueeze(-1) if v.dim() == 2 else active
+                    self.plan[k][ids] = torch.where(mask, v, self.plan[k][ids])
+
+        # Advance elapsed time & replan timer on active envs.
+        dt_vec = (
+            dt_step_s.to(device=dev, dtype=torch.float32)
+            if isinstance(dt_step_s, torch.Tensor)
+            else torch.full((m,), float(dt_step_s), device=dev, dtype=torch.float32)
+        )
+        self._gen2_ep_time[ids] = torch.where(active_b, self._gen2_ep_time[ids] + dt_vec, self._gen2_ep_time[ids])
+        self._gen2_replan_timer[ids] = torch.where(
+            active_b, self._gen2_replan_timer[ids] + dt_vec, self._gen2_replan_timer[ids]
+        )
+
+        # Bucket 0 (70%): advance EpisodePathTable s_cursor & trigger frozen FootstepSamplerNet replans
+        # on touchdown (phi ≈ 0) and every replan_period_s (~12.5 Hz / 0.08 s).
+        active_b0 = active_b & is_b0
+        if bool(active_b0.any().item()):
+            b0_loc = active_b0.nonzero(as_tuple=False).squeeze(-1)
+            b0_env_ids = ids[b0_loc]
+            mid_xy = 0.5 * (p_l_s[b0_loc, :2] + p_r_s[b0_loc, :2])
+            mid_yaw = torch.atan2(sin_l_s[b0_loc] + sin_r_s[b0_loc], cos_l_s[b0_loc] + cos_r_s[b0_loc])
+            self._gen2_path_gen.advance_cursor(
+                self._gen2_path_table.env_episode_id[b0_env_ids],
+                self._gen2_path_table.env_s_cursor[b0_env_ids],
+                mid_xy,
+                yaw_curr=mid_yaw,
+                update_table_env_ids=b0_env_ids,
+            )
+
+            timer_due = self._gen2_replan_timer[ids] >= (float(cfg.replan_period_s) - 1.0e-6)
+            need_replan = active_b0 & (just_cont_step | (timer_due & (~just_enter_ds)))
+            reset_timer_mask = need_replan | (active_b0 & just_enter_ds)
+            self._gen2_replan_timer[ids] = torch.where(
+                reset_timer_mask,
+                torch.zeros_like(self._gen2_replan_timer[ids]),
+                self._gen2_replan_timer[ids],
+            )
+            if bool(need_replan.any().item()):
+                rep_loc = need_replan.nonzero(as_tuple=False).squeeze(-1)
+                rep_env_ids = ids[rep_loc]
+                dt_scalar = float(getattr(self._env, "step_dt", 0.02))
+                if not isinstance(dt_step_s, torch.Tensor):
+                    dt_scalar = float(dt_step_s)
+                self._replan_learned_path_envs(
+                    rep_env_ids,
+                    p_l=p_l_s[rep_loc],
+                    psi_l=psi_l_s[rep_loc],
+                    p_r=p_r_s[rep_loc],
+                    psi_r=psi_r_s[rep_loc],
+                    dt_f=dt_scalar,
+                )
+
+        self._gen2_step_count += 1
+
     def _update_metrics(self) -> None:
         soles = self._live_sole_poses_local_w()
         p_l, cos_l, sin_l, _, p_r, cos_r, sin_r, _ = soles
@@ -4170,6 +5437,7 @@ class FootstepWalkCommandCfg(CommandTermCfg):
     use_target_dz: bool = True
     locked_joint_ids: tuple[int, ...] = ()
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
+    gen2_mixed_cmd: Any = None
 
     def build(self, env: ManagerBasedRlEnv) -> FootstepWalkCommand:
         return FootstepWalkCommand(self, env)

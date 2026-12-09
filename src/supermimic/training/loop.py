@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import json
 import math
-import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -30,11 +29,19 @@ from supermimic.policy.nets import (
     warmstart_omni_from_mimic_ckpt,
     warmstart_wm_from_mimic_ckpt,
 )
-from supermimic.training.distributed import allreduce_mean, broadcast_params, finalize, init_distributed
+from supermimic.training.distributed import (
+    allreduce_mean,
+    broadcast_params,
+    finalize,
+    init_distributed,
+)
 from supermimic.training.schedule import (
     FootstepCurriculumCfg,
     FootstepSchedule,
     FreeWalkSchedule,
+    Gen2MixedCmdCfg,
+    Gen2MixedCmdRatios,
+    compute_gen2_mixed_cmd_ratios,
     cosine_lr,
     footstep_walk_curriculum_at,
     free_walk_curriculum_at,
@@ -70,7 +77,7 @@ def _load_prior_resume_ckpt_metadata(resume_path: Path) -> dict | None:
         return None
     try:
         ck = torch.load(resume_path, map_location="cpu", weights_only=False)
-    except Exception:
+    except (OSError, RuntimeError, ValueError, EOFError, KeyError, TypeError):
         return None
     if not isinstance(ck, dict):
         return None
@@ -79,6 +86,8 @@ def _load_prior_resume_ckpt_metadata(resume_path: Path) -> dict | None:
         prior.update(ck["config"])
     if isinstance(ck.get("footstep_curriculum"), dict):
         prior["footstep_curriculum"] = ck["footstep_curriculum"]
+    if isinstance(ck.get("gen2_mixed_cmd"), dict):
+        prior["gen2_mixed_cmd"] = ck["gen2_mixed_cmd"]
     if "amp" in ck:
         prior["_ckpt_has_amp"] = True
     return prior if prior else None
@@ -168,7 +177,97 @@ def _restore_resume_metadata(
             if default_lib is not None:
                 cfg.amp.amp_library = default_lib
                 restored.append(f"amp.amp_library={default_lib}")
+    prior_g2 = prior.get("gen2_mixed_cmd")
+    if cfg.footstep_walk and isinstance(prior_g2, dict) and bool(prior_g2.get("enabled", False)):
+        g2_defaults = Gen2MixedCmdCfg()
+        g2_changed = False
+        # Restore sampler_ckpt and ratios/hyperparams before enabled so __post_init__ stays valid.
+        ordered_fields = [f for f in Gen2MixedCmdCfg.__dataclass_fields__ if f != "enabled"] + ["enabled"]
+        for fname in ordered_fields:
+            if fname not in prior_g2:
+                continue
+            if _cli_has_flag("gen2-mixed-cmd", fname, argv=argv):
+                continue
+            cur_val = getattr(cfg.gen2_mixed_cmd, fname)
+            def_val = getattr(g2_defaults, fname)
+            if cur_val != def_val:
+                continue
+            raw = prior_g2[fname]
+            if fname == "sampler_ckpt":
+                if raw is not None:
+                    text = str(raw).strip()
+                    raw = None if (not text or text.lower() == "none") else text
+            elif isinstance(def_val, bool):
+                raw = bool(raw)
+            elif isinstance(def_val, float):
+                raw = float(raw)
+            elif isinstance(def_val, int):
+                raw = int(raw)
+            if raw != cur_val:
+                setattr(cfg.gen2_mixed_cmd, fname, raw)
+                restored.append(f"gen2_mixed_cmd.{fname}={raw}")
+                g2_changed = True
+        if g2_changed:
+            cfg.gen2_mixed_cmd.__post_init__()
     return restored
+
+
+def load_frozen_footstep_sampler(ckpt_path: str | Path, device: str | torch.device = "cpu"):
+    """Load a frozen ``FootstepSamplerNet`` checkpoint in ``eval()`` mode with ``requires_grad=False``."""
+    text = str(ckpt_path).strip() if ckpt_path is not None else ""
+    if not text or text.lower() == "none":
+        raise ValueError("gen2_mixed_cmd.sampler_ckpt must be a non-empty checkpoint path")
+    src = Path(text)
+    if not src.is_file():
+        raise FileNotFoundError(f"Gen 2+ FootstepSamplerNet checkpoint not found: {src}")
+
+    from supermimic.policy.footstep_planner_net import FootstepSamplerNet
+
+    sampler = FootstepSamplerNet.from_checkpoint(src, map_location=device)
+    sampler.eval()
+    sampler.requires_grad_(False)
+    return sampler
+
+
+def setup_gen2_mixed_cmd_on_command(
+    command,
+    cfg: Gen2MixedCmdCfg,
+    device: str | torch.device = "cpu",
+):
+    """Wire frozen ``FootstepSamplerNet`` into ``FootstepWalkCommand`` when ``cfg.enabled`` is True (no-op if OFF)."""
+    if not cfg.enabled:
+        return None
+    if not cfg.sampler_ckpt:
+        raise ValueError("Gen2MixedCmdCfg(enabled=True) requires a non-empty sampler_ckpt path")
+    if not (hasattr(command, "configure_gen2_mixed_cmd") and callable(command.configure_gen2_mixed_cmd)):
+        raise RuntimeError(
+            "gen2_mixed_cmd.enabled=True requires a FootstepWalkCommand with configure_gen2_mixed_cmd()"
+        )
+    sampler = load_frozen_footstep_sampler(cfg.sampler_ckpt, device=device)
+    command.configure_gen2_mixed_cmd(sampler, cfg)
+    return sampler
+
+
+def _log_gen2_mix_metrics(
+    writer: SummaryWriter,
+    ratios: Gen2MixedCmdRatios | None,
+    command,
+    step: int,
+) -> None:
+    """Log ``gen2/*`` mixture schedule ratios and live command bucket telemetry."""
+    if ratios is not None:
+        writer.add_scalar("gen2/ratio_learned", float(ratios.learned_path_ratio), step)
+        writer.add_scalar("gen2/ratio_boundary", float(ratios.boundary_explore_ratio), step)
+        writer.add_scalar("gen2/ratio_retarget_stop", float(ratios.retarget_stop_ratio), step)
+        writer.add_scalar("gen2/ramp_alpha", float(ratios.ramp_alpha), step)
+    fn = getattr(command, "gen2_mix_metrics", None)
+    if callable(fn):
+        m = fn()
+        if isinstance(m, dict):
+            for k, v in m.items():
+                fv = float(v)
+                if math.isfinite(fv):
+                    writer.add_scalar(f"gen2/{k}", fv, step)
 
 
 def _write_scalar_quantiles(writer: SummaryWriter, tag: str, arr: np.ndarray, step: int) -> None:
@@ -279,6 +378,11 @@ class Trainer:
             )
         if cfg.warmstart_free_ckpt is not None and not cfg.footstep_walk:
             raise ValueError("--warmstart-free-ckpt requires footstep_walk=True (--footstep-walk)")
+        if cfg.gen2_mixed_cmd.enabled:
+            if not cfg.footstep_walk:
+                raise ValueError("--gen2-mixed-cmd.enabled requires footstep_walk=True (--footstep-walk)")
+            if not cfg.gen2_mixed_cmd.sampler_ckpt:
+                raise ValueError("--gen2-mixed-cmd.enabled requires --gen2-mixed-cmd.sampler-ckpt")
         cfg.amp.amp_library = _resolve_amp_library(cfg.amp.amp_library)
         self.log_dir = Path(cfg.log_root) / cfg.run_name
         self._restored_resume_fields: list[str] = []
@@ -396,16 +500,16 @@ class Trainer:
                 fail_reset_list=None if cfg.env.fail_reset_list is None else str(cfg.env.fail_reset_list),
                 fail_reset_window_s=cfg.env.fail_reset_window_s,
                 **(
-                    dict(
-                        real_reset_prob=cfg.env.real_reset_prob,
-                        real_reset_file=str(cfg.env.real_reset_file),
-                        real_reset_vel=cfg.env.real_reset_vel,
-                        real_reset_dz=tuple(cfg.env.real_reset_dz),
-                        real_reset_dvz=cfg.env.real_reset_dvz,
-                        real_reset_tilt_deg=cfg.env.real_reset_tilt_deg,
-                        real_reset_joint_pos_noise=cfg.env.real_reset_joint_pos_noise,
-                        real_reset_joint_vel_noise=cfg.env.real_reset_joint_vel_noise,
-                    )
+                    {
+                        "real_reset_prob": cfg.env.real_reset_prob,
+                        "real_reset_file": str(cfg.env.real_reset_file),
+                        "real_reset_vel": cfg.env.real_reset_vel,
+                        "real_reset_dz": tuple(cfg.env.real_reset_dz),
+                        "real_reset_dvz": cfg.env.real_reset_dvz,
+                        "real_reset_tilt_deg": cfg.env.real_reset_tilt_deg,
+                        "real_reset_joint_pos_noise": cfg.env.real_reset_joint_pos_noise,
+                        "real_reset_joint_vel_noise": cfg.env.real_reset_joint_vel_noise,
+                    }
                     if cfg.env.real_reset_file is not None
                     else {}
                 ),
@@ -476,6 +580,23 @@ class Trainer:
         self.env = make_env(env_cfg_args, device=self.device)
         env = self.env
         self.command = env.command_manager.get_term("motion")
+        self._gen2_sampler = None
+        self._gen2_ratios: Gen2MixedCmdRatios | None = None
+        if cfg.footstep_walk and cfg.gen2_mixed_cmd.enabled:
+            self._gen2_sampler = setup_gen2_mixed_cmd_on_command(
+                self.command,
+                cfg.gen2_mixed_cmd,
+                device=self.device,
+            )
+            if self.is_main:
+                g2 = cfg.gen2_mixed_cmd
+                print(
+                    f"[INFO] enabled Gen 2+ mixed-command finetuning "
+                    f"(learned={g2.learned_path_ratio:.2f}, boundary={g2.boundary_explore_ratio:.2f} "
+                    f"[floor>={g2.min_boundary_explore_ratio:.2f}], retarget_stop={g2.retarget_stop_ratio:.2f}, "
+                    f"replan_period_s={g2.replan_period_s:.3f}, ckpt={g2.sampler_ckpt})",
+                    flush=True,
+                )
         self.lib = getattr(self.command, "library", None)
         self.recorder = env.recorder_manager.get_term("replay")
         self.buffer = self.recorder.buffer
@@ -491,11 +612,11 @@ class Trainer:
         elif cfg.omni_walk and env_cfg_args.omni_reward_cfg is not None:
             reward_cfg = env_cfg_args.omni_reward_cfg
         else:
-            rew_kw = dict(
-                w_tilt_hinge=cfg.env.tilt_hinge_weight,
-                tilt_hinge_knee=cfg.env.tilt_hinge_knee,
-                w_joint_torque=cfg.env.joint_torque_weight,
-            )
+            rew_kw = {
+                "w_tilt_hinge": cfg.env.tilt_hinge_weight,
+                "tilt_hinge_knee": cfg.env.tilt_hinge_knee,
+                "w_joint_torque": cfg.env.joint_torque_weight,
+            }
             if cfg.omni_walk and "omni_walk" in _REW_CFG_FIELDS:
                 rew_kw["omni_walk"] = True
             if cfg.free_walk and "free_walk" in _REW_CFG_FIELDS:
@@ -583,7 +704,7 @@ class Trainer:
             default_joint_pos=q0_full,
             amp_disc=self.amp_disc,
         )
-        n_params = lambda m: sum(p.numel() for p in m.parameters())  # noqa: E731
+        n_params = lambda m: sum(p.numel() for p in m.parameters())
         if self.is_main:
             amp_str = f", amp {n_params(self.amp_disc)/1e6:.3f}M" if self.amp_disc is not None else ""
             print(f"[INFO] params: world model {n_params(self.wm)/1e6:.2f}M, policy {n_params(self.policy)/1e6:.2f}M, critic {n_params(self.critic)/1e6:.3f}M{amp_str}")
@@ -729,6 +850,21 @@ class Trainer:
                 step_scale=sched.step_scale,
                 retarget_prob=sched.retarget_prob,
             )
+            g2_cfg = getattr(self.cfg, "gen2_mixed_cmd", None)
+            if g2_cfg is not None and g2_cfg.enabled:
+                ratios = compute_gen2_mixed_cmd_ratios(
+                    sched.progress,
+                    g2_cfg,
+                    iteration=iteration,
+                    total_iterations=self.cfg.schedule.total_iterations,
+                )
+                self._gen2_ratios = ratios
+                if hasattr(self.command, "set_gen2_mix_ratios") and callable(self.command.set_gen2_mix_ratios):
+                    self.command.set_gen2_mix_ratios(
+                        ratios.learned_path_ratio,
+                        ratios.boundary_explore_ratio,
+                        ratios.retarget_stop_ratio,
+                    )
             if sched.phase != self._curriculum_stage:
                 self._curriculum_stage = sched.phase
                 if self.is_main:
@@ -818,6 +954,9 @@ class Trainer:
             extra_dict["target_critic"] = target_critic.state_dict()
         if self.cfg.footstep_walk:
             extra_dict["footstep_curriculum"] = asdict(self.cfg.footstep_curriculum)
+            g2_cfg = getattr(self.cfg, "gen2_mixed_cmd", None)
+            if g2_cfg is not None and g2_cfg.enabled:
+                extra_dict["gen2_mixed_cmd"] = asdict(g2_cfg)
         reward_cfg = getattr(self, "reward_cfg", None)
         if reward_cfg is not None:
             extra_dict["reward_cfg"] = asdict(reward_cfg)
@@ -865,6 +1004,8 @@ class Trainer:
             ck_prior.update(ck["config"])
         if isinstance(ck.get("footstep_curriculum"), dict):
             ck_prior["footstep_curriculum"] = ck["footstep_curriculum"]
+        if isinstance(ck.get("gen2_mixed_cmd"), dict):
+            ck_prior["gen2_mixed_cmd"] = ck["gen2_mixed_cmd"]
         if ck_prior:
             cli_argv = getattr(self.cfg, "_cli_argv", None)
             extra_restored = _restore_resume_metadata(self.cfg, ck_prior, argv=cli_argv)
@@ -873,6 +1014,19 @@ class Trainer:
                     self._restored_resume_fields.extend(extra_restored)
                 if self.cfg.footstep_walk:
                     self.cfg.sync_footstep_push_cfg()
+                    g2_cfg = getattr(self.cfg, "gen2_mixed_cmd", None)
+                    if (
+                        g2_cfg is not None
+                        and g2_cfg.enabled
+                        and getattr(self, "_gen2_sampler", None) is None
+                        and hasattr(self, "command")
+                        and hasattr(self.command, "configure_gen2_mixed_cmd")
+                    ):
+                        self._gen2_sampler = setup_gen2_mixed_cmd_on_command(
+                            self.command,
+                            g2_cfg,
+                            device=self.device,
+                        )
                     if self.is_main and self.cfg.footstep_curriculum.enable_push:
                         ev_mgr = getattr(getattr(self, "env", None), "event_manager", None)
                         has_sim_push = getattr(getattr(self, "env", None), "_sm_velocity_impulse", None) is not None or (
@@ -913,7 +1067,7 @@ class Trainer:
             lr_pi = lr_wm * cfg.policy_trainer.lr / max(cfg.wm_trainer.lr, 1e-12)
             return lr_wm, lr_pi
         warmup_iters = (
-            int(round(float(sch.lr_warmup_updates) / max(float(sch.updates_per_env_step), 1e-9)))
+            round(float(sch.lr_warmup_updates) / max(float(sch.updates_per_env_step), 1e-9))
             if sch.lr_warmup_updates > 0
             else 0
         )
@@ -1059,7 +1213,7 @@ class Trainer:
                     tot = allreduce_mean(float(sum(finished_returns))) * self.world
                     cnt = allreduce_mean(float(len(finished_returns))) * self.world
                     finished_returns = [tot / cnt] if cnt > 0 else []
-                    n_finished = int(round(cnt))
+                    n_finished = round(cnt)
                 else:
                     n_finished = len(finished_returns)
                 if not self.is_main:
@@ -1110,6 +1264,13 @@ class Trainer:
                         self.writer.add_scalar("curriculum/mu_hi", fss.mu_range[1], it)
                         if self.cfg.schedule.action_noise_final is not None:
                             self.writer.add_scalar("curriculum/action_noise_std", self._action_noise_std_now, it)
+                        if self.cfg.gen2_mixed_cmd.enabled:
+                            _log_gen2_mix_metrics(
+                                self.writer,
+                                getattr(self, "_gen2_ratios", None),
+                                self.command,
+                                it,
+                            )
                         _log_footstep_term_reasons(self.writer, env, extras, it)
                     if self.cfg.free_walk and self._free_schedule is not None:
                         fs = self._free_schedule
