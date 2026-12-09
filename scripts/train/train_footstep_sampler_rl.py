@@ -1130,6 +1130,7 @@ def load_v3_models_from_checkpoint(
     device: str = "cpu",
     strict_v3: bool = True,
     load_wm: bool = True,
+    load_heads: bool | None = None,
 ) -> dict[str, Any]:
     """Lazily reconstruct frozen v3 ``FootstepWalkPolicy``, ``WorldModel``, ``AnalyticHeads``,
     and EMA Twin ``target_critic`` strictly read-only from ``ckpt_path``.
@@ -1189,8 +1190,14 @@ def load_v3_models_from_checkpoint(
 
     wm: Any = None
     heads: Any = None
+    state_spec: Any = None
+    imag_step: Any = None
+    pt_cfg = cfg.get("policy_trainer") if isinstance(cfg.get("policy_trainer"), Mapping) else {}
+    raw_irm = pt_cfg.get("imag_reward_min", -0.25)
+    imag_reward_min = -0.25 if raw_irm is None else float(raw_irm)
     q0_full_np: np.ndarray | None = None
     dt = _DEFAULT_STEP_DT
+    want_heads = bool(load_wm) if load_heads is None else bool(load_heads or load_wm)
 
     if load_wm:
         if "wm" not in ck or not isinstance(ck["wm"], Mapping):
@@ -1200,14 +1207,14 @@ def load_v3_models_from_checkpoint(
                 f"Checkpoint {ckpt_path} missing 'config.world_model' required to build WorldModel."
             )
 
+    if want_heads:
         from supermimic.data.motion_convert import G1_JOINT_NAMES, load_g1_model
         from supermimic.deploy.export import constants_from_mjlab
         from supermimic.envs.mdp.rewards import TrackingRewardCfg, joint_torque_constants
         from supermimic.envs.tracking_env_cfg import ANCHOR_BODY, ROOT_BODY, TRACKED_BODIES
         from supermimic.kinematics.g1_fk import G1Kinematics
         from supermimic.world_model.heads import AnalyticHeads
-        from supermimic.world_model.state_spec import StateSpecCfg
-        from supermimic.world_model.world_model import WorldModel, WorldModelCfg
+        from supermimic.world_model.state_spec import StateSpec, StateSpecCfg
 
         # Joint defaults & soft limits without spinning up a MuJoCo Warp env.
         c = constants_from_mjlab(list(G1_JOINT_NAMES))
@@ -1254,21 +1261,46 @@ def load_v3_models_from_checkpoint(
             fk, TRACKED_BODIES, ANCHOR_BODY, ROOT_BODY, soft_full, q0_full, reward_cfg, pd=pd
         )
 
-        wmc_raw = dict(cfg["world_model"])
+        wmc_raw = (
+            dict(cfg["world_model"])
+            if isinstance(cfg.get("world_model"), Mapping)
+            else {}
+        )
         ssc_raw = dict(wmc_raw.pop("state_spec", {}))
         valid_sfields = {f.name for f in dataclasses.fields(StateSpecCfg)}
-        ss_cfg = StateSpecCfg(
-            **{k: _to_tuples_recursive(v) for k, v in ssc_raw.items() if k in valid_sfields}
-        )
+        ss_kw = {k: _to_tuples_recursive(v) for k, v in ssc_raw.items() if k in valid_sfields}
+        if not load_wm:
+            ss_kw.setdefault("omni_walk", True)
+        ss_cfg = StateSpecCfg(**ss_kw)
         dt = float(ss_cfg.dt)
-        valid_wfields = {f.name for f in dataclasses.fields(WorldModelCfg)}
-        wm_cfg = WorldModelCfg(
-            **{k: _to_tuples_recursive(v) for k, v in wmc_raw.items() if k in valid_wfields},
-            state_spec=ss_cfg,
-        )
-        wm = WorldModel(wm_cfg, heads, device)
-        wm.load_state_dict(ck["wm"], strict=True)
-        freeze_module(wm)
+
+        if load_wm:
+            from supermimic.imagination.compiled import ImagStep
+            from supermimic.world_model.world_model import WorldModel, WorldModelCfg
+
+            valid_wfields = {f.name for f in dataclasses.fields(WorldModelCfg)}
+            wm_cfg = WorldModelCfg(
+                **{k: _to_tuples_recursive(v) for k, v in wmc_raw.items() if k in valid_wfields},
+                state_spec=ss_cfg,
+            )
+            wm = WorldModel(wm_cfg, heads, device)
+            wm.load_state_dict(ck["wm"], strict=True)
+            freeze_module(wm)
+            state_spec = wm.spec
+            raw_td_thr = pt_cfg.get("td_miss_threshold")
+            raw_bc_h = pt_cfg.get("body_contact_min_height")
+            imag_step = ImagStep(
+                wm,
+                q0_full,
+                compile_mode=None,
+                footstep_walk=True,
+                stand_pelvis_z=stand_pelvis_z,
+                imag_reward_min=imag_reward_min,
+                td_miss_threshold=0.30 if raw_td_thr is None else float(raw_td_thr),
+                body_contact_min_height=0.12 if raw_bc_h is None else float(raw_bc_h),
+            )
+        else:
+            state_spec = StateSpec(ss_cfg, device)
 
     # Free CPU checkpoint copy promptly after moving reconstructed modules to target device.
     cfg_copy = dict(cfg)
@@ -1278,6 +1310,9 @@ def load_v3_models_from_checkpoint(
         "wm": wm,
         "policy": policy,
         "heads": heads,
+        "state_spec": state_spec,
+        "imag_step": imag_step,
+        "imag_reward_min": imag_reward_min,
         "target_critic": target_critic,
         "config": cfg_copy,
         "v3_info": v3_info,
@@ -1927,6 +1962,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                 gamma=float(args.gamma),
                 dt=dt,
                 default_ds_hold_s=_DEFAULT_DS_HOLD_S,
+                imag_step=v3_bundle["imag_step"],
             )
             sim_backend_for_corr = None  # created lazily only if sim_corr_interval triggers
         else:  # sim
@@ -1935,11 +1971,14 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                 device=device,
                 strict_v3=bool(args.strict_v3),
                 load_wm=False,
+                load_heads=True,
             )
             v3_info = v3_bundle["v3_info"]
             policy_ckpt_sha = v3_bundle["policy_ckpt_sha"]
             obs_history = int(v3_bundle["obs_history"])
             stand_pelvis_z = float(v3_bundle["stand_pelvis_z"])
+            q0_full_np = v3_bundle["q0_full_np"]
+            dt = float(v3_bundle["dt"])
             live_env = build_live_footstep_env(
                 v3_bundle["config"], num_envs=num_envs, device=device, seed=int(args.seed)
             )
@@ -1947,6 +1986,8 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                 env=live_env,
                 policy=v3_bundle["policy"],
                 target_critic=v3_bundle["target_critic"],
+                heads=v3_bundle["heads"],
+                state_spec=v3_bundle["state_spec"],
                 gamma=float(args.gamma),
                 dt=dt,
                 default_ds_hold_s=_DEFAULT_DS_HOLD_S,
@@ -2079,6 +2120,8 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                         env=corr_live_env,
                         policy=v3_bundle["policy"],
                         target_critic=v3_bundle["target_critic"],
+                        heads=v3_bundle["heads"],
+                        state_spec=v3_bundle["state_spec"],
                         gamma=float(args.gamma),
                         dt=dt,
                         default_ds_hold_s=_DEFAULT_DS_HOLD_S,
@@ -2343,13 +2386,23 @@ def _evaluate_actor_batches(
                     sb.obs_state, sb.path_waypoints, sb.obs_tubes, apply_xi_aug=False
                 )
             )
+            eff_t1 = (
+                sb.active_u1_t_dur
+                if sb.active_u1_t_dur is not None
+                else sb.plan.get("t1_dur")
+            )
+            eff_s1 = (
+                sb.active_stop_1
+                if sb.active_stop_1 is not None
+                else sb.plan.get("stop_flag_1")
+            )
             action = sample_hybrid_action(
                 actor_raw,
                 sb.obs_state,
                 deterministic=bool(deterministic),
                 cfg=rl_cfg,
-                active_u1_t_dur=sb.active_u1_t_dur,
-                active_stop_1=sb.active_stop_1,
+                active_u1_t_dur=eff_t1,
+                active_stop_1=eff_s1,
                 phi_lock_threshold=rl_cfg.phi_lock_threshold,
                 generator=gen,
                 num_modes=actor.num_modes,
@@ -2363,7 +2416,7 @@ def _evaluate_actor_batches(
                 sb.obs_state,
                 cfg=rl_cfg,
                 phi=action.phi,
-                active_stop_1=sb.active_stop_1,
+                active_stop_1=eff_s1,
                 phi_lock_threshold=rl_cfg.phi_lock_threshold,
                 stop_mask_mode=rl_cfg.kl_stop_mask_mode,
                 num_modes=actor.num_modes,
@@ -2434,7 +2487,13 @@ def _evaluate_actor_batches(
             _add("ent_first_swing", float(action.ent_first_swing.mean().item()), n_b)
 
             mm = _compute_multimodal_diagnostics(
-                actor_raw, sb.obs_state, sb.path_waypoints, sb.obs_tubes, rl_cfg
+                actor_raw,
+                sb.obs_state,
+                sb.path_waypoints,
+                sb.obs_tubes,
+                rl_cfg,
+                num_modes=actor.cfg.num_modes,
+                horizon_steps=actor.cfg.horizon_steps,
             )
             for mk, mv in mm.items():
                 _add(mk, float(mv), n_b)
@@ -2573,15 +2632,22 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 gamma=float(rl_cfg.gamma),
                 dt=dt,
                 default_ds_hold_s=_DEFAULT_DS_HOLD_S,
+                imag_step=bundle["imag_step"],
             )
         else:
             bundle = load_v3_models_from_checkpoint(
-                args.policy_ckpt, device=device, strict_v3=bool(args.strict_v3), load_wm=False
+                args.policy_ckpt,
+                device=device,
+                strict_v3=bool(args.strict_v3),
+                load_wm=False,
+                load_heads=True,
             )
             v3_info = bundle["v3_info"]
             policy_ckpt_sha = bundle["policy_ckpt_sha"]
             obs_history = int(bundle["obs_history"])
             stand_pelvis_z = float(bundle["stand_pelvis_z"])
+            q0_full_np = bundle["q0_full_np"]
+            dt = float(bundle["dt"])
             live_env = build_live_footstep_env(
                 bundle["config"],
                 num_envs=min(64, batch_size),
@@ -2592,6 +2658,8 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 env=live_env,
                 policy=bundle["policy"],
                 target_critic=bundle["target_critic"],
+                heads=bundle["heads"],
+                state_spec=bundle["state_spec"],
                 gamma=float(rl_cfg.gamma),
                 dt=dt,
                 default_ds_hold_s=_DEFAULT_DS_HOLD_S,
@@ -2806,6 +2874,7 @@ def run_check_corr(args: argparse.Namespace) -> dict[str, Any]:
                 gamma=0.99,
                 dt=dt,
                 default_ds_hold_s=_DEFAULT_DS_HOLD_S,
+                imag_step=bundle["imag_step"],
             )
             live_env = build_live_footstep_env(
                 bundle["config"],
@@ -2817,6 +2886,8 @@ def run_check_corr(args: argparse.Namespace) -> dict[str, Any]:
                 env=live_env,
                 policy=bundle["policy"],
                 target_critic=bundle["target_critic"],
+                heads=bundle["heads"],
+                state_spec=bundle["state_spec"],
                 gamma=0.99,
                 dt=dt,
                 default_ds_hold_s=_DEFAULT_DS_HOLD_S,
