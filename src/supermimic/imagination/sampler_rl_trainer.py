@@ -2489,6 +2489,7 @@ def sample_hybrid_action(
     lock_thr = use_cfg.phi_lock_threshold if phi_lock_threshold is None else float(phi_lock_threshold)
     dev = raw_output.device
     dtype = raw_output.dtype
+    gen_dev = dev if generator is None else generator.device
     obs = obs_state.to(device=dev, dtype=dtype)
     lead = raw_output.shape[:-1]
     m = int(num_modes)
@@ -2509,7 +2510,16 @@ def sample_hybrid_action(
         mode_idx = torch.argmax(params.pi_logits, dim=-1).to(dtype=torch.long)
     else:
         flat_probs = pi_probs.reshape(-1, m).clamp_min(0.0)
-        flat_idx = torch.multinomial(flat_probs, num_samples=1, generator=generator).squeeze(-1)
+        if gen_dev != dev:
+            flat_idx = (
+                torch.multinomial(
+                    flat_probs.to(device=gen_dev), num_samples=1, generator=generator
+                )
+                .squeeze(-1)
+                .to(device=dev)
+            )
+        else:
+            flat_idx = torch.multinomial(flat_probs, num_samples=1, generator=generator).squeeze(-1)
         mode_idx = flat_idx.reshape(lead)
 
     mode = infer_mode_from_emode_torch(obs[..., SAMPLER_EMODE_SLICE])
@@ -2526,7 +2536,7 @@ def sample_hybrid_action(
     if deterministic:
         ds_fs_left = params.first_swing_logit >= 0.0
     else:
-        u_fs = torch.rand(lead, device=dev, dtype=dtype, generator=generator)
+        u_fs = torch.rand(lead, device=gen_dev, dtype=dtype, generator=generator).to(device=dev)
         ds_fs_left = u_fs < fs_prob
     eff_fs_left = torch.where(
         mode == MODE_LEFT_SWING,
@@ -2546,7 +2556,9 @@ def sample_hybrid_action(
     if deterministic:
         z = mu_m.detach().clone()
     else:
-        eps = torch.randn(mu_m.shape, device=dev, dtype=dtype, generator=generator)
+        eps = torch.randn(mu_m.shape, device=gen_dev, dtype=dtype, generator=generator).to(
+            device=dev
+        )
         z = (mu_m + torch.exp(ls_m) * eps).detach()
 
     # 4. Monotone stop_flag_k (lock step 0 BEFORE cummax when u1_locked!).
@@ -2555,7 +2567,9 @@ def sample_hybrid_action(
     if deterministic:
         stop_raw = (sl_m >= 0.0).to(dtype=dtype)
     else:
-        u_st = torch.rand(stop_probs.shape, device=dev, dtype=dtype, generator=generator)
+        u_st = torch.rand(stop_probs.shape, device=gen_dev, dtype=dtype, generator=generator).to(
+            device=dev
+        )
         stop_raw = (u_st < stop_probs).to(dtype=dtype)
 
     if active_stop_1 is not None:
@@ -4642,7 +4656,8 @@ class SamplerRLTrainer:
 
         for _ep in range(n_epochs):
             if n_mb > 1:
-                perm = torch.randperm(n_total, generator=generator, device="cpu").to(device=dev)
+                gen_dev = dev if generator is None else generator.device
+                perm = torch.randperm(n_total, generator=generator, device=gen_dev).to(device=dev)
             else:
                 perm = torch.arange(n_total, device=dev)
 

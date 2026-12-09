@@ -1891,7 +1891,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
 
     device = _resolve_device(str(args.device))
     _seed_everything(int(args.seed))
-    gen = torch.Generator(device="cpu").manual_seed(int(args.seed))
+    gen = torch.Generator(device=device).manual_seed(int(args.seed))
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2048,8 +2048,17 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
             num_minibatches=int(args.num_minibatches),
             lr_actor=float(args.lr_actor),
             lr_critic=float(args.lr_critic),
+            target_kl=None if float(args.target_kl) <= 0.0 else float(args.target_kl),
+            w_path_progress=float(args.w_path_progress),
+            w_path_lat=float(args.w_path_lat),
+            w_wm_return=float(args.w_wm_return),
+            w_v_h=float(args.w_v_h),
+            w_far_obs_dcbf=float(args.w_far_obs_dcbf),
             use_landability=not bool(args.no_landability),
+            w_landability=float(args.w_landability),
             w_kl_bc=float(args.w_kl_bc),
+            kl_bc_min=float(args.kl_bc_min),
+            kl_bc_target=float(args.kl_bc_target),
             kl_bc_adaptive=not bool(args.no_adaptive_kl),
             w_ent_pi=float(args.w_ent_pi),
             w_ent_cont=float(args.w_ent_cont),
@@ -2091,6 +2100,16 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         )
 
         initial_w_kl_bc = float(trainer.w_kl_bc)
+        best_ema_alpha = float(getattr(args, "best_ema_alpha", 1.0))
+        if not (0.0 < best_ema_alpha <= 1.0):
+            raise ValueError(f"--best-ema-alpha must be in (0, 1], got {best_ema_alpha}.")
+        lr_schedule = str(getattr(args, "lr_schedule", "constant"))
+        min_lr_ratio = float(getattr(args, "min_lr_ratio", 0.15))
+        if not (0.0 < min_lr_ratio <= 1.0):
+            raise ValueError(f"--min-lr-ratio must be in (0, 1], got {min_lr_ratio}.")
+        base_lr_actor = float(rl_cfg.lr_actor)
+        base_lr_critic = float(rl_cfg.lr_critic)
+        ema_reward: float | None = None
         best_reward = float("-inf")
         best_step = int(trainer.step)
         initial_reward: float | None = None
@@ -2103,12 +2122,26 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
 
         for local_i in range(1, steps_req + 1):
             t_step = time.perf_counter()
+            if lr_schedule == "cosine" and steps_req > 1:
+                prog = float(local_i - 1) / float(steps_req - 1)
+                lr_mult = min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * prog))
+                for pg in trainer.actor_opt.param_groups:
+                    pg["lr"] = base_lr_actor * lr_mult
+                for pg in trainer.critic_opt.param_groups:
+                    pg["lr"] = base_lr_critic * lr_mult
             sb = sample_batch(batch_size, int(trainer.step))
             metrics = trainer.train_step(sb, generator=gen, horizon=horizon)
             cur_step = int(trainer.step)
             rew_mean = float(metrics["reward_mean"])
             if initial_reward is None:
                 initial_reward = rew_mean
+            ema_reward = (
+                rew_mean
+                if ema_reward is None
+                else (1.0 - best_ema_alpha) * ema_reward + best_ema_alpha * rew_mean
+            )
+            metrics["reward_ema"] = float(ema_reward)
+            metrics["lr_actor_cur"] = float(trainer.actor_opt.param_groups[0]["lr"])
             last_metrics = dict(metrics)
 
             corr_rec: dict[str, Any] | None = None
@@ -2144,8 +2177,10 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                     sim_corr_history.append(corr_rec)
                     metrics["w_kl_bc"] = float(trainer.w_kl_bc)
 
-            if rew_mean >= best_reward:
-                best_reward = rew_mean
+            best_metric = float(ema_reward) if best_ema_alpha < 1.0 else rew_mean
+            ema_warmup_ok = (best_ema_alpha >= 1.0) or (local_i >= min(20, max(1, steps_req // 10)))
+            if ema_warmup_ok and best_metric >= best_reward:
+                best_reward = best_metric
                 best_step = cur_step
                 trainer.save_checkpoint(
                     best_ckpt_path,
@@ -2245,7 +2280,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
                 numpy_out=numpy_file,
                 opset=17,
                 max_ir_version=9,
-                atol=1.0e-5,
+                atol=float(getattr(args, "export_atol", 1.0e-5)),
                 seed=int(args.seed),
                 benchmark_iters=bench_iters,
                 warmup_iters=min(50, max(5, bench_iters // 4)) if bench_iters > 0 else 50,
@@ -2363,7 +2398,8 @@ def _evaluate_actor_batches(
     )
     from supermimic.policy.footstep_planner_net import split_raw_sampler_output_torch
 
-    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    actor_dev = next(actor.parameters()).device
+    gen = torch.Generator(device=actor_dev).manual_seed(int(seed))
     total_n = 0
     sums: dict[str, float] = {}
     rewards_all: list[np.ndarray] = []
@@ -2835,7 +2871,7 @@ def run_check_corr(args: argparse.Namespace) -> dict[str, Any]:
 
     device = _resolve_device(str(args.device))
     _seed_everything(int(args.seed))
-    gen = torch.Generator(device="cpu").manual_seed(int(args.seed))
+    gen = torch.Generator(device=device).manual_seed(int(args.seed))
 
     actor = FootstepSamplerNet.from_checkpoint(ckpt_path, map_location=device).eval()
 
@@ -3105,10 +3141,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--ppo-clip", type=float, default=0.2, help="PPO ratio clip epsilon.")
     p_tr.add_argument("--lr-actor", type=float, default=1.0e-4, help="Actor AdamW learning rate.")
     p_tr.add_argument("--lr-critic", type=float, default=3.0e-4, help="Privileged critic AdamW learning rate.")
+    p_tr.add_argument(
+        "--lr-schedule",
+        choices=("constant", "cosine"),
+        default="constant",
+        help="Learning rate schedule across --steps.",
+    )
+    p_tr.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=0.15,
+        help="Final LR multiplier under --lr-schedule cosine.",
+    )
+    p_tr.add_argument(
+        "--target-kl",
+        type=float,
+        default=0.05,
+        help="PPO per-epoch approx-KL early-stop threshold (<= 0 disables).",
+    )
+    p_tr.add_argument("--w-path-progress", type=float, default=2.0, help="Path progress reward weight.")
+    p_tr.add_argument("--w-path-lat", type=float, default=2.0, help="Path lateral tracking penalty weight.")
+    p_tr.add_argument("--w-wm-return", type=float, default=1.0, help="Closed-loop WM return reward weight.")
+    p_tr.add_argument("--w-v-h", type=float, default=1.0, help="Terminal twin target_critic V_H weight.")
+    p_tr.add_argument(
+        "--w-far-obs-dcbf",
+        type=float,
+        default=3.0,
+        help="Dynamic obstacle tube DCBF penalty weight (u_1..u_4 by default).",
+    )
+    p_tr.add_argument(
+        "--w-landability",
+        type=float,
+        default=2.0,
+        help="Frozen real_sim LandabilityHead safety margin reward weight.",
+    )
     p_tr.add_argument("--w-kl-bc", type=float, default=0.2, help="Initial KL-to-BC trust-region weight.")
+    p_tr.add_argument("--kl-bc-target", type=float, default=0.15, help="Target KL-to-BC for adaptive scheduling.")
+    p_tr.add_argument("--kl-bc-min", type=float, default=0.02, help="Minimum adaptive KL-to-BC weight.")
     p_tr.add_argument("--no-adaptive-kl", action="store_true", help="Disable adaptive w_kl_bc scheduling.")
     p_tr.add_argument("--w-ent-pi", type=float, default=0.05, help="Discrete mode-weight entropy bonus weight.")
     p_tr.add_argument("--w-ent-cont", type=float, default=0.01, help="Continuous Gaussian entropy bonus weight.")
+    p_tr.add_argument(
+        "--best-ema-alpha",
+        type=float,
+        default=1.0,
+        help="EMA alpha in (0, 1] for best checkpoint tracking (1.0 = single-step reward_mean).",
+    )
     p_tr.add_argument(
         "--sim-corr-interval",
         type=int,
@@ -3122,6 +3200,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     p_tr.add_argument("--num-envs", type=int, default=64, help="Parallel MuJoCo Warp env count for --backend sim.")
     p_tr.add_argument("--no-export", action="store_true", help="Skip ONNX and NumPy export after training.")
+    p_tr.add_argument(
+        "--export-atol",
+        type=float,
+        default=1.0e-5,
+        help="Max abs parity tolerance vs PyTorch for post-training ONNX/NumPy export.",
+    )
     p_tr.add_argument(
         "--benchmark-iters",
         type=int,

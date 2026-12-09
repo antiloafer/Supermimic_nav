@@ -4021,3 +4021,108 @@ def test_cli_v3_bundle_footstep_termination_threshold_keys(tmp_path: Path) -> No
         assert imag_step.body_contact_min_height == pytest.approx(exp_bc), name
         assert imag_step.imag_reward_min == pytest.approx(exp_irm), name
         assert bundle["imag_reward_min"] == pytest.approx(exp_irm), name
+
+
+def test_cuda_generator_device_compatibility_in_sampler_rl() -> None:
+    """sample_hybrid_action and SamplerRLTrainer.train_step accept both CPU and CUDA generators."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    from supermimic.imagination.sampler_rl_trainer import (
+        FootstepSamplerRLCfg,
+        SamplerRLTrainer,
+        sample_hybrid_action,
+    )
+    from supermimic.policy.footstep_planner_net import FootstepSamplerNet, FootstepSamplerNetCfg
+
+    dev = torch.device("cuda:0")
+    net_cfg = FootstepSamplerNetCfg(use_contact_xi=True)
+    actor = FootstepSamplerNet(net_cfg).to(dev)
+    bsz = 4
+    sb_cpu = _make_start_batch(bsz, seed=11)
+
+    for gen_device in ("cpu", "cuda:0"):
+        gen = torch.Generator(device=gen_device).manual_seed(123)
+        raw = actor.forward_raw(
+            sb_cpu.obs_state.to(dev),
+            sb_cpu.path_waypoints.to(dev),
+            sb_cpu.obs_tubes.to(dev),
+            apply_xi_aug=False,
+        )
+        act = sample_hybrid_action(
+            raw,
+            sb_cpu.obs_state.to(dev),
+            deterministic=False,
+            generator=gen,
+        )
+        assert act.steps_4.device.type == "cuda"
+        assert torch.isfinite(act.log_prob).all()
+
+        rl_cfg = FootstepSamplerRLCfg(
+            algo="ppo",
+            horizon=4,
+            ppo_epochs=2,
+            num_minibatches=2,
+            use_landability=False,
+        )
+        trainer = SamplerRLTrainer(
+            FootstepSamplerNet(net_cfg),
+            _DirectionalStubBackend(gamma=rl_cfg.gamma),
+            cfg=rl_cfg,
+            device=dev,
+        )
+        metrics = trainer.train_step(sb_cpu, generator=gen, horizon=4)
+        assert math.isfinite(metrics["reward_mean"])
+        assert math.isfinite(metrics["actor_loss"])
+        assert math.isfinite(metrics["critic_loss"])
+
+
+def test_train_cli_export_atol_arg_parse() -> None:
+    """train subcommand exposes --export-atol and reward/KL/LR tuning flags with backward-compatible defaults."""
+    mod = _load_rl_cli_module_for_test()
+    parser = mod.build_arg_parser()
+    ns_def = parser.parse_args(["train", "--out-dir", "/tmp/unused_rl_out"])
+    assert ns_def.export_atol == pytest.approx(1.0e-5)
+    assert ns_def.lr_schedule == "constant"
+    assert ns_def.w_landability == pytest.approx(2.0)
+    assert ns_def.w_far_obs_dcbf == pytest.approx(3.0)
+    assert ns_def.w_wm_return == pytest.approx(1.0)
+    assert ns_def.w_v_h == pytest.approx(1.0)
+    assert ns_def.kl_bc_target == pytest.approx(0.15)
+    assert ns_def.best_ema_alpha == pytest.approx(1.0)
+    ns_custom = parser.parse_args(
+        [
+            "train",
+            "--out-dir",
+            "/tmp/unused_rl_out",
+            "--export-atol",
+            "1e-4",
+            "--lr-schedule",
+            "cosine",
+            "--min-lr-ratio",
+            "0.15",
+            "--w-landability",
+            "0.25",
+            "--w-far-obs-dcbf",
+            "30.0",
+            "--w-wm-return",
+            "4.0",
+            "--w-v-h",
+            "3.0",
+            "--kl-bc-target",
+            "0.30",
+            "--kl-bc-min",
+            "0.01",
+            "--best-ema-alpha",
+            "0.1",
+        ]
+    )
+    assert ns_custom.export_atol == pytest.approx(1.0e-4)
+    assert ns_custom.lr_schedule == "cosine"
+    assert ns_custom.w_landability == pytest.approx(0.25)
+    assert ns_custom.w_far_obs_dcbf == pytest.approx(30.0)
+    assert ns_custom.w_wm_return == pytest.approx(4.0)
+    assert ns_custom.w_v_h == pytest.approx(3.0)
+    assert ns_custom.kl_bc_target == pytest.approx(0.30)
+    assert ns_custom.kl_bc_min == pytest.approx(0.01)
+    assert ns_custom.best_ema_alpha == pytest.approx(0.1)
