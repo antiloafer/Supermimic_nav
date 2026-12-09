@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import inspect
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -15,6 +16,7 @@ from supermimic.envs.footstep_sampler import (
     FootstepHorizonTargets,
     FootstepStepTargets,
     build_footstep_goal_tensor,
+    sole_center_and_heading_from_ankle,
 )
 from supermimic.envs.imu_model import ImuImagCfg, imu_gravity_step, imu_observation, random_tilt
 from supermimic.envs.mdp.motion_library import MotionLibrary
@@ -30,20 +32,28 @@ from supermimic.imagination.compiled import (
 try:
     from supermimic.envs.footstep_sampler import (
         footstep_plan_to_targets,
+        init_footstep_plan_from_queue,
         init_footstep_plan_state,
     )
 except ImportError:
     footstep_plan_to_targets = None  # type: ignore[assignment]
+    init_footstep_plan_from_queue = None  # type: ignore[assignment]
     init_footstep_plan_state = None  # type: ignore[assignment]
 
 _INIT_PLAN_HAS_STEP_SCALE: bool = (
     init_footstep_plan_state is not None
     and "step_scale" in inspect.signature(init_footstep_plan_state).parameters
 )
-from supermimic.kinematics.rotations import projected_gravity, quat_apply, quat_apply_inverse, quat_normalize
+from supermimic.kinematics.rotations import (
+    projected_gravity,
+    quat_apply,
+    quat_apply_inverse,
+    quat_normalize,
+)
 from supermimic.policy.nets import Policy
 from supermimic.world_model.heads import (
     _FOOTSTEP_ERR_FN_PARAMS,
+    AnalyticHeads,
     ReferenceFrame,
     analytic_observation,
     anchor_relative_obs,
@@ -953,3 +963,311 @@ def imagine(
         obs_hists=torch.stack(obs_hists),
         xi_norms=torch.stack(xi_norms),
     )
+
+
+@torch.no_grad()
+def rollout_footstep_queue_closed_loop(
+    wm: WorldModel,
+    policy: Policy,
+    heads: AnalyticHeads | None,
+    target_critic: nn.Module | None,
+    start_state: torch.Tensor,
+    obs_hist: torch.Tensor,
+    prev_action: torch.Tensor,
+    xi: torch.Tensor,
+    start_plan: dict[str, torch.Tensor],
+    steps_4: torch.Tensor,
+    stop_4: torch.Tensor,
+    first_swing_is_left: torch.Tensor,
+    *,
+    horizon: int = 36,
+    gamma: float = 0.99,
+    dt: float = 0.02,
+    relative: bool = True,
+    amp_disc: nn.Module | None = None,
+    w_amp: float = 0.0,
+    add_obs_noise: bool = False,
+    prev_prev_action: torch.Tensor | None = None,
+    default_ds_hold_s: float = 0.60,
+    return_trajectories: bool = False,
+    imag_step: ImagStep | None = None,
+) -> dict[str, Any]:
+    """Evaluate external ``K``-step (default ``K = 4``) footstep plan queues through closed-loop WM imagination.
+
+    Runs strictly under ``@torch.no_grad()`` using :meth:`ImagStep.step_footstep_queue_closed_loop`
+    and :func:`supermimic.envs.footstep_sampler.step_footstep_plan_queue_closed_loop` with detached
+    predicted live sole SE(2) re-anchoring on touchdown (never uses open-loop ``_step_footstep_walk``).
+
+    Returns discounted closed-loop return ``wm_return = sum_{t=0}^{H-1} gamma^t c_t r_{t+1}``,
+    frozen EMA twin ``target_critic`` truncation ``v_h = min(v1, v2)`` and
+    ``discounted_v_h = gamma^H c_H v_h`` (``total_return = wm_return + discounted_v_h``),
+    pre-pop touchdown errors (``e_land_xy``, ``e_land_yaw``, ``e_dcm_td``, ``has_td``,
+    ``touchdown_count``), survival/safety diagnostics, terminal states/soles, ``final_plan``, and
+    optional per-step trajectories when ``return_trajectories=True``.
+    """
+    if footstep_plan_to_targets is None or init_footstep_plan_from_queue is None:
+        raise RuntimeError(
+            "Closed-loop queue rollout requires footstep_plan_to_targets and "
+            "init_footstep_plan_from_queue in supermimic.envs.footstep_sampler"
+        )
+    horizon_i = int(horizon)
+    if horizon_i < 0:
+        raise ValueError(f"horizon must be >= 0, got {horizon}")
+    dt_f = float(dt)
+    if not (math.isfinite(dt_f) and dt_f > 0.0):
+        raise ValueError(f"dt must be finite and > 0, got {dt}")
+    gamma_f = float(gamma)
+
+    heads_eff = wm.heads if heads is None else heads
+    s = start_state
+    device = s.device
+    dtype = s.dtype
+    batch_size = int(s.shape[0])
+    q0 = heads_eff.default_joint_pos
+
+    if imag_step is None:
+        stand_z = float(getattr(getattr(heads_eff, "reward_cfg", None), "stand_pelvis_z", 0.757))
+        step_fn = ImagStep(
+            wm,
+            q0,
+            compile_mode=None,
+            footstep_walk=True,
+            stand_pelvis_z=stand_z,
+        )
+    else:
+        step_fn = imag_step
+        if not step_fn.footstep_walk:
+            raise RuntimeError("rollout_footstep_queue_closed_loop requires imag_step.footstep_walk=True")
+
+    a_prev = prev_action
+    a_prev_prev = torch.zeros_like(a_prev) if prev_prev_action is None else prev_prev_action
+    xi_norm = wm.spec.normalize_xi(xi)
+
+    noise_half: torch.Tensor | None = None
+    if add_obs_noise:
+        noise_half = OBS_NOISE_HALF.to(device=device, dtype=dtype)
+        if wm.spec.locked_joints:
+            noise_half = noise_half.clone()
+            for j in wm.spec.locked_joints:
+                noise_half[j] = 0.0
+                noise_half[29 + j] = 0.0
+
+    # Initial FK (t = 0) & external queue plan initialization anchored to detached live predicted soles.
+    al, ar = int(heads_eff.ankle_indices[0]), int(heads_eff.ankle_indices[1])
+    b0 = heads_eff.robot_bodies(s)
+    pos_l0 = b0["pos"][..., al, :]
+    quat_l0 = b0["quat"][..., al, :]
+    pos_r0 = b0["pos"][..., ar, :]
+    quat_r0 = b0["quat"][..., ar, :]
+    ankle_poses_0 = (pos_l0, quat_l0, pos_r0, quat_r0)
+    p_l0, _, _, psi_l0 = sole_center_and_heading_from_ankle(pos_l0.detach(), quat_l0.detach())
+    p_r0, _, _, psi_r0 = sole_center_and_heading_from_ankle(pos_r0.detach(), quat_r0.detach())
+
+    q_plan = init_footstep_plan_from_queue(
+        start_plan,
+        steps_4,
+        stop_4,
+        first_swing_is_left,
+        p_l_w=p_l0,
+        psi_l_w=psi_l0,
+        p_r_w=p_r0,
+        psi_r_w=psi_r0,
+        dt=dt_f,
+        relative=relative,
+        default_ds_hold_s=default_ds_hold_s,
+        stand_pelvis_z=step_fn.stand_pelvis_z,
+    )
+    st_0 = footstep_plan_to_targets(q_plan)
+    g_t = build_footstep_goal_tensor(s, st_0, heads_eff.fk, ankle_poses=ankle_poses_0)
+    start_e_step_priv = call_footstep_error_features(
+        heads_eff,
+        s,
+        st_0,
+        stand_pelvis_z=step_fn.stand_pelvis_z,
+        bodies=b0,
+        ankle_poses=ankle_poses_0,
+        prev_action=a_prev,
+        prev_prev_action=a_prev_prev,
+        roughness_amp=xi[..., 5],
+    )
+
+    e_step_priv = start_e_step_priv
+    sole_l_pos = p_l0
+    sole_r_pos = p_r0
+    sole_l_yaw = psi_l0
+    sole_r_yaw = psi_r0
+    hist_cur = obs_hist
+
+    use_amp = (amp_disc is not None) and (float(w_amp) > 0.0)
+    amp_phi_prev: torch.Tensor | None = None
+    if use_amp:
+        fn_amp = _extract_amp_features
+        if fn_amp is None:
+            from supermimic.policy.amp import extract_amp_features as fn_amp
+        ankle_z_0 = torch.stack([pos_l0[..., 2].detach(), pos_r0[..., 2].detach()], dim=-1)
+        amp_phi_prev = fn_amp(s.detach(), ankle_z_0, q0)
+
+    c = torch.ones(batch_size, device=device, dtype=dtype)
+    wm_return = torch.zeros(batch_size, device=device, dtype=dtype)
+    rew_sum = torch.zeros(batch_size, device=device, dtype=dtype)
+    surv_sum = torch.zeros(batch_size, device=device, dtype=dtype)
+    td_count = torch.zeros(batch_size, device=device, dtype=torch.long)
+    e_land_xy_sum = torch.zeros(batch_size, device=device, dtype=dtype)
+    e_land_yaw_sum = torch.zeros(batch_size, device=device, dtype=dtype)
+    e_dcm_td_sum = torch.zeros(batch_size, device=device, dtype=dtype)
+    e_dcm_sum = torch.zeros(batch_size, device=device, dtype=dtype)
+    peak_tilt_rad = torch.zeros(batch_size, device=device, dtype=dtype)
+    max_slip = torch.zeros(batch_size, device=device, dtype=dtype)
+    max_torque_ratio = torch.zeros(batch_size, device=device, dtype=dtype)
+
+    traj_rewards: list[torch.Tensor] = []
+    traj_survival: list[torch.Tensor] = []
+    traj_modes: list[torch.Tensor] = []
+    traj_phis: list[torch.Tensor] = []
+    traj_sole_l_xy: list[torch.Tensor] = [p_l0[..., :2]] if return_trajectories else []
+    traj_sole_r_xy: list[torch.Tensor] = [p_r0[..., :2]] if return_trajectories else []
+    traj_p1_xy: list[torch.Tensor] = []
+
+    disc_t = 1.0
+    for _ in range(horizon_i):
+        noise_t = (
+            None
+            if noise_half is None
+            else (torch.rand((batch_size, 93), device=device, dtype=dtype) * 2.0 - 1.0) * noise_half
+        )
+        step_out = step_fn.step_footstep_queue_closed_loop(
+            s,
+            hist_cur,
+            a_prev,
+            a_prev_prev,
+            xi,
+            xi_norm,
+            q_plan,
+            policy=policy,
+            heads=heads_eff,
+            g_t=g_t,
+            obs_noise=noise_t,
+            amp_disc=amp_disc,
+            w_amp=w_amp,
+            amp_phi_prev=amp_phi_prev,
+            dt=dt_f,
+            default_ds_hold_s=default_ds_hold_s,
+        )
+        r = step_out["reward"]
+        wm_return = wm_return + (disc_t * c) * r
+        rew_sum = rew_sum + r
+        disc_t *= gamma_f
+
+        d = torch.sigmoid(step_out["term_logit"])
+        c = c * (1.0 - d)
+        surv_sum = surv_sum + c
+
+        td_mask = step_out["td_mask"]
+        td_f = td_mask.to(dtype=dtype)
+        td_count = td_count + td_mask.to(dtype=torch.long)
+        e_land_xy_sum = e_land_xy_sum + td_f * step_out["e_land_xy_tick"]
+        e_land_yaw_sum = e_land_yaw_sum + td_f * step_out["e_land_yaw_tick"]
+        e_dcm_td_sum = e_dcm_td_sum + td_f * step_out["e_dcm_tick"]
+        e_dcm_sum = e_dcm_sum + step_out["e_dcm_tick"]
+
+        peak_tilt_rad = torch.maximum(peak_tilt_rad, step_out["tilt_rad"])
+        max_slip = torch.maximum(max_slip, step_out["stance_slip_tick"])
+        max_torque_ratio = torch.maximum(max_torque_ratio, step_out["torque_ratio_tick"])
+
+        if return_trajectories:
+            traj_rewards.append(r)
+            traj_survival.append(c)
+            traj_modes.append(step_out["mode_cur"])
+            traj_phis.append(step_out["phi_cur"])
+            traj_sole_l_xy.append(step_out["sole_l_pos"][..., :2])
+            traj_sole_r_xy.append(step_out["sole_r_pos"][..., :2])
+            traj_p1_xy.append(step_out["p1_w_cur"][..., :2])
+
+        a_prev_prev = a_prev
+        a_prev = step_out["action"]
+        s = step_out["next_s"]
+        hist_cur = step_out["next_obs_hist"]
+        q_plan = step_out["next_q_plan"]
+        g_t = step_out["g_next"]
+        e_step_priv = step_out["e_step_priv"]
+        sole_l_pos = step_out["sole_l_pos"]
+        sole_r_pos = step_out["sole_r_pos"]
+        sole_l_yaw = step_out["sole_l_yaw"]
+        sole_r_yaw = step_out["sole_r_yaw"]
+        if use_amp:
+            amp_phi_prev = step_out.get("amp_phi_next")
+
+    if target_critic is None:
+        v_h = torch.zeros(batch_size, device=device, dtype=dtype)
+    else:
+        feat_h = wm.spec.canonical(s)
+        if hasattr(target_critic, "forward_both"):
+            v1, v2 = target_critic.forward_both(feat_h, g_t, xi_norm, e_step_priv)
+            v_h = torch.minimum(v1, v2).reshape(batch_size).to(dtype=dtype)
+        else:
+            v_h = target_critic(feat_h, g_t, xi_norm, e_step_priv).reshape(batch_size).to(dtype=dtype)
+
+    discounted_v_h = (gamma_f**horizon_i) * c * v_h
+    total_return = wm_return + discounted_v_h
+
+    has_td = td_count > 0
+    td_denom = td_count.to(dtype=dtype).clamp(min=1.0)
+    zeros_b = torch.zeros(batch_size, device=device, dtype=dtype)
+    e_land_xy = torch.where(has_td, e_land_xy_sum / td_denom, zeros_b)
+    e_land_yaw = torch.where(has_td, e_land_yaw_sum / td_denom, zeros_b)
+    e_dcm_td = torch.where(has_td, e_dcm_td_sum / td_denom, zeros_b)
+
+    if horizon_i > 0:
+        inv_h = 1.0 / float(horizon_i)
+        rew_mean = rew_sum * inv_h
+        survival_mean = surv_sum * inv_h
+        e_dcm_mean = e_dcm_sum * inv_h
+    else:
+        rew_mean = zeros_b
+        survival_mean = c
+        e_dcm_mean = zeros_b
+
+    result: dict[str, Any] = {
+        "wm_return": wm_return,
+        "survival_final": c,
+        "survival_mean": survival_mean,
+        "v_h": v_h,
+        "discounted_v_h": discounted_v_h,
+        "total_return": total_return,
+        "rew_mean": rew_mean,
+        "fall_prob": (1.0 - c).clamp(0.0, 1.0),
+        "e_land_xy": e_land_xy,
+        "e_land_yaw": e_land_yaw,
+        "has_td": has_td,
+        "touchdown_count": td_count,
+        "peak_tilt_rad": peak_tilt_rad,
+        "max_slip": max_slip,
+        "max_torque_ratio": max_torque_ratio,
+        "e_dcm_mean": e_dcm_mean,
+        "e_dcm_td": e_dcm_td,
+        "final_queue_len": q_plan["queue_len"],
+        "final_state": s,
+        "final_e_step_priv": e_step_priv,
+        "start_e_step_priv": start_e_step_priv,
+        "final_sole_l_xy": sole_l_pos[..., :2],
+        "final_sole_r_xy": sole_r_pos[..., :2],
+        "final_sole_l_yaw": sole_l_yaw,
+        "final_sole_r_yaw": sole_r_yaw,
+        "final_plan": q_plan,
+    }
+    if return_trajectories:
+        if horizon_i > 0:
+            result["step_rewards"] = torch.stack(traj_rewards, dim=0)
+            result["step_survival"] = torch.stack(traj_survival, dim=0)
+            result["step_modes"] = torch.stack(traj_modes, dim=0)
+            result["step_phis"] = torch.stack(traj_phis, dim=0)
+            result["step_p1_xy"] = torch.stack(traj_p1_xy, dim=0)
+        else:
+            result["step_rewards"] = torch.empty((0, batch_size), device=device, dtype=dtype)
+            result["step_survival"] = torch.empty((0, batch_size), device=device, dtype=dtype)
+            result["step_modes"] = torch.empty((0, batch_size), device=device, dtype=torch.long)
+            result["step_phis"] = torch.empty((0, batch_size), device=device, dtype=dtype)
+            result["step_p1_xy"] = torch.empty((0, batch_size, 2), device=device, dtype=dtype)
+        result["step_sole_l_xy"] = torch.stack(traj_sole_l_xy, dim=0)
+        result["step_sole_r_xy"] = torch.stack(traj_sole_r_xy, dim=0)
+    return result

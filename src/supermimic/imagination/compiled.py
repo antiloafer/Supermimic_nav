@@ -9,24 +9,42 @@ small kernels of the per-body FK loop. Reference quantities are passed as plain 
 from __future__ import annotations
 
 import inspect
+import math
 import os
-from dataclasses import fields as dataclass_fields, is_dataclass
+from dataclasses import fields as dataclass_fields
+from dataclasses import is_dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
 
 from supermimic.envs.footstep_sampler import (
+    GRAVITY_ACCEL,
+    MODE_DS_STOP,
+    MODE_LEFT_SWING,
+    STEP_T_MIN,
     FootstepStepTargets,
     build_footstep_goal_tensor,
+    compute_phase_interpolated_dcm_xy,
+    compute_target_capture_point_xy,
     sole_center_and_heading_from_ankle,
 )
 from supermimic.envs.mdp.rewards import (
     FOOTSTEP_WALK_REWARD_NAMES as FOOTSTEP_WALK_REWARD_TERM_NAMES,
+)
+from supermimic.envs.mdp.rewards import (
     FREE_WALK_REWARD_NAMES as FREE_WALK_REWARD_TERM_NAMES,
 )
-from supermimic.kinematics.rotations import quat_apply, quat_normalize
-from supermimic.world_model.heads import AnalyticHeads, ReferenceFrame, analytic_observation, compute_vel_step_error
+from supermimic.kinematics.rotations import projected_gravity, quat_apply, quat_normalize
+from supermimic.world_model.heads import (
+    OBS_DIM,
+    OBS_TERMS,
+    AnalyticHeads,
+    ReferenceFrame,
+    analytic_observation,
+    compute_vel_step_error,
+    flatten_history_term_major,
+)
 from supermimic.world_model.world_model import WorldModel
 
 try:
@@ -34,11 +52,18 @@ try:
         footstep_plan_to_targets,
         replan_footstep_plan_on_push,
         step_footstep_plan_closed_loop,
+        step_footstep_plan_queue_closed_loop,
     )
 except ImportError:
     footstep_plan_to_targets = None  # type: ignore[assignment]
     replan_footstep_plan_on_push = None  # type: ignore[assignment]
     step_footstep_plan_closed_loop = None  # type: ignore[assignment]
+    step_footstep_plan_queue_closed_loop = None  # type: ignore[assignment]
+
+try:
+    from supermimic.policy.amp import extract_amp_features as _extract_amp_features
+except ImportError:
+    _extract_amp_features = None
 
 _WM_STEP_HAS_CLAMP_VEL: bool = "clamp_vel" in inspect.signature(WorldModel.step).parameters
 _FS_REW_PARAMS: frozenset[str] = frozenset(inspect.signature(AnalyticHeads.footstep_walk_reward).parameters)
@@ -77,6 +102,44 @@ def _unpack_plan(spec: tuple, tensors: tuple[torch.Tensor, ...]) -> Any:
     if kind == "dict":
         return data
     return cls(**data)
+
+
+def _obs_hist_to_flat(obs_hist: torch.Tensor, batch_size: int) -> torch.Tensor:
+    """Validate and return flattened term-major policy observation history ``(B, H_hist * 93)``."""
+    if obs_hist.ndim == 2:
+        if obs_hist.shape[0] != batch_size or obs_hist.shape[1] < OBS_DIM or (obs_hist.shape[1] % OBS_DIM) != 0:
+            raise ValueError(
+                f"Expected 2-D term-major obs_hist shape ({batch_size}, H_hist*{OBS_DIM}), "
+                f"got {tuple(obs_hist.shape)}"
+            )
+        return obs_hist
+    if obs_hist.ndim == 3:
+        if obs_hist.shape[0] < 1 or obs_hist.shape[1] != batch_size or obs_hist.shape[2] != OBS_DIM:
+            raise ValueError(
+                f"Expected 3-D obs_hist shape (H_hist>=1, {batch_size}, {OBS_DIM}), "
+                f"got {tuple(obs_hist.shape)}"
+            )
+        return flatten_history_term_major(obs_hist)
+    raise ValueError(f"Expected 2-D or 3-D obs_hist, got shape {tuple(obs_hist.shape)}")
+
+
+def _shift_obs_hist(obs_hist: torch.Tensor, obs_new: torch.Tensor) -> torch.Tensor:
+    """Drop the oldest frame and append ``obs_new (B, 93)`` preserving term-major 2-D or time-first 3-D layout."""
+    if obs_hist.ndim == 3:
+        return torch.cat([obs_hist[1:], obs_new.unsqueeze(0)], dim=0)
+    h_len = obs_hist.shape[1] // OBS_DIM
+    if h_len == 1:
+        return obs_new
+    chunks: list[torch.Tensor] = []
+    hist_off = 0
+    obs_off = 0
+    for _, dim in OBS_TERMS:
+        blk_len = h_len * dim
+        chunks.append(obs_hist[:, hist_off + dim : hist_off + blk_len])
+        chunks.append(obs_new[:, obs_off : obs_off + dim])
+        hist_off += blk_len
+        obs_off += dim
+    return torch.cat(chunks, dim=-1)
 
 
 def _extract_plan_tensors(spec: tuple, plan: Any) -> tuple[torch.Tensor, ...]:
@@ -553,6 +616,287 @@ class ImagStep:
         )
         plan_next = _unpack_plan(spec, out[8:])
         return out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], plan_next
+
+    def step_footstep_queue_closed_loop(
+        self,
+        s: torch.Tensor,
+        obs_hist: torch.Tensor,
+        prev_action: torch.Tensor,
+        prev_prev_action: torch.Tensor | None,
+        xi: torch.Tensor,
+        xi_norm: torch.Tensor | None,
+        q_plan: dict[str, torch.Tensor],
+        *,
+        policy: Any = None,
+        heads: AnalyticHeads | None = None,
+        action: torch.Tensor | None = None,
+        g_t: torch.Tensor | None = None,
+        obs_noise: torch.Tensor | None = None,
+        amp_disc: Any = None,
+        w_amp: float = 0.0,
+        amp_phi_prev: torch.Tensor | None = None,
+        dt: float | None = None,
+        default_ds_hold_s: float = 0.60,
+    ) -> dict[str, Any]:
+        """One closed-loop imagined transition advancing an external ``K``-step footstep queue plan.
+
+        Mirrors :meth:`step_footstep_closed_loop` using detached predicted live sole poses for SE(2)
+        re-anchoring on touchdown (never falls back to open-loop ``_step_footstep_walk``). Pass the
+        previous step's returned ``g_next`` as ``g_t`` (and ``amp_phi_next`` as ``amp_phi_prev`` when
+        AMP is active) to keep strictly one FK call per tick.
+
+        Touchdown metrics (``e_land_xy_tick``, ``e_land_yaw_tick``, ``e_dcm_tick``, ``td_mask``) are
+        evaluated on ``s_{t+1}`` against the active **pre-pop** target ``(p1_w, psi1_w)`` before
+        :func:`step_footstep_plan_queue_closed_loop` advances/pops the queue.
+        """
+        _ = xi_norm
+        if not self.footstep_walk:
+            raise RuntimeError("step_footstep_queue_closed_loop requires footstep_walk=True")
+        if footstep_plan_to_targets is None or step_footstep_plan_queue_closed_loop is None:
+            raise RuntimeError(
+                "Closed-loop queue footstep imagination requires footstep_plan_to_targets and "
+                "step_footstep_plan_queue_closed_loop in supermimic.envs.footstep_sampler"
+            )
+        heads_eff = self.wm.heads if heads is None else heads
+        dt_f = float(self.wm.spec.dt) if dt is None else float(dt)
+        batch_size = int(s.shape[0])
+        al, ar = int(heads_eff.ankle_indices[0]), int(heads_eff.ankle_indices[1])
+
+        st_cur = footstep_plan_to_targets(q_plan)
+        use_amp = (amp_disc is not None) and (float(w_amp) > 0.0)
+        need_cur_fk = (g_t is None) or (use_amp and amp_phi_prev is None)
+        ankle_poses_cur = None
+        if need_cur_fk:
+            b_cur = heads_eff.robot_bodies(s)
+            ankle_poses_cur = (
+                b_cur["pos"][..., al, :],
+                b_cur["quat"][..., al, :],
+                b_cur["pos"][..., ar, :],
+                b_cur["quat"][..., ar, :],
+            )
+        g_cur = (
+            build_footstep_goal_tensor(s, st_cur, heads_eff.fk, ankle_poses=ankle_poses_cur)
+            if g_t is None
+            else g_t
+        )
+
+        obs_flat = _obs_hist_to_flat(obs_hist, batch_size)
+        if action is None:
+            pol = getattr(self, "policy", None) if policy is None else policy
+            if pol is None:
+                raise ValueError("Either policy or action must be provided to step_footstep_queue_closed_loop")
+            act = pol(obs_flat, g_cur)
+        else:
+            act = action
+
+        a_pp = torch.zeros_like(prev_action) if prev_prev_action is None else prev_prev_action
+        s_next = self._wm_step_clamped(s, act, xi, prev_action)
+        bodies = heads_eff.robot_bodies(s_next)
+        pos_l = bodies["pos"][..., al, :]
+        quat_l = bodies["quat"][..., al, :]
+        pos_r = bodies["pos"][..., ar, :]
+        quat_r = bodies["quat"][..., ar, :]
+        ankle_poses = (pos_l, quat_l, pos_r, quat_r)
+
+        roughness_amp = xi[..., 5]
+        terms = _call_footstep_reward(
+            heads_eff,
+            s_next,
+            act,
+            prev_action,
+            bodies,
+            mode=st_cur.mode,
+            p0_w=st_cur.p0_w,
+            psi0_w=st_cur.psi0_w,
+            p1_w=st_cur.p1_w,
+            psi1_w=st_cur.psi1_w,
+            phi=st_cur.phi,
+            p2_w=st_cur.p2_w,
+            stop_flag_2=st_cur.stop_flag_2,
+            t2_dur=st_cur.t2_dur,
+            stop_flag_1=getattr(st_cur, "stop_flag_1", None),
+            t1_dur=getattr(st_cur, "t1_dur", None),
+            prev_prev_action=a_pp,
+            roughness_amp=roughness_amp,
+            imag_reward_min=self.imag_reward_min,
+        )
+        r = terms["total"]
+        term_vec = torch.stack([terms[k] for k in FOOTSTEP_WALK_REWARD_TERM_NAMES], dim=0)
+        ankle_z = torch.stack([pos_l[..., 2], pos_r[..., 2]], dim=-1)
+
+        amp_phi_next: torch.Tensor | None = None
+        if use_amp:
+            fn_amp = _extract_amp_features
+            if fn_amp is None:
+                from supermimic.policy.amp import extract_amp_features as fn_amp
+            if amp_phi_prev is None:
+                assert ankle_poses_cur is not None
+                az_cur = torch.stack(
+                    [ankle_poses_cur[0][..., 2].detach(), ankle_poses_cur[2][..., 2].detach()],
+                    dim=-1,
+                )
+                phi_prev_eff = fn_amp(s.detach(), az_cur, self.q0)
+            else:
+                phi_prev_eff = amp_phi_prev
+            amp_phi_next = fn_amp(s_next, ankle_z, self.q0)
+            r = r + (dt_f * float(w_amp)) * amp_disc.reward(phi_prev_eff, amp_phi_next)
+
+        base_logits = self.wm.term_head(
+            heads_eff.free_walk_termination_features(s_next, stand_pelvis_z=self.stand_pelvis_z)
+        )
+        term_logit = heads_eff.footstep_termination_logits(
+            base_logits,
+            bodies,
+            mode=st_cur.mode,
+            p1_w=st_cur.p1_w,
+            phi=st_cur.phi,
+            t1_dur=getattr(st_cur, "t1_dur", None),
+            dt=dt_f,
+            roughness_amp=roughness_amp,
+            td_miss_threshold=self.td_miss_threshold,
+            body_contact_min_height=self.body_contact_min_height,
+            ankle_poses=ankle_poses,
+        )
+
+        # Predicted live soles at s_{t+1} (detached before pre-pop diagnostics and closed-loop re-anchoring).
+        with torch.no_grad():
+            p_l_det, cos_l_det, sin_l_det, psi_l_det = sole_center_and_heading_from_ankle(
+                pos_l.detach(), quat_l.detach()
+            )
+            p_r_det, cos_r_det, sin_r_det, psi_r_det = sole_center_and_heading_from_ankle(
+                pos_r.detach(), quat_r.detach()
+            )
+
+            # Pre-pop touchdown mask & landing error against active st_cur target (p1_w, psi1_w).
+            is_ds_cur = st_cur.mode == MODE_DS_STOP
+            is_l_sw_cur = st_cur.mode == MODE_LEFT_SWING
+            t1_eff = (
+                torch.full_like(st_cur.phi, 0.42)
+                if st_cur.t1_dur is None
+                else st_cur.t1_dur.clamp(min=STEP_T_MIN)
+            )
+            phi_next = st_cur.phi + dt_f / t1_eff
+            td_mask = (~is_ds_cur) & (phi_next >= 1.0 - 1.0e-6)
+
+            p_sw_next = torch.where(is_l_sw_cur.unsqueeze(-1), p_l_det, p_r_det)
+            cos_sw_next = torch.where(is_l_sw_cur, cos_l_det, cos_r_det)
+            sin_sw_next = torch.where(is_l_sw_cur, sin_l_det, sin_r_det)
+            c1_t = torch.cos(st_cur.psi1_w)
+            s1_t = torch.sin(st_cur.psi1_w)
+            e_land_xy_tick = torch.linalg.norm(p_sw_next[..., :2] - st_cur.p1_w[..., :2], dim=-1)
+            e_land_yaw_tick = torch.atan2(
+                sin_sw_next * c1_t - cos_sw_next * s1_t,
+                cos_sw_next * c1_t + sin_sw_next * s1_t,
+            ).abs()
+
+            g_proj = projected_gravity(quat_normalize(s_next[..., 3:7].detach()))
+            tilt_rad = torch.acos((-g_proj[..., 2]).clamp(-1.0, 1.0))
+
+            slip_l = torch.linalg.norm(p_l_det[..., :2] - st_cur.p0_w[..., :2], dim=-1)
+            slip_r_ds = torch.linalg.norm(p_r_det[..., :2] - st_cur.p1_w[..., :2], dim=-1)
+            slip_r_sw = torch.linalg.norm(p_r_det[..., :2] - st_cur.p0_w[..., :2], dim=-1)
+            stance_slip_tick = torch.where(
+                is_ds_cur,
+                torch.maximum(slip_l, slip_r_ds),
+                torch.where(is_l_sw_cur, slip_r_sw, slip_l),
+            )
+
+            pd = getattr(heads_eff, "pd", None)
+            if pd is not None:
+                kp = pd["kp"].to(device=s_next.device, dtype=s_next.dtype)
+                kd = pd["kd"].to(device=s_next.device, dtype=s_next.dtype)
+                q0_pd = pd["q0"].to(device=s_next.device, dtype=s_next.dtype)
+                scale_pd = pd["scale"].to(device=s_next.device, dtype=s_next.dtype)
+                effort_pd = pd["effort"].to(device=s_next.device, dtype=s_next.dtype).clamp(min=1.0e-6)
+                tau = kp * (q0_pd + scale_pd * act.detach() - s_next[..., 7:36].detach()) - kd * s_next[..., 42:71].detach()
+                torque_ratio_tick = (tau.abs() / effort_pd).amax(dim=-1)
+            else:
+                torque_ratio_tick = torch.zeros_like(r)
+
+            omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(self.stand_pelvis_z), 0.20))
+            xi_dcm_xy = s_next[..., 0:2].detach() + s_next[..., 36:38].detach() / omega_0
+            p_cap_end_xy = compute_target_capture_point_xy(
+                st_cur.mode,
+                st_cur.p0_w,
+                st_cur.p1_w,
+                st_cur.p2_w,
+                st_cur.stop_flag_2,
+                st_cur.t2_dur,
+                omega_0,
+                stop_flag_1=st_cur.stop_flag_1,
+            )
+            phi_eval = torch.where(is_ds_cur | td_mask, torch.ones_like(phi_next), phi_next.clamp(0.0, 1.0))
+            xi_tgt_xy = compute_phase_interpolated_dcm_xy(
+                st_cur.mode,
+                st_cur.p0_w,
+                st_cur.p1_w,
+                phi_eval,
+                p_cap_end_xy,
+                omega_0,
+                t1_dur=st_cur.t1_dur,
+            )
+            e_dcm_tick = torch.linalg.norm(xi_dcm_xy - xi_tgt_xy, dim=-1)
+
+            next_q_plan = step_footstep_plan_queue_closed_loop(
+                q_plan,
+                p_l_det,
+                psi_l_det,
+                p_r_det,
+                psi_r_det,
+                dt=dt_f,
+                stand_pelvis_z=self.stand_pelvis_z,
+                default_ds_hold_s=default_ds_hold_s,
+            )
+
+        st_next = footstep_plan_to_targets(next_q_plan)
+        g_next = build_footstep_goal_tensor(s_next, st_next, heads_eff.fk, ankle_poses=ankle_poses)
+        e_step_priv = call_footstep_error_features(
+            heads_eff,
+            s_next,
+            st_next,
+            stand_pelvis_z=self.stand_pelvis_z,
+            bodies=bodies,
+            ankle_poses=ankle_poses,
+            prev_action=act,
+            prev_prev_action=prev_action,
+            roughness_amp=roughness_amp,
+        )
+
+        obs_clean = analytic_observation(s_next, act, xi, self.q0)
+        obs_in = obs_clean if obs_noise is None else (obs_clean + obs_noise.to(device=obs_clean.device, dtype=obs_clean.dtype))
+        next_obs_hist = _shift_obs_hist(obs_hist, obs_in)
+
+        out: dict[str, Any] = {
+            "e_land_xy_tick": e_land_xy_tick,
+            "e_land_yaw_tick": e_land_yaw_tick,
+            "td_mask": td_mask,
+            "tilt_rad": tilt_rad,
+            "stance_slip_tick": stance_slip_tick,
+            "torque_ratio_tick": torque_ratio_tick,
+            "e_dcm_tick": e_dcm_tick,
+            "sole_l_pos": p_l_det,
+            "sole_l_yaw": psi_l_det,
+            "sole_r_pos": p_r_det,
+            "sole_r_yaw": psi_r_det,
+            "term_logit": term_logit,
+            "reward": r,
+            "e_step_priv": e_step_priv,
+            "next_obs_hist": next_obs_hist,
+            "action": act,
+            "next_s": s_next,
+            "next_q_plan": next_q_plan,
+            "g_next": g_next,
+            "g_cur": g_cur,
+            "obs_clean": obs_clean,
+            "term_vec": term_vec,
+            "ankle_z": ankle_z,
+            "mode_cur": st_cur.mode,
+            "phi_cur": st_cur.phi,
+            "p1_w_cur": st_cur.p1_w,
+        }
+        if amp_phi_next is not None:
+            out["amp_phi_next"] = amp_phi_next
+        return out
 
     def _step_footstep_walk(
         self,
