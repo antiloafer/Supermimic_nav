@@ -1287,8 +1287,12 @@ def load_v3_models_from_checkpoint(
             wm.load_state_dict(ck["wm"], strict=True)
             freeze_module(wm)
             state_spec = wm.spec
-            raw_td_thr = pt_cfg.get("td_miss_threshold")
-            raw_bc_h = pt_cfg.get("body_contact_min_height")
+            raw_td_thr = pt_cfg.get("footstep_td_miss_threshold")
+            if raw_td_thr is None:
+                raw_td_thr = pt_cfg.get("td_miss_threshold")
+            raw_bc_h = pt_cfg.get("footstep_body_contact_min_height")
+            if raw_bc_h is None:
+                raw_bc_h = pt_cfg.get("body_contact_min_height")
             imag_step = ImagStep(
                 wm,
                 q0_full,

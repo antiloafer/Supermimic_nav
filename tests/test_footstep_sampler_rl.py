@@ -3849,6 +3849,8 @@ def test_cli_v3_bundle_imag_reward_min_and_load_heads() -> None:
         assert b_wm["imag_step"].footstep_walk is True
         assert b_wm["imag_step"].imag_reward_min == pytest.approx(-0.25)
         assert b_wm["imag_reward_min"] == pytest.approx(-0.25)
+        assert b_wm["imag_step"].td_miss_threshold == pytest.approx(0.30)
+        assert b_wm["imag_step"].body_contact_min_height == pytest.approx(0.12)
 
         b_sim = mod.load_v3_models_from_checkpoint(
             V3_CKPT, device="cpu", strict_v3=True, load_wm=False, load_heads=True
@@ -3862,3 +3864,160 @@ def test_cli_v3_bundle_imag_reward_min_and_load_heads() -> None:
         assert b_sim["target_critic"] is not None
         assert b_sim["q0_full_np"] is not None and b_sim["q0_full_np"].shape == (29,)
         assert V3_CKPT.stat().st_mtime_ns == mtime_before
+
+
+def test_cli_v3_bundle_footstep_termination_threshold_keys(tmp_path: Path) -> None:
+    """Regression (#23): load_v3_models_from_checkpoint reads PolicyTrainerCfg threshold keys.
+
+    Verifies:
+      1. Canonical ``footstep_td_miss_threshold`` / ``footstep_body_contact_min_height`` keys
+         flow into ``ImagStep`` and take precedence over legacy aliases.
+      2. Explicit ``0.0`` values (disabling termination) are preserved rather than falling back.
+      3. Legacy aliases ``td_miss_threshold`` / ``body_contact_min_height`` remain supported
+         when canonical keys are absent or ``None`` (including ``0.0``).
+      4. Omitted keys fall back to defaults ``(0.30, 0.12)``.
+    """
+    import dataclasses
+
+    from supermimic.data.motion_convert import G1_JOINT_NAMES, load_g1_model
+    from supermimic.deploy.export import constants_from_mjlab
+    from supermimic.envs.mdp.rewards import TrackingRewardCfg
+    from supermimic.envs.tracking_env_cfg import ANCHOR_BODY, ROOT_BODY, TRACKED_BODIES
+    from supermimic.kinematics.g1_fk import G1Kinematics
+    from supermimic.policy.nets import Critic, CriticCfg, FootstepWalkPolicy, PolicyCfg
+    from supermimic.world_model.heads import AnalyticHeads
+    from supermimic.world_model.state_spec import StateSpecCfg
+    from supermimic.world_model.world_model import WorldModel, WorldModelCfg
+
+    mod = _load_rl_cli_module_for_test()
+
+    pcfg = PolicyCfg(
+        encoder_hidden=(16,),
+        decoder_hidden=(16,),
+        latent_dim=8,
+        history=15,
+        goal_dim=17,
+        cmd_dim=17,
+        footstep_walk=True,
+        omni_walk=False,
+        free_walk=False,
+        adapt_hidden=(16,),
+        adapt_dim=8,
+        aux_xi_dim=6,
+    )
+    ccfg = CriticCfg(
+        hidden=(16,),
+        footstep_walk=True,
+        omni_walk=False,
+        free_walk=False,
+        err_dim=84,
+        xi_dim=41,
+        twin=True,
+        use_layernorm=True,
+        ema_tau=0.01,
+    )
+    ss_cfg = StateSpecCfg(omni_walk=True)
+    wm_cfg = WorldModelCfg(
+        hidden=(16,),
+        term_hidden=(8,),
+        state_spec=ss_cfg,
+        omni_walk=True,
+        use_contact_head=True,
+        contact_hidden=(8,),
+    )
+
+    c = constants_from_mjlab(list(G1_JOINT_NAMES))
+    q0_full = torch.as_tensor(c["default_joint_pos"], dtype=torch.float32)
+    g1_model = load_g1_model()
+    jnt_rng = torch.as_tensor(g1_model.jnt_range[1:], dtype=torch.float32)
+    mid, half = jnt_rng.mean(-1), 0.5 * (jnt_rng[:, 1] - jnt_rng[:, 0])
+    soft_full = torch.stack([mid - 0.9 * half, mid + 0.9 * half], dim=-1)
+    heads = AnalyticHeads(
+        G1Kinematics(g1_model, device="cpu"),
+        TRACKED_BODIES,
+        ANCHOR_BODY,
+        ROOT_BODY,
+        soft_full,
+        q0_full,
+        TrackingRewardCfg(footstep_walk=True, stand_pelvis_z=0.757),
+    )
+
+    policy_sd = FootstepWalkPolicy(pcfg).state_dict()
+    critic_sd = Critic(ccfg, pcfg=pcfg).state_dict()
+    wm_sd = WorldModel(wm_cfg, heads, "cpu").state_dict()
+
+    base_cfg = {
+        "footstep_walk": True,
+        "env": {"obs_history": 15, "stand_pelvis_z": 0.757, "lock_waist": False},
+        "policy": dataclasses.asdict(pcfg),
+        "critic": dataclasses.asdict(ccfg),
+        "world_model": dataclasses.asdict(wm_cfg),
+    }
+
+    cases: list[tuple[str, dict[str, Any], float, float, float]] = [
+        (
+            "canonical_non_default",
+            {
+                "imag_reward_min": -0.40,
+                "footstep_td_miss_threshold": 0.42,
+                "footstep_body_contact_min_height": 0.18,
+                "td_miss_threshold": 0.99,
+                "body_contact_min_height": 0.88,
+            },
+            0.42,
+            0.18,
+            -0.40,
+        ),
+        (
+            "explicit_zero",
+            {
+                "imag_reward_min": 0.0,
+                "footstep_td_miss_threshold": 0.0,
+                "footstep_body_contact_min_height": 0.0,
+                "td_miss_threshold": 0.55,
+                "body_contact_min_height": 0.25,
+            },
+            0.0,
+            0.0,
+            0.0,
+        ),
+        (
+            "legacy_alias_fallback",
+            {
+                "footstep_td_miss_threshold": None,
+                "td_miss_threshold": 0.37,
+                "body_contact_min_height": 0.0,
+            },
+            0.37,
+            0.0,
+            -0.25,
+        ),
+        (
+            "defaults_when_missing",
+            {},
+            0.30,
+            0.12,
+            -0.25,
+        ),
+    ]
+
+    for name, pt_cfg, exp_td, exp_bc, exp_irm in cases:
+        ckpt_path = tmp_path / f"v3_{name}.pt"
+        ck = {
+            "config": {**base_cfg, "policy_trainer": pt_cfg},
+            "policy": policy_sd,
+            "critic": critic_sd,
+            "target_critic": critic_sd,
+            "wm": wm_sd,
+        }
+        torch.save(ck, ckpt_path)
+        bundle = mod.load_v3_models_from_checkpoint(
+            ckpt_path, device="cpu", strict_v3=True, load_wm=True
+        )
+        imag_step = bundle["imag_step"]
+        assert imag_step is not None
+        assert imag_step.footstep_walk is True
+        assert imag_step.td_miss_threshold == pytest.approx(exp_td), name
+        assert imag_step.body_contact_min_height == pytest.approx(exp_bc), name
+        assert imag_step.imag_reward_min == pytest.approx(exp_irm), name
+        assert bundle["imag_reward_min"] == pytest.approx(exp_irm), name
