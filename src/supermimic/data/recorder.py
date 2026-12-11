@@ -379,6 +379,12 @@ class ReplayRecorder(RecorderTerm):
             sole_poses, sole_vels = kin
             plan_sub = {k: v[env_ids] for k, v in plan_all.items()}
             fc = getattr(self._env, "_sm_foot_contacts", None)
+            src_raw = getattr(cmd, "collect_step_source", None)
+            step_source_sub = (
+                {k: (None if v is None else v[env_ids]) for k, v in src_raw.items()}
+                if isinstance(src_raw, dict)
+                else None
+            )
             acc.reset(
                 env_ids,
                 s_sub,
@@ -387,6 +393,7 @@ class ReplayRecorder(RecorderTerm):
                 sole_vels=sole_vels,
                 xi=self.prev_xi[env_ids],
                 foot_contacts=None if fc is None else fc[env_ids],
+                step_source=step_source_sub,
             )
 
     def _write_rows(self, ids: torch.Tensor, done: torch.Tensor) -> None:
@@ -563,6 +570,8 @@ class ReplayRecorder(RecorderTerm):
             sole_poses, sole_vels = kin
             fc = getattr(env, "_sm_foot_contacts", None)
             push_mask = getattr(env, "_sm_push_step_mask", None)
+            src_raw = getattr(cmd, "collect_step_source", None)
+            step_source = src_raw if isinstance(src_raw, dict) else None
             acc.step(
                 self.prev_s,
                 plan_all,
@@ -573,6 +582,7 @@ class ReplayRecorder(RecorderTerm):
                 foot_contacts=fc,
                 pushed=push_mask,
                 torque_ratio=self._read_torque_ratio(None),
+                step_source=step_source,
             )
 
 

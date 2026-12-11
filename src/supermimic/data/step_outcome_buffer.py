@@ -41,6 +41,12 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from supermimic.data.landability_collect_mix import (
+    BUCKET_NAMES,
+    BUCKET_UNKNOWN,
+    SRC_NAMES,
+    SRC_UNKNOWN,
+)
 from supermimic.planner.types import (
     G1_OMEGA_0,
     G1_RETARGET_PHI_MAX,
@@ -92,7 +98,8 @@ _MID_PHI_DRIFT_EPS: float = 1.0e-6
 _MID_PHI_DRIFT_PER_TICK: float = 6.0e-8  # >= 0.5 ulp(1.0) in float32 (2^-24)
 _P1_CHANGE_SQ_EPS: float = 1.0e-10
 _PSI1_CHANGE_EPS: float = 1.0e-5
-_STATE_DICT_VERSION: int = 1
+_STATE_DICT_VERSION: int = 2
+_V2_PROVENANCE_FIELDS: tuple[str, ...] = ("cmd_source_u1", "cmd_source_u2", "env_bucket")
 
 _CONST_CACHE: dict[tuple[str, torch.device, torch.dtype], torch.Tensor] = {}
 
@@ -542,6 +549,9 @@ class StepOutcomeBatch:
     retargeted_in_step: torch.Tensor  # (B,) bool
     retargeted_before_mid: torch.Tensor  # (B,) bool retarget occurred on/before mid_swing_snap
     retargeted_after_mid: torch.Tensor  # (B,) bool retarget occurred strictly after mid_swing_snap
+    cmd_source_u1: torch.Tensor | None = None  # (B,) uint8 command source code for u_1
+    cmd_source_u2: torch.Tensor | None = None  # (B,) uint8 command source code for u_2
+    env_bucket: torch.Tensor | None = None  # (B,) uint8 env collection bucket ID
 
     def to_landability_input(self) -> torch.Tensor:
         """Assemble the 71-D ``LandabilityHead`` input tensor ``(B, 71)`` (spec §5.2.5)."""
@@ -615,6 +625,10 @@ _BUFFER_FIELD_SPECS: tuple[tuple[str, tuple[int, ...], torch.dtype], ...] = (
     ("stance_contact_frac", (), torch.float32),
     ("swing_contact_frac", (), torch.float32),
     ("valid", (), torch.bool),
+    # Collection provenance tags (v2: +3 B/slot; 255 = unknown / legacy v1)
+    ("cmd_source_u1", (), torch.uint8),
+    ("cmd_source_u2", (), torch.uint8),
+    ("env_bucket", (), torch.uint8),
 )
 
 
@@ -659,7 +673,16 @@ class StepOutcomeBuffer:
 
         slots_total = cap + 1
         for name, tail_shape, dtype in _BUFFER_FIELD_SPECS:
-            setattr(self, name, torch.zeros((slots_total, *tail_shape), dtype=dtype, device=self.device))
+            if name in _V2_PROVENANCE_FIELDS:
+                t = torch.full(
+                    (slots_total, *tail_shape),
+                    SRC_UNKNOWN,
+                    dtype=dtype,
+                    device=self.device,
+                )
+            else:
+                t = torch.zeros((slots_total, *tail_shape), dtype=dtype, device=self.device)
+            setattr(self, name, t)
 
         # Pre-typed attribute hints for static checkers / IDEs.
         self.start_obs_state_core: torch.Tensor
@@ -698,6 +721,9 @@ class StepOutcomeBuffer:
         self.stance_contact_frac: torch.Tensor
         self.swing_contact_frac: torch.Tensor
         self.valid: torch.Tensor
+        self.cmd_source_u1: torch.Tensor
+        self.cmd_source_u2: torch.Tensor
+        self.env_bucket: torch.Tensor
 
     # ------------------------------------------------------------------ metadata / counters
 
@@ -792,6 +818,9 @@ class StepOutcomeBuffer:
         stance_contact_frac: torch.Tensor,
         swing_contact_frac: torch.Tensor,
         feasible: torch.Tensor | None = None,
+        cmd_source_u1: torch.Tensor | None = None,
+        cmd_source_u2: torch.Tensor | None = None,
+        env_bucket: torch.Tensor | None = None,
     ) -> None:
         """Append rows where ``valid_mask`` is ``True`` into the ring with **zero GPU->CPU sync**.
 
@@ -866,6 +895,24 @@ class StepOutcomeBuffer:
         self.swing_contact_frac.index_copy_(0, slots, swing_contact_frac.to(device=dev, dtype=torch.float32))
         # All kept entries write True into [0, cap); non-kept write False into unread sink slot cap.
         self.valid.index_copy_(0, slots, keep)
+        src_u1_u8 = (
+            torch.full((n,), SRC_UNKNOWN, dtype=torch.uint8, device=dev)
+            if cmd_source_u1 is None
+            else cmd_source_u1.to(device=dev, dtype=torch.uint8)
+        )
+        src_u2_u8 = (
+            torch.full((n,), SRC_UNKNOWN, dtype=torch.uint8, device=dev)
+            if cmd_source_u2 is None
+            else cmd_source_u2.to(device=dev, dtype=torch.uint8)
+        )
+        bucket_u8 = (
+            torch.full((n,), BUCKET_UNKNOWN, dtype=torch.uint8, device=dev)
+            if env_bucket is None
+            else env_bucket.to(device=dev, dtype=torch.uint8)
+        )
+        self.cmd_source_u1.index_copy_(0, slots, src_u1_u8)
+        self.cmd_source_u2.index_copy_(0, slots, src_u2_u8)
+        self.env_bucket.index_copy_(0, slots, bucket_u8)
 
         self._ptr.add_(count).remainder_(cap)
         self._total_written.add_(count)
@@ -978,15 +1025,18 @@ class StepOutcomeBuffer:
             retargeted_in_step=self.retargeted_in_step[idx],
             retargeted_before_mid=self.retargeted_before_mid[idx],
             retargeted_after_mid=self.retargeted_after_mid[idx],
+            cmd_source_u1=self.cmd_source_u1[idx],
+            cmd_source_u2=self.cmd_source_u2[idx],
+            env_bucket=self.env_bucket[idx],
         )
 
     @torch.no_grad()
-    def stats(self) -> dict[str, float | int | str]:
+    def stats(self) -> dict[str, Any]:
         """Offline diagnostic summary of valid outcomes currently stored in the ring."""
         c = self.capacity
         v = self.valid[:c]
         n = int(v.sum().item())
-        out: dict[str, float | int | str] = {
+        out: dict[str, Any] = {
             "label_source": self.label_source,
             "policy_ckpt_sha": self.policy_ckpt_sha,
             "capacity": c,
@@ -997,10 +1047,30 @@ class StepOutcomeBuffer:
         if n == 0:
             return out
         idx = v.nonzero(as_tuple=False).squeeze(-1)
+        buckets = self.env_bucket[idx]
+        src_u1 = self.cmd_source_u1[idx]
+        feas_v = self.feasible[idx]
+        fell_v = self.fell[idx]
+
+        env_bucket_counts: dict[str, int] = {}
+        env_bucket_feasible_rate: dict[str, float] = {}
+        env_bucket_fell_rate: dict[str, float] = {}
+        for bid, bname in BUCKET_NAMES.items():
+            bm = buckets == bid
+            cnt = int(bm.sum().item())
+            env_bucket_counts[bname] = cnt
+            if cnt > 0:
+                env_bucket_feasible_rate[bname] = float(feas_v[bm].float().mean().item())
+                env_bucket_fell_rate[bname] = float(fell_v[bm].float().mean().item())
+
+        cmd_source_u1_counts: dict[str, int] = {
+            sname: int((src_u1 == sid).sum().item()) for sid, sname in SRC_NAMES.items()
+        }
+
         out.update(
             {
-                "feasible_rate": float(self.feasible[idx].float().mean().item()),
-                "fell_rate": float(self.fell[idx].float().mean().item()),
+                "feasible_rate": float(feas_v.float().mean().item()),
+                "fell_rate": float(fell_v.float().mean().item()),
                 "pushed_rate": float(self.pushed_in_step[idx].float().mean().item()),
                 "retargeted_rate": float(self.retargeted_in_step[idx].float().mean().item()),
                 "mid_valid_rate": float(self.mid_valid[idx].float().mean().item()),
@@ -1011,6 +1081,10 @@ class StepOutcomeBuffer:
                 "mean_peak_tilt_rad": float(self.peak_tilt[idx].mean().item()),
                 "mean_max_slip_m": float(self.max_slip[idx].mean().item()),
                 "mean_max_torque_ratio": float(self.max_torque_ratio[idx].mean().item()),
+                "env_bucket_counts": env_bucket_counts,
+                "cmd_source_u1_counts": cmd_source_u1_counts,
+                "env_bucket_feasible_rate": env_bucket_feasible_rate,
+                "env_bucket_fell_rate": env_bucket_fell_rate,
             }
         )
         return out
@@ -1069,13 +1143,14 @@ class StepOutcomeBuffer:
             idx = idx[-self.capacity :]
             n = int(idx.shape[0])
         mask = torch.ones(n, dtype=torch.bool, device=self.device)
-        kw = {
-            name: getattr(other, name)[idx]
-            for name, _, _ in _BUFFER_FIELD_SPECS
-            if name not in ("valid", "feasible")
-        }
+        kw: dict[str, torch.Tensor | None] = {}
+        for name, _, _ in _BUFFER_FIELD_SPECS:
+            if name in ("valid", "feasible"):
+                continue
+            other_t = getattr(other, name, None)
+            kw[name] = None if other_t is None else other_t[idx]
         # Recompute feasible under self.thresholds so mixed threshold configs stay consistent.
-        self.write_masked(mask, feasible=None, **kw)
+        self.write_masked(mask, feasible=None, **kw)  # type: ignore[arg-type]
         return n
 
     @torch.no_grad()
@@ -1115,17 +1190,29 @@ class StepOutcomeBuffer:
             raise ValueError(
                 f"StepOutcomeBuffer capacity mismatch: buffer has {self.capacity}, checkpoint has {cap}"
             )
+        ver = state.get("version", 1)
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver not in (1, 2):
+            raise ValueError(
+                f"Unsupported StepOutcomeBuffer state_dict version={ver!r}; expected 1 or 2"
+            )
         tensors = state["tensors"]
         for name, tail_shape, dtype in _BUFFER_FIELD_SPECS:
+            dst: torch.Tensor = getattr(self, name)
             if name not in tensors:
+                if ver == 1 and name in _V2_PROVENANCE_FIELDS:
+                    dst[:cap].fill_(SRC_UNKNOWN)
+                    dst[cap].fill_(SRC_UNKNOWN)
+                    continue
                 raise KeyError(f"Missing tensor {name!r} in StepOutcomeBuffer state_dict")
             t_in = torch.as_tensor(tensors[name])
             expected_shape = (cap, *tail_shape)
             if tuple(t_in.shape) != expected_shape:
                 raise ValueError(f"Tensor {name!r} shape mismatch: expected {expected_shape}, got {tuple(t_in.shape)}")
-            dst: torch.Tensor = getattr(self, name)
             dst[:cap].copy_(t_in.to(device=self.device, dtype=dtype))
-            dst[cap].zero_()
+            if name in _V2_PROVENANCE_FIELDS:
+                dst[cap].fill_(SRC_UNKNOWN)
+            else:
+                dst[cap].zero_()
 
         self._ptr.fill_(int(state["ptr"]) % cap)
         self._total_written.fill_(int(state["total_written"]))
@@ -1165,6 +1252,33 @@ class StepOutcomeBuffer:
 # ---------------------------------------------------------------------------
 # Per-Env Zero-Sync Swing-Step Accumulator (Decision C3)
 # ---------------------------------------------------------------------------
+
+
+def _extract_step_source(
+    step_source: dict[str, torch.Tensor] | None,
+    m: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract ``(u1, u2, bucket)`` ``(m,) uint8`` tensors on ``device`` with 255 fallback (zero sync)."""
+    if step_source is None:
+        unk_src = torch.full((m,), SRC_UNKNOWN, dtype=torch.uint8, device=device)
+        return unk_src, unk_src.clone(), unk_src.clone()
+
+    def _get(key: str, default_val: int) -> torch.Tensor:
+        raw = step_source.get(key)
+        if raw is None:
+            return torch.full((m,), default_val, dtype=torch.uint8, device=device)
+        if tuple(raw.shape) != (m,):
+            raise ValueError(
+                f"step_source[{key!r}] must have shape ({m},), got {tuple(raw.shape)}"
+            )
+        return raw.to(device=device, dtype=torch.uint8)
+
+    return (
+        _get("u1", SRC_UNKNOWN),
+        _get("u2", SRC_UNKNOWN),
+        _get("bucket", BUCKET_UNKNOWN),
+    )
 
 
 def _extract_plan_fields(
@@ -1302,6 +1416,9 @@ class StepOutcomeAccumulator:
         self.start_mode = torch.zeros(e, dtype=torch.int8, device=dev)
         self.start_phi = torch.zeros(e, dtype=torch.float32, device=dev)
         self.start_contacts = torch.zeros(e, 2, dtype=torch.float32, device=dev)
+        self.start_src_u1 = torch.full((e,), SRC_UNKNOWN, dtype=torch.uint8, device=dev)
+        self.start_src_u2 = torch.full((e,), SRC_UNKNOWN, dtype=torch.uint8, device=dev)
+        self.start_bucket = torch.full((e,), BUCKET_UNKNOWN, dtype=torch.uint8, device=dev)
 
         # Mid-swing snapshot
         self.target_phi = torch.full((e,), self.mid_swing_phi_max, dtype=torch.float32, device=dev)
@@ -1369,6 +1486,9 @@ class StepOutcomeAccumulator:
             self.stance_contact_sum.zero_()
             self.swing_contact_sum.zero_()
             self.contacts_valid.zero_()
+            self.start_src_u1.fill_(SRC_UNKNOWN)
+            self.start_src_u2.fill_(SRC_UNKNOWN)
+            self.start_bucket.fill_(BUCKET_UNKNOWN)
             return
         ids = env_ids.to(device=self.device, dtype=torch.long)
         if ids.shape[0] == 0:
@@ -1386,6 +1506,9 @@ class StepOutcomeAccumulator:
         self.stance_contact_sum.index_fill_(0, ids, 0.0)
         self.swing_contact_sum.index_fill_(0, ids, 0.0)
         self.contacts_valid.index_fill_(0, ids, False)
+        self.start_src_u1.index_fill_(0, ids, SRC_UNKNOWN)
+        self.start_src_u2.index_fill_(0, ids, SRC_UNKNOWN)
+        self.start_bucket.index_fill_(0, ids, BUCKET_UNKNOWN)
 
     @torch.no_grad()
     def reset(
@@ -1400,6 +1523,7 @@ class StepOutcomeAccumulator:
         xi_normalized: bool = False,
         foot_contacts: torch.Tensor | None = None,
         dt: float | None = None,
+        step_source: dict[str, torch.Tensor] | None = None,
     ) -> None:
         """Initialize accumulator on post-reset envs (``env_ids=None`` resets all ``num_envs``).
 
@@ -1459,6 +1583,7 @@ class StepOutcomeAccumulator:
         ret_b = torch.zeros(m, dtype=torch.bool, device=dev) if ret_done is None else ret_done
         tgt_phi = self._sample_target_phi(phi, t1_dur, dt_f)
         mode_i8 = mode.to(dtype=torch.int8)
+        src_u1, src_u2, src_bucket = _extract_step_source(step_source, m, dev)
 
         if ids is None:
             self.active.copy_(is_swing)
@@ -1484,6 +1609,9 @@ class StepOutcomeAccumulator:
             self.start_mode.copy_(mode_i8)
             self.start_phi.copy_(phi)
             self.start_contacts.copy_(fc_f)
+            self.start_src_u1.copy_(src_u1)
+            self.start_src_u2.copy_(src_u2)
+            self.start_bucket.copy_(src_bucket)
 
             self.target_phi.copy_(tgt_phi)
             self.mid_captured.zero_()
@@ -1531,6 +1659,9 @@ class StepOutcomeAccumulator:
             self.start_mode.index_copy_(0, ids, mode_i8)
             self.start_phi.index_copy_(0, ids, phi)
             self.start_contacts.index_copy_(0, ids, fc_f)
+            self.start_src_u1.index_copy_(0, ids, src_u1)
+            self.start_src_u2.index_copy_(0, ids, src_u2)
+            self.start_bucket.index_copy_(0, ids, src_bucket)
 
             self.target_phi.index_copy_(0, ids, tgt_phi)
             self.mid_captured.index_fill_(0, ids, False)
@@ -1718,6 +1849,9 @@ class StepOutcomeAccumulator:
             contacts_valid=c_valid,
             stance_contact_frac=st_frac,
             swing_contact_frac=sw_frac,
+            cmd_source_u1=self.start_src_u1[ids],
+            cmd_source_u2=self.start_src_u2[ids],
+            env_bucket=self.start_bucket[ids],
         )
 
         # Clear active flag so repeated calls or deferred resets never double-finalize.
@@ -1739,6 +1873,7 @@ class StepOutcomeAccumulator:
         pushed: torch.Tensor | None = None,
         torque_ratio: torch.Tensor | None = None,
         dt: float | None = None,
+        step_source: dict[str, torch.Tensor] | None = None,
     ) -> None:
         """Advance all ``num_envs`` branchlessly on post-step surviving envs (zero GPU->CPU sync).
 
@@ -1866,6 +2001,9 @@ class StepOutcomeAccumulator:
             contacts_valid=c_valid_upd,
             stance_contact_frac=st_frac_fin,
             swing_contact_frac=sw_frac_fin,
+            cmd_source_u1=self.start_src_u1,
+            cmd_source_u2=self.start_src_u2,
+            env_bucket=self.start_bucket,
         )
 
         # 3. Partition surviving envs for next-step tracking:
@@ -1962,6 +2100,10 @@ class StepOutcomeAccumulator:
         self.start_mode = torch.where(start_new, nm_i8, self.start_mode)
         self.start_phi = torch.where(start_new, nphi, self.start_phi)
         self.start_contacts = torch.where(sn2, fc_f, self.start_contacts)
+        next_src_u1, next_src_u2, next_src_bucket = _extract_step_source(step_source, e, dev)
+        self.start_src_u1 = torch.where(start_new, next_src_u1, self.start_src_u1)
+        self.start_src_u2 = torch.where(start_new, next_src_u2, self.start_src_u2)
+        self.start_bucket = torch.where(start_new, next_src_bucket, self.start_bucket)
 
         # Mid-swing snapshot: reset on start_new / enter_ds, populate on capture_mid.
         reset_mid = start_new | enter_ds
