@@ -774,6 +774,46 @@ Wave 1+2 / v3 最核心的训练路线调整是：**`scripts/train/train_footste
   - 训练 `LandabilityHead` 默认过滤 `pushed_in_step == True`（`exclude_pushed=True`，保留标志位用于独立评估抗推校准度）。
 - **同步修复项（`[已提交]`）**：`done` 双标已修；真实 **`env._sm_foot_contacts`** 已于 **`c5d1cc1`** 接线；**`4e0f25a` / `916a9bb`** 已补齐 **`recorder.py` 终止行 `extra_state`**（实时 `imagination_state_view()` 反映 `replan_on_push` + `prev_extra` 回退）、**`ReplayBuffer.add` 回绕清零**、可选 **`sample_windows(..., include_extra_state=False)`** 及 `record_post_step` 缺 plan/kin 时 `acc.clear(ids)`（回归套件 `tests/test_step_outcome_buffer.py` `30/30` 通过）。
 
+##### M1.1 采集配比 v2（A–D 桶 + 来源标签）
+
+针对初版采集（80% 自然步态 + 20% 边界探索）在**高速突转向/突制动**与**运动学可行域内部均匀覆盖**上的不足，M1.1 引入纯 PyTorch 配比模块 `src/supermimic/data/landability_collect_mix.py`（零 `mjlab`/`mujoco`/`supermimic.envs` 依赖），在不修改 `src/supermimic/envs/` 的前提下将并行采集 env 确定性划分为 **A–D 四桶**并记录逐条指令来源：
+
+- **A–D 桶定义与 `v2` 默认配比**（`assign_env_buckets` 按连续切片 `[boundary | uniform | momentum | natural]` 分配；`legacy` 预设仅启用 `boundary + natural` 并严格保持原有 RNG 消费顺序与逐比特等价）：
+
+| 桶 | ID (`uint8`) | 名称 | `v2` 默认占比 | 采样行为与设计意图 |
+|---|---:|---|---:|---|
+| **A** | `0` | `natural` | `40%` | 不覆写策略默认 `FootstepWalkCommand` 步态段 / i.i.d. 采样，保留自然分布供温度校准与 E1 主门禁评估 |
+| **B** | `1` | `momentum` | `25%` | 仅在步切换（`did_cont \| did_exit_ds`）按速度门控危险率（`\|\|v_root_xy\|\| >= 0.25 m/s` 时 `0.40`，否则 `0.10`）触发：用均匀可行步覆写 `u_2`（含 `15%` 收步），并以 `50%` 概率突改 `u_1`，专攻动量突转/急停边界（不改写 `bout_type/rem/cmd`） |
+| **C** | `2` | `uniform` | `20%` | 重置与 `did_exit_ds` 均以 `k=16` 拒绝采样在双向防交叉 + `1.35` 椭球 + 摆动速上限 `chord <= (V_SWING_MAX - 1e-4) * T_max` 可行域内均匀采样 `u_1`/`u_2`；`did_cont` 必换 `u_2` 且以 `25%` 概率突改 `u_1`（含 `12%` 收步），补齐内部均匀热力图支撑 |
+| **D** | `3` | `boundary` | `15%` | 复用既有 `_sample_boundary_rel` 极端可达边界探索，持续供应真实负样本 |
+| — | `255` | `unknown` | — | 历史 v1 缓冲区或未标记行默认哨兵值 |
+
+- **新增字段与 Schema v2 兼容性**：
+  - `StepOutcomeBuffer` 末尾追加 3 个 `(capacity + 1,) uint8` 零同步字段：`cmd_source_u1`、`cmd_source_u2`（`0=natural_bout, 1=natural_iid, 2=momentum_break, 3=uniform, 4=boundary, 255=unknown`）与 `env_bucket`（`0..3, 255`），每槽仅增加 **`+3 B`**（`651 -> 654 B/slot`）；`StepOutcomeAccumulator` 仅在新步起点（与 `start_query` 同步）捕获并在 step-start / mid-swing 快照及结算间共享，不引入任何 GPU→CPU 同步。
+  - `StepOutcomeBuffer.state_dict()["version"]` 由 `1` 升至 **`2`**（外层 `.pt` 封装的 `schema_version` 仍保持 `1`）；加载 v1 旧文件时自动以 `255` 填充缺失的 3 个字段，`merge()` 完整支持 v1/v2 混并（仍严格拒绝 `policy_ckpt_sha` 不一致或非 `real_sim` 来源）。
+  - **训练、分层划分与校准子集隔离**：`LandabilityDataset` 新增对应 3 个 `uint8` 字段（默认全 `255`）；`split_train_val_dataset` 在 `step_group_id` 防泄漏与未推/受推分层内增加按 `env_bucket` 分层（`255` 独立成层，全 `255` 旧数据保持逐比特等价划分）；`fit_temperature` 与 `LandabilityTrainer.fit` 默认仅在 `calib_buckets=("natural", "unknown")` 的未推验证子集上拟合温度标量并计算 E1 主门禁（全 `255` 旧数据温度与指标严格一致；若匹配 0 行则告警并回退至全量未推验证集，置 `calibration["calib_fallback"]=True`）；`evaluate_landability` 额外报告 `bucket=<name>` 与 `src_u1=<name>` 切片（含 `feasible_rate` 别名，样本 `< 50` 或单类切片统计项置 `NaN` 并在 Markdown 门禁表中渲染为 `N/A`、自动省略计数为 0 的行）。
+- **新增参考命令**：
+  ```bash
+  # 采集 v2（A–D 40/25/20/15）纯 real_sim StepOutcomeBuffer（--collect-mix 默认 legacy 保持旧行为）
+  uv run python scripts/train/train_landability.py collect \
+    --policy-ckpt logs/footstep_walk_v3_2gpu/ckpt_0060000.pt \
+    --out data/landability/v3_mix_v2_unpushed.pt \
+    --collect-mix v2 --num-envs 4096 --num-steps 500 --capacity 262144 --strict-v3
+
+  # 训练 + 仅在 natural,unknown 验证子集校准温度与评估 E1 主门禁 + 导出 ONNX/NPZ/热力图
+  uv run python scripts/train/train_landability.py train \
+    --data data/landability/v3_mix_v2_unpushed.pt \
+    --out-dir logs/landability_v3_mix_v2_nopw \
+    --calib-buckets natural,unknown --no-auto-pos-weight --epochs 30 --batch-size 512 --save-heatmap-png
+
+  # 独立分桶 + 来源切片评估（主门禁按 --calib-buckets 计算，下方输出全量 bucket=*/src_u1=* 表）
+  uv run python scripts/train/train_landability.py eval \
+    --ckpt logs/landability_v3_mix_v2_nopw/landability_ckpt.pt \
+    --data data/landability/v3_mix_v2_unpushed.pt \
+    --calib-buckets natural,unknown \
+    --out-json logs/landability_v3_mix_v2_nopw/eval_report.json
+  ```
+
 #### 7. Stage 2 RL 闭环队列、后端与非对称 Critic 契约（M3：`D1`、`D3`、`D4`）`[M3 已完成 · e361f28–57b4776 + v2 600 步达标]`
 
 | 组件 / 契约 | 位置 | 关键结构与语义 | 实测 / 注意事项 |
