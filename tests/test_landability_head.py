@@ -46,6 +46,19 @@ import pytest
 import torch
 import tyro
 
+from supermimic.data.landability_collect_mix import (
+    BUCKET_BOUNDARY,
+    BUCKET_MOMENTUM,
+    BUCKET_NATURAL,
+    BUCKET_UNIFORM,
+    BUCKET_UNKNOWN,
+    SRC_BOUNDARY,
+    SRC_MOMENTUM_BREAK,
+    SRC_NATURAL_BOUT,
+    SRC_NATURAL_IID,
+    SRC_UNIFORM,
+    SRC_UNKNOWN,
+)
 from supermimic.data.step_outcome_buffer import (
     CONTACT_XI_DIM,
     DEFAULT_STEP_OUTCOME_THRESHOLDS,
@@ -96,6 +109,9 @@ from supermimic.world_model.landability import (
 from supermimic.world_model.landability_trainer import (
     LandabilityDataset,
     LandabilityTrainer,
+    _concat_datasets,
+    _select_val_groups,
+    calib_bucket_mask,
     compute_auroc,
     compute_brier,
     compute_ece,
@@ -106,6 +122,7 @@ from supermimic.world_model.landability_trainer import (
     format_gate_report,
     load_and_merge_step_outcome_buffers,
     load_step_outcome_payload,
+    parse_calib_buckets,
     predicted_feasible_from_margins,
     recompute_feasible_labels,
     split_train_val_dataset,
@@ -202,6 +219,9 @@ def _make_synthetic_step_outcome_buffer(
     corrupt_pushed: bool = False,
     noise_scale: float = 0.08,
     thresholds: StepOutcomeThresholds = DEFAULT_STEP_OUTCOME_THRESHOLDS,
+    cmd_source_u1: torch.Tensor | None = None,
+    cmd_source_u2: torch.Tensor | None = None,
+    env_bucket: torch.Tensor | None = None,
 ) -> StepOutcomeBuffer:
     """Build a deterministic, physically separable pure real-sim ``StepOutcomeBuffer``."""
     gen = torch.Generator().manual_seed(seed)
@@ -370,6 +390,9 @@ def _make_synthetic_step_outcome_buffer(
         contacts_valid=torch.ones(n, dtype=torch.bool),
         stance_contact_frac=torch.ones(n, dtype=torch.float32),
         swing_contact_frac=torch.full((n,), 0.05, dtype=torch.float32),
+        cmd_source_u1=cmd_source_u1,
+        cmd_source_u2=cmd_source_u2,
+        env_bucket=env_bucket,
     )
     return buf
 
@@ -1833,3 +1856,472 @@ def test_subprocess_zero_dependency_import_isolation() -> None:
         "for bad in ('mjlab', 'mujoco'):\n"
         "    assert bad not in sys.modules, f'forbidden eager import in CLI: {bad}'\n"
     )
+
+
+# ---------------------------------------------------------------------------
+# 11. M1.1 Collection Mix v2: Provenance Fields, Stratified Split, Calib Subset & Slices
+# ---------------------------------------------------------------------------
+
+
+def test_dataset_provenance_fields_defaults_propagation_and_mid_swing_sharing() -> None:
+    """LandabilityDataset fills 255 by default, propagates in subset/concat/to/with_thresholds,
+    and shares cmd_source_u1/cmd_source_u2/env_bucket across step-start & mid-swing snapshots.
+    """
+    n_steps = 40
+    src_u1 = torch.tensor(
+        [
+            SRC_NATURAL_BOUT,
+            SRC_NATURAL_IID,
+            SRC_MOMENTUM_BREAK,
+            SRC_UNIFORM,
+            SRC_BOUNDARY,
+        ]
+        * (n_steps // 5),
+        dtype=torch.uint8,
+    )
+    src_u2 = torch.roll(src_u1, shifts=1)
+    buckets = torch.tensor(
+        [BUCKET_NATURAL, BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_UNIFORM, BUCKET_BOUNDARY]
+        * (n_steps // 5),
+        dtype=torch.uint8,
+    )
+
+    buf_v2 = _make_synthetic_step_outcome_buffer(
+        n_steps,
+        seed=201,
+        policy_ckpt_sha=SHA_V3,
+        mid_valid_frac=0.75,
+        cmd_source_u1=src_u1,
+        cmd_source_u2=src_u2,
+        env_bucket=buckets,
+    )
+    ds_v2 = dataset_from_step_outcome_buffer(buf_v2, include_mid_swing=True)
+    assert ds_v2.cmd_source_u1 is not None and ds_v2.cmd_source_u1.dtype == torch.uint8
+    assert ds_v2.cmd_source_u2 is not None and ds_v2.cmd_source_u2.dtype == torch.uint8
+    assert ds_v2.env_bucket is not None and ds_v2.env_bucket.dtype == torch.uint8
+
+    # Step-start and mid-swing snapshots with identical step_group_id share identical provenance tags.
+    assert ds_v2.step_group_id is not None
+    start_mask = ~ds_v2.is_mid_swing
+    mid_mask = ds_v2.is_mid_swing
+    assert int(start_mask.sum().item()) == n_steps
+    assert int(mid_mask.sum().item()) > 0
+    assert torch.equal(ds_v2.cmd_source_u1[start_mask], src_u1)
+    assert torch.equal(ds_v2.cmd_source_u2[start_mask], src_u2)
+    assert torch.equal(ds_v2.env_bucket[start_mask], buckets)
+    mid_gids = ds_v2.step_group_id[mid_mask]
+    assert torch.equal(ds_v2.cmd_source_u1[mid_mask], src_u1[mid_gids])
+    assert torch.equal(ds_v2.cmd_source_u2[mid_mask], src_u2[mid_gids])
+    assert torch.equal(ds_v2.env_bucket[mid_mask], buckets[mid_gids])
+
+    # Legacy dataset constructed without explicit source tensors fills all-255 uint8.
+    ds_legacy = LandabilityDataset(
+        features=ds_v2.features[:10].clone(),
+        margins=ds_v2.margins[:10].clone(),
+        feasible=ds_v2.feasible[:10].clone(),
+        fell=ds_v2.fell[:10].clone(),
+        pushed_in_step=ds_v2.pushed_in_step[:10].clone(),
+        retargeted_in_step=ds_v2.retargeted_in_step[:10].clone(),
+        is_mid_swing=ds_v2.is_mid_swing[:10].clone(),
+        policy_ckpt_sha=SHA_V3,
+    )
+    for attr in ("cmd_source_u1", "cmd_source_u2", "env_bucket"):
+        t = getattr(ds_legacy, attr)
+        assert t is not None and t.dtype == torch.uint8 and tuple(t.shape) == (10,)
+        assert torch.all(t == BUCKET_UNKNOWN)
+
+    # Shape validation rejects mismatched provenance length.
+    with pytest.raises(ValueError, match="env_bucket"):
+        LandabilityDataset(
+            features=ds_v2.features[:10].clone(),
+            margins=ds_v2.margins[:10].clone(),
+            feasible=ds_v2.feasible[:10].clone(),
+            fell=ds_v2.fell[:10].clone(),
+            pushed_in_step=ds_v2.pushed_in_step[:10].clone(),
+            retargeted_in_step=ds_v2.retargeted_in_step[:10].clone(),
+            is_mid_swing=ds_v2.is_mid_swing[:10].clone(),
+            env_bucket=torch.zeros(4, dtype=torch.uint8),
+            policy_ckpt_sha=SHA_V3,
+        )
+
+    # Propagates across subset (int, bool, slice), with_thresholds, to, and _concat_datasets.
+    sub_int = ds_v2.subset(torch.tensor([0, 3, 7]))
+    assert torch.equal(sub_int.env_bucket, ds_v2.env_bucket[[0, 3, 7]])
+    assert torch.equal(sub_int.cmd_source_u1, ds_v2.cmd_source_u1[[0, 3, 7]])
+    assert torch.equal(sub_int.cmd_source_u2, ds_v2.cmd_source_u2[[0, 3, 7]])
+
+    sub_sl = ds_v2.subset(slice(2, 9))
+    assert torch.equal(sub_sl.env_bucket, ds_v2.env_bucket[2:9])
+
+    thr_ds = ds_v2.with_thresholds(StepOutcomeThresholds(max_e_land_xy_m=0.02))
+    assert torch.equal(thr_ds.env_bucket, ds_v2.env_bucket)
+    assert torch.equal(thr_ds.cmd_source_u1, ds_v2.cmd_source_u1)
+    assert torch.equal(thr_ds.cmd_source_u2, ds_v2.cmd_source_u2)
+
+    cpu_ds = ds_v2.to("cpu")
+    assert torch.equal(cpu_ds.env_bucket, ds_v2.env_bucket)
+
+    cat_ds = _concat_datasets([ds_v2, ds_legacy])
+    assert len(cat_ds) == len(ds_v2) + len(ds_legacy)
+    assert torch.equal(cat_ds.env_bucket[: len(ds_v2)], ds_v2.env_bucket)
+    assert torch.all(cat_ds.env_bucket[len(ds_v2) :] == BUCKET_UNKNOWN)
+    assert torch.all(cat_ds.cmd_source_u1[len(ds_v2) :] == SRC_UNKNOWN)
+    assert torch.all(cat_ds.cmd_source_u2[len(ds_v2) :] == SRC_UNKNOWN)
+
+
+def test_split_train_val_stratifies_by_env_bucket_and_is_bit_exact_on_legacy() -> None:
+    """split_train_val_dataset stratifies by env_bucket (including 255), prevents step_group_id
+    leakage, handles singleton buckets cleanly, and stays bit-exact on legacy all-255 datasets.
+    """
+    # 1) Bit-exact legacy all-255 regression against pre-change unpushed/pushed RNG order.
+    buf_leg = _make_synthetic_step_outcome_buffer(
+        150, seed=211, mid_valid_frac=0.8, pushed_frac=0.2
+    )
+    ds_leg = dataset_from_step_outcome_buffer(buf_leg, include_mid_swing=True)
+    assert torch.all(ds_leg.env_bucket == BUCKET_UNKNOWN)
+
+    splits_leg = split_train_val_dataset(ds_leg, val_fraction=0.15, seed=42, exclude_pushed_train=True)
+    assert set(splits_leg.keys()) == {"train", "val", "val_all", "pushed"}
+
+    # Reproduce pre-change reference split directly using _select_val_groups on unpushed then pushed.
+    pushed_cpu = ds_leg.pushed_in_step.cpu()
+    unique_gids, inverse = torch.unique(ds_leg.step_group_id.cpu(), sorted=True, return_inverse=True)
+    has_unp = torch.zeros(unique_gids.shape[0], dtype=torch.bool)
+    has_unp[inverse[(~pushed_cpu).nonzero(as_tuple=False).squeeze(-1)]] = True
+    gen_ref = torch.Generator(device="cpu").manual_seed(42)
+    is_val_ref = torch.zeros(unique_gids.shape[0], dtype=torch.bool)
+    val_u = _select_val_groups(has_unp.nonzero(as_tuple=False).squeeze(-1), 0.15, gen_ref)
+    val_p = _select_val_groups((~has_unp).nonzero(as_tuple=False).squeeze(-1), 0.15, gen_ref)
+    is_val_ref[val_u] = True
+    is_val_ref[val_p] = True
+    val_mask_ref = is_val_ref[inverse]
+    assert torch.equal(splits_leg["val"].features, ds_leg.subset(val_mask_ref & (~pushed_cpu)).features)
+    assert torch.equal(
+        splits_leg["train"].features, ds_leg.subset((~val_mask_ref) & (~pushed_cpu)).features
+    )
+    assert torch.equal(splits_leg["val_all"].features, ds_leg.subset(val_mask_ref).features)
+
+    # 2) Multi-bucket stratification across all 5 bucket codes (0, 1, 2, 3, 255) + group integrity.
+    # Include a small bucket (4 steps) to verify every non-empty bucket with g >= 2 reaches val.
+    counts = [40, 20, 16, 4, 10]
+    codes = [BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_UNIFORM, BUCKET_BOUNDARY, BUCKET_UNKNOWN]
+    env_b = torch.cat([torch.full((c,), code, dtype=torch.uint8) for c, code in zip(counts, codes)])
+    n_tot = int(env_b.shape[0])
+    buf_mix = _make_synthetic_step_outcome_buffer(
+        n_tot,
+        seed=212,
+        mid_valid_frac=0.85,
+        pushed_frac=0.0,
+        env_bucket=env_b,
+    )
+    ds_mix = dataset_from_step_outcome_buffer(buf_mix, include_mid_swing=True)
+    splits_mix = split_train_val_dataset(ds_mix, val_fraction=0.15, seed=7, exclude_pushed_train=True)
+    assert set(splits_mix.keys()) == {"train", "val", "val_all", "pushed"}
+
+    g_tr = set(splits_mix["train"].step_group_id.tolist())
+    g_va = set(splits_mix["val_all"].step_group_id.tolist())
+    assert g_tr.isdisjoint(g_va), "step_group_id leaked across train and val_all"
+
+    for code in codes:
+        n_tr_b = int((splits_mix["train"].env_bucket == code).sum().item())
+        n_va_b = int((splits_mix["val"].env_bucket == code).sum().item())
+        assert n_tr_b > 0, f"bucket {code} missing from train"
+        assert n_va_b > 0, f"bucket {code} missing from val"
+
+    # 3) Singleton bucket (g == 1 group) stays safely in train without error.
+    env_single = torch.cat(
+        [torch.full((20,), BUCKET_NATURAL, dtype=torch.uint8), torch.tensor([BUCKET_BOUNDARY], dtype=torch.uint8)]
+    )
+    buf_single = _make_synthetic_step_outcome_buffer(
+        21, seed=213, mid_valid_frac=0.5, pushed_frac=0.0, env_bucket=env_single
+    )
+    ds_single = dataset_from_step_outcome_buffer(buf_single, include_mid_swing=True)
+    splits_single = split_train_val_dataset(ds_single, val_fraction=0.2, seed=3)
+    assert int((splits_single["train"].env_bucket == BUCKET_BOUNDARY).sum().item()) >= 1
+    assert int((splits_single["val"].env_bucket == BUCKET_BOUNDARY).sum().item()) == 0
+    assert int((splits_single["val"].env_bucket == BUCKET_NATURAL).sum().item()) >= 1
+
+
+def test_fit_temperature_and_trainer_calibration_subset_isolation_and_fallback() -> None:
+    """fit_temperature & LandabilityTrainer calibrate strictly on calib_buckets, match legacy
+    bit-for-bit on all-255 data, and warn + fall back cleanly when 0 rows match calib_buckets.
+    """
+    # 1) Direct fit_temperature isolation: natural logits are well-calibrated (T ~ 1.0), while
+    #    boundary logits are 6x overconfident (which would drag unfiltered T far above 1.0).
+    gen = torch.Generator().manual_seed(221)
+    true_nat = torch.randn(1200, generator=gen) * 1.5
+    y_nat = (torch.rand(1200, generator=gen) < torch.sigmoid(true_nat)).float()
+    z_nat = true_nat
+
+    true_bnd = torch.randn(1200, generator=gen) * 1.5
+    y_bnd = (torch.rand(1200, generator=gen) < torch.sigmoid(true_bnd)).float()
+    z_bnd = true_bnd * 6.0
+
+    z_all = torch.cat([z_nat, z_bnd])
+    y_all = torch.cat([y_nat, y_bnd])
+    eb_all = torch.cat(
+        [
+            torch.full((1200,), BUCKET_NATURAL, dtype=torch.uint8),
+            torch.full((1200,), BUCKET_BOUNDARY, dtype=torch.uint8),
+        ]
+    )
+
+    cal_nat_direct = fit_temperature(z_nat, y_nat)
+    cal_nat_filtered = fit_temperature(
+        z_all, y_all, env_bucket=eb_all, calib_buckets=("natural", "unknown")
+    )
+    cal_unfiltered = fit_temperature(z_all, y_all)
+
+    assert cal_nat_filtered["temperature"] == pytest.approx(cal_nat_direct["temperature"], abs=1e-12)
+    assert cal_nat_filtered["nll_after"] == pytest.approx(cal_nat_direct["nll_after"], abs=1e-12)
+    assert cal_nat_filtered["calib_count"] == 1200
+    assert cal_nat_filtered["calib_fallback"] is False
+    assert abs(cal_nat_filtered["temperature"] - cal_unfiltered["temperature"]) > 1.5
+
+    # Legacy all-255 env_bucket yields bit-exact identical temperature & metrics.
+    eb_leg = torch.full((z_all.shape[0],), BUCKET_UNKNOWN, dtype=torch.uint8)
+    cal_leg = fit_temperature(z_all, y_all, env_bucket=eb_leg, calib_buckets=("natural", "unknown"))
+    for key in ("temperature", "nll_before", "nll_after", "ece_before", "ece_after"):
+        assert cal_leg[key] == pytest.approx(cal_unfiltered[key], abs=0.0)
+    assert cal_leg["calib_fallback"] is False
+
+    # Zero matching rows in fit_temperature warns & falls back to all rows.
+    with pytest.warns(RuntimeWarning, match="calib_buckets"):
+        cal_fb = fit_temperature(z_all, y_all, env_bucket=eb_all, calib_buckets=("uniform",))
+    assert cal_fb["calib_fallback"] is True
+    assert cal_fb["calib_count"] == int(z_all.shape[0])
+    assert cal_fb["temperature"] == pytest.approx(cal_unfiltered["temperature"], abs=1e-12)
+
+    # Parser validation edge cases.
+    assert parse_calib_buckets(None) == ("natural", "unknown")
+    assert parse_calib_buckets("natural, unknown, natural") == ("natural", "unknown")
+    assert parse_calib_buckets([BUCKET_NATURAL, "boundary"]) == ("natural", "boundary")
+    assert calib_bucket_mask(torch.tensor([0, 1, 2, 3, 255]), "natural,unknown").tolist() == [
+        True,
+        False,
+        False,
+        False,
+        True,
+    ]
+    with pytest.raises(ValueError):
+        parse_calib_buckets("nonexistent")
+    with pytest.raises(ValueError):
+        parse_calib_buckets("")
+    with pytest.raises(TypeError):
+        parse_calib_buckets([True])
+    with pytest.raises(ValueError, match="env_bucket"):
+        fit_temperature(z_nat, y_nat, calib_buckets=("natural",))
+
+    # 2) End-to-end LandabilityTrainer: verify temperature is fitted strictly on calib_buckets
+    #    and main E1 gate evaluates val_calib_metrics while report prints all buckets.
+    n_steps = 400
+    eb_v2 = torch.tensor(
+        [BUCKET_NATURAL] * 160
+        + [BUCKET_MOMENTUM] * 100
+        + [BUCKET_UNIFORM] * 80
+        + [BUCKET_BOUNDARY] * 60,
+        dtype=torch.uint8,
+    )
+    src_v2 = torch.tensor(
+        [SRC_NATURAL_BOUT] * 120
+        + [SRC_NATURAL_IID] * 40
+        + [SRC_MOMENTUM_BREAK] * 100
+        + [SRC_UNIFORM] * 80
+        + [SRC_BOUNDARY] * 60,
+        dtype=torch.uint8,
+    )
+    buf_v2 = _make_synthetic_step_outcome_buffer(
+        n_steps,
+        seed=222,
+        policy_ckpt_sha=SHA_V3,
+        mid_valid_frac=0.80,
+        pushed_frac=0.10,
+        cmd_source_u1=src_v2,
+        cmd_source_u2=src_v2,
+        env_bucket=eb_v2,
+    )
+    ds_v2 = dataset_from_step_outcome_buffer(buf_v2, include_mid_swing=True)
+    cfg = LandabilityCfg(
+        hidden_dims=(32, 32),
+        epochs=4,
+        batch_size=64,
+        val_fraction=0.20,
+        seed=42,
+        exclude_pushed=True,
+        xi_noise_std=0.0,
+        xi_dropout_prob=0.0,
+        calibrate_temperature=True,
+    )
+    torch.manual_seed(1234)
+    model = LandabilityHead(cfg)
+    trainer = LandabilityTrainer(model, cfg, device="cpu", calib_buckets=("natural", "unknown"))
+    summary = trainer.fit(ds_v2)
+
+    assert summary["calib_buckets"] == ["natural", "unknown"]
+    assert summary["calibration"]["calib_fallback"] is False
+    assert 0 < summary["splits"]["val_calib"] < summary["splits"]["val"]
+    assert summary["val_calib_metrics"]["count"] == summary["splits"]["val_calib"]
+
+    # Recompute logits on val natural rows and confirm exact temperature match.
+    splits = split_train_val_dataset(ds_v2, val_fraction=0.20, seed=42, exclude_pushed_train=True)
+    val_nat = splits["val"].subset(splits["val"].env_bucket == BUCKET_NATURAL)
+    assert len(val_nat) == summary["splits"]["val_calib"]
+    with torch.no_grad():
+        nat_logits = model.eval()(val_nat.features, apply_xi_aug=False).feasible_logit
+    expected_cal = fit_temperature(nat_logits, val_nat.feasible, ece_num_bins=cfg.ece_num_bins)
+    assert float(model.temperature.item()) == pytest.approx(expected_cal["temperature"], abs=1e-6)
+
+    # Gate report main E1 numbers reflect val_calib_metrics, while bucket table contains all buckets.
+    report = summary["gate_report"]
+    assert "calib_buckets" in report
+    assert "#### Per-Bucket & Command Source Breakdown" in report
+    for slice_lbl in ("`bucket=natural`", "`bucket=momentum`", "`bucket=uniform`", "`bucket=boundary`"):
+        assert slice_lbl in report
+    # Count-0 unknown bucket is omitted from the Markdown table.
+    assert "`bucket=unknown`" not in report
+
+    # Fit-level calib_buckets override with 0 matching rows triggers warning + fallback.
+    torch.manual_seed(1234)
+    model_fb = LandabilityHead(cfg)
+    trainer_fb = LandabilityTrainer(model_fb, cfg, device="cpu")
+    with pytest.warns(RuntimeWarning, match="calib_buckets"):
+        summary_fb = trainer_fb.fit(ds_v2, calib_buckets="unknown")
+    assert summary_fb["calibration"]["calib_fallback"] is True
+    assert summary_fb["splits"]["val_calib"] == summary_fb["splits"]["val"]
+
+
+def test_evaluate_landability_bucket_source_slices_min_samples_single_class_and_gate_report() -> None:
+    """evaluate_landability reports bucket=* & src_u1=* slices with feasible_rate alias, masks
+    provenance slices < min_slice_samples to NaN (N/A) while keeping core 6 slices intact, handles
+    single-class and empty slices without error, and formats gate reports cleanly.
+    """
+    # Construct 4 provenance regimes:
+    # - natural (80 steps, two classes, 50 natural_bout + 30 natural_iid -> bout >= 50, iid < 50)
+    # - momentum (20 steps < 50, two classes)
+    # - uniform (60 steps >= 50, forced single-class all-feasible)
+    # - boundary (0 steps -> count=0 in dict, omitted from Markdown table)
+    n_nat_bout, n_nat_iid, n_mom, n_uni = 55, 25, 20, 60
+    n_tot = n_nat_bout + n_nat_iid + n_mom + n_uni
+    env_b = torch.tensor(
+        [BUCKET_NATURAL] * (n_nat_bout + n_nat_iid)
+        + [BUCKET_MOMENTUM] * n_mom
+        + [BUCKET_UNIFORM] * n_uni,
+        dtype=torch.uint8,
+    )
+    src_u1 = torch.tensor(
+        [SRC_NATURAL_BOUT] * n_nat_bout
+        + [SRC_NATURAL_IID] * n_nat_iid
+        + [SRC_MOMENTUM_BREAK] * n_mom
+        + [SRC_UNIFORM] * n_uni,
+        dtype=torch.uint8,
+    )
+    buf = _make_synthetic_step_outcome_buffer(
+        n_tot,
+        seed=231,
+        policy_ckpt_sha=SHA_V3,
+        mid_valid_frac=0.0,
+        pushed_frac=0.15,
+        cmd_source_u1=src_u1,
+        cmd_source_u2=src_u1,
+        env_bucket=env_b,
+    )
+    ds = dataset_from_step_outcome_buffer(buf, include_mid_swing=False)
+    # Force uniform slice to single-class (all feasible=1.0, fell=False, low tilt) to test N/A safety.
+    uni_mask = ds.env_bucket == BUCKET_UNIFORM
+    ds.feasible[uni_mask] = 1.0
+    ds.fell[uni_mask] = False
+    ds.margins[uni_mask, 2] = 0.05
+    ds.margins[uni_mask, 6] = 0.0
+    # Ensure momentum slice has both classes despite < 50 count.
+    mom_idx = (ds.env_bucket == BUCKET_MOMENTUM).nonzero(as_tuple=False).squeeze(-1)
+    ds.feasible[mom_idx[:10]] = 1.0
+    ds.feasible[mom_idx[10:]] = 0.0
+
+    torch.manual_seed(232)
+    cfg = LandabilityCfg(hidden_dims=(32, 32))
+    model = LandabilityHead(cfg).eval()
+    model.fit_normalizer(ds.features)
+
+    metrics = evaluate_landability(model, ds, include_buckets=True, min_slice_samples=50, device="cpu")
+    buckets = metrics["buckets"]
+
+    # Top-level & every slice expose feasible_rate == pos_rate.
+    assert metrics["feasible_rate"] == pytest.approx(metrics["pos_rate"], abs=0.0)
+    for bname, bm in buckets.items():
+        if math.isnan(bm["pos_rate"]):
+            assert math.isnan(bm["feasible_rate"]), f"{bname} feasible_rate mismatch"
+        else:
+            assert bm["feasible_rate"] == pytest.approx(bm["pos_rate"], abs=0.0)
+
+    # Existing 6 core buckets remain unmasked even when pushed count < 50.
+    assert 0 < buckets["pushed"]["count"] < 50
+    assert math.isfinite(buckets["pushed"]["ece"])
+    assert math.isfinite(buckets["pushed"]["brier"])
+
+    # Provenance bucket=* slices:
+    # - natural (80 >= 50, two classes) -> finite stats
+    b_nat = buckets["bucket=natural"]
+    assert b_nat["count"] == n_nat_bout + n_nat_iid
+    assert math.isfinite(b_nat["auroc"]) and math.isfinite(b_nat["ece"]) and math.isfinite(b_nat["brier"])
+
+    # - momentum (20 < 50, two classes) -> count & feasible_rate populated, stats masked to NaN
+    b_mom = buckets["bucket=momentum"]
+    assert b_mom["count"] == n_mom
+    assert b_mom["feasible_rate"] == pytest.approx(0.5, abs=1e-6)
+    for stat_k in ("auroc", "ece", "brier", "high_risk_fpr"):
+        assert math.isnan(b_mom[stat_k]), f"expected NaN for small slice bucket=momentum[{stat_k}]"
+
+    # - uniform (60 >= 50, single class) -> AUROC & HR_FPR are NaN without error, ECE/Brier finite
+    b_uni = buckets["bucket=uniform"]
+    assert b_uni["count"] == n_uni
+    assert b_uni["feasible_rate"] == pytest.approx(1.0, abs=1e-6)
+    assert math.isnan(b_uni["auroc"])
+    assert math.isnan(b_uni["high_risk_fpr"])
+    assert math.isfinite(b_uni["ece"]) and math.isfinite(b_uni["brier"])
+
+    # - boundary & unknown (count == 0) -> present in dict with count=0 and NaN metrics
+    for empty_key in ("bucket=boundary", "bucket=unknown", "src_u1=boundary", "src_u1=unknown"):
+        assert empty_key in buckets
+        assert buckets[empty_key]["count"] == 0
+        assert math.isnan(buckets[empty_key]["auroc"])
+        assert math.isnan(buckets[empty_key]["feasible_rate"])
+
+    # - src_u1=* counts partition total dataset; natural_bout (55) finite, natural_iid (25) masked NaN.
+    assert buckets["src_u1=natural_bout"]["count"] == n_nat_bout
+    assert math.isfinite(buckets["src_u1=natural_bout"]["auroc"])
+    assert buckets["src_u1=natural_iid"]["count"] == n_nat_iid
+    assert math.isnan(buckets["src_u1=natural_iid"]["auroc"])
+    assert math.isnan(buckets["src_u1=natural_iid"]["ece"])
+    assert sum(buckets[k]["count"] for k in buckets if k.startswith("bucket=")) == n_tot
+    assert sum(buckets[k]["count"] for k in buckets if k.startswith("src_u1=")) == n_tot
+
+    # format_gate_report omits count==0 rows and renders N/A for small/single-class slices.
+    nat_only_metrics = evaluate_landability(
+        model, ds.subset(ds.env_bucket == BUCKET_NATURAL), include_buckets=True, device="cpu"
+    )
+    report, gates = format_gate_report(
+        nat_only_metrics,
+        cfg,
+        bucket_metrics=metrics,
+        calib_buckets=("natural", "unknown"),
+    )
+    assert set(gates.keys()) == {"auroc", "ece", "high_risk_fpr", "all_pass"}
+    assert "`bucket=natural`" in report
+    assert "`bucket=momentum`" in report
+    assert "`bucket=uniform`" in report
+    assert "`src_u1=natural_bout`" in report
+    assert "`src_u1=natural_iid`" in report
+    assert "`bucket=boundary`" not in report
+    assert "`bucket=unknown`" not in report
+    assert "`src_u1=boundary`" not in report
+    assert "N/A" in report
+
+    # Empty dataset produces canonical bucket=* and src_u1=* keys safely.
+    empty_ds = ds.subset(torch.empty(0, dtype=torch.int64))
+    empty_m = evaluate_landability(model, empty_ds, include_buckets=True, device="cpu")
+    assert empty_m["count"] == 0
+    assert math.isnan(empty_m["feasible_rate"])
+    assert "bucket=natural" in empty_m["buckets"]
+    assert "src_u1=uniform" in empty_m["buckets"]
+    assert empty_m["buckets"]["bucket=natural"]["margin_mae"] is not empty_m["buckets"]["bucket=uniform"]["margin_mae"]
+

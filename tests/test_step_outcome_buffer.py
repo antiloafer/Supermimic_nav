@@ -35,6 +35,19 @@ import numpy as np
 import pytest
 import torch
 
+from supermimic.data.landability_collect_mix import (
+    BUCKET_BOUNDARY,
+    BUCKET_MOMENTUM,
+    BUCKET_NATURAL,
+    BUCKET_UNIFORM,
+    BUCKET_UNKNOWN,
+    SRC_BOUNDARY,
+    SRC_MOMENTUM_BREAK,
+    SRC_NATURAL_BOUT,
+    SRC_NATURAL_IID,
+    SRC_UNIFORM,
+    SRC_UNKNOWN,
+)
 from supermimic.data.motion_convert import G1_JOINT_NAMES
 from supermimic.data.replay_buffer import ReplayBuffer
 from supermimic.data.step_outcome_buffer import (
@@ -1727,28 +1740,40 @@ def test_step_outcome_cuda_zero_sync():
     tq_sub = torch.full((3,), 0.60, device=dev)
     w_mask = torch.ones(e, dtype=torch.bool, device=dev)
     w_kw = _make_dummy_write_kwargs(e, device=dev, tag=torch.arange(e, dtype=torch.float32, device=dev))
+    w_kw["cmd_source_u1"] = torch.full((e,), SRC_UNIFORM, dtype=torch.uint8, device=dev)
+    w_kw["cmd_source_u2"] = torch.full((e,), SRC_MOMENTUM_BREAK, dtype=torch.uint8, device=dev)
+    w_kw["env_bucket"] = torch.full((e,), BUCKET_UNIFORM, dtype=torch.uint8, device=dev)
+    src_all = {
+        "u1": torch.full((e,), SRC_NATURAL_BOUT, dtype=torch.uint8, device=dev),
+        "u2": torch.full((e,), SRC_MOMENTUM_BREAK, dtype=torch.uint8, device=dev),
+        "bucket": torch.full((e,), BUCKET_MOMENTUM, dtype=torch.uint8, device=dev),
+    }
+    src_sub = {k: v[:3].clone() for k, v in src_all.items()}
 
     prev_mode = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        acc.reset(None, s0, p0, sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc)
-        acc.step(s0, p_mid, sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc, pushed=pushed, torque_ratio=tq)
+        acc.reset(None, s0, p0, sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc, step_source=src_all)
+        acc.step(
+            s0, p_mid, sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc,
+            pushed=pushed, torque_ratio=tq, step_source=src_all,
+        )
         acc.step(
             s0, _make_plan_on_device_clone(p_mid, 0.50),
-            sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc, torque_ratio=tq,
+            sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc, torque_ratio=tq, step_source=src_all,
         )
         acc.step(
             s0, _make_plan_on_device_clone(p_mid, 0.75),
-            sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc, torque_ratio=tq,
+            sole_poses=soles, sole_vels=vels, xi=xi, foot_contacts=fc, torque_ratio=tq, step_source=src_all,
         )
         acc.pre_reset(
             sub_ids, s_sub, term_sub, sole_poses=soles_sub, plan_live=p_sub_live,
             foot_contacts=fc_sub, pushed=pushed[:3], torque_ratio=tq_sub,
         )
-        acc.reset(sub_ids, s_sub, p_sub, sole_poses=soles_sub, foot_contacts=fc_sub)
+        acc.reset(sub_ids, s_sub, p_sub, sole_poses=soles_sub, foot_contacts=fc_sub, step_source=src_sub)
         acc.step(
             s0, p_td, sole_poses=soles, sole_vels=vels, survive_mask=surv,
-            xi=xi, foot_contacts=fc, torque_ratio=tq,
+            xi=xi, foot_contacts=fc, torque_ratio=tq, step_source=src_all,
         )
         buf.write_masked(w_mask, **w_kw)
         _ = buf.ptr_tensor
@@ -1853,6 +1878,269 @@ def test_live_footstep_env_recorder_and_step_outcomes_smoke():
             assert bool(((mphi > 0.0) & (mphi <= G1_RETARGET_PHI_MAX + 1e-6)).all().item())
     finally:
         env.close()
+
+
+def test_step_outcome_v2_schema_v1_compat_mixed_merge_and_stats():
+    """Verifies v2 state_dict, v1 load fallback (255), mixed v1/v2 merge, StepOutcomeBatch, and stats()."""
+    cap = 8
+    buf_v2 = StepOutcomeBuffer(cap, "cpu", policy_ckpt_sha="sha_v3_mix")
+    # 654 B/slot * (cap + 1) + 24 B for 3 int64 device scalars (_ptr, _total_written, _sink_idx).
+    assert buf_v2.memory_bytes() == 654 * (cap + 1) + 24
+    # Uninitialized provenance slots default to 255 (unknown), not 0 (natural).
+    assert (buf_v2.cmd_source_u1 == SRC_UNKNOWN).all()
+    assert (buf_v2.cmd_source_u2 == SRC_UNKNOWN).all()
+    assert (buf_v2.env_bucket == BUCKET_UNKNOWN).all()
+
+    # Write 4 v2 rows with distinct buckets, sources, and feasibility/fall outcomes.
+    # row 0: natural, natural_bout, feasible=True, fell=False
+    # row 1: momentum, momentum_break, feasible=False (fell=True)
+    # row 2: uniform, uniform, feasible=True, fell=False
+    # row 3: boundary, boundary, feasible=False (e_land_xy=0.10, fell=False)
+    kw_v2 = _make_dummy_write_kwargs(
+        4,
+        tag=torch.tensor([1.0, 2.0, 3.0, 4.0]),
+        e_land_xy=torch.tensor([0.01, 0.02, 0.01, 0.10]),
+        fell=torch.tensor([False, True, False, False]),
+    )
+    kw_v2["cmd_source_u1"] = torch.tensor(
+        [SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK, SRC_UNIFORM, SRC_BOUNDARY], dtype=torch.uint8
+    )
+    kw_v2["cmd_source_u2"] = torch.tensor(
+        [SRC_NATURAL_IID, SRC_NATURAL_BOUT, SRC_UNIFORM, SRC_BOUNDARY], dtype=torch.uint8
+    )
+    kw_v2["env_bucket"] = torch.tensor(
+        [BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_UNIFORM, BUCKET_BOUNDARY], dtype=torch.uint8
+    )
+    buf_v2.write_masked(torch.ones(4, dtype=torch.bool), **kw_v2)
+
+    sd_v2 = buf_v2.state_dict()
+    assert sd_v2["version"] == 2
+    assert {"cmd_source_u1", "cmd_source_u2", "env_bucket"}.issubset(sd_v2["tensors"].keys())
+    restored_v2 = StepOutcomeBuffer.from_state_dict(sd_v2, device="cpu")
+    assert restored_v2.cmd_source_u1[:4].tolist() == [
+        SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK, SRC_UNIFORM, SRC_BOUNDARY,
+    ]
+    assert restored_v2.cmd_source_u2[:4].tolist() == [
+        SRC_NATURAL_IID, SRC_NATURAL_BOUT, SRC_UNIFORM, SRC_BOUNDARY,
+    ]
+    assert restored_v2.env_bucket[:4].tolist() == [
+        BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_UNIFORM, BUCKET_BOUNDARY,
+    ]
+
+    # Sampled StepOutcomeBatch exposes provenance tags.
+    batch = restored_v2.sample(32, include_mid_swing=False, generator=torch.Generator().manual_seed(7))
+    assert batch.cmd_source_u1 is not None and batch.cmd_source_u1.dtype == torch.uint8
+    assert batch.cmd_source_u2 is not None and batch.cmd_source_u2.dtype == torch.uint8
+    assert batch.env_bucket is not None and batch.env_bucket.dtype == torch.uint8
+    assert set(batch.env_bucket.tolist()).issubset({0, 1, 2, 3})
+
+    # Synthesize legacy v1 state_dict (version=1, missing the 3 provenance tensors).
+    sd_v1 = buf_v2.state_dict()
+    sd_v1["version"] = 1
+    for k in ("cmd_source_u1", "cmd_source_u2", "env_bucket"):
+        sd_v1["tensors"].pop(k)
+    buf_v1 = StepOutcomeBuffer.from_state_dict(sd_v1, device="cpu")
+    assert buf_v1.size == 4
+    assert (buf_v1.cmd_source_u1[:cap] == SRC_UNKNOWN).all()
+    assert (buf_v1.cmd_source_u2[:cap] == SRC_UNKNOWN).all()
+    assert (buf_v1.env_bucket[:cap] == BUCKET_UNKNOWN).all()
+
+    # Legacy v1 payload omitting version key altogether also loads cleanly.
+    sd_v1_nover = {k: v for k, v in sd_v1.items() if k != "version"}
+    buf_v1_nover = StepOutcomeBuffer.from_state_dict(sd_v1_nover, device="cpu")
+    assert (buf_v1_nover.env_bucket[:cap] == BUCKET_UNKNOWN).all()
+
+    # Unsupported version rejected; v2 missing provenance tensor raises KeyError.
+    with pytest.raises(ValueError, match="version"):
+        StepOutcomeBuffer.from_state_dict(dict(sd_v2, version=3))
+    with pytest.raises(ValueError, match="version"):
+        StepOutcomeBuffer.from_state_dict(dict(sd_v2, version=0))
+    sd_v2_corrupt = buf_v2.state_dict()
+    sd_v2_corrupt["tensors"].pop("env_bucket")
+    with pytest.raises(KeyError, match="env_bucket"):
+        StepOutcomeBuffer.from_state_dict(sd_v2_corrupt)
+
+    # write_masked without optional kwargs defaults provenance to 255.
+    buf_default = StepOutcomeBuffer(4, "cpu", policy_ckpt_sha="sha_v3_mix")
+    buf_default.write_masked(torch.ones(2, dtype=torch.bool), **_make_dummy_write_kwargs(2))
+    assert buf_default.cmd_source_u1[:2].tolist() == [SRC_UNKNOWN, SRC_UNKNOWN]
+    assert buf_default.cmd_source_u2[:2].tolist() == [SRC_UNKNOWN, SRC_UNKNOWN]
+    assert buf_default.env_bucket[:2].tolist() == [BUCKET_UNKNOWN, BUCKET_UNKNOWN]
+
+    # Mixed v1 + v2 merge preserves 255 for v1 rows and exact tags for v2 rows.
+    merged = StepOutcomeBuffer(16, "cpu", policy_ckpt_sha="sha_v3_mix")
+    assert merged.merge(buf_v1) == 4
+    assert merged.merge(buf_v2) == 4
+    assert merged.size == 8
+    assert merged.env_bucket[:8].tolist() == [
+        BUCKET_UNKNOWN, BUCKET_UNKNOWN, BUCKET_UNKNOWN, BUCKET_UNKNOWN,
+        BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_UNIFORM, BUCKET_BOUNDARY,
+    ]
+    assert merged.cmd_source_u1[:8].tolist() == [
+        SRC_UNKNOWN, SRC_UNKNOWN, SRC_UNKNOWN, SRC_UNKNOWN,
+        SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK, SRC_UNIFORM, SRC_BOUNDARY,
+    ]
+
+    # stats() reports per-bucket counts, per-source_u1 counts, and per-bucket feasible_rate / fell_rate.
+    st = merged.stats()
+    assert st["env_bucket_counts"] == {
+        "natural": 1,
+        "momentum": 1,
+        "uniform": 1,
+        "boundary": 1,
+        "unknown": 4,
+    }
+    assert st["cmd_source_u1_counts"] == {
+        "natural_bout": 1,
+        "natural_iid": 0,
+        "momentum_break": 1,
+        "uniform": 1,
+        "boundary": 1,
+        "unknown": 4,
+    }
+    assert st["env_bucket_feasible_rate"] == pytest.approx(
+        {"natural": 1.0, "momentum": 0.0, "uniform": 1.0, "boundary": 0.0, "unknown": 0.5}
+    )
+    assert st["env_bucket_fell_rate"] == pytest.approx(
+        {"natural": 0.0, "momentum": 1.0, "uniform": 0.0, "boundary": 0.0, "unknown": 0.25}
+    )
+
+
+def test_step_outcome_accumulator_and_recorder_step_source_lifecycle():
+    """Accumulator captures step_source ONLY at step start (reused across mid-swing/TD/pre_reset); recorder wires cmd.collect_step_source."""
+    e = 3
+    buf = StepOutcomeBuffer(16, "cpu")
+    acc = StepOutcomeAccumulator(e, buf, dt=0.20, generator=torch.Generator().manual_seed(17))
+
+    # Step 1 starts on reset (t1_dur=0.40 -> 2 ticks: phi=0.5 mid-swing, phi=1.0 TD).
+    plan0 = _make_plan(e, mode=MODE_LEFT_SWING, phi=0.0, t1_dur=0.40, p1_xy=(0.25, 0.12))
+    src_step1 = {
+        "u1": torch.tensor([SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK, SRC_UNIFORM], dtype=torch.uint8),
+        "u2": torch.tensor([SRC_NATURAL_IID, SRC_NATURAL_BOUT, SRC_UNIFORM], dtype=torch.uint8),
+        "bucket": torch.tensor([BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_UNIFORM], dtype=torch.uint8),
+    }
+    acc.reset(None, _make_upright_state(e), plan0, sole_poses=_make_soles(e), step_source=src_step1)
+    acc.target_phi.fill_(0.45)
+
+    # Tick 1 (mid-swing, phi=0.50): deliberately pass DIFFERENT step_source -> MUST be ignored for continuing steps.
+    src_bogus_mid = {
+        "u1": torch.full((e,), SRC_BOUNDARY, dtype=torch.uint8),
+        "u2": torch.full((e,), SRC_BOUNDARY, dtype=torch.uint8),
+        "bucket": torch.full((e,), BUCKET_BOUNDARY, dtype=torch.uint8),
+    }
+    plan_mid = _make_plan(e, mode=MODE_LEFT_SWING, phi=0.50, t1_dur=0.40, p1_xy=(0.25, 0.12))
+    acc.step(_make_upright_state(e), plan_mid, sole_poses=_make_soles(e), step_source=src_bogus_mid)
+    assert bool(acc.mid_captured.all().item())
+    assert acc.start_src_u1.tolist() == [SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK, SRC_UNIFORM]
+
+    # Env 2 terminates in pre_reset before TD -> finalizes with step 1's captured start_src_*.
+    acc.pre_reset(
+        torch.tensor([2]),
+        _make_upright_state(1),
+        torch.tensor([True]),
+        sole_poses=_make_soles(1),
+    )
+    assert buf.size == 1
+    assert buf.cmd_source_u1[0].item() == SRC_UNIFORM
+    assert buf.cmd_source_u2[0].item() == SRC_UNIFORM
+    assert buf.env_bucket[0].item() == BUCKET_UNIFORM
+
+    # Tick 2 (TD for envs 0 & 1): transitions directly into Step 2 (R_swing) with NEW step_source.
+    # Envs 0 & 1 MUST finalize Step 1 using src_step1, then latch src_step2 for Step 2!
+    src_step2 = {
+        "u1": torch.tensor([SRC_NATURAL_IID, SRC_NATURAL_BOUT, SRC_BOUNDARY], dtype=torch.uint8),
+        "u2": torch.tensor([SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK, SRC_BOUNDARY], dtype=torch.uint8),
+        "bucket": torch.tensor([BUCKET_NATURAL, BUCKET_MOMENTUM, BUCKET_BOUNDARY], dtype=torch.uint8),
+    }
+    plan_step2 = _make_plan(e, mode=MODE_RIGHT_SWING, phi=0.0, t1_dur=0.40, p1_xy=(0.25, -0.12))
+    acc.step(
+        _make_upright_state(e),
+        plan_step2,
+        sole_poses=_make_soles(e, p_l_xy=(0.25, 0.12)),
+        survive_mask=torch.tensor([True, True, False]),
+        step_source=src_step2,
+    )
+    assert buf.size == 3
+    # Rows 1 and 2 are Step 1 touchdowns for envs 0 & 1 (must carry src_step1, NOT src_step2).
+    assert buf.cmd_source_u1[1:3].tolist() == [SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK]
+    assert buf.cmd_source_u2[1:3].tolist() == [SRC_NATURAL_IID, SRC_NATURAL_BOUT]
+    assert buf.env_bucket[1:3].tolist() == [BUCKET_NATURAL, BUCKET_MOMENTUM]
+    # Accumulator now holds src_step2 for envs 0 & 1 (env 2 was ~surv, untouched).
+    assert acc.start_src_u1[:2].tolist() == [SRC_NATURAL_IID, SRC_NATURAL_BOUT]
+    assert acc.start_src_u2[:2].tolist() == [SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK]
+    assert acc.start_bucket[:2].tolist() == [BUCKET_NATURAL, BUCKET_MOMENTUM]
+
+    # Finish Step 2 for envs 0 & 1 into DS_STOP (2 ticks) and verify Step 2 writes carry src_step2.
+    acc.step(
+        _make_upright_state(e),
+        _make_plan(e, mode=MODE_RIGHT_SWING, phi=0.50, t1_dur=0.40, p1_xy=(0.25, -0.12)),
+        sole_poses=_make_soles(e),
+        survive_mask=torch.tensor([True, True, False]),
+        step_source=None,
+    )
+    acc.step(
+        _make_upright_state(e),
+        _make_plan(e, mode=MODE_DS_STOP, phi=1.0, t1_dur=0.40),
+        sole_poses=_make_soles(e, p_r_xy=(0.25, -0.12)),
+        survive_mask=torch.tensor([True, True, False]),
+        step_source=None,
+    )
+    assert buf.size == 5
+    assert buf.cmd_source_u1[3:5].tolist() == [SRC_NATURAL_IID, SRC_NATURAL_BOUT]
+    assert buf.cmd_source_u2[3:5].tolist() == [SRC_NATURAL_BOUT, SRC_MOMENTUM_BREAK]
+
+    # clear() resets start_src_* to 255.
+    acc.clear(torch.tensor([0]))
+    assert acc.start_src_u1[0].item() == SRC_UNKNOWN
+    assert acc.start_bucket[0].item() == BUCKET_UNKNOWN
+    acc.clear(None)
+    assert (acc.start_src_u1 == SRC_UNKNOWN).all()
+    assert (acc.start_src_u2 == SRC_UNKNOWN).all()
+    assert (acc.start_bucket == BUCKET_UNKNOWN).all()
+
+    # ReplayRecorder wiring: reads cmd.collect_step_source in record_post_reset (sliced) & record_post_step.
+    rb = ReplayBuffer(e, 16, 71, 29, 41, device="cpu", footstep_walk=True)
+    live_plan = _make_plan(e, mode=MODE_LEFT_SWING, phi=0.0, t1_dur=0.40, p1_xy=(0.25, 0.12))
+    live_src = {
+        "u1": torch.tensor([SRC_NATURAL_BOUT, SRC_UNIFORM, SRC_BOUNDARY], dtype=torch.uint8),
+        "u2": torch.tensor([SRC_NATURAL_IID, SRC_UNIFORM, SRC_BOUNDARY], dtype=torch.uint8),
+        "bucket": torch.tensor([BUCKET_NATURAL, BUCKET_UNIFORM, BUCKET_BOUNDARY], dtype=torch.uint8),
+    }
+    cmd_stub = SimpleNamespace(
+        imagination_state_view=lambda: live_plan,
+        collect_step_source=live_src,
+    )
+    rec, env, _, _ = _make_stub_recorder(rb, e, cmd_obj=cmd_stub)
+    so_rec = StepOutcomeBuffer(16, "cpu")
+    acc_rec = StepOutcomeAccumulator(e, so_rec, dt=0.40)
+    rec.step_outcomes = so_rec
+    rec.step_accumulator = acc_rec
+    rec._read_sole_kinematics = lambda cmd, s, ids, **kw: (
+        _make_soles(s.shape[0], p_l_xy=(0.25, 0.12)),
+        (torch.zeros(s.shape[0], 3), torch.zeros(s.shape[0], 3)),
+    )  # type: ignore[method-assign]
+
+    # Partial reset on env_ids=[1, 2] slices collect_step_source properly.
+    rec.record_post_reset(torch.tensor([1, 2], dtype=torch.long))
+    assert acc_rec.start_src_u1.tolist() == [SRC_UNKNOWN, SRC_UNIFORM, SRC_BOUNDARY]
+    assert acc_rec.start_bucket.tolist() == [BUCKET_UNKNOWN, BUCKET_UNIFORM, BUCKET_BOUNDARY]
+
+    # Post-step TD on envs [1, 2] transitions into DS_STOP and writes exact tags; env 0 stays inactive.
+    live_plan["mode"] = torch.full((e,), MODE_DS_STOP, dtype=torch.long)
+    live_plan["phi"] = torch.ones(e)
+    env.reset_buf[:] = torch.tensor([True, False, False])
+    rec.record_post_step()
+    assert so_rec.size == 2
+    assert so_rec.cmd_source_u1[:2].tolist() == [SRC_UNIFORM, SRC_BOUNDARY]
+    assert so_rec.env_bucket[:2].tolist() == [BUCKET_UNIFORM, BUCKET_BOUNDARY]
+
+    # When cmd lacks collect_step_source, recorder cleanly falls back to 255.
+    delattr(cmd_stub, "collect_step_source")
+    live_plan["mode"] = torch.full((e,), MODE_LEFT_SWING, dtype=torch.long)
+    live_plan["phi"] = torch.zeros(e)
+    rec.record_post_reset(torch.tensor([0], dtype=torch.long))
+    assert acc_rec.start_src_u1[0].item() == SRC_UNKNOWN
+    assert acc_rec.start_bucket[0].item() == BUCKET_UNKNOWN
 
 
 # ---------------------------------------------------------------------------
