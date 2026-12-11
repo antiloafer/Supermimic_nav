@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import os
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from supermimic.data.landability_collect_mix import (
+    BUCKET_NAME_TO_ID,
+    BUCKET_NAMES,
+    BUCKET_UNKNOWN,
+    SRC_NAMES,
+    SRC_UNKNOWN,
+)
 from supermimic.data.step_outcome_buffer import (
     DEFAULT_STEP_OUTCOME_THRESHOLDS,
     LABEL_SOURCE_REAL_SIM,
@@ -61,6 +69,101 @@ _BUCKET_ORDER: tuple[str, ...] = (
     "mid_swing",
     "step_start",
 )
+
+# Collection-mix v2 (M1.1) provenance slices: legacy / unlabeled rows carry code 255 ("unknown").
+assert BUCKET_UNKNOWN == SRC_UNKNOWN == 255
+SOURCE_CODE_UNKNOWN: int = BUCKET_UNKNOWN
+DEFAULT_CALIB_BUCKETS: tuple[str, ...] = ("natural", "unknown")
+DEFAULT_MIN_SLICE_SAMPLES: int = 50
+ENV_BUCKET_SLICE_PREFIX: str = "bucket="
+CMD_SOURCE_SLICE_PREFIX: str = "src_u1="
+_SOURCE_FIELD_NAMES: tuple[str, ...] = ("cmd_source_u1", "cmd_source_u2", "env_bucket")
+# Stats that are masked to NaN (rendered ``N/A``) on provenance slices with too few samples.
+_SLICE_STAT_KEYS: tuple[str, ...] = (
+    "auroc",
+    "ece",
+    "brier",
+    "nll",
+    "accuracy",
+    "high_risk_fpr",
+    "fall_auroc",
+    "fall_brier",
+    "margin_feasible_rate",
+    "margin_feasible_accuracy",
+    "margin_feasible_high_risk_fpr",
+)
+
+
+def _ordered_code_names(names: Mapping[int, str]) -> tuple[tuple[int, str], ...]:
+    """Return ``(code, name)`` pairs sorted by code (``255``/unknown therefore last)."""
+    return tuple((int(k), str(names[k])) for k in sorted(names))
+
+
+def env_bucket_slice_name(code: int) -> str:
+    """Bucket slice key used by :func:`evaluate_landability` (e.g. ``"bucket=natural"``)."""
+    c = int(code)
+    return f"{ENV_BUCKET_SLICE_PREFIX}{BUCKET_NAMES.get(c, f'code_{c}')}"
+
+
+def cmd_source_slice_name(code: int) -> str:
+    """Command-source slice key used by :func:`evaluate_landability` (e.g. ``"src_u1=uniform"``)."""
+    c = int(code)
+    return f"{CMD_SOURCE_SLICE_PREFIX}{SRC_NAMES.get(c, f'code_{c}')}"
+
+
+def parse_calib_buckets(spec: str | int | Sequence[str | int] | None) -> tuple[str, ...]:
+    """Normalize a calibration-bucket spec into canonical, de-duplicated bucket names.
+
+    Accepts ``None`` (-> :data:`DEFAULT_CALIB_BUCKETS`), a comma-separated string
+    (``"natural,unknown"``), a single name / integer code, or a sequence of names / codes.
+    Valid names are the values of ``BUCKET_NAMES`` (``natural``, ``momentum``, ``uniform``,
+    ``boundary``, ``unknown``); raises ``ValueError`` on unknown entries or an empty spec.
+    """
+    if spec is None:
+        return DEFAULT_CALIB_BUCKETS
+    if isinstance(spec, str):
+        raw: list[str | int] = [p.strip() for p in spec.split(",") if p.strip()]
+    elif isinstance(spec, (int, np.integer)) and not isinstance(spec, bool):
+        raw = [int(spec)]
+    else:
+        raw = list(spec)
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, bool):
+            raise TypeError(f"Invalid calibration bucket {item!r} (expected str or int, not bool)")
+        if isinstance(item, (int, np.integer)):
+            code = int(item)
+            if code not in BUCKET_NAMES:
+                raise ValueError(
+                    f"Unknown calibration bucket code {code}; expected one of {sorted(BUCKET_NAMES)}"
+                )
+            name = str(BUCKET_NAMES[code])
+        else:
+            name = str(item).strip().lower()
+            if name not in BUCKET_NAME_TO_ID:
+                raise ValueError(
+                    f"Unknown calibration bucket {item!r}; expected one of "
+                    f"{[BUCKET_NAMES[k] for k in sorted(BUCKET_NAMES)]}"
+                )
+        if name not in out:
+            out.append(name)
+    if not out:
+        raise ValueError(f"calib_buckets must name at least one bucket, got {spec!r}")
+    return tuple(out)
+
+
+def calib_bucket_mask(
+    env_bucket: torch.Tensor | np.ndarray | Sequence[int],
+    calib_buckets: str | int | Sequence[str | int] | None,
+) -> torch.Tensor:
+    """Boolean ``(N,)`` CPU mask of rows whose ``env_bucket`` code lies in ``calib_buckets``."""
+    names = parse_calib_buckets(calib_buckets)
+    ids = torch.tensor([int(BUCKET_NAME_TO_ID[n]) for n in names], dtype=torch.int64)
+    if torch.is_tensor(env_bucket):
+        eb = env_bucket.detach().cpu().to(dtype=torch.int64).reshape(-1)
+    else:
+        eb = torch.as_tensor(np.asarray(env_bucket), dtype=torch.int64).reshape(-1)
+    return torch.isin(eb, ids)
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +399,9 @@ def fit_temperature(
     max_temp: float = 20.0,
     max_iter: int = 200,
     ece_num_bins: int = 15,
-) -> dict[str, float]:
+    env_bucket: torch.Tensor | np.ndarray | Sequence[int] | None = None,
+    calib_buckets: str | int | Sequence[str | int] | None = None,
+) -> dict[str, Any]:
     """Fit scalar post-hoc temperature ``T > 0`` minimizing ``BCEWithLogitsLoss(logits / T, y)``.
 
     Exploits strict convexity of ``L(alpha) = mean(softplus(alpha * z) - y * alpha * z)`` in
@@ -304,6 +409,10 @@ def fit_temperature(
     float64 log-grid check plus safeguarded Newton-bisection. Safe on empty, single-class,
     all-zero, tiny, and perfectly separable validation sets; guarantees
     ``nll_after <= nll_before + 1e-7`` when ``1.0`` lies within ``[min_temp, max_temp]``.
+
+    When ``env_bucket`` is supplied, only rows whose bucket belongs to ``calib_buckets`` (default
+    ``("natural", "unknown")``) are used to fit the temperature. If no rows match, falls back to
+    all rows with a warning and sets ``calib_fallback=True`` in the returned dict.
     """
     t_init = float(init_temp)
     t_min = float(min_temp)
@@ -321,6 +430,36 @@ def fit_temperature(
     if z.size != y.size:
         raise ValueError(f"logits and labels length mismatch: {z.size} vs {y.size}")
 
+    calib_meta: dict[str, Any] = {}
+    if calib_buckets is not None and env_bucket is None:
+        raise ValueError("env_bucket must be provided when calib_buckets is specified")
+    if env_bucket is not None:
+        eff_buckets = parse_calib_buckets(calib_buckets)
+        mask_t = calib_bucket_mask(env_bucket, eff_buckets)
+        mask_np = mask_t.numpy()
+        if mask_np.size != z.size:
+            raise ValueError(
+                f"env_bucket and logits length mismatch: {mask_np.size} vs {z.size}"
+            )
+        calib_fallback = False
+        if z.size > 0:
+            if bool(np.any(mask_np)):
+                z = z[mask_np]
+                y = y[mask_np]
+            else:
+                calib_fallback = True
+                warnings.warn(
+                    f"No rows matched calib_buckets={eff_buckets!r} in fit_temperature; "
+                    f"falling back to all {z.size} rows.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        calib_meta = {
+            "calib_buckets": list(eff_buckets),
+            "calib_count": int(z.size),
+            "calib_fallback": calib_fallback,
+        }
+
     base_temp = 1.0 if (t_min <= 1.0 <= t_max) else float(np.clip(t_init, t_min, t_max))
 
     if z.size == 0 or not (np.all(np.isfinite(z)) and np.all(np.isfinite(y))):
@@ -330,6 +469,7 @@ def fit_temperature(
             "nll_after": float("nan"),
             "ece_before": float("nan"),
             "ece_after": float("nan"),
+            **calib_meta,
         }
 
     nll_before = _bce_nll_from_logits_np(z, y, base_temp)
@@ -347,6 +487,7 @@ def fit_temperature(
             "nll_after": float(nll_keep),
             "ece_before": float(ece_before),
             "ece_after": float(ece_keep),
+            **calib_meta,
         }
 
     alpha_lo = 1.0 / t_max
@@ -425,6 +566,7 @@ def fit_temperature(
         "nll_after": float(nll_after),
         "ece_before": float(ece_before),
         "ece_after": float(ece_after),
+        **calib_meta,
     }
 
 
@@ -537,6 +679,9 @@ class LandabilityDataset:
     retargeted_in_step: torch.Tensor  # (N,) bool
     is_mid_swing: torch.Tensor  # (N,) bool
     step_group_id: torch.Tensor | None = None  # (N,) int64
+    cmd_source_u1: torch.Tensor | None = None  # (N,) uint8 (255 = unknown/legacy)
+    cmd_source_u2: torch.Tensor | None = None  # (N,) uint8 (255 = unknown/legacy)
+    env_bucket: torch.Tensor | None = None  # (N,) uint8 (255 = unknown/legacy)
     label_source: str = LABEL_SOURCE_REAL_SIM
     policy_ckpt_sha: str = ""
     thresholds: StepOutcomeThresholds = DEFAULT_STEP_OUTCOME_THRESHOLDS
@@ -567,6 +712,25 @@ class LandabilityDataset:
             raise ValueError(
                 f"step_group_id must have shape ({n},), got {tuple(self.step_group_id.shape)}"
             )
+        for src_field in _SOURCE_FIELD_NAMES:
+            st = getattr(self, src_field)
+            if st is None:
+                setattr(
+                    self,
+                    src_field,
+                    torch.full(
+                        (n,),
+                        SOURCE_CODE_UNKNOWN,
+                        dtype=torch.uint8,
+                        device=self.features.device,
+                    ),
+                )
+            else:
+                if tuple(st.shape) != (n,):
+                    raise ValueError(
+                        f"{src_field} must have shape ({n},), got {tuple(st.shape)}"
+                    )
+                setattr(self, src_field, st.to(dtype=torch.uint8).contiguous())
 
         self.features = self.features.to(dtype=torch.float32).contiguous()
         self.margins = self.margins.to(dtype=torch.float32).contiguous()
@@ -615,6 +779,9 @@ class LandabilityDataset:
                     raise ValueError(f"Indices must be 1-D, got shape {arr.shape}")
                 idx = torch.as_tensor(arr, device=dev, dtype=torch.int64)
 
+        assert self.cmd_source_u1 is not None
+        assert self.cmd_source_u2 is not None
+        assert self.env_bucket is not None
         return LandabilityDataset(
             features=self.features[idx].contiguous(),
             margins=self.margins[idx].contiguous(),
@@ -624,6 +791,9 @@ class LandabilityDataset:
             retargeted_in_step=self.retargeted_in_step[idx].contiguous(),
             is_mid_swing=self.is_mid_swing[idx].contiguous(),
             step_group_id=None if self.step_group_id is None else self.step_group_id[idx].contiguous(),
+            cmd_source_u1=self.cmd_source_u1[idx].contiguous(),
+            cmd_source_u2=self.cmd_source_u2[idx].contiguous(),
+            env_bucket=self.env_bucket[idx].contiguous(),
             label_source=self.label_source,
             policy_ckpt_sha=self.policy_ckpt_sha,
             thresholds=self.thresholds,
@@ -645,6 +815,9 @@ class LandabilityDataset:
             retargeted_in_step=self.retargeted_in_step,
             is_mid_swing=self.is_mid_swing,
             step_group_id=self.step_group_id,
+            cmd_source_u1=self.cmd_source_u1,
+            cmd_source_u2=self.cmd_source_u2,
+            env_bucket=self.env_bucket,
             label_source=self.label_source,
             policy_ckpt_sha=self.policy_ckpt_sha,
             thresholds=thr,
@@ -654,6 +827,9 @@ class LandabilityDataset:
     def to(self, device: str | torch.device, *, non_blocking: bool = False) -> LandabilityDataset:
         """Move all tensors to ``device``."""
         dev = torch.device(device)
+        assert self.cmd_source_u1 is not None
+        assert self.cmd_source_u2 is not None
+        assert self.env_bucket is not None
         return LandabilityDataset(
             features=self.features.to(device=dev, non_blocking=non_blocking),
             margins=self.margins.to(device=dev, non_blocking=non_blocking),
@@ -667,6 +843,9 @@ class LandabilityDataset:
                 if self.step_group_id is None
                 else self.step_group_id.to(device=dev, non_blocking=non_blocking)
             ),
+            cmd_source_u1=self.cmd_source_u1.to(device=dev, non_blocking=non_blocking),
+            cmd_source_u2=self.cmd_source_u2.to(device=dev, non_blocking=non_blocking),
+            env_bucket=self.env_bucket.to(device=dev, non_blocking=non_blocking),
             label_source=self.label_source,
             policy_ckpt_sha=self.policy_ckpt_sha,
             thresholds=self.thresholds,
@@ -722,6 +901,33 @@ def _concat_datasets(datasets: Sequence[LandabilityDataset]) -> LandabilityDatas
         retargeted_in_step=torch.cat([ds.retargeted_in_step.to(dev) for ds in datasets], dim=0),
         is_mid_swing=torch.cat([ds.is_mid_swing.to(dev) for ds in datasets], dim=0),
         step_group_id=torch.cat(gid_chunks, dim=0) if all_have_gid else None,
+        cmd_source_u1=torch.cat(
+            [
+                ds.cmd_source_u1.to(dev)
+                if ds.cmd_source_u1 is not None
+                else torch.full((len(ds),), SOURCE_CODE_UNKNOWN, dtype=torch.uint8, device=dev)
+                for ds in datasets
+            ],
+            dim=0,
+        ),
+        cmd_source_u2=torch.cat(
+            [
+                ds.cmd_source_u2.to(dev)
+                if ds.cmd_source_u2 is not None
+                else torch.full((len(ds),), SOURCE_CODE_UNKNOWN, dtype=torch.uint8, device=dev)
+                for ds in datasets
+            ],
+            dim=0,
+        ),
+        env_bucket=torch.cat(
+            [
+                ds.env_bucket.to(dev)
+                if ds.env_bucket is not None
+                else torch.full((len(ds),), SOURCE_CODE_UNKNOWN, dtype=torch.uint8, device=dev)
+                for ds in datasets
+            ],
+            dim=0,
+        ),
         label_source=LABEL_SOURCE_REAL_SIM,
         policy_ckpt_sha=ref_sha,
         thresholds=first.thresholds,
@@ -967,6 +1173,9 @@ def dataset_from_step_outcome_buffer(
             retargeted_in_step=torch.empty((0,), dtype=torch.bool, device=dev),
             is_mid_swing=torch.empty((0,), dtype=torch.bool, device=dev),
             step_group_id=torch.empty((0,), dtype=torch.int64, device=dev),
+            cmd_source_u1=torch.empty((0,), dtype=torch.uint8, device=dev),
+            cmd_source_u2=torch.empty((0,), dtype=torch.uint8, device=dev),
+            env_bucket=torch.empty((0,), dtype=torch.uint8, device=dev),
             label_source=LABEL_SOURCE_REAL_SIM,
             policy_ckpt_sha=buf.policy_ckpt_sha,
             thresholds=eff_thr,
@@ -1007,6 +1216,16 @@ def dataset_from_step_outcome_buffer(
     group_step = torch.arange(m, dtype=torch.int64, device=dev)
     start_is_mid = torch.zeros((m,), dtype=torch.bool, device=dev)
 
+    def _buf_u8_field(attr: str) -> torch.Tensor:
+        raw = getattr(buf, attr, None)
+        if raw is None:
+            return torch.full((m,), SOURCE_CODE_UNKNOWN, dtype=torch.uint8, device=dev)
+        return raw[idx].to(device=dev, dtype=torch.uint8)
+
+    src_u1_step = _buf_u8_field("cmd_source_u1")
+    src_u2_step = _buf_u8_field("cmd_source_u2")
+    bucket_step = _buf_u8_field("env_bucket")
+
     if include_mid_swing:
         mid_local = buf.mid_valid[idx].to(dtype=torch.bool).nonzero(as_tuple=False).squeeze(-1)
         if mid_local.numel() > 0:
@@ -1032,6 +1251,9 @@ def dataset_from_step_outcome_buffer(
                 dim=0,
             )
             group_id = torch.cat([group_step, group_step[mid_local]], dim=0)
+            src_u1 = torch.cat([src_u1_step, src_u1_step[mid_local]], dim=0)
+            src_u2 = torch.cat([src_u2_step, src_u2_step[mid_local]], dim=0)
+            env_bucket = torch.cat([bucket_step, bucket_step[mid_local]], dim=0)
             return LandabilityDataset(
                 features=features,
                 margins=margins,
@@ -1041,6 +1263,9 @@ def dataset_from_step_outcome_buffer(
                 retargeted_in_step=retargeted,
                 is_mid_swing=is_mid,
                 step_group_id=group_id,
+                cmd_source_u1=src_u1,
+                cmd_source_u2=src_u2,
+                env_bucket=env_bucket,
                 label_source=LABEL_SOURCE_REAL_SIM,
                 policy_ckpt_sha=buf.policy_ckpt_sha,
                 thresholds=eff_thr,
@@ -1056,6 +1281,9 @@ def dataset_from_step_outcome_buffer(
         retargeted_in_step=retargeted_step,
         is_mid_swing=start_is_mid,
         step_group_id=group_step,
+        cmd_source_u1=src_u1_step,
+        cmd_source_u2=src_u2_step,
+        env_bucket=bucket_step,
         label_source=LABEL_SOURCE_REAL_SIM,
         policy_ckpt_sha=buf.policy_ckpt_sha,
         thresholds=eff_thr,
@@ -1091,9 +1319,15 @@ def split_train_val_dataset(
     """Deterministically split a :class:`LandabilityDataset` without physical-step leakage.
 
     Groups rows by ``step_group_id`` when available (so step-start ``phi=0`` and its mid-swing
-    snapshot stay in the same fold), stratifies unpushed vs. pushed-only groups so small datasets
-    retain both train and validation unpushed coverage, and filters ``pushed_in_step == True`` out
-    of ``train`` when ``exclude_pushed_train=True``.
+    snapshot stay in the same fold), stratifies by ``(unpushed vs. pushed-only, env_bucket)``
+    (treating ``env_bucket == 255`` as its own stratum), and filters ``pushed_in_step == True``
+    out of ``train`` when ``exclude_pushed_train=True``.
+
+    Every non-empty ``(push_stratum, env_bucket)`` stratum with ``>= 2`` groups is guaranteed at
+    least one group in validation (when ``0 < val_fraction < 1``). A singleton stratum with
+    ``g == 1`` group stays in train so the training fold is never emptied by that stratum. On
+    legacy all-``255`` datasets, stratification reduces identically to the single ``unpushed`` and
+    ``pushed_only`` strata and consumes the exact same RNG sequence as before.
 
     Returns:
         ``{"train": train_ds, "val": val_unpushed_ds, "val_all": val_all_ds, "pushed": all_pushed_ds}``.
@@ -1119,7 +1353,7 @@ def split_train_val_dataset(
         inverse = torch.arange(n, dtype=torch.int64)
         num_groups = n
 
-    # Stratify groups into groups containing any unpushed row vs. pure-pushed groups.
+    # Stratify groups into (unpushed vs. pure-pushed) x env_bucket (255 as its own stratum).
     has_unpushed = torch.zeros(num_groups, dtype=torch.bool)
     unpushed_rows = (~pushed_cpu).nonzero(as_tuple=False).squeeze(-1)
     if unpushed_rows.numel() > 0:
@@ -1128,15 +1362,36 @@ def split_train_val_dataset(
     unpushed_groups = has_unpushed.nonzero(as_tuple=False).squeeze(-1)
     pushed_only_groups = (~has_unpushed).nonzero(as_tuple=False).squeeze(-1)
 
-    gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    val_unp_g = _select_val_groups(unpushed_groups, vf, gen)
-    val_push_g = _select_val_groups(pushed_only_groups, vf, gen)
+    bucket_cpu = (
+        ds.env_bucket.detach().cpu().to(dtype=torch.uint8)
+        if ds.env_bucket is not None
+        else torch.full((n,), SOURCE_CODE_UNKNOWN, dtype=torch.uint8)
+    )
+    group_bucket = torch.full((num_groups,), SOURCE_CODE_UNKNOWN, dtype=torch.uint8)
+    # Reverse scatter so the earliest row of each group deterministically sets group_bucket
+    # (step-start and mid-swing snapshots of a step always share the same env_bucket).
+    rev_idx = torch.arange(n - 1, -1, -1, dtype=torch.int64)
+    group_bucket[inverse[rev_idx]] = bucket_cpu[rev_idx]
 
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
     is_val_group = torch.zeros(num_groups, dtype=torch.bool)
-    if val_unp_g.numel() > 0:
-        is_val_group[val_unp_g] = True
-    if val_push_g.numel() > 0:
-        is_val_group[val_push_g] = True
+
+    for super_groups in (unpushed_groups, pushed_only_groups):
+        if super_groups.numel() == 0:
+            continue
+        sg_buckets = group_bucket[super_groups]
+        uniq_b = torch.unique(sg_buckets, sorted=True)
+        if uniq_b.numel() == 1:
+            # Fast & bit-exact legacy path (single env_bucket such as all-255).
+            val_g = _select_val_groups(super_groups, vf, gen)
+            if val_g.numel() > 0:
+                is_val_group[val_g] = True
+        else:
+            for bcode in uniq_b.tolist():
+                stratum = super_groups[sg_buckets == int(bcode)]
+                val_g = _select_val_groups(stratum, vf, gen)
+                if val_g.numel() > 0:
+                    is_val_group[val_g] = True
 
     val_mask = is_val_group[inverse]
     train_mask = ~val_mask
@@ -1244,6 +1499,7 @@ def _compute_metrics_slice(
         return {
             "count": 0,
             "pos_rate": float("nan"),
+            "feasible_rate": float("nan"),
             "auroc": float("nan"),
             "ece": float("nan"),
             "brier": float("nan"),
@@ -1287,10 +1543,12 @@ def _compute_metrics_slice(
     y_bin = targets_feasible > 0.5
     pred_bin = feasible_probs >= float(decision_threshold)
     m_pred_bin = margin_feas_pred > 0.5
+    pos_rate = float(np.mean(targets_feasible))
 
     return {
         "count": count,
-        "pos_rate": float(np.mean(targets_feasible)),
+        "pos_rate": pos_rate,
+        "feasible_rate": pos_rate,
         "auroc": compute_auroc(feasible_probs, targets_feasible),
         "ece": compute_ece(feasible_probs, targets_feasible, num_bins=ece_num_bins),
         "brier": compute_brier(feasible_probs, targets_feasible),
@@ -1310,6 +1568,25 @@ def _compute_metrics_slice(
     }
 
 
+def _mask_small_slice_stats(
+    slice_metrics: dict[str, Any],
+    *,
+    min_samples: int,
+) -> dict[str, Any]:
+    """Mask statistical metrics to ``nan`` (``N/A``) when a provenance slice has ``< min_samples``."""
+    count = int(slice_metrics.get("count", 0))
+    if count <= 0 or count >= int(min_samples):
+        return slice_metrics
+    masked = dict(slice_metrics)
+    for key in _SLICE_STAT_KEYS:
+        if key in masked:
+            masked[key] = float("nan")
+    nan_map = {name: float("nan") for name in CONTINUOUS_MARGIN_NAMES}
+    masked["margin_mae"] = dict(nan_map)
+    masked["margin_rmse"] = dict(nan_map)
+    return masked
+
+
 def evaluate_landability(
     model: LandabilityHead,
     ds: LandabilityDataset,
@@ -1320,6 +1597,7 @@ def evaluate_landability(
     decision_threshold: float = 0.5,
     batch_size: int = 2048,
     include_buckets: bool = True,
+    min_slice_samples: int = DEFAULT_MIN_SLICE_SAMPLES,
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
     """Evaluate a calibrated :class:`LandabilityHead` on a :class:`LandabilityDataset`.
@@ -1327,10 +1605,20 @@ def evaluate_landability(
     Runs strictly in ``model.eval()`` + ``torch.no_grad()`` (restoring the previous training mode
     and device if temporarily moved). When ``thresholds`` is supplied, binary ``feasible`` labels
     and ``predicted_feasible_from_margins`` are recomputed on the fly without retraining.
+
+    When ``include_buckets=True``, ``result["buckets"]`` includes the six core slices
+    (``unpushed``, ``pushed``, ``retargeted``, ``not_retargeted``, ``mid_swing``, ``step_start``)
+    plus collection-mix provenance slices ``bucket=<name>`` and ``src_u1=<name>``. Provenance
+    slices with ``< min_slice_samples`` rows (default 50) report ``float("nan")`` (rendered
+    ``N/A``) for statistical metrics while preserving ``count``, ``pos_rate``/``feasible_rate``,
+    and high-risk counts.
     """
     bsz = int(batch_size)
     if bsz < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    min_n = int(min_slice_samples)
+    if min_n < 0:
+        raise ValueError(f"min_slice_samples must be >= 0, got {min_slice_samples}")
     _validate_label_source(ds.label_source, context="evaluate_landability")
 
     eval_ds = ds.with_thresholds(thresholds) if thresholds is not None else ds
@@ -1354,10 +1642,22 @@ def evaluate_landability(
         )
         empty["thresholds"] = eval_ds.thresholds.to_dict()
         if include_buckets:
-            empty["buckets"] = {
-                bname: {k: v for k, v in empty.items() if k not in ("thresholds", "buckets")}
-                for bname in _BUCKET_ORDER
+            base_empty = {k: v for k, v in empty.items() if k not in ("thresholds", "buckets")}
+
+            def _copy_empty() -> dict[str, Any]:
+                out = dict(base_empty)
+                out["margin_mae"] = dict(base_empty["margin_mae"])
+                out["margin_rmse"] = dict(base_empty["margin_rmse"])
+                return out
+
+            buckets_empty: dict[str, dict[str, Any]] = {
+                bname: _copy_empty() for bname in _BUCKET_ORDER
             }
+            for code, _ in _ordered_code_names(BUCKET_NAMES):
+                buckets_empty[env_bucket_slice_name(code)] = _copy_empty()
+            for code, _ in _ordered_code_names(SRC_NAMES):
+                buckets_empty[cmd_source_slice_name(code)] = _copy_empty()
+            empty["buckets"] = buckets_empty
         return empty
 
     model_dev = next(model.parameters()).device
@@ -1430,8 +1730,9 @@ def evaluate_landability(
             "mid_swing": mid_np,
             "step_start": ~mid_np,
         }
-        result["buckets"] = {
-            bname: _compute_metrics_slice(
+
+        def _eval_mask(bmask: np.ndarray) -> dict[str, Any]:
+            return _compute_metrics_slice(
                 f_logits[bmask],
                 f_probs[bmask],
                 m6_pred[bmask],
@@ -1445,8 +1746,45 @@ def evaluate_landability(
                 high_risk_tilt_deg=high_risk_tilt_deg,
                 decision_threshold=decision_threshold,
             )
-            for bname, bmask in bucket_masks.items()
+
+        buckets_out: dict[str, dict[str, Any]] = {
+            bname: _eval_mask(bmask) for bname, bmask in bucket_masks.items()
         }
+
+        env_bucket_np = (
+            eval_ds.env_bucket.detach().cpu().numpy().astype(np.uint8, copy=False)
+            if eval_ds.env_bucket is not None
+            else np.full((n,), SOURCE_CODE_UNKNOWN, dtype=np.uint8)
+        )
+        src_u1_np = (
+            eval_ds.cmd_source_u1.detach().cpu().numpy().astype(np.uint8, copy=False)
+            if eval_ds.cmd_source_u1 is not None
+            else np.full((n,), SOURCE_CODE_UNKNOWN, dtype=np.uint8)
+        )
+
+        # Canonical bucket=* slices (all known buckets plus any extra codes present).
+        known_bucket_codes = [c for c, _ in _ordered_code_names(BUCKET_NAMES)]
+        extra_bucket_codes = [
+            int(c) for c in np.unique(env_bucket_np).tolist() if int(c) not in BUCKET_NAMES
+        ]
+        for code in known_bucket_codes + extra_bucket_codes:
+            s_metrics = _eval_mask(env_bucket_np == code)
+            buckets_out[env_bucket_slice_name(code)] = _mask_small_slice_stats(
+                s_metrics, min_samples=min_n
+            )
+
+        # Canonical src_u1=* slices (all known command sources plus any extra codes present).
+        known_src_codes = [c for c, _ in _ordered_code_names(SRC_NAMES)]
+        extra_src_codes = [
+            int(c) for c in np.unique(src_u1_np).tolist() if int(c) not in SRC_NAMES
+        ]
+        for code in known_src_codes + extra_src_codes:
+            s_metrics = _eval_mask(src_u1_np == code)
+            buckets_out[cmd_source_slice_name(code)] = _mask_small_slice_stats(
+                s_metrics, min_samples=min_n
+            )
+
+        result["buckets"] = buckets_out
 
     return result
 
@@ -1456,6 +1794,8 @@ def format_gate_report(
     cfg: LandabilityCfg,
     *,
     pushed_metrics: dict[str, Any] | None = None,
+    bucket_metrics: dict[str, Any] | None = None,
+    calib_buckets: Sequence[str] | None = None,
 ) -> tuple[str, dict[str, bool]]:
     """Format a Markdown exit-gate & calibration table and compute boolean gate flags.
 
@@ -1463,6 +1803,14 @@ def format_gate_report(
     * ``auroc >= cfg.gate_auroc_min``
     * ``ece <= cfg.gate_ece_max``
     * ``high_risk_fpr <= cfg.gate_high_risk_fpr_max`` (strictly requires finite FPR / ``num_high_risk > 0``)
+
+    Args:
+        metrics: Primary metrics dict used for the E1 gate (e.g. calibration-subset val metrics).
+        cfg: :class:`LandabilityCfg` supplying gate thresholds and bin/tilt settings.
+        pushed_metrics: Optional independent pushed-subset evaluation metrics.
+        bucket_metrics: Optional evaluation dict whose ``"buckets"`` mapping supplies the per-slice
+            tables below (defaults to ``metrics`` when omitted, preserving legacy call sites).
+        calib_buckets: Optional calibration-bucket scope names to display in the report header.
     """
     auroc_val = float(metrics.get("auroc", float("nan")))
     ece_val = float(metrics.get("ece", float("nan")))
@@ -1490,35 +1838,42 @@ def format_gate_report(
     tilt_deg = float(cfg.high_risk_tilt_deg)
     lines: list[str] = [
         "### LandabilityHead Offline Gate Report (E1)",
-        "",
-        "| Metric | Value | Gate Target | Status |",
-        "|---|---:|---:|:---:|",
-        (
-            f"| AUROC | {_format_float(auroc_val)} | >= {cfg.gate_auroc_min:.4f} | "
-            f"{_status(auroc_pass, auroc_val)} |"
-        ),
-        (
-            f"| ECE ({cfg.ece_num_bins} bins) | {_format_float(ece_val)} | <= {cfg.gate_ece_max:.4f} | "
-            f"{_status(ece_pass, ece_val)} |"
-        ),
-        (
-            f"| High-Risk FPR (tilt>{tilt_deg:.1f} deg or fell) | "
-            f"{_format_float(fpr_val)} ({num_fp}/{num_hr}) | <= {cfg.gate_high_risk_fpr_max:.4f} | "
-            f"{_status(fpr_pass, fpr_val, count_zero=(num_hr == 0))} |"
-        ),
-        f"| Brier | {_format_float(metrics.get('brier'))} | — | info |",
-        f"| Calibrated NLL | {_format_float(metrics.get('nll'))} | — | info |",
-        f"| Accuracy (@{cfg.decision_threshold:.2f}) | {_format_float(metrics.get('accuracy'))} | — | info |",
-        f"| Margin-Feasible Acc | {_format_float(metrics.get('margin_feasible_accuracy'))} | — | info |",
-        f"| Fall AUROC | {_format_float(metrics.get('fall_auroc'))} | — | info |",
-        f"| Fall Brier | {_format_float(metrics.get('fall_brier'))} | — | info |",
-        f"| Temperature | {_format_float(metrics.get('temperature'))} | — | info |",
-        (
-            f"| Samples / Pos Rate | {int(metrics.get('count', 0))} / "
-            f"{_format_float(metrics.get('pos_rate'))} | — | info |"
-        ),
-        f"| **Overall Gate** | — | all 3 gates | **{'PASS' if all_pass else 'FAIL'}** |",
     ]
+    if calib_buckets is not None:
+        scope_str = ", ".join(str(b) for b in calib_buckets)
+        lines.append(f"> Gate / calibration subset (`calib_buckets`): `{scope_str}`")
+    lines.extend(
+        [
+            "",
+            "| Metric | Value | Gate Target | Status |",
+            "|---|---:|---:|:---:|",
+            (
+                f"| AUROC | {_format_float(auroc_val)} | >= {cfg.gate_auroc_min:.4f} | "
+                f"{_status(auroc_pass, auroc_val)} |"
+            ),
+            (
+                f"| ECE ({cfg.ece_num_bins} bins) | {_format_float(ece_val)} | <= {cfg.gate_ece_max:.4f} | "
+                f"{_status(ece_pass, ece_val)} |"
+            ),
+            (
+                f"| High-Risk FPR (tilt>{tilt_deg:.1f} deg or fell) | "
+                f"{_format_float(fpr_val)} ({num_fp}/{num_hr}) | <= {cfg.gate_high_risk_fpr_max:.4f} | "
+                f"{_status(fpr_pass, fpr_val, count_zero=(num_hr == 0))} |"
+            ),
+            f"| Brier | {_format_float(metrics.get('brier'))} | — | info |",
+            f"| Calibrated NLL | {_format_float(metrics.get('nll'))} | — | info |",
+            f"| Accuracy (@{cfg.decision_threshold:.2f}) | {_format_float(metrics.get('accuracy'))} | — | info |",
+            f"| Margin-Feasible Acc | {_format_float(metrics.get('margin_feasible_accuracy'))} | — | info |",
+            f"| Fall AUROC | {_format_float(metrics.get('fall_auroc'))} | — | info |",
+            f"| Fall Brier | {_format_float(metrics.get('fall_brier'))} | — | info |",
+            f"| Temperature | {_format_float(metrics.get('temperature'))} | — | info |",
+            (
+                f"| Samples / Pos Rate | {int(metrics.get('count', 0))} / "
+                f"{_format_float(metrics.get('pos_rate'))} | — | info |"
+            ),
+            f"| **Overall Gate** | — | all 3 gates | **{'PASS' if all_pass else 'FAIL'}** |",
+        ]
+    )
 
     mae_map = metrics.get("margin_mae")
     rmse_map = metrics.get("margin_rmse")
@@ -1535,9 +1890,12 @@ def format_gate_report(
                 f"| `{name}` | {_format_float(mae_map.get(name))} | {_format_float(rmse_map.get(name))} |"
             )
 
+    bucket_source = bucket_metrics if bucket_metrics is not None else metrics
+    source_buckets = bucket_source.get("buckets") if isinstance(bucket_source, Mapping) else None
+
     eff_pushed = pushed_metrics
-    if eff_pushed is None and isinstance(metrics.get("buckets"), Mapping):
-        b_push = metrics["buckets"].get("pushed")
+    if eff_pushed is None and isinstance(source_buckets, Mapping):
+        b_push = source_buckets.get("pushed")
         if isinstance(b_push, Mapping) and int(b_push.get("count", 0)) > 0:
             eff_pushed = dict(b_push)
 
@@ -1563,33 +1921,81 @@ def format_gate_report(
             ]
         )
 
-    buckets = metrics.get("buckets")
-    if isinstance(buckets, Mapping) and buckets:
-        lines.extend(
-            [
-                "",
-                "#### Bucket Summary",
-                "",
-                "| Bucket | Count | Pos Rate | AUROC | ECE | Brier | High-Risk FPR |",
-                "|---|---:|---:|---:|---:|---:|---:|",
-            ]
-        )
-        ordered_names = [b for b in _BUCKET_ORDER if b in buckets] + [
-            b for b in buckets if b not in _BUCKET_ORDER
+    if isinstance(source_buckets, Mapping) and source_buckets:
+        core_names = [b for b in _BUCKET_ORDER if b in source_buckets] + [
+            b
+            for b in source_buckets
+            if b not in _BUCKET_ORDER
+            and not b.startswith(ENV_BUCKET_SLICE_PREFIX)
+            and not b.startswith(CMD_SOURCE_SLICE_PREFIX)
         ]
-        for bname in ordered_names:
-            bm = buckets[bname]
-            if not isinstance(bm, Mapping):
+        core_rows: list[str] = []
+        for bname in core_names:
+            bm = source_buckets[bname]
+            if not isinstance(bm, Mapping) or int(bm.get("count", 0)) <= 0:
                 continue
             b_hr = int(bm.get("num_high_risk", 0))
             b_fp = int(bm.get("num_high_risk_fp", 0))
-            lines.append(
+            core_rows.append(
                 f"| `{bname}` | {int(bm.get('count', 0))} | "
                 f"{_format_float(bm.get('pos_rate'))} | "
                 f"{_format_float(bm.get('auroc'))} | "
                 f"{_format_float(bm.get('ece'))} | "
                 f"{_format_float(bm.get('brier'))} | "
                 f"{_format_float(bm.get('high_risk_fpr'))} ({b_fp}/{b_hr}) |"
+            )
+        if core_rows:
+            lines.extend(
+                [
+                    "",
+                    "#### Bucket Summary",
+                    "",
+                    "| Bucket | Count | Pos Rate | AUROC | ECE | Brier | High-Risk FPR |",
+                    "|---|---:|---:|---:|---:|---:|---:|",
+                    *core_rows,
+                ]
+            )
+
+        canonical_env = [env_bucket_slice_name(c) for c, _ in _ordered_code_names(BUCKET_NAMES)]
+        extra_env = sorted(
+            b
+            for b in source_buckets
+            if b.startswith(ENV_BUCKET_SLICE_PREFIX) and b not in canonical_env
+        )
+        canonical_src = [cmd_source_slice_name(c) for c, _ in _ordered_code_names(SRC_NAMES)]
+        extra_src = sorted(
+            b
+            for b in source_buckets
+            if b.startswith(CMD_SOURCE_SLICE_PREFIX) and b not in canonical_src
+        )
+        prov_names = [
+            b for b in (canonical_env + extra_env + canonical_src + extra_src) if b in source_buckets
+        ]
+        prov_rows: list[str] = []
+        for bname in prov_names:
+            bm = source_buckets[bname]
+            if not isinstance(bm, Mapping) or int(bm.get("count", 0)) <= 0:
+                continue
+            b_hr = int(bm.get("num_high_risk", 0))
+            b_fp = int(bm.get("num_high_risk_fp", 0))
+            prov_rows.append(
+                f"| `{bname}` | {int(bm.get('count', 0))} | "
+                f"{_format_float(bm.get('feasible_rate', bm.get('pos_rate')))} | "
+                f"{_format_float(bm.get('auroc'))} | "
+                f"{_format_float(bm.get('ece'))} | "
+                f"{_format_float(bm.get('brier'))} | "
+                f"{_format_float(bm.get('high_risk_fpr'))} ({b_fp}/{b_hr}) |"
+            )
+        if prov_rows:
+            lines.extend(
+                [
+                    "",
+                    "#### Per-Bucket & Command Source Breakdown",
+                    "",
+                    "| Slice | Count | Feasible Rate | AUROC | ECE | Brier | High-Risk FPR |",
+                    "|---|---:|---:|---:|---:|---:|---:|",
+                    *prov_rows,
+                ]
             )
 
     return "\n".join(lines), gates
@@ -1604,6 +2010,7 @@ class LandabilityTrainer:
         cfg: LandabilityCfg | None = None,
         *,
         device: str | torch.device | None = None,
+        calib_buckets: str | int | Sequence[str | int] | None = DEFAULT_CALIB_BUCKETS,
     ) -> None:
         _validate_label_source(model.label_source, context="LandabilityHead")
         self.model: LandabilityHead = model
@@ -1613,6 +2020,7 @@ class LandabilityTrainer:
             self.cfg = model.cfg
         else:
             self.cfg = LandabilityCfg()
+        self.calib_buckets: tuple[str, ...] = parse_calib_buckets(calib_buckets)
         if device is None:
             self.device: torch.device = next(model.parameters()).device
         else:
@@ -1720,10 +2128,14 @@ class LandabilityTrainer:
         thresholds: StepOutcomeThresholds | None = None,
         fit_normalizer: bool = True,
         verbose: bool = False,
+        calib_buckets: str | int | Sequence[str | int] | None = None,
     ) -> dict[str, Any]:
         """Train, select best validation checkpoint, calibrate temperature, and evaluate gates."""
         _validate_label_source(self.model.label_source, context="LandabilityHead")
         cfg = self.cfg
+        eff_calib_buckets = parse_calib_buckets(
+            self.calib_buckets if calib_buckets is None else calib_buckets
+        )
         full_ds = self._resolve_source(source, thresholds=thresholds)
         if len(full_ds) == 0:
             raise ValueError("Cannot train LandabilityHead on an empty dataset.")
@@ -1889,30 +2301,50 @@ class LandabilityTrainer:
 
         self.model.eval()
 
-        # Post-hoc temperature scaling on unpushed validation set.
-        if cfg.calibrate_temperature and len(val_dev) > 0:
+        # Select calibration subset of unpushed validation rows (default: natural + unknown).
+        calib_fallback = False
+        if len(val_dev) > 0:
+            assert val_dev.env_bucket is not None
+            calib_mask = calib_bucket_mask(val_dev.env_bucket, eff_calib_buckets)
+            if bool(calib_mask.any().item()):
+                val_calib_dev = val_dev if bool(calib_mask.all().item()) else val_dev.subset(calib_mask)
+            else:
+                calib_fallback = True
+                val_calib_dev = val_dev
+                warnings.warn(
+                    f"No unpushed validation rows matched calib_buckets={eff_calib_buckets!r}; "
+                    f"falling back to full unpushed val set ({len(val_dev)} rows) for temperature "
+                    "calibration and E1 gate.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            val_calib_dev = val_dev
+
+        # Post-hoc temperature scaling on the calibration subset of unpushed validation rows.
+        if cfg.calibrate_temperature and len(val_calib_dev) > 0:
             logit_chunks: list[torch.Tensor] = []
             with torch.no_grad():
-                for start in range(0, len(val_dev), eval_batch_size):
-                    xb = val_dev.features[start : start + eval_batch_size]
+                for start in range(0, len(val_calib_dev), eval_batch_size):
+                    xb = val_calib_dev.features[start : start + eval_batch_size]
                     logit_chunks.append(self.model(xb, apply_xi_aug=False).feasible_logit.cpu())
             val_logits = torch.cat(logit_chunks, dim=0)
             calibration = fit_temperature(
                 val_logits,
-                val_dev.feasible.cpu(),
+                val_calib_dev.feasible.cpu(),
                 ece_num_bins=int(cfg.ece_num_bins),
             )
             self.model.set_temperature(calibration["temperature"])
         else:
             cur_t = float(self.model.temperature.detach().cpu().item())
-            if len(val_dev) > 0:
+            if len(val_calib_dev) > 0:
                 logit_chunks = []
                 with torch.no_grad():
-                    for start in range(0, len(val_dev), eval_batch_size):
-                        xb = val_dev.features[start : start + eval_batch_size]
+                    for start in range(0, len(val_calib_dev), eval_batch_size):
+                        xb = val_calib_dev.features[start : start + eval_batch_size]
                         logit_chunks.append(self.model(xb, apply_xi_aug=False).feasible_logit.cpu())
                 val_logits_np = torch.cat(logit_chunks, dim=0).to(torch.float64).numpy()
-                val_y_np = val_dev.feasible.detach().cpu().to(torch.float64).numpy()
+                val_y_np = val_calib_dev.feasible.detach().cpu().to(torch.float64).numpy()
                 nll_cur = _bce_nll_from_logits_np(val_logits_np, val_y_np, cur_t)
                 ece_cur = compute_ece(
                     _sigmoid_np(val_logits_np / cur_t), val_y_np, num_bins=int(cfg.ece_num_bins)
@@ -1927,6 +2359,9 @@ class LandabilityTrainer:
                 "ece_before": ece_cur,
                 "ece_after": ece_cur,
             }
+        calibration["calib_buckets"] = list(eff_calib_buckets)
+        calibration["calib_count"] = len(val_calib_dev)
+        calibration["calib_fallback"] = bool(calib_fallback)
 
         eval_kw: dict[str, Any] = {
             "ece_num_bins": int(cfg.ece_num_bins),
@@ -1938,13 +2373,25 @@ class LandabilityTrainer:
         }
         train_metrics = evaluate_landability(self.model, train_dev, **eval_kw)
         val_metrics = evaluate_landability(self.model, val_dev, **eval_kw)
+        val_calib_metrics = (
+            val_metrics
+            if val_calib_dev is val_dev
+            else evaluate_landability(self.model, val_calib_dev, **eval_kw)
+        )
         val_all_metrics = evaluate_landability(self.model, val_all_ds, **eval_kw)
         pushed_metrics = (
             evaluate_landability(self.model, pushed_ds, **eval_kw) if len(pushed_ds) > 0 else None
         )
 
-        gate_source = val_metrics if len(val_ds) > 0 else train_metrics
-        gate_report, gates = format_gate_report(gate_source, cfg, pushed_metrics=pushed_metrics)
+        gate_source = val_calib_metrics if len(val_calib_dev) > 0 else train_metrics
+        gate_buckets = val_metrics if len(val_dev) > 0 else train_metrics
+        gate_report, gates = format_gate_report(
+            gate_source,
+            cfg,
+            pushed_metrics=pushed_metrics,
+            bucket_metrics=gate_buckets,
+            calib_buckets=eff_calib_buckets,
+        )
 
         return {
             "history": history,
@@ -1954,9 +2401,11 @@ class LandabilityTrainer:
             "label_source": full_ds.label_source,
             "policy_ckpt_sha": full_ds.policy_ckpt_sha,
             "thresholds": full_ds.thresholds.to_dict(),
+            "calib_buckets": list(eff_calib_buckets),
             "calibration": calibration,
             "train_metrics": train_metrics,
             "val_metrics": val_metrics,
+            "val_calib_metrics": val_calib_metrics,
             "val_all_metrics": val_all_metrics,
             "pushed_metrics": pushed_metrics,
             "gates": gates,
@@ -1965,6 +2414,7 @@ class LandabilityTrainer:
                 "total": total_count,
                 "train": len(train_ds),
                 "val": len(val_ds),
+                "val_calib": len(val_calib_dev),
                 "val_all": len(val_all_ds),
                 "pushed": len(pushed_ds),
             },
@@ -1972,20 +2422,29 @@ class LandabilityTrainer:
 
 
 __all__ = [
+    "CMD_SOURCE_SLICE_PREFIX",
     "CONTINUOUS_MARGIN_NAMES",
+    "DEFAULT_CALIB_BUCKETS",
+    "DEFAULT_MIN_SLICE_SAMPLES",
+    "ENV_BUCKET_SLICE_PREFIX",
+    "SOURCE_CODE_UNKNOWN",
     "LandabilityDataset",
     "LandabilityTrainer",
+    "calib_bucket_mask",
+    "cmd_source_slice_name",
     "compute_auroc",
     "compute_brier",
     "compute_ece",
     "compute_high_risk_fpr",
     "compute_landability_loss",
     "dataset_from_step_outcome_buffer",
+    "env_bucket_slice_name",
     "evaluate_landability",
     "fit_temperature",
     "format_gate_report",
     "load_and_merge_step_outcome_buffers",
     "load_step_outcome_payload",
+    "parse_calib_buckets",
     "predicted_feasible_from_margins",
     "recompute_feasible_labels",
     "split_train_val_dataset",

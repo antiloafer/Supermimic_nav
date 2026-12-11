@@ -75,6 +75,8 @@ _DEFAULT_GATE_ECE_MAX = 0.05
 _DEFAULT_GATE_HIGH_RISK_FPR_MAX = 0.05
 _DEFAULT_BUFFER_CAPACITY = 262144
 _DEFAULT_BOUNDARY_EXPLORE_RATIO = 0.20
+_DEFAULT_COLLECT_MIX = "legacy"
+_DEFAULT_CALIB_BUCKETS = "natural,unknown"
 _DEFAULT_STEP_SCALE = 1.0
 _DEFAULT_BOUNDARY_STEP_SCALE = 1.0
 _DEFAULT_RETARGET_PROB = 0.25
@@ -99,6 +101,19 @@ _BUCKET_ORDER = (
     "not_retargeted",
     "mid_swing",
     "step_start",
+)
+_PROVENANCE_BUCKET_ORDER = (
+    "bucket=natural",
+    "bucket=momentum",
+    "bucket=uniform",
+    "bucket=boundary",
+    "bucket=unknown",
+    "src_u1=natural_bout",
+    "src_u1=natural_iid",
+    "src_u1=momentum_break",
+    "src_u1=uniform",
+    "src_u1=boundary",
+    "src_u1=unknown",
 )
 
 
@@ -251,37 +266,46 @@ def _fmt_float(val: Any, fmt: str = ".4f") -> str:
 
 def _format_bucket_table(metrics: dict[str, Any]) -> str:
     """Format compact ASCII table summarizing overall + bucketed evaluation metrics."""
-    lines = [
-        (
-            f"{'bucket':16s} {'count':>8s} {'pos_rate':>9s} {'auroc':>8s} {'ece':>8s} "
-            f"{'brier':>8s} {'hr_fpr':>8s} {'hr_fp/n':>11s} {'fall_auc':>9s}"
-        )
-    ]
-    lines.append("-" * len(lines[0]))
-
-    def _row(name: str, m: dict[str, Any]) -> str:
-        cnt = int(m.get("count", 0))
-        hr_n = int(m.get("num_high_risk", 0))
-        hr_fp = int(m.get("num_high_risk_fp", m.get("num_false_positive", 0)))
-        hr_frac = f"{hr_fp}/{hr_n}"
-        return (
-            f"{name:16s} {cnt:8d} {_fmt_float(m.get('pos_rate')):>9s} "
-            f"{_fmt_float(m.get('auroc')):>8s} {_fmt_float(m.get('ece')):>8s} "
-            f"{_fmt_float(m.get('brier')):>8s} {_fmt_float(m.get('high_risk_fpr')):>8s} "
-            f"{hr_frac:>11s} {_fmt_float(m.get('fall_auroc')):>9s}"
-        )
-
-    lines.append(_row("all", metrics))
+    rows: list[tuple[str, dict[str, Any]]] = [("all", metrics)]
     buckets = metrics.get("buckets")
     if isinstance(buckets, dict):
         seen: set[str] = set()
         for bname in _BUCKET_ORDER:
             if bname in buckets and isinstance(buckets[bname], dict):
-                lines.append(_row(bname, buckets[bname]))
+                rows.append((bname, buckets[bname]))
+                seen.add(bname)
+        for bname in _PROVENANCE_BUCKET_ORDER:
+            if bname in buckets and isinstance(buckets[bname], dict):
+                if int(buckets[bname].get("count", 0)) > 0:
+                    rows.append((bname, buckets[bname]))
                 seen.add(bname)
         for bname, bm in sorted(buckets.items()):
             if bname not in seen and isinstance(bm, dict):
-                lines.append(_row(str(bname), bm))
+                bstr = str(bname)
+                is_prov = bstr.startswith(("bucket=", "src_u1="))
+                if (not is_prov) or int(bm.get("count", 0)) > 0:
+                    rows.append((bstr, bm))
+
+    name_w = max(16, max((len(name) for name, _ in rows), default=16))
+    header = (
+        f"{'bucket':{name_w}s} {'count':>8s} {'pos_rate':>9s} {'auroc':>8s} {'ece':>8s} "
+        f"{'brier':>8s} {'hr_fpr':>8s} {'hr_fp/n':>11s} {'fall_auc':>9s}"
+    )
+    lines = [header, "-" * len(header)]
+
+    for name, m in rows:
+        cnt = int(m.get("count", 0))
+        hr_n = int(m.get("num_high_risk", 0))
+        hr_fp = int(m.get("num_high_risk_fp", m.get("num_false_positive", 0)))
+        hr_frac = f"{hr_fp}/{hr_n}"
+        pos_rate = m.get("pos_rate", m.get("feasible_rate"))
+        lines.append(
+            f"{name:{name_w}s} {cnt:8d} {_fmt_float(pos_rate):>9s} "
+            f"{_fmt_float(m.get('auroc')):>8s} {_fmt_float(m.get('ece')):>8s} "
+            f"{_fmt_float(m.get('brier')):>8s} {_fmt_float(m.get('high_risk_fpr')):>8s} "
+            f"{hr_frac:>11s} {_fmt_float(m.get('fall_auroc')):>9s}"
+        )
+
     return "\n".join(lines)
 
 
@@ -670,21 +694,39 @@ def _save_heatmap_artifacts(
     }
 
 
-def _make_boundary_explore_command_cfg(
+def _make_mixed_collect_command_cfg(
     orig_cfg: Any,
     *,
-    boundary_explore_ratio: float,
-    boundary_step_scale: float,
+    mix_cfg: Any,
+    boundary_step_scale: float = _DEFAULT_BOUNDARY_STEP_SCALE,
 ) -> Any:
-    """Wrap ``FootstepWalkCommandCfg`` to inject feasible boundary steps on a subset of envs.
+    """Wrap ``FootstepWalkCommandCfg`` for A/B/C/D mixed-bucket collection with source tracking.
 
     Executes cleanly inside ``_resample_command`` and ``_update_command`` BEFORE
     ``observation_manager.compute()`` and ``recorder_manager.record_post_{reset,step}()`` so
-    the policy goal, ``StepOutcomeAccumulator.start_query``, and executed commands stay 100% aligned
-    without modifying any file under ``src/supermimic/envs/``.
+    the policy goal, ``StepOutcomeAccumulator.start_query``, executed commands, and per-env
+    command source labels stay 100% aligned without modifying any file under ``src/supermimic/envs/``.
+
+    In 2-bucket ``legacy`` mode (``momentum == 0`` and ``uniform == 0``), all B and C branches are
+    bypassed via cached Python booleans, preserving exact pre-change RNG consumption order and
+    Python ``round(num_envs * boundary)`` env slicing while still exposing ``collect_step_source``.
     """
     import torch
 
+    from supermimic.data.landability_collect_mix import (
+        BUCKET_BOUNDARY,
+        BUCKET_MOMENTUM,
+        BUCKET_NATURAL,
+        BUCKET_UNIFORM,
+        SRC_BOUNDARY,
+        SRC_MOMENTUM_BREAK,
+        SRC_UNIFORM,
+        SRC_UNKNOWN,
+        assign_env_buckets,
+        natural_source_code,
+        sample_uniform_feasible_rel_step,
+        update_source_slots,
+    )
     from supermimic.envs.footstep_sampler import (
         BOUT_MIXED_RANDOM,
         MAX_LATERAL_REACH,
@@ -702,12 +744,22 @@ def _make_boundary_explore_command_cfg(
         FootstepWalkCommandCfg,
         _normalize_dt_tensor,
         _project_rel_step_feasible,
+        _rot2d_inv,
         apply_world_rel_step,
         sample_relative_footstep,
     )
 
-    ratio = float(boundary_explore_ratio)
     b_scale = float(max(0.0, min(1.0, boundary_step_scale)))
+    k_rej = int(mix_cfg.uniform_rejection_k)
+    break_prob_fast = float(mix_cfg.break_prob_fast)
+    break_prob_slow = float(mix_cfg.break_prob_slow)
+    break_speed_thresh = float(mix_cfg.break_speed_thresh)
+    break_abrupt_u1_prob = float(mix_cfg.break_abrupt_u1_prob)
+    break_stop_prob = float(mix_cfg.break_stop_prob)
+    uniform_abrupt_u1_prob = float(mix_cfg.uniform_abrupt_u1_prob)
+    uniform_stop_prob = float(mix_cfg.uniform_stop_prob)
+    is_legacy_mix = float(mix_cfg.momentum) == 0.0 and float(mix_cfg.uniform) == 0.0
+    legacy_boundary_ratio = float(mix_cfg.boundary)
 
     def _sample_boundary_rel(
         swing_is_left: torch.Tensor,
@@ -822,17 +874,178 @@ def _make_boundary_explore_command_cfg(
         t_dur = torch.where(fast, t_fast, t_full).clamp(STEP_T_MIN, STEP_T_MAX)
         return dx, dy, dz, dpsi, t_dur
 
-    class _BoundaryExploreFootstepCommand(FootstepWalkCommand):
+    class _MixedCollectFootstepCommand(FootstepWalkCommand):
         def __init__(self, cfg: Any, env: Any) -> None:
             super().__init__(cfg, env)
             n = int(self.num_envs)
-            n_b = min(n, max(0, round(n * ratio)))
-            mask = torch.zeros(n, dtype=torch.bool, device=self.device)
-            if n_b > 0:
-                mask[:n_b] = True
-            self.boundary_env_mask = mask
-            self.boundary_env_count = n_b
-            self.boundary_steps_injected = torch.zeros((), dtype=torch.int64, device=self.device)
+            dev = self.device
+            if is_legacy_mix:
+                n_b = min(n, max(0, round(n * legacy_boundary_ratio)))
+                eb = torch.full((n,), BUCKET_NATURAL, dtype=torch.uint8, device=dev)
+                if n_b > 0:
+                    eb[:n_b] = BUCKET_BOUNDARY
+            else:
+                eb = assign_env_buckets(n, mix_cfg, device=dev)
+            self.env_bucket: torch.Tensor = eb
+            self.natural_env_mask: torch.Tensor = eb == BUCKET_NATURAL
+            self.momentum_env_mask: torch.Tensor = eb == BUCKET_MOMENTUM
+            self.uniform_env_mask: torch.Tensor = eb == BUCKET_UNIFORM
+            self.boundary_env_mask: torch.Tensor = eb == BUCKET_BOUNDARY
+
+            self.natural_env_count: int = int(self.natural_env_mask.sum().item())
+            self.momentum_env_count: int = int(self.momentum_env_mask.sum().item())
+            self.uniform_env_count: int = int(self.uniform_env_mask.sum().item())
+            self.boundary_env_count: int = int(self.boundary_env_mask.sum().item())
+            self.bucket_env_counts: dict[str, int] = {
+                "natural": self.natural_env_count,
+                "momentum": self.momentum_env_count,
+                "uniform": self.uniform_env_count,
+                "boundary": self.boundary_env_count,
+            }
+            self._has_momentum: bool = self.momentum_env_count > 0
+            self._has_uniform: bool = self.uniform_env_count > 0
+            self._has_boundary: bool = self.boundary_env_count > 0
+
+            self.src_u1: torch.Tensor = torch.full((n,), SRC_UNKNOWN, dtype=torch.uint8, device=dev)
+            self.src_u2: torch.Tensor = torch.full((n,), SRC_UNKNOWN, dtype=torch.uint8, device=dev)
+            self.momentum_steps_injected: torch.Tensor = torch.zeros((), dtype=torch.int64, device=dev)
+            self.uniform_steps_injected: torch.Tensor = torch.zeros((), dtype=torch.int64, device=dev)
+            self.boundary_steps_injected: torch.Tensor = torch.zeros((), dtype=torch.int64, device=dev)
+
+        @property
+        def collect_step_source(self) -> dict[str, torch.Tensor]:
+            return {
+                "u1": self.src_u1,
+                "u2": self.src_u2,
+                "bucket": self.env_bucket,
+            }
+
+        def _read_root_lin_vel_xy(self, env_ids: torch.Tensor | None, m: int) -> torch.Tensor:
+            rdata = getattr(self.robot, "data", None)
+            root_lin = getattr(rdata, "root_link_lin_vel_w", None) if rdata is not None else None
+            if root_lin is not None:
+                v = root_lin if env_ids is None else root_lin[env_ids]
+                return v[:, :2].to(device=self.device, dtype=torch.float32)
+            body_lin = getattr(rdata, "body_link_lin_vel_w", None) if rdata is not None else None
+            if body_lin is not None:
+                v_all = body_lin[:, self.robot_root_body_index, :]
+                v = v_all if env_ids is None else v_all[env_ids]
+                return v[:, :2].to(device=self.device, dtype=torch.float32)
+            return torch.zeros((m, 2), dtype=torch.float32, device=self.device)
+
+        def _apply_uniform_feasible_on_slice(
+            self,
+            env_ids: torch.Tensor | None,
+            replace_u1_mask: torch.Tensor,
+            replace_u2_mask: torch.Tensor,
+            *,
+            stop_prob: float,
+            p_sw_xy_w: torch.Tensor,
+            counter: torch.Tensor,
+        ) -> None:
+            """Replace u_1/u_2 with uniform kinematically feasible steps (Buckets B & C).
+
+            Does NOT touch ``bout_type``, ``bout_rem``, or ``bout_cmd`` so Bucket B preserves
+            correlated bout momentum after transient breaks.
+            """
+            if env_ids is None:
+                mode = self.plan["mode"]
+                p0_w = self.plan["p0_w"]
+                psi0_w = self.plan["psi0_w"]
+                p1_w = self.plan["p1_w"]
+                psi1_w = self.plan["psi1_w"]
+                p2_w = self.plan["p2_w"]
+                psi2_w = self.plan["psi2_w"]
+                t1_dur = self.plan["t1_dur"]
+                t2_dur = self.plan["t2_dur"]
+                sf1 = self.plan["stop_flag_1"]
+                sf2 = self.plan["stop_flag_2"]
+            else:
+                mode = self.plan["mode"][env_ids]
+                p0_w = self.plan["p0_w"][env_ids]
+                psi0_w = self.plan["psi0_w"][env_ids]
+                p1_w = self.plan["p1_w"][env_ids]
+                psi1_w = self.plan["psi1_w"][env_ids]
+                p2_w = self.plan["p2_w"][env_ids]
+                psi2_w = self.plan["psi2_w"][env_ids]
+                t1_dur = self.plan["t1_dur"][env_ids]
+                t2_dur = self.plan["t2_dur"][env_ids]
+                sf1 = self.plan["stop_flag_1"][env_ids]
+                sf2 = self.plan["stop_flag_2"][env_ids]
+
+            m = mode.shape[0]
+            dev = mode.device
+            dtype = torch.float32
+            is_l_sw = mode == MODE_LEFT_SWING
+            sign_y_u1 = torch.where(
+                is_l_sw,
+                torch.ones(m, device=dev, dtype=dtype),
+                -torch.ones(m, device=dev, dtype=dtype),
+            )
+
+            # u_1 in F_stance = (p0_w, psi0_w)
+            swing_start_xy_u1 = _rot2d_inv(
+                torch.cos(psi0_w), torch.sin(psi0_w), p_sw_xy_w - p0_w[:, :2]
+            )
+            dx1, dy1, dpsi1, t1_u = sample_uniform_feasible_rel_step(
+                sign_y_u1, swing_start_xy_u1, k=k_rej
+            )
+            dz1 = torch.zeros_like(dx1)
+            p1_u, psi1_u = apply_world_rel_step(p0_w, psi0_w, dx1, dy1, dz1, dpsi1)
+            p1_new = torch.where(replace_u1_mask.unsqueeze(-1), p1_u, p1_w)
+            psi1_new = torch.where(replace_u1_mask, psi1_u, psi1_w)
+            t1_new = torch.where(replace_u1_mask, t1_u.to(dtype=t1_dur.dtype), t1_dur)
+            sf1_new = torch.where(replace_u1_mask, torch.zeros_like(sf1), sf1)
+
+            # u_2 in F_{u1} = (p1_new, psi1_new); next swinging foot starts at p0_w.
+            upd_u2 = replace_u1_mask | replace_u2_mask
+            sign_y_u2 = -sign_y_u1
+            swing_start_xy_u2 = _rot2d_inv(
+                torch.cos(psi1_new), torch.sin(psi1_new), p0_w[:, :2] - p1_new[:, :2]
+            )
+            stop2_u = torch.rand(m, device=dev) < float(stop_prob)
+            dx2_u, dy2_u, dpsi2_u, t2_u = sample_uniform_feasible_rel_step(
+                sign_y_u2, swing_start_xy_u2, k=k_rej
+            )
+            dz2_u = torch.zeros_like(dx2_u)
+            dx2_s, dy2_s, dz2_s, dpsi2_s = sample_relative_footstep(
+                ~is_l_sw,
+                step_scale=b_scale,
+                is_closing_stop=torch.ones(m, dtype=torch.bool, device=dev),
+            )
+            t2_s = STEP_T_MIN + 0.15 * torch.rand(m, device=dev, dtype=dtype)
+            dx2 = torch.where(stop2_u, dx2_s, dx2_u)
+            dy2 = torch.where(stop2_u, dy2_s, dy2_u)
+            dz2 = torch.where(stop2_u, dz2_s, dz2_u)
+            dpsi2 = torch.where(stop2_u, dpsi2_s, dpsi2_u)
+            t2_cand = torch.where(stop2_u, t2_s, t2_u).clamp(STEP_T_MIN, STEP_T_MAX)
+            p2_u, psi2_u = apply_world_rel_step(p1_new, psi1_new, dx2, dy2, dz2, dpsi2)
+
+            p2_new = torch.where(upd_u2.unsqueeze(-1), p2_u, p2_w)
+            psi2_new = torch.where(upd_u2, psi2_u, psi2_w)
+            t2_new = torch.where(upd_u2, t2_cand.to(dtype=t2_dur.dtype), t2_dur)
+            sf2_new = torch.where(upd_u2, stop2_u.to(dtype=sf2.dtype), sf2)
+
+            if env_ids is None:
+                self.plan["p1_w"] = p1_new
+                self.plan["psi1_w"] = psi1_new
+                self.plan["t1_dur"] = t1_new
+                self.plan["stop_flag_1"] = sf1_new
+                self.plan["p2_w"] = p2_new
+                self.plan["psi2_w"] = psi2_new
+                self.plan["t2_dur"] = t2_new
+                self.plan["stop_flag_2"] = sf2_new
+            else:
+                self.plan["p1_w"][env_ids] = p1_new
+                self.plan["psi1_w"][env_ids] = psi1_new
+                self.plan["t1_dur"][env_ids] = t1_new
+                self.plan["stop_flag_1"][env_ids] = sf1_new
+                self.plan["p2_w"][env_ids] = p2_new
+                self.plan["psi2_w"][env_ids] = psi2_new
+                self.plan["t2_dur"][env_ids] = t2_new
+                self.plan["stop_flag_2"][env_ids] = sf2_new
+
+            counter.add_(upd_u2.to(dtype=torch.int64).sum())
 
         def _apply_boundary_on_slice(
             self,
@@ -840,7 +1053,7 @@ def _make_boundary_explore_command_cfg(
             replace_u1_mask: torch.Tensor,
             replace_u2_mask: torch.Tensor,
         ) -> None:
-            if self.boundary_env_count == 0:
+            if not self._has_boundary:
                 return
             if env_ids is None:
                 mode = self.plan["mode"]
@@ -925,15 +1138,53 @@ def _make_boundary_explore_command_cfg(
 
         def _resample_command(self, env_ids: torch.Tensor) -> None:
             super()._resample_command(env_ids)
-            if self.boundary_env_count == 0 or env_ids.numel() == 0:
+            if env_ids.numel() == 0:
                 return
-            is_b = self.boundary_env_mask[env_ids]
-            is_sw = self.plan["mode"][env_ids] != MODE_DS_STOP
-            rep = is_b & is_sw
-            self._apply_boundary_on_slice(env_ids, rep, rep)
+            mode = self.plan["mode"][env_ids]
+            is_sw = mode != MODE_DS_STOP
+            nat_code = natural_source_code(self.plan["bout_type"][env_ids])
+            unk = torch.full_like(nat_code, SRC_UNKNOWN)
+            u1_src = torch.where(is_sw, nat_code, unk)
+            u2_src = torch.where(is_sw, nat_code, unk)
+
+            # Bucket B (momentum) starts natural on reset so the robot builds up momentum first.
+            # Bucket C (uniform) replaces u_1 and u_2 on swing resets using exact FK post-reset soles.
+            if self._has_uniform:
+                rep_c = self.uniform_env_mask[env_ids] & is_sw
+                is_l_sw = mode == MODE_LEFT_SWING
+                if hasattr(self, "_reset_foot_xy_l") and hasattr(self, "_reset_foot_xy_r"):
+                    p_l_xy = self._reset_foot_xy_l[env_ids]
+                    p_r_xy = self._reset_foot_xy_r[env_ids]
+                else:
+                    p_l, _, _, _, p_r, _, _, _ = self._live_sole_poses_local_w()
+                    p_l_xy = p_l[env_ids, :2]
+                    p_r_xy = p_r[env_ids, :2]
+                p_sw_xy = torch.where(is_l_sw.unsqueeze(-1), p_l_xy, p_r_xy)
+                self._apply_uniform_feasible_on_slice(
+                    env_ids,
+                    rep_c,
+                    rep_c,
+                    stop_prob=uniform_stop_prob,
+                    p_sw_xy_w=p_sw_xy,
+                    counter=self.uniform_steps_injected,
+                )
+                uni_t = torch.full_like(u1_src, SRC_UNIFORM)
+                u1_src = torch.where(rep_c, uni_t, u1_src)
+                u2_src = torch.where(rep_c, uni_t, u2_src)
+
+            # Bucket D (boundary): exact legacy RNG consumption order.
+            if self._has_boundary:
+                rep_d = self.boundary_env_mask[env_ids] & is_sw
+                self._apply_boundary_on_slice(env_ids, rep_d, rep_d)
+                bnd_t = torch.full_like(u1_src, SRC_BOUNDARY)
+                u1_src = torch.where(rep_d, bnd_t, u1_src)
+                u2_src = torch.where(rep_d, bnd_t, u2_src)
+
+            self.src_u1[env_ids] = u1_src
+            self.src_u2[env_ids] = u2_src
 
         def _update_command(self, env_ids: torch.Tensor | None = None) -> None:
-            if self.boundary_env_count == 0 or self.forced_g_step is not None:
+            if self.forced_g_step is not None:
                 super()._update_command(env_ids)
                 return
             if env_ids is not None and env_ids.numel() == 0:
@@ -978,46 +1229,179 @@ def _make_boundary_explore_command_cfg(
                 )
                 if dt_pos is not None:
                     active = active & dt_pos
+                m_mask = self.momentum_env_mask
+                u_mask = self.uniform_env_mask
                 b_mask = self.boundary_env_mask
                 cur_mode = self.plan["mode"]
                 cur_sf1 = self.plan["stop_flag_1"]
+                cur_bt = self.plan["bout_type"]
+                cur_src_u1 = self.src_u1
+                cur_src_u2 = self.src_u2
             else:
                 active = (
                     torch.ones(env_ids.shape[0], dtype=torch.bool, device=self.device)
                     if dt_pos is None
                     else dt_pos
                 )
+                m_mask = self.momentum_env_mask[env_ids]
+                u_mask = self.uniform_env_mask[env_ids]
                 b_mask = self.boundary_env_mask[env_ids]
                 cur_mode = self.plan["mode"][env_ids]
                 cur_sf1 = self.plan["stop_flag_1"][env_ids]
+                cur_bt = self.plan["bout_type"][env_ids]
+                cur_src_u1 = self.src_u1[env_ids]
+                cur_src_u2 = self.src_u2[env_ids]
 
+            m = cur_mode.shape[0]
             cur_is_sw = cur_mode != MODE_DS_STOP
             prev_is_ds = prev_mode == MODE_DS_STOP
             phi_next = prev_phi + dt_step / prev_t1.clamp(min=STEP_T_MIN)
-            did_exit_ds = active & b_mask & prev_is_ds & cur_is_sw
-            did_cont = (
+
+            did_exit_ds_any = active & prev_is_ds & cur_is_sw
+            # `did_cont_any` omits the `cur_sf1 <= 0.5` gate so a promoted closing-stop `u_2`
+            # (entering `u_1` with `stop_flag_1 == 1`) properly shifts `src_u2 -> src_u1`;
+            # command injection gates on `cur_sf1 <= 0.5` so closing stops execute unmodified.
+            did_cont_any = (
                 active
-                & b_mask
                 & (~prev_is_ds)
                 & (prev_sf1 <= 0.5)
                 & (phi_next >= 1.0 - 1.0e-6)
                 & cur_is_sw
-                & (cur_sf1 <= 0.5)
             )
-            # On DS exit replace both u_1 & u_2; on continued stepping always refresh u_2 to an
-            # aggressive boundary target and override u_1 half the time for abrupt transitions.
-            abrupt_u1 = did_cont & (torch.rand(cur_mode.shape[0], device=self.device) < 0.50)
-            rep_u1 = did_exit_ds | abrupt_u1
-            rep_u2 = did_exit_ds | did_cont
-            self._apply_boundary_on_slice(env_ids, rep_u1, rep_u2)
+            did_cont_inj = did_cont_any & (cur_sf1 <= 0.5)
+
+            p_sw_xy: torch.Tensor | None = None
+            if self._has_momentum or self._has_uniform:
+                p_l, _, _, _, p_r, _, _, _ = self._live_sole_poses_local_w()
+                if env_ids is not None:
+                    p_l = p_l[env_ids]
+                    p_r = p_r[env_ids]
+                is_l_sw = cur_mode == MODE_LEFT_SWING
+                p_sw_xy = torch.where(is_l_sw.unsqueeze(-1), p_l[:, :2], p_r[:, :2])
+
+            rep_u1_all = torch.zeros(m, dtype=torch.bool, device=self.device)
+            rep_u2_all = torch.zeros(m, dtype=torch.bool, device=self.device)
+            rep_code_all = torch.full((m,), SRC_UNKNOWN, dtype=torch.uint8, device=self.device)
+
+            # Bucket B (momentum): velocity-conditioned hazard on step transitions.
+            if self._has_momentum:
+                assert p_sw_xy is not None
+                trans_b = (did_exit_ds_any | did_cont_inj) & m_mask
+                v_root_xy = self._read_root_lin_vel_xy(env_ids, m)
+                speed_xy = torch.linalg.norm(v_root_xy, dim=-1)
+                p_brk = torch.where(
+                    speed_xy >= break_speed_thresh,
+                    torch.full((m,), break_prob_fast, device=self.device, dtype=torch.float32),
+                    torch.full((m,), break_prob_slow, device=self.device, dtype=torch.float32),
+                )
+                trig_b = trans_b & (torch.rand(m, device=self.device) < p_brk)
+                rep_u1_b = trig_b & (torch.rand(m, device=self.device) < break_abrupt_u1_prob)
+                rep_u2_b = trig_b
+                self._apply_uniform_feasible_on_slice(
+                    env_ids,
+                    rep_u1_b,
+                    rep_u2_b,
+                    stop_prob=break_stop_prob,
+                    p_sw_xy_w=p_sw_xy,
+                    counter=self.momentum_steps_injected,
+                )
+                rep_u1_all = rep_u1_all | rep_u1_b
+                rep_u2_all = rep_u2_all | rep_u2_b
+                rep_code_all = torch.where(
+                    rep_u1_b | rep_u2_b,
+                    torch.full_like(rep_code_all, SRC_MOMENTUM_BREAK),
+                    rep_code_all,
+                )
+
+            # Bucket C (uniform): replace u_2 every transition; replace u_1 on DS exit or abruptly.
+            if self._has_uniform:
+                assert p_sw_xy is not None
+                did_exit_c = did_exit_ds_any & u_mask
+                did_cont_c = did_cont_inj & u_mask
+                abrupt_u1_c = did_cont_c & (
+                    torch.rand(m, device=self.device) < uniform_abrupt_u1_prob
+                )
+                rep_u1_c = did_exit_c | abrupt_u1_c
+                rep_u2_c = did_exit_c | did_cont_c
+                self._apply_uniform_feasible_on_slice(
+                    env_ids,
+                    rep_u1_c,
+                    rep_u2_c,
+                    stop_prob=uniform_stop_prob,
+                    p_sw_xy_w=p_sw_xy,
+                    counter=self.uniform_steps_injected,
+                )
+                rep_u1_all = rep_u1_all | rep_u1_c
+                rep_u2_all = rep_u2_all | rep_u2_c
+                rep_code_all = torch.where(
+                    rep_u1_c | rep_u2_c,
+                    torch.full_like(rep_code_all, SRC_UNIFORM),
+                    rep_code_all,
+                )
+
+            # Bucket D (boundary): exact legacy logic & RNG consumption order.
+            if self._has_boundary:
+                did_exit_d = did_exit_ds_any & b_mask
+                did_cont_d = did_cont_inj & b_mask
+                abrupt_u1_d = did_cont_d & (torch.rand(m, device=self.device) < 0.50)
+                rep_u1_d = did_exit_d | abrupt_u1_d
+                rep_u2_d = did_exit_d | did_cont_d
+                self._apply_boundary_on_slice(env_ids, rep_u1_d, rep_u2_d)
+                rep_u1_all = rep_u1_all | rep_u1_d
+                rep_u2_all = rep_u2_all | rep_u2_d
+                rep_code_all = torch.where(
+                    rep_u1_d | rep_u2_d,
+                    torch.full_like(rep_code_all, SRC_BOUNDARY),
+                    rep_code_all,
+                )
+
+            # Deterministic per-env source slot update (zero RNG calls).
+            nat_u2_code = natural_source_code(cur_bt)
+            new_src_u1, new_src_u2 = update_source_slots(
+                cur_src_u1,
+                cur_src_u2,
+                did_cont=did_cont_any,
+                did_exit_ds=did_exit_ds_any,
+                natural_u2_code=nat_u2_code,
+                rep_u1=rep_u1_all,
+                rep_u2=rep_u2_all,
+                rep_code=rep_code_all,
+            )
+            enter_ds = active & (~prev_is_ds) & (~cur_is_sw)
+            unk = torch.full_like(new_src_u1, SRC_UNKNOWN)
+            new_src_u1 = torch.where(enter_ds, unk, new_src_u1)
+            new_src_u2 = torch.where(enter_ds, unk, new_src_u2)
+            if env_ids is None:
+                self.src_u1.copy_(new_src_u1)
+                self.src_u2.copy_(new_src_u2)
+            else:
+                self.src_u1[env_ids] = new_src_u1
+                self.src_u2[env_ids] = new_src_u2
 
     @dataclass(kw_only=True)
-    class _BoundaryExploreCommandCfg(FootstepWalkCommandCfg):
+    class _MixedCollectCommandCfg(FootstepWalkCommandCfg):
         def build(self, env: Any) -> FootstepWalkCommand:
-            return _BoundaryExploreFootstepCommand(self, env)
+            return _MixedCollectFootstepCommand(self, env)
 
     field_vals = {f.name: getattr(orig_cfg, f.name) for f in dataclasses.fields(FootstepWalkCommandCfg)}
-    return _BoundaryExploreCommandCfg(**field_vals)
+    return _MixedCollectCommandCfg(**field_vals)
+
+
+def _make_boundary_explore_command_cfg(
+    orig_cfg: Any,
+    *,
+    boundary_explore_ratio: float,
+    boundary_step_scale: float,
+) -> Any:
+    """Backward-compatible legacy A+D wrapper around :func:`_make_mixed_collect_command_cfg`."""
+    from supermimic.data.landability_collect_mix import parse_collect_mix
+
+    mix_cfg = parse_collect_mix("legacy", legacy_boundary_ratio=float(boundary_explore_ratio))
+    return _make_mixed_collect_command_cfg(
+        orig_cfg,
+        mix_cfg=mix_cfg,
+        boundary_step_scale=float(boundary_step_scale),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1036,9 +1420,23 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"--episode-length-s must be finite and > 0, got {args.episode_length_s}")
     if args.capacity < 1:
         raise ValueError(f"--capacity must be >= 1, got {args.capacity}")
-    if not (0.0 <= float(args.boundary_explore_ratio) <= 1.0):
+    raw_mix = getattr(args, "collect_mix", _DEFAULT_COLLECT_MIX)
+    mix_spec = _DEFAULT_COLLECT_MIX if raw_mix is None else str(raw_mix).strip()
+    raw_b_ratio = getattr(args, "boundary_explore_ratio", None)
+    eff_b_ratio = _DEFAULT_BOUNDARY_EXPLORE_RATIO if raw_b_ratio is None else float(raw_b_ratio)
+    if not (0.0 <= eff_b_ratio <= 1.0):
+        raise ValueError(f"--boundary-explore-ratio must be in [0, 1], got {eff_b_ratio}")
+    is_legacy_spec = mix_spec.lower() == "legacy"
+    if (
+        not is_legacy_spec
+        and raw_b_ratio is not None
+        and not math.isclose(
+            eff_b_ratio, _DEFAULT_BOUNDARY_EXPLORE_RATIO, rel_tol=0.0, abs_tol=1.0e-9
+        )
+    ):
         raise ValueError(
-            f"--boundary-explore-ratio must be in [0, 1], got {args.boundary_explore_ratio}"
+            f"--boundary-explore-ratio ({eff_b_ratio}) cannot be combined with non-legacy "
+            f"--collect-mix {mix_spec!r}. Specify boundary ratio inside --collect-mix instead."
         )
     if not (0.0 <= float(args.step_scale) <= 1.0):
         raise ValueError(f"--step-scale must be in [0, 1], got {args.step_scale}")
@@ -1063,11 +1461,18 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
 
     import torch
 
+    from supermimic.data.landability_collect_mix import (
+        BUCKET_NAMES,
+        SRC_NAMES,
+        parse_collect_mix,
+    )
     from supermimic.data.step_outcome_buffer import (
         DEFAULT_STEP_OUTCOME_THRESHOLDS,
         LABEL_SOURCE_REAL_SIM,
     )
     from supermimic.world_model.landability import compute_file_sha256
+
+    mix_cfg = parse_collect_mix(mix_spec, legacy_boundary_ratio=eff_b_ratio)
 
     policy_ckpt_sha = compute_file_sha256(ckpt_path)
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -1201,12 +1606,11 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
     env_args.footstep_walk_reward_cfg = make_default_footstep_walk_reward_cfg(env_args, locked_ids)
 
     env_cfg = make_env_cfg(env_args)
-    if float(args.boundary_explore_ratio) > 0.0:
-        env_cfg.commands["motion"] = _make_boundary_explore_command_cfg(
-            env_cfg.commands["motion"],
-            boundary_explore_ratio=float(args.boundary_explore_ratio),
-            boundary_step_scale=float(args.boundary_step_scale),
-        )
+    env_cfg.commands["motion"] = _make_mixed_collect_command_cfg(
+        env_cfg.commands["motion"],
+        mix_cfg=mix_cfg,
+        boundary_step_scale=float(args.boundary_step_scale),
+    )
 
     # Enable StepOutcomeBuffer strictly on this collection env instance without altering
     # ReplayRecorder's global default (`record_step_outcomes=False`).
@@ -1267,11 +1671,24 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
                             fn.set_push_scale(eff_push_scale)
 
         boundary_env_count = int(getattr(cmd, "boundary_env_count", 0))
+        bucket_env_counts = dict(
+            getattr(
+                cmd,
+                "bucket_env_counts",
+                {
+                    "natural": int(args.num_envs) - boundary_env_count,
+                    "momentum": 0,
+                    "uniform": 0,
+                    "boundary": boundary_env_count,
+                },
+            )
+        )
         print(
             f"[collect] ckpt={ckpt_path} gen={gen_tag} sha={policy_ckpt_sha[:12]}... "
-            f"envs={args.num_envs} (boundary={boundary_env_count}, "
-            f"ratio={args.boundary_explore_ratio:.2f}) steps={args.num_steps} "
-            f"cap={args.capacity} push={'ON' if push_on else 'OFF'} "
+            f"envs={args.num_envs} mix={mix_spec} "
+            f"(nat={bucket_env_counts.get('natural', 0)}, mom={bucket_env_counts.get('momentum', 0)}, "
+            f"uni={bucket_env_counts.get('uniform', 0)}, bnd={bucket_env_counts.get('boundary', 0)}) "
+            f"steps={args.num_steps} cap={args.capacity} push={'ON' if push_on else 'OFF'} "
             f"(scale={eff_push_scale:.2f}, dv={push_dv_xy:.2f}) "
             f"step_scale={args.step_scale:.2f} retarget={args.retarget_prob:.2f} "
             f"noise={args.action_noise_std:.3f} contacts={'active' if has_contacts else 'missing'} "
@@ -1310,15 +1727,54 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
             mid_swing_count = int(buf.mid_valid[vidx].sum().item())
             retargeted_count = int(buf.retargeted_in_step[vidx].sum().item())
         else:
+            vidx = None
             feasible_count = fell_count = pushed_count = mid_swing_count = retargeted_count = 0
 
+        env_bucket_counts: dict[str, int] = dict(buf_stats.get("env_bucket_counts") or {})
+        env_bucket_feasible_rate: dict[str, float] = dict(
+            buf_stats.get("env_bucket_feasible_rate") or {}
+        )
+        env_bucket_fell_rate: dict[str, float] = dict(buf_stats.get("env_bucket_fell_rate") or {})
+        cmd_source_u1_counts: dict[str, int] = dict(buf_stats.get("cmd_source_u1_counts") or {})
+
+        if vidx is not None and hasattr(buf, "env_bucket") and (
+            not env_bucket_counts or not env_bucket_fell_rate
+        ):
+            eb_v = buf.env_bucket[vidx]
+            feas_v = buf.feasible[vidx].float()
+            fell_v = buf.fell[vidx].float()
+            for code in sorted(BUCKET_NAMES):
+                bname = BUCKET_NAMES[code]
+                bmask = eb_v == int(code)
+                bcnt = int(bmask.sum().item())
+                env_bucket_counts[bname] = bcnt
+                if bcnt > 0:
+                    env_bucket_feasible_rate[bname] = float(feas_v[bmask].mean().item())
+                    env_bucket_fell_rate[bname] = float(fell_v[bmask].mean().item())
+        if vidx is not None and hasattr(buf, "cmd_source_u1") and not cmd_source_u1_counts:
+            su1_v = buf.cmd_source_u1[vidx]
+            for code in sorted(SRC_NAMES):
+                cmd_source_u1_counts[SRC_NAMES[code]] = int((su1_v == int(code)).sum().item())
+
+        momentum_injected_t = getattr(cmd, "momentum_steps_injected", None)
+        uniform_injected_t = getattr(cmd, "uniform_steps_injected", None)
         boundary_injected_t = getattr(cmd, "boundary_steps_injected", None)
+        momentum_injected = (
+            int(momentum_injected_t.item()) if momentum_injected_t is not None else 0
+        )
+        uniform_injected = int(uniform_injected_t.item()) if uniform_injected_t is not None else 0
         boundary_injected = (
             int(boundary_injected_t.item()) if boundary_injected_t is not None else 0
         )
+        steps_injected_by_bucket = {
+            "momentum": momentum_injected,
+            "uniform": uniform_injected,
+            "boundary": boundary_injected,
+        }
 
         summary_stats: dict[str, Any] = {
             **buf_stats,
+            "collect_mix_spec": mix_spec,
             "valid_rows": n_valid,
             "feasible_count": feasible_count,
             "fell_count": fell_count,
@@ -1327,6 +1783,14 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
             "retargeted_count": retargeted_count,
             "boundary_env_count": boundary_env_count,
             "boundary_steps_injected": boundary_injected,
+            "momentum_steps_injected": momentum_injected,
+            "uniform_steps_injected": uniform_injected,
+            "bucket_env_counts": bucket_env_counts,
+            "steps_injected_by_bucket": steps_injected_by_bucket,
+            "env_bucket_counts": env_bucket_counts,
+            "env_bucket_feasible_rate": env_bucket_feasible_rate,
+            "env_bucket_fell_rate": env_bucket_fell_rate,
+            "cmd_source_u1_counts": cmd_source_u1_counts,
             "foot_contacts_active": has_contacts,
             "num_envs": int(args.num_envs),
             "num_steps": int(args.num_steps),
@@ -1347,7 +1811,9 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
             "step_scale": float(args.step_scale),
             "boundary_step_scale": float(args.boundary_step_scale),
             "retarget_prob": float(args.retarget_prob),
-            "boundary_explore_ratio": float(args.boundary_explore_ratio),
+            "collect_mix_spec": mix_spec,
+            "collect_mix": dataclasses.asdict(mix_cfg),
+            "boundary_explore_ratio": float(mix_cfg.boundary),
             "enable_push": push_on,
             "push_scale": eff_push_scale,
             "push_dv_xy": push_dv_xy,
@@ -1378,9 +1844,31 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         env.close()
 
     size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
+    bucket_lines: list[str] = []
+    for bname in ("natural", "momentum", "uniform", "boundary", "unknown"):
+        ecnt = bucket_env_counts.get(bname, 0)
+        rcnt = env_bucket_counts.get(bname, 0)
+        if ecnt > 0 or rcnt > 0:
+            fr_s = _fmt_float(env_bucket_feasible_rate.get(bname))
+            fl_s = _fmt_float(env_bucket_fell_rate.get(bname))
+            inj_s = (
+                f", injected={steps_injected_by_bucket[bname]}"
+                if bname in steps_injected_by_bucket
+                else ""
+            )
+            bucket_lines.append(
+                f"    {bname:10s}: envs={ecnt:4d}, rows={rcnt:7d}, "
+                f"feasible={fr_s}, fell={fl_s}{inj_s}"
+            )
+    src_summary = ", ".join(
+        f"{k}={v}" for k, v in cmd_source_u1_counts.items() if int(v) > 0
+    )
+    bucket_block = ("\n  buckets:\n" + "\n".join(bucket_lines)) if bucket_lines else ""
+    src_block = f"\n  cmd_source_u1     : {src_summary}" if src_summary else ""
     print(
         "\n[collect] Summary\n"
         f"  output            : {out_path} ({size_mb:.2f} MiB)\n"
+        f"  collect_mix       : {mix_spec}\n"
         f"  label_source      : {LABEL_SOURCE_REAL_SIM}\n"
         f"  policy_generation : {gen_tag}\n"
         f"  policy_ckpt_sha   : {policy_ckpt_sha}\n"
@@ -1395,7 +1883,8 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         f"  retargeted        : {retargeted_count} "
         f"({_fmt_float(summary_stats.get('retargeted_rate'))})\n"
         f"  contacts_valid    : {_fmt_float(summary_stats.get('contacts_valid_rate'))}\n"
-        f"  boundary_injected : {boundary_injected} (across {boundary_env_count} envs)\n"
+        f"  boundary_injected : {boundary_injected} (across {boundary_env_count} envs)"
+        f"{bucket_block}{src_block}\n"
         f"  elapsed_s         : {elapsed_total:.2f}s",
         flush=True,
     )
@@ -1420,11 +1909,13 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
     from supermimic.world_model.landability_trainer import (
         LandabilityTrainer,
         dataset_from_step_outcome_buffer,
+        parse_calib_buckets,
         split_train_val_dataset,
     )
 
     hidden_dims = _parse_int_tuple(args.hidden_dims, name="hidden-dims")
     margin_weights = _parse_float_tuple(args.margin_weights, name="margin-weights", expected_len=6)
+    calib_buckets = parse_calib_buckets(getattr(args, "calib_buckets", _DEFAULT_CALIB_BUCKETS))
     device = _resolve_device(args.device)
 
     data_paths = [Path(p) for p in args.data]
@@ -1487,7 +1978,8 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         f"gen={wrapper_meta['policy_generation'] or 'unspecified'} "
         f"hidden={hidden_dims} act={cfg.activation} epochs={cfg.epochs} "
         f"bs={cfg.batch_size} exclude_pushed={cfg.exclude_pushed} "
-        f"include_mid_swing={cfg.include_mid_swing} device={device}",
+        f"include_mid_swing={cfg.include_mid_swing} "
+        f"calib_buckets={','.join(calib_buckets)} device={device}",
         flush=True,
     )
 
@@ -1508,13 +2000,14 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         label_source=buf.label_source,
         thresholds=thresholds,
     )
-    trainer = LandabilityTrainer(model, cfg=cfg, device=device)
+    trainer = LandabilityTrainer(model, cfg=cfg, device=device, calib_buckets=calib_buckets)
     t0 = time.perf_counter()
     summary = trainer.fit(
         full_ds,
         thresholds=thresholds,
         fit_normalizer=True,
         verbose=bool(args.verbose),
+        calib_buckets=calib_buckets,
     )
     elapsed_s = time.perf_counter() - t0
 
@@ -1525,6 +2018,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
     model_cpu = model.to("cpu").eval()
     extra_meta = {
         "cfg": dataclasses.asdict(cfg),
+        "calib_buckets": list(calib_buckets),
         "source_paths": [str(p) for p in data_paths],
         "policy_generation": wrapper_meta["policy_generation"],
         "policy_ckpt_paths": wrapper_meta["policy_ckpt_paths"],
@@ -1623,6 +2117,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         f"policy_generation : {wrapper_meta['policy_generation'] or 'unspecified'}",
         f"source_files      : {', '.join(str(p) for p in data_paths)}",
         f"merged_step_rows  : {buf.size}",
+        f"calib_buckets     : {', '.join(calib_buckets)}",
         f"thresholds        : {json.dumps(thresholds.to_dict())}",
         f"best_epoch        : {summary.get('best_epoch')} / {cfg.epochs}",
         f"temperature       : {float(model_cpu.temperature.item()):.6f}",
@@ -1650,6 +2145,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         "policy_ckpt_sha": buf.policy_ckpt_sha,
         "policy_generation": wrapper_meta["policy_generation"],
         "source_paths": [str(p) for p in data_paths],
+        "calib_buckets": list(calib_buckets),
         "thresholds": thresholds.to_dict(),
         "cfg": dataclasses.asdict(cfg),
         "best_epoch": summary.get("best_epoch"),
@@ -1659,6 +2155,7 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
         "calibration": summary.get("calibration"),
         "train_metrics": summary.get("train_metrics"),
         "val_metrics": summary.get("val_metrics"),
+        "val_calib_metrics": summary.get("val_calib_metrics"),
         "val_all_metrics": summary.get("val_all_metrics"),
         "pushed_metrics": summary.get("pushed_metrics"),
         "gates": summary.get("gates"),
@@ -1681,12 +2178,16 @@ def run_train(args: argparse.Namespace) -> dict[str, Any]:
 def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     """Evaluate ``landability_ckpt.pt`` on real-sim ``.pt`` buffer(s) with provenance & gates."""
     _ensure_repo_src_on_path()
+    import torch
+
     from supermimic.world_model.landability import LandabilityHead
     from supermimic.world_model.landability_trainer import (
+        calib_bucket_mask,
         dataset_from_step_outcome_buffer,
         evaluate_landability,
         format_gate_report,
         load_and_merge_step_outcome_buffers,
+        parse_calib_buckets,
     )
 
     ckpt_path = Path(args.ckpt)
@@ -1697,6 +2198,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         if not p.is_file():
             raise FileNotFoundError(f"StepOutcomeBuffer dataset not found: {p}")
 
+    calib_buckets = parse_calib_buckets(getattr(args, "calib_buckets", _DEFAULT_CALIB_BUCKETS))
     device = _resolve_device(args.device)
     model = LandabilityHead.from_checkpoint(ckpt_path, map_location=device)
     meta = model.get_metadata()
@@ -1764,8 +2266,44 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
     pushed_m = buckets.get("pushed")
     has_unpushed = isinstance(unpushed_m, dict) and int(unpushed_m.get("count", 0)) > 0
     has_pushed = isinstance(pushed_m, dict) and int(pushed_m.get("count", 0)) > 0
-    primary_metrics = unpushed_m if has_unpushed else metrics
     pushed_for_gate = pushed_m if has_pushed else None
+
+    calib_fallback = False
+    if has_unpushed:
+        unpushed_mask = ~ds.pushed_in_step.detach().cpu().to(dtype=torch.bool)
+        calib_mask = unpushed_mask & calib_bucket_mask(ds.env_bucket, calib_buckets)
+        n_calib = int(calib_mask.sum().item())
+        n_unpushed = int(unpushed_mask.sum().item())
+        if n_calib == 0:
+            print(
+                f"[WARN] 0 unpushed rows match --calib-buckets={','.join(calib_buckets)}; "
+                "falling back to all unpushed rows for E1 gate.",
+                file=sys.stderr,
+                flush=True,
+            )
+            calib_fallback = True
+            primary_metrics = unpushed_m
+            primary_scope = "unpushed"
+        elif n_calib == n_unpushed:
+            primary_metrics = unpushed_m
+            primary_scope = "unpushed"
+        else:
+            calib_ds = ds.subset(calib_mask)
+            primary_metrics = evaluate_landability(
+                model,
+                calib_ds,
+                thresholds=eff_thresholds,
+                ece_num_bins=int(args.ece_num_bins),
+                high_risk_tilt_deg=float(args.high_risk_tilt_deg),
+                decision_threshold=float(args.decision_threshold),
+                batch_size=int(args.batch_size),
+                include_buckets=False,
+                device=device,
+            )
+            primary_scope = f"unpushed_calib({','.join(calib_buckets)})"
+    else:
+        primary_metrics = metrics
+        primary_scope = "all"
 
     cfg = _make_landability_cfg(
         ece_num_bins=int(args.ece_num_bins),
@@ -1779,18 +2317,21 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         primary_metrics,
         cfg,
         pushed_metrics=pushed_for_gate,
+        bucket_metrics=metrics,
+        calib_buckets=calib_buckets,
     )
 
     print(
         f"[eval] ckpt={ckpt_path} sha={ckpt_sha or '<empty>'} | "
         f"data={len(data_paths)} file(s) ({len(ds)} snapshots, sha={data_sha or '<empty>'}) | "
+        f"calib_buckets={','.join(calib_buckets)} | "
         f"temperature={float(model.temperature.item()):.6f} | "
         f"thresholds={json.dumps(eff_thresholds.to_dict())}",
         flush=True,
     )
     print("\nBucket Metrics:")
     print(_format_bucket_table(metrics))
-    print(f"\nExit Gate Report (primary={'unpushed' if has_unpushed else 'all'}):")
+    print(f"\nExit Gate Report (primary={primary_scope}):")
     print(gate_report_text, flush=True)
 
     payload = {
@@ -1801,9 +2342,12 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         "ckpt_policy_ckpt_sha": ckpt_sha,
         "data_policy_ckpt_sha": data_sha,
         "cross_policy_eval": ckpt_sha != data_sha,
+        "calib_buckets": list(calib_buckets),
+        "calib_fallback": calib_fallback,
         "thresholds": eff_thresholds.to_dict(),
         "temperature": float(model.temperature.item()),
-        "primary_scope": "unpushed" if has_unpushed else "all",
+        "primary_scope": primary_scope,
+        "calib_metrics": primary_metrics,
         "metrics": metrics,
         "pushed_metrics": pushed_for_gate,
         "gates": gates,
@@ -2090,10 +2634,22 @@ def _add_collect_args(
     parser.add_argument("--boundary-step-scale", type=float, default=_DEFAULT_BOUNDARY_STEP_SCALE, help="Step scale for boundary-exploration envs in [0, 1] (default 1.0).")
     parser.add_argument("--retarget-prob", type=float, default=_DEFAULT_RETARGET_PROB, help="Mid-swing retarget probability in [0, 0.5] (default 0.25).")
     parser.add_argument(
+        "--collect-mix",
+        type=str,
+        default=_DEFAULT_COLLECT_MIX,
+        help=(
+            "Per-env collection mix preset ('legacy' or 'v2') or custom ratios "
+            "(e.g. 'natural=0.4,momentum=0.25,uniform=0.2,boundary=0.15'; default 'legacy')."
+        ),
+    )
+    parser.add_argument(
         "--boundary-explore-ratio",
         type=float,
-        default=_DEFAULT_BOUNDARY_EXPLORE_RATIO,
-        help="Fraction of envs sampling extreme kinematically feasible boundary steps for real negative outcomes (default 0.20).",
+        default=None,
+        help=(
+            "Fraction of envs sampling extreme kinematically feasible boundary steps in "
+            "'legacy' mix (default 0.20; error if set to non-default with non-legacy --collect-mix)."
+        ),
     )
     parser.add_argument(
         "--enable-push",
@@ -2158,6 +2714,15 @@ def _add_train_args(
     mgrp.add_argument("--include-pushed-in-train", action="store_true", help="Include pushed_in_step rows in training split (default excludes them).")
     mgrp.add_argument("--no-mid-swing", action="store_true", help="Train/eval only on phi=0 step_start snapshots (exclude mid-swing snapshots).")
     mgrp.add_argument("--no-calibrate-temperature", action="store_true", help="Skip post-hoc validation temperature scaling.")
+    mgrp.add_argument(
+        "--calib-buckets",
+        type=str,
+        default=_DEFAULT_CALIB_BUCKETS,
+        help=(
+            "Comma-separated env buckets used for temperature calibration and primary E1 gate "
+            f"(default {_DEFAULT_CALIB_BUCKETS!r})."
+        ),
+    )
     mgrp.add_argument("--ece-num-bins", type=int, default=_DEFAULT_ECE_NUM_BINS, help=f"Number of ECE calibration bins (default {_DEFAULT_ECE_NUM_BINS}).")
     mgrp.add_argument("--decision-threshold", type=float, default=_DEFAULT_DECISION_THRESHOLD, help="Decision threshold on calibrated P(feasible) (default 0.5).")
     mgrp.add_argument("--high-risk-tilt-deg", type=float, default=_DEFAULT_HIGH_RISK_TILT_DEG, help="High-risk tilt cutoff [deg] for FPR gate (default 20.0).")
@@ -2206,6 +2771,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--data", nargs="+", required=True, help="One or more .pt StepOutcomeBuffer files.")
     p_ev.add_argument("--no-mid-swing", action="store_true", help="Exclude mid-swing snapshots during evaluation.")
     p_ev.add_argument("--exclude-pushed", action="store_true", help="Exclude pushed_in_step rows during evaluation.")
+    p_ev.add_argument(
+        "--calib-buckets",
+        type=str,
+        default=_DEFAULT_CALIB_BUCKETS,
+        help=(
+            "Comma-separated env buckets used for primary E1 gate on unpushed rows "
+            f"(default {_DEFAULT_CALIB_BUCKETS!r})."
+        ),
+    )
     p_ev.add_argument("--ece-num-bins", type=int, default=_DEFAULT_ECE_NUM_BINS, help=f"ECE bin count (default {_DEFAULT_ECE_NUM_BINS}).")
     p_ev.add_argument("--decision-threshold", type=float, default=_DEFAULT_DECISION_THRESHOLD, help="Decision threshold on calibrated P(feasible) (default 0.5).")
     p_ev.add_argument("--high-risk-tilt-deg", type=float, default=_DEFAULT_HIGH_RISK_TILT_DEG, help="High-risk tilt cutoff [deg] (default 20.0).")
