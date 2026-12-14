@@ -1334,6 +1334,10 @@ def build_live_footstep_env(
     num_envs: int,
     device: str,
     seed: int,
+    ego_clutter: bool = False,
+    domain_randomization: bool = False,
+    obs_noise: bool = False,
+    reset_noise: bool = False,
 ) -> Any:
     """Lazily build a live MuJoCo Warp ``footstep_walk`` ``ManagerBasedRlEnv``."""
     _ensure_repo_src_on_path()
@@ -1375,6 +1379,15 @@ def build_live_footstep_env(
             ),
         }
 
+    dr_kw: dict[str, Any] = {}
+    if domain_randomization:
+        dr_kw = {
+            "dr_kp_range": _opt_tuple2(ck_env.get("dr_kp_range", (0.85, 1.15))),
+            "dr_torso_mass_add": _opt_tuple2(ck_env.get("dr_torso_mass_add", (0.0, 1.8))),
+            "dr_action_delay_substeps": int(ck_env.get("dr_action_delay_substeps", 4)),
+            "dr_knee_effort_scale": _opt_tuple2(ck_env.get("dr_knee_effort_scale", None)),
+        }
+
     env_args = SuperMimicEnvCfgArgs(
         npz_files=[],
         num_envs=max(1, int(num_envs)),
@@ -1382,9 +1395,9 @@ def build_live_footstep_env(
         obs_history=obs_hist,
         episode_length_s=20.0,
         action_noise_std=0.0,
-        obs_noise=False,
-        reset_noise=False,
-        domain_randomization=False,
+        obs_noise=bool(obs_noise),
+        reset_noise=bool(reset_noise),
+        domain_randomization=bool(domain_randomization),
         replay_capacity=4,
         record_transitions=False,
         seed=int(seed),
@@ -1402,10 +1415,23 @@ def build_live_footstep_env(
         joint_vel_hinge_thr=float(ck_env.get("joint_vel_hinge_thr", 12.0)),
         unitree_hip_roll_effort=True,
         footstep_walk=True,
+        **dr_kw,
         **waist_kw,
     )
     env_args.footstep_walk_reward_cfg = make_default_footstep_walk_reward_cfg(env_args, locked_ids)
     env_cfg = make_env_cfg(env_args)
+    if ego_clutter:
+        from supermimic.envs.ego_clutter_generator import add_collision_slots
+
+        previous_editor = env_cfg.scene.spec_fn
+
+        def edit_spec(spec):
+            if previous_editor is not None:
+                previous_editor(spec)
+            add_collision_slots(spec)
+
+        env_cfg.scene.spec_fn = edit_spec
+        env_cfg.events.pop("random_velocity_impulse", None)
     configure_torch_backends()
     env = ManagerBasedRlEnv(env_cfg, device=device)
     if env_args.waist_roll_range is not None and not env_args.waist_roll_model_soft_limits:

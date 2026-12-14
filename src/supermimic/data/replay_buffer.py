@@ -69,7 +69,7 @@ class ReplayBuffer:
         self.footstep_walk = bool(footstep_walk)
         self.omni_walk = bool(omni_walk or free_walk or footstep_walk or xi_dim == 41)
         E, T = num_envs, capacity
-        f = lambda *shape: torch.zeros(E, T, *shape, device=self.device)  # noqa: E731
+        f = lambda *shape: torch.zeros(E, T, *shape, device=self.device)
         self.s = f(state_dim)
         self.a = f(act_dim)
         self.a_exec = f(act_dim)
@@ -86,6 +86,8 @@ class ReplayBuffer:
         self.ptr = torch.zeros(E, dtype=torch.long, device=self.device)
         self.ep_counter = torch.zeros(E, dtype=torch.long, device=self.device)
         self.total_rows = 0
+        self._window_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.pending_checks: list[dict] | None = None
         self._env_ar = torch.arange(E, device=self.device)
         self._has_ref_root = False
         self.contacts: torch.Tensor | None = None
@@ -132,6 +134,10 @@ class ReplayBuffer:
         contacts: torch.Tensor | None = None,
         term_base: torch.Tensor | None = None,
     ) -> None:
+        self._window_cache.clear()
+        if self.pending_checks is not None:
+            # Include terminal rows that will already have been reset by env.step().
+            self.pending_checks.append({"state": s, "action": a_exec, "reward": r, "xi": xi, "plan": extra_state})
         p = self.ptr[env_ids]
         self.s[env_ids, p] = s
         self.a[env_ids, p] = a
@@ -222,17 +228,28 @@ class ReplayBuffer:
         return ok
 
     @torch.no_grad()
-    def _sample_from_mask(self, mask: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def window_stats(self, k: int) -> torch.Tensor:
+        """Number of eligible starts and occupied rows. Reuse the mask until the next write."""
+        if k not in self._window_cache:
+            mask = self.window_mask(k)
+            self._window_cache[k] = (mask, torch.stack([mask.sum(), self.valid.sum()]))
+        return self._window_cache[k][1]
+
+    @torch.no_grad()
+    def _sample_from_mask(self, mask: torch.Tensor, n: int, *, count=None) -> tuple[torch.Tensor, torch.Tensor]:
         flat = mask.reshape(-1)
-        total = int(flat.sum().item())
-        if total == 0:
+        if int(flat.sum() if count is None else count) == 0:
             raise RuntimeError("replay buffer has no sampleable rows yet")
         idx = torch.multinomial(flat.float(), n, replacement=True)
         return idx // self.T, idx % self.T
 
     @torch.no_grad()
     def sample_windows(self, n: int, k: int, *, include_extra_state: bool = False) -> WindowBatch:
-        e, t = self._sample_from_mask(self.window_mask(k), n)
+        if k in self._window_cache:
+            mask, counts = self._window_cache[k]
+            e, t = self._sample_from_mask(mask, n, count=counts[0])
+        else:
+            e, t = self._sample_from_mask(self.window_mask(k), n)
         offs = torch.arange(k + 1, device=self.device)
         tt = (t[None, :] + offs[:, None]) % self.T  # (k+1, n)
         ee = e[None, :].expand(k + 1, n)

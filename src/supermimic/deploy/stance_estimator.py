@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -348,7 +348,7 @@ def _tilt_rot9_from_up(ux: float, uy: float, uz: float) -> tuple[float, ...]:
     else:
         r30, r31, r32 = 0.0, 0.0, 1.0
     yz_sq = r31 * r31 + r32 * r32
-    yz = math.sqrt(yz_sq if yz_sq > 1e-16 else 1e-16)
+    yz = math.sqrt(max(1e-16, yz_sq))
     inv_yz = 1.0 / yz
     return (
         yz, -(r30 * r31) * inv_yz, -(r30 * r32) * inv_yz,
@@ -1008,10 +1008,16 @@ def g1_leg_jacobian_np(
     return j_l, j_r
 
 
+_DEFAULT_GRAVITY_W = np.array([0.0, 0.0, -GRAVITY], dtype=np.float64)
+_DEFAULT_UNIT_QUAT = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+_DEFAULT_ZERO_GYRO = np.zeros(3, dtype=np.float64)
+_DEFAULT_REST_ACC = np.array([0.0, 0.0, GRAVITY], dtype=np.float64)
+
+
 def g1_leg_gravity_torque_np(
     q: np.ndarray,
     root_quat: np.ndarray | None = None,
-    gravity_w: np.ndarray = np.array([0.0, 0.0, -GRAVITY], dtype=np.float64),
+    gravity_w: np.ndarray = _DEFAULT_GRAVITY_W,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Exact ``(..., 6)`` gravitational joint torques ``(g_left, g_right)`` of the 12 leg links."""
     fk = g1_leg_fk_np(q, root_quat=root_quat)
@@ -1114,7 +1120,7 @@ class FootImuReading:
     t_rx: float | None = None
 
     @classmethod
-    def from_any(cls, obj: Any) -> "FootImuReading | None":
+    def from_any(cls, obj: Any) -> FootImuReading | None:
         if obj is None:
             return None
         if isinstance(obj, cls):
@@ -1212,6 +1218,9 @@ class StanceEstimate:
     com_pos_odom: np.ndarray         # (3,) CoM in local odometry frame
     com_vel_odom: np.ndarray         # (3,) CoM velocity in local odometry frame
     xi_dcm_odom: np.ndarray          # (2,) DCM capture point in local odometry frame
+    last_step_delta_xy: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
+    last_step_delta_yaw: float = 0.0
+    stance_switched: bool = False
 
 
 class _FootDorsalTracker:
@@ -1336,6 +1345,9 @@ class StanceStateEstimator:
 
         self._com_vel_in_stance: np.ndarray = np.zeros(3, dtype=np.float64)
         self._vel_initialized: bool = False
+        self._last_step_delta_xy: np.ndarray = np.zeros(2, dtype=np.float64)
+        self._last_step_delta_yaw: float = 0.0
+        self._pending_forced_switch: bool = False
         self._last_estimate: StanceEstimate | None = None
         for tracker in self._dorsal:
             tracker.reset()
@@ -1360,6 +1372,13 @@ class StanceStateEstimator:
     ) -> None:
         """Re-anchor local odometry and CoM velocity onto ``new_foot`` and reset yaw slip."""
         dpx, dpy, dpz = float(dp_old_to_new[0]), float(dp_old_to_new[1]), float(dp_old_to_new[2])
+        c_sl, s_sl = math.cos(self.dpsi_slip), math.sin(self.dpsi_slip)
+        self._last_step_delta_xy = np.array(
+            [c_sl * dpx - s_sl * dpy, s_sl * dpx + c_sl * dpy],
+            dtype=np.float64,
+        )
+        raw_delta_yaw = self.dpsi_slip + float(dpsi_old_to_new)
+        self._last_step_delta_yaw = math.atan2(math.sin(raw_delta_yaw), math.cos(raw_delta_yaw))
         raw_old = self.stance_yaw_odom + self.dpsi_slip
         eff_yaw_old = math.atan2(math.sin(raw_old), math.cos(raw_old))
         c_o, s_o = math.cos(eff_yaw_old), math.sin(eff_yaw_old)
@@ -1407,8 +1426,11 @@ class StanceStateEstimator:
                     float(self._last_estimate.swing_yaw_in_stance),
                 )
             else:
+                self._last_step_delta_xy = np.zeros(2, dtype=np.float64)
+                self._last_step_delta_yaw = 0.0
                 self.stance_foot = f_new
                 self.dpsi_slip = 0.0
+            self._pending_forced_switch = True
 
         if self._last_estimate is not None:
             prob = 1.0 / (1.0 + np.exp(-self._log_odds))
@@ -1419,6 +1441,10 @@ class StanceStateEstimator:
             self._last_estimate.stance_pos_odom = self.stance_pos_odom.copy()
             self._last_estimate.stance_yaw_odom = float(self.stance_yaw_odom)
             self._last_estimate.dpsi_slip = 0.0
+            if self._pending_forced_switch:
+                self._last_estimate.last_step_delta_xy = self._last_step_delta_xy.copy()
+                self._last_estimate.last_step_delta_yaw = float(self._last_step_delta_yaw)
+                self._last_estimate.stance_switched = True
 
     @property
     def omega_0(self) -> float:
@@ -1499,7 +1525,7 @@ class StanceStateEstimator:
         else:
             alpha = math.exp(-self.cfg.momentum_ko * dt)
             one_m_a = 1.0 - alpha
-            inv_dt = 1.0 / (dt if dt > 1e-5 else 1e-5)
+            inv_dt = 1.0 / (max(1e-05, dt))
             pm = self._prev_mom
             for i in range(12):
                 dmom_dt = (mom[i] - pm[i]) * inv_dt
@@ -1508,7 +1534,7 @@ class StanceStateEstimator:
 
         grf = np.empty((2, 3), dtype=np.float64)
         sing_rad = self.cfg.knee_singularity_rad
-        inv_sing = 1.0 / (sing_rad if sing_rad > 1e-4 else 1e-4)
+        inv_sing = 1.0 / (max(0.0001, sing_rad))
         reg_base = self.cfg.jacobian_reg_base
         reg_sing = self.cfg.jacobian_reg_sing
 
@@ -1576,9 +1602,9 @@ class StanceStateEstimator:
         q: np.ndarray,
         dq: np.ndarray,
         tau_est: np.ndarray | None = None,
-        quat_wxyz: np.ndarray = np.array([1.0, 0.0, 0.0, 0.0]),
-        gyro_b: np.ndarray = np.zeros(3),
-        acc_b: np.ndarray = np.array([0.0, 0.0, GRAVITY]),
+        quat_wxyz: np.ndarray = _DEFAULT_UNIT_QUAT,
+        gyro_b: np.ndarray = _DEFAULT_ZERO_GYRO,
+        acc_b: np.ndarray = _DEFAULT_REST_ACC,
         *,
         dt: float = 0.002,
         t_now: float | None = None,
@@ -1720,15 +1746,14 @@ class StanceStateEstimator:
         rt20, rt21, rt22 = rt[6], rt[7], rt[8]
         z_l = rt20 * p_l_b[0] + rt21 * p_l_b[1] + rt22 * p_l_b[2]
         z_r = rt20 * p_r_b[0] + rt21 * p_r_b[1] + rt22 * p_r_b[2]
-        z_min = z_l if z_l < z_r else z_r
+        z_min = min(z_r, z_l)
         rel_z = (z_l - z_min, z_r - z_min)
 
         pelvis_az = rt20 * ax_p + rt21 * ay_p + rt22 * az_p
         beta_paz = dt_eff / (0.04 + dt_eff)
         self._pelvis_acc_lp = (1.0 - beta_paz) * self._pelvis_acc_lp + beta_paz * pelvis_az
         pelvis_impact = pelvis_az - self._pelvis_acc_lp
-        if pelvis_impact < 0.0:
-            pelvis_impact = 0.0
+        pelvis_impact = max(pelvis_impact, 0.0)
 
         mode_idx = self._mode_to_index(mode)
 
@@ -1889,11 +1914,7 @@ class StanceStateEstimator:
         other_foot = FOOT_RIGHT if self.stance_foot == FOOT_LEFT else FOOT_LEFT
         should_switch = False
         if allow_stance_switch:
-            if mode_idx == MODE_DS_STOP and self.stance_foot != FOOT_LEFT and self._contact_state[FOOT_LEFT]:
-                should_switch = True
-            elif mode_idx == MODE_L_SWING and self.stance_foot != FOOT_RIGHT and self._contact_state[FOOT_RIGHT]:
-                should_switch = True
-            elif mode_idx == MODE_R_SWING and self.stance_foot != FOOT_LEFT and self._contact_state[FOOT_LEFT]:
+            if mode_idx == MODE_DS_STOP and self.stance_foot != FOOT_LEFT and self._contact_state[FOOT_LEFT] or mode_idx == MODE_L_SWING and self.stance_foot != FOOT_RIGHT and self._contact_state[FOOT_RIGHT] or mode_idx == MODE_R_SWING and self.stance_foot != FOOT_LEFT and self._contact_state[FOOT_LEFT]:
                 should_switch = True
             elif mode_idx is None:
                 # Autonomous contact-driven switch: new foot confirmed load+contact while old foot unloads.
@@ -1910,6 +1931,8 @@ class StanceStateEstimator:
         if should_switch:
             dp_old_to_new, dpsi_old_to_new, _, _ = _rel_in_foot_stance(self.stance_foot)
             self._apply_stance_switch_odom(other_foot, dp_old_to_new, dpsi_old_to_new)
+        switched_this_step = bool(should_switch or self._pending_forced_switch)
+        self._pending_forced_switch = False
 
         swing_pos_st, swing_yaw_st, swing_vel_st, rp_t = _rel_in_foot_stance(self.stance_foot)
         r_tilt_st = r_tilt_foot[self.stance_foot]
@@ -1942,7 +1965,7 @@ class StanceStateEstimator:
         awx = rp00 * ax_p + rp01 * ay_p + rp02 * az_p
         awy = rp10 * ax_p + rp11 * ay_p + rp12 * az_p
         awz = rp20 * ax_p + rp21 * ay_p + rp22 * az_p - GRAVITY
-        stance_conf = cp0 if cp0 > cp1 else cp1
+        stance_conf = max(cp1, cp0)
         if not self._vel_initialized:
             self._com_vel_in_stance = np.array([cvx_k, cvy_k, cvz_k], dtype=np.float64)
             self._vel_initialized = True
@@ -2037,6 +2060,9 @@ class StanceStateEstimator:
             com_pos_odom=com_pos_odom,
             com_vel_odom=com_vel_odom,
             xi_dcm_odom=xi_dcm_odom,
+            last_step_delta_xy=self._last_step_delta_xy.copy(),
+            last_step_delta_yaw=float(self._last_step_delta_yaw),
+            stance_switched=switched_this_step,
         )
         self._last_estimate = est
         return est

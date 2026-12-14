@@ -25,6 +25,7 @@ import contextlib
 import json
 import math
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Self
@@ -50,6 +51,7 @@ from supermimic.deploy.stance_estimator import (
     compensate_u1_slip,
     compute_static_leg_torque_np,
 )
+from supermimic.planner.ego_grid import sanitize_ego_intent_np
 from supermimic.planner.types import (
     G1_NOMINAL_STANCE_WIDTH,
     G1_V_SWING_MAX,
@@ -839,6 +841,7 @@ class FootstepGoalSource:
         name: str = "footstep_walk",
         use_hybrid_planner: bool = False,
         hybrid_sampler_npz: str | Path | None = None,
+        hybrid_teacher_npz: str | Path | None = None,
         hybrid_landability_npz: str | Path | None = None,
         hybrid_planner_cfg: Any | None = None,
         xi_contact_prior: np.ndarray | None = None,
@@ -871,11 +874,13 @@ class FootstepGoalSource:
         self.ds_dwell_min_s = float(max(0.0, ds_dwell_min_s))
 
         self.hybrid_sampler_npz = hybrid_sampler_npz
+        self.hybrid_teacher_npz = hybrid_teacher_npz
         self.hybrid_landability_npz = hybrid_landability_npz
         self.hybrid_planner_cfg = hybrid_planner_cfg
         self.use_hybrid_planner = bool(
             use_hybrid_planner
             or _is_valid_npz_arg(hybrid_sampler_npz)
+            or _is_valid_npz_arg(hybrid_teacher_npz)
             or _is_valid_npz_arg(hybrid_landability_npz)
             or hybrid_planner_cfg is not None
         )
@@ -928,6 +933,7 @@ class FootstepGoalSource:
             kwargs["use_sampler"] = False
         return HybridFootstepPlanner.from_npz(
             sampler_npz=sampler_arg,
+            teacher_npz=self.hybrid_teacher_npz if not force_no_sampler else None,
             landability_npz=land_arg,
             cfg=self.hybrid_planner_cfg,
             **kwargs,
@@ -1082,6 +1088,7 @@ class FootstepGoalSource:
         if not keep_goal:
             self._has_finite_goal = False
             self._has_path = False
+            self._ego_intent: np.ndarray | None = None
             self._scripted_queue = []
             self._external_g_step = None
             self._external_in_touchdown_frame = True
@@ -1092,6 +1099,8 @@ class FootstepGoalSource:
                 self._has_finite_goal: bool = False
             if not hasattr(self, "_has_path"):
                 self._has_path: bool = False
+            if not hasattr(self, "_ego_intent"):
+                self._ego_intent = None
             if not hasattr(self, "_scripted_queue"):
                 self._scripted_queue: list[FootstepTarget] = []
             if not hasattr(self, "_external_g_step"):
@@ -1111,6 +1120,8 @@ class FootstepGoalSource:
                         self.planner._last_stance_foot = None
                     if hasattr(self.planner, "_in_ds_stop"):
                         self.planner._in_ds_stop = False
+                if self._ego_intent is not None and hasattr(self.planner, "set_ego_intent"):
+                    self.planner.set_ego_intent(self._ego_intent)
 
     @staticmethod
     def _canonical_ds_stop_g_step(right_in_left_pos: np.ndarray | None = None, right_in_left_yaw: float = 0.0) -> np.ndarray:
@@ -1127,6 +1138,43 @@ class FootstepGoalSource:
     def _has_active_path(self) -> bool:
         return bool(self._has_path or (self.planner is not None and getattr(self.planner, "path", None) is not None))
 
+    @staticmethod
+    def _is_ego_intent_stop_or_idle(intent: np.ndarray) -> bool:
+        if float(intent[9]) >= 0.5:
+            return True
+        is_local_goal = float(intent[1]) > float(intent[0])
+        if not is_local_goal:
+            v_xy = math.hypot(float(intent[2]), float(intent[3]))
+            if v_xy < 0.05 and abs(float(intent[4])) < 0.05:
+                return True
+        return False
+
+    def _effective_ego_intent(self) -> np.ndarray | None:
+        if self._ego_intent is not None:
+            return self._ego_intent
+        if self.planner is not None:
+            return getattr(self.planner, "ego_intent", None)
+        return None
+
+    def _has_ego_intent(self) -> bool:
+        """True when ego-centric intent is active (or finishing a safe swing stop before ``MODE_DS_STOP``, §3.1(1))."""
+        eff = self._effective_ego_intent()
+        if eff is None:
+            return False
+        if self._is_ego_intent_stop_or_idle(eff):
+            # Stay in Standby only when ALREADY resting in MODE_DS_STOP; never cut to Standby mid-swing!
+            return not (
+                self.active_mode == MODE_DS_STOP
+                and self._pending_next_mode is None
+                and not self._ds_dwell_active
+            )
+        return True
+
+    @property
+    def ego_intent(self) -> np.ndarray | None:
+        eff = self._effective_ego_intent()
+        return None if eff is None else eff.copy()
+
     @property
     def last_estimate(self) -> StanceEstimate | None:
         return self.estimator.last_estimate
@@ -1137,7 +1185,12 @@ class FootstepGoalSource:
 
     @property
     def stopping(self) -> bool:
-        return bool(self._stop_requested or self._has_finite_goal or self._has_active_path())
+        eff_ego = self._effective_ego_intent()
+        ego_stopping = bool(
+            eff_ego is not None
+            and (self._is_ego_intent_stop_or_idle(eff_ego) or float(eff_ego[1]) > float(eff_ego[0]))
+        )
+        return bool(self._stop_requested or self._has_finite_goal or self._has_active_path() or ego_stopping)
 
     @property
     def stop_done(self) -> bool:
@@ -1145,9 +1198,15 @@ class FootstepGoalSource:
 
     @property
     def goal_reached(self) -> bool:
-        """True once an active finite goal or SE(2) path has converged to canonical ``MODE_DS_STOP``."""
+        """True once an active finite goal, LOCAL_GOAL ego intent, or SE(2) path has converged to ``MODE_DS_STOP``."""
+        eff_ego = self._effective_ego_intent()
+        has_ego_local_goal = bool(
+            eff_ego is not None
+            and float(eff_ego[1]) > float(eff_ego[0])
+            and float(eff_ego[9]) < 0.5
+        )
         return bool(
-            (self._has_finite_goal or self._has_active_path())
+            (self._has_finite_goal or self._has_active_path() or has_ego_local_goal)
             and not self._stop_requested
             and self.active_mode == MODE_DS_STOP
             and self._ds_hold_steps >= 1
@@ -1320,6 +1379,7 @@ class FootstepGoalSource:
         self._last_fk_step_delta = None
         self._has_finite_goal = True
         self._has_path = False
+        self._ego_intent = None
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
@@ -1342,6 +1402,7 @@ class FootstepGoalSource:
         self._last_fk_step_delta = None
         self._has_finite_goal = True
         self._has_path = False
+        self._ego_intent = None
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
@@ -1371,6 +1432,7 @@ class FootstepGoalSource:
         self._last_fk_step_delta = None
         self._has_finite_goal = True
         self._has_path = True
+        self._ego_intent = None
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
@@ -1387,9 +1449,10 @@ class FootstepGoalSource:
         return res
 
     def clear_path(self) -> None:
-        """Clear any active SE(2) path and return to standby ``MODE_DS_STOP``."""
+        """Clear any active SE(2) path or ego intent and return to standby ``MODE_DS_STOP``."""
         self._has_path = False
         self._has_finite_goal = False
+        self._ego_intent = None
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
@@ -1424,6 +1487,45 @@ class FootstepGoalSource:
         planner = self._ensure_planner()
         planner.set_obstacles(obstacles)
 
+    def set_local_obstacles(
+        self,
+        local_tubes: Sequence[DynamicObstacleTube],
+        p_td: Sequence[float] | np.ndarray | None = None,
+        psi_td: float | None = None,
+        t_now: float | None = None,
+    ) -> list[DynamicObstacleTube]:
+        """Transform ``F_stance_td`` obstacle tubes into planner odom frame with forward threat ranking (§4.3.2(4))."""
+        planner = self._ensure_path_planner()
+        p_use = self.estimator.stance_pos_odom if p_td is None else p_td
+        psi_use = float(self.estimator.stance_yaw_odom) if psi_td is None else float(psi_td)
+        t_use = float(self.t_now) if t_now is None else float(t_now)
+        return planner.set_local_obstacles(local_tubes, p_use, psi_use, t_use)
+
+    def set_ego_velocity_intent(
+        self,
+        ego_intent: Sequence[float] | np.ndarray | None,
+    ) -> np.ndarray | None:
+        """Set or clear the ``10-D`` ego-centric intent vector in ``F_stance`` (§3.1(1))."""
+        planner = self._ensure_path_planner()
+        if ego_intent is None:
+            self._ego_intent = None
+            if hasattr(planner, "set_ego_intent"):
+                planner.set_ego_intent(None)
+            return None
+        clean = sanitize_ego_intent_np(ego_intent)
+        self._ego_intent = clean
+        self._scripted_queue = []
+        self._external_g_step = None
+        self._has_finite_goal = False
+        self._has_path = False
+        self._stop_requested = False
+        self._stop_capture_planned = False
+        if not self._is_ego_intent_stop_or_idle(clean):
+            self._ds_hold_steps = 0
+        if hasattr(planner, "set_ego_intent"):
+            planner.set_ego_intent(clean)
+        return clean.copy()
+
     def set_footstep_queue(
         self,
         steps: list[FootstepTarget],
@@ -1435,6 +1537,7 @@ class FootstepGoalSource:
         self._external_g_step = None
         self._has_finite_goal = True
         self._has_path = False
+        self._ego_intent = None
         self._stop_requested = False
         self._stop_capture_planned = False
         self._ds_hold_steps = 0
@@ -1775,12 +1878,18 @@ class FootstepGoalSource:
         vis_valid: bool | None = None,
         fk_step_delta: tuple[np.ndarray, float] | None = None,
         obstacles: list[DynamicObstacleTube] | None = None,
+        local_obstacles: Sequence[DynamicObstacleTube] | None = None,
+        ego_intent: Sequence[float] | np.ndarray | None = None,
+        ego_perception_cb: Callable[[StanceEstimate, np.ndarray, float, float], Sequence[DynamicObstacleTube] | None]
+        | None = None,
         t_now: float | None = None,
         xi_contact_hat: np.ndarray | None = None,
     ) -> np.ndarray:
         """Advance estimator + footstep planner/queue and return canonical ``g_step (17,)`` fp32."""
         dt = float(self.cfg.control_dt)
         est_t_now = time.monotonic() if t_now is None else float(t_now)
+        if ego_intent is not None:
+            self.set_ego_velocity_intent(ego_intent)
         ext_g = g_step if g_step is not None else self._external_g_step
         q_arr = self.stand_joint_pos if q is None else np.asarray(q, dtype=np.float64)
         dq_arr = np.zeros(NUM_JOINTS, dtype=np.float64) if dq is None else np.asarray(dq, dtype=np.float64)
@@ -1864,6 +1973,7 @@ class FootstepGoalSource:
         if not advance or (
             not self._has_finite_goal
             and not self._has_active_path()
+            and not self._has_ego_intent()
             and not self._stop_requested
             and not self._scripted_queue
         ):
@@ -1958,6 +2068,11 @@ class FootstepGoalSource:
                 # Active double-support dwell (e.g. dynamic-obstacle yielding T_DS >= 0.15 s):
                 # emit canonical MODE_DS_STOP (never OOD swing e_mode + phi=1.0), keep stance foot anchored
                 # until dwell completes, and keep _ds_hold_steps = 0 so stop_done does not trigger mid-walk!
+                if ego_perception_cb is not None and getattr(self.planner, "teacher", None) is not None:
+                    ego_perception_cb(
+                        est, self.estimator.stance_pos_odom.copy(),
+                        float(self.estimator.stance_yaw_odom), self.t_now,
+                    )
                 self._ds_rem = max(0.0, self._ds_rem - dt)
                 self._ds_dwell_active = True
                 self.phi = 1.0
@@ -2001,7 +2116,28 @@ class FootstepGoalSource:
                 self._pending_next_mode = None
                 self._late_td_wait_s = 0.0
 
-        # Start walking from initial DS-stop if goal/queue/path is active and not yet finished
+        # Refresh optional ego-perception / local F_stance_td obstacle clusters before initial DS-stop exit & planning
+        local_obs_active: Sequence[DynamicObstacleTube] | None = local_obstacles
+        perception_st_foot = int(est.stance_foot)
+        if ego_perception_cb is not None:
+            cb_tubes = ego_perception_cb(
+                est,
+                self.estimator.stance_pos_odom.copy(),
+                float(self.estimator.stance_yaw_odom),
+                self.t_now,
+            )
+            if cb_tubes is not None:
+                local_obs_active = cb_tubes
+        if local_obs_active is not None:
+            self.set_local_obstacles(
+                local_obs_active,
+                self.estimator.stance_pos_odom,
+                float(self.estimator.stance_yaw_odom),
+                self.t_now,
+            )
+            obstacles = None
+
+        # Start walking from initial DS-stop if goal/queue/path/ego_intent is active and not yet finished
         if self.active_mode == MODE_DS_STOP and not self.stop_done:
             if self._scripted_queue:
                 self.active_mode = MODE_L_SWING if self._scripted_queue[0].foot == FOOT_LEFT else MODE_R_SWING
@@ -2046,6 +2182,20 @@ class FootstepGoalSource:
                             q_target_prev,
                         )
                     self._slip_at_planner_lock = est.dpsi_slip
+                    if ego_perception_cb is not None and int(est.stance_foot) != perception_st_foot:
+                        cb_tubes2 = ego_perception_cb(
+                            est,
+                            self.estimator.stance_pos_odom.copy(),
+                            float(self.estimator.stance_yaw_odom),
+                            self.t_now,
+                        )
+                        if cb_tubes2 is not None:
+                            self.set_local_obstacles(
+                                cb_tubes2,
+                                self.estimator.stance_pos_odom,
+                                float(self.estimator.stance_yaw_odom),
+                                self.t_now,
+                            )
 
         if self._stop_requested and not self._stop_capture_planned:
             self._scripted_queue = []
@@ -2157,7 +2307,7 @@ class FootstepGoalSource:
             "vis_obj_world": vis_obj_world,
             "vis_valid": vis_valid,
             "fk_step_delta": fk_delta_use,
-            "obstacles": obstacles,
+            "obstacles": None,
             "step_id": self.step_id,
             "ds_canonical_u2": True,
         }
@@ -2193,6 +2343,10 @@ class FootstepGoalSource:
                 active_u1_yaw=active_u1_yaw,
                 active_stop_1=active_stop_1,
                 active_t1_dur=active_t1_dur,
+            )
+        if getattr(planner, "teacher", None) is not None:
+            plan_kwargs["teacher_step_delta"] = np.array(
+                (*est.last_step_delta_xy, est.last_step_delta_yaw), dtype=np.float32
             )
         plan: FootstepPlan = planner.plan_step(
             self.active_mode,
@@ -2542,6 +2696,10 @@ class DeployCore:
         vis_obj_world: tuple[np.ndarray, float] | None = None,
         vis_valid: bool | None = None,
         obstacles: list[DynamicObstacleTube] | None = None,
+        local_obstacles: Sequence[DynamicObstacleTube] | None = None,
+        ego_intent: Sequence[float] | np.ndarray | None = None,
+        ego_perception_cb: Callable[[StanceEstimate, np.ndarray, float, float], Sequence[DynamicObstacleTube] | None]
+        | None = None,
         t_now: float | None = None,
         xi_contact_hat: np.ndarray | None = None,
     ) -> StepResult:
@@ -2572,6 +2730,9 @@ class DeployCore:
                 vis_obj_world=vis_obj_world,
                 vis_valid=vis_valid,
                 obstacles=obstacles,
+                local_obstacles=local_obstacles,
+                ego_intent=ego_intent,
+                ego_perception_cb=ego_perception_cb,
                 t_now=t_now,
                 xi_contact_hat=xi_use,
             )

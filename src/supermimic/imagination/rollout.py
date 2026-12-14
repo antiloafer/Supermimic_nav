@@ -51,6 +51,7 @@ from supermimic.kinematics.rotations import (
     quat_normalize,
 )
 from supermimic.policy.nets import Policy
+from supermimic.training.stability import StabilityCfg
 from supermimic.world_model.heads import (
     _FOOTSTEP_ERR_FN_PARAMS,
     AnalyticHeads,
@@ -59,6 +60,7 @@ from supermimic.world_model.heads import (
     anchor_relative_obs,
     flatten_history_term_major,
 )
+from supermimic.world_model.state_spec import _soft_clamp
 from supermimic.world_model.wm_trainer import reference_at
 from supermimic.world_model.world_model import WorldModel
 
@@ -85,6 +87,29 @@ class ImagRollout:
     reward_terms: dict  # mean of each reward term over the rollout (diagnostics)
     obs_hists: torch.Tensor | None = None  # (H, n, 1395) flattened policy obs histories when omni_walk=True
     xi_norms: torch.Tensor | None = None  # (H+1, n, 41) normalized per-step contexts when omni_walk=True
+
+    valid_mask: torch.Tensor | None = None  # (H, n), includes the transition crossing the cutoff
+    bootstrap_mask: torch.Tensor | None = None  # (H+1, n), exactly one True per trajectory
+    raw_actions: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
+    reward_components: torch.Tensor | None = None  # (H, n, terms)
+
+
+def soft_clamp_action(x: torch.Tensor, knee: float = 5.0, margin: float = 3.0) -> torch.Tensor:
+    """Preserve nonfinite outputs for the synchronized forward check, including infinities."""
+    return torch.where(torch.isfinite(x), _soft_clamp(x, knee, margin), x)
+
+
+def _advance(mask, new, old):
+    """Freeze completed rows without a gradient path back to their terminal state."""
+    return torch.where(mask.reshape((-1,) + (1,) * (new.ndim - 1)), new, old.detach())
+
+
+def _freeze_targets(active, nxt, cur):
+    return FootstepStepTargets(**{
+        k: _advance(active, v, getattr(cur, k)) if isinstance(v, torch.Tensor) else v
+        for k, v in vars(nxt).items()
+    })
 
 
 @dataclass
@@ -400,6 +425,7 @@ def imagine(
     imag_reward_min: float | None = None,
     td_miss_threshold: float = 0.30,
     body_contact_min_height: float = 0.12,
+    stability: StabilityCfg | None = None,
 ) -> ImagRollout:
     device = start.state.device
     n = start.state.shape[0]
@@ -565,10 +591,36 @@ def imagine(
             fn_amp = None
             phi_prev = None
 
+        stability = stability or StabilityCfg()
+        truncate = stability.enabled and stability.imag_truncate
+        clamp = stability.enabled and stability.imag_action_soft_clamp
+        active = torch.ones(n, dtype=torch.bool, device=device)
+        masks, raw_actions, logit_trace, components, styles = [], [], [], [], []
+        history = torch.stack(hist) if truncate else None
+        if truncate:
+            xi_current = xi_traj[0]
         for t in range(horizon):
-            obs_flat = flatten_history_term_major(torch.stack(hist, 0))
+            if truncate:
+                masks.append(active)
+                # Save the boundary state with its graph. Only feedback to the next step is detached.
+                s = _advance(active, s, s)
+                g_t = _advance(active, g_t, g_t)
+                a_prev = _advance(active, a_prev, a_prev)
+                a_prev_prev = _advance(active, a_prev_prev, a_prev_prev)
+                xi_next = _advance(active, xi_traj[t + 1], xi_current)
+                obs_flat = flatten_history_term_major(history)
+                obs_flat = _advance(active, obs_flat, obs_flat)
+            else:
+                xi_current, xi_next = xi_traj[t], xi_traj[t + 1]
+                obs_flat = flatten_history_term_major(torch.stack(hist, 0))
             obs_hists.append(obs_flat)
-            a = policy(obs_flat, g_t)
+            a_raw = policy(obs_flat, g_t)
+            if stability.enabled:
+                raw_actions.append(a_raw.detach())
+            a = soft_clamp_action(a_raw, stability.imag_action_knee, stability.imag_action_margin) if clamp else a_raw
+            if truncate:
+                a = torch.where(active[:, None], a, 0.0)
+                old_plan = plan
             if use_closed_loop:
                 if has_push and push_t_lo <= t < push_t_hi:
                     is_push_t = do_push & (t_push == t)
@@ -578,8 +630,8 @@ def imagine(
                             a,
                             a_prev,
                             a_prev_prev,
-                            xi_traj[t],
-                            xi_traj[t + 1],
+                            xi_current,
+                            xi_next,
                             plan,
                             dt_t,
                             step_scale_t,
@@ -595,8 +647,8 @@ def imagine(
                             a,
                             a_prev,
                             a_prev_prev,
-                            xi_traj[t],
-                            xi_traj[t + 1],
+                            xi_current,
+                            xi_next,
                             plan,
                             dt_t,
                             step_scale_t,
@@ -605,6 +657,8 @@ def imagine(
                     )
             else:
                 st_next = fs_targets.at(t + 1)
+                if truncate:
+                    st_next = _freeze_targets(active, st_next, st_cur)
                 want_push_t = has_push and (push_t_lo <= t < push_t_hi)
                 step_kw = {}
                 if want_push_t and isinstance(step_fn, ImagStep):
@@ -613,11 +667,11 @@ def imagine(
                     s,
                     a,
                     a_prev,
-                    xi_traj[t],
+                    xi_current,
                     a_prev_prev=a_prev_prev,
                     step_targets_t=st_cur,
                     step_targets_next=st_next,
-                    xi_next=xi_traj[t + 1],
+                    xi_next=xi_next,
                     **step_kw,
                 )
                 s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z_next = step_out[:8]
@@ -644,21 +698,51 @@ def imagine(
                         ankle_quat=ank_quat_t,
                     )
                 st_cur = st_next
+            if stability.enabled and stability.check_finite:
+                logit_trace.append(logits.detach())
+            if truncate:
+                if use_closed_loop:
+                    plan = {k: _advance(active, v, old_plan[k]) for k, v in plan.items()}
+                s_next = _advance(active, s_next, s)
+                g_next = _advance(active, g_next, g_t)
+                e_sp = _advance(active, e_sp, e_step_privs[-1])
+                xi_current = xi_next
             if use_amp:
                 phi_next = fn_amp(s_next, ankle_z_next, q0)
                 r_amp = (wm.spec.dt * float(w_amp)) * amp_disc.reward(phi_prev, phi_next)
+                if truncate:
+                    r_amp = torch.where(active, r_amp, 0.0)
+                    phi_next = _advance(active, phi_next, phi_prev)
                 r = r + r_amp
                 amp_sum = amp_sum + r_amp.detach().mean()
+                if truncate:
+                    styles.append(r_amp.detach())
                 phi_prev = phi_next
             d = torch.sigmoid(logits)
-            c = c * (1.0 - d)
-            term_sum += term_vec.detach().mean(-1)
+            if truncate:
+                r = torch.where(active, r, 0.0)
+                d = torch.where(active, d, 0.0)
+                c = _advance(active, c * (1.0 - d), c)
+            else:
+                c = c * (1.0 - d)
+            if stability.enabled:
+                components.append(term_vec.detach().T)
+            else:
+                term_sum += term_vec.detach().mean(-1)
 
             if use_imu:
-                obs_clean, g_est = imu_obs(obs_clean, s_next, g_est)
-            hist = hist[1:] + [add_noise(obs_clean)]
-            a_prev_prev = a_prev
-            a_prev = a
+                obs_clean, g_new = imu_obs(obs_clean, s_next, g_est)
+                g_est = _advance(active, g_new, g_est) if truncate else g_new
+            if truncate:
+                shifted = torch.cat((history[1:], add_noise(obs_clean)[None]), dim=0)
+                history = torch.where(active[None, :, None], shifted, history.detach())
+                a_prev_prev = _advance(active, a_prev, a_prev_prev)
+                a_prev = _advance(active, a, a_prev)
+                active = active & (c.detach() >= stability.imag_survival_cutoff)
+            else:
+                hist = hist[1:] + [add_noise(obs_clean)]
+                a_prev_prev = a_prev
+                a_prev = a
             s = s_next
             g_t = g_next
             states.append(s)
@@ -669,9 +753,23 @@ def imagine(
             goals_list.append(g_t)
             e_step_privs.append(e_sp)
 
-        frames_out = start.frame[None, :] + torch.arange(horizon + 1, device=device)[:, None]
+        valid = bootstrap = None
+        times = torch.arange(horizon + 1, device=device)[:, None]
+        if truncate:
+            valid = torch.stack(masks)
+            lengths = valid.sum(0)
+            bootstrap = times == lengths
+            times = torch.minimum(times, lengths)
+            xi_norms_all = xi_norms_all[times, torch.arange(n, device=device)]
+        frames_out = start.frame[None, :] + times
+        reward_components = torch.stack(components) if components else None
+        if reward_components is not None:
+            term_sum = reward_components.mean(1).sum(0)
         rew_terms = {k: float(v / horizon) for k, v in zip(FOOTSTEP_WALK_REWARD_TERM_NAMES, term_sum.tolist())}
         rew_terms["amp_style"] = float(amp_sum.item() / horizon)
+        if truncate:
+            style = torch.stack(styles) if styles else torch.zeros_like(valid, dtype=s.dtype)
+            reward_components = torch.cat([reward_components, style[..., None]], dim=-1)
         return ImagRollout(
             states=torch.stack(states),
             actions=torch.stack(actions),
@@ -684,6 +782,11 @@ def imagine(
             reward_terms=rew_terms,
             obs_hists=torch.stack(obs_hists),
             xi_norms=xi_norms_all,
+            valid_mask=valid,
+            bootstrap_mask=bootstrap,
+            raw_actions=torch.stack(raw_actions) if raw_actions else None,
+            logits=torch.stack(logit_trace) if logit_trace else None,
+            reward_components=reward_components,
         )
 
     if is_free:

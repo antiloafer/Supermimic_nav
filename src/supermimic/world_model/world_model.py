@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from supermimic.kinematics.rotations import quat_apply, quat_normalize
 from supermimic.world_model.dynamics import MLP, DynamicsMLP
@@ -220,6 +220,8 @@ class WorldModel(nn.Module):
         a_exec_prev: torch.Tensor | None = None,
         contacts: torch.Tensor | None = None,
         term_target: torch.Tensor | None = None,
+        trace: dict | None = None,
+        eager: bool = False,
     ):
         """k-step autoregressive loss.
 
@@ -240,7 +242,7 @@ class WorldModel(nn.Module):
         err_last = None
         acc_num = 0.0
         base = self._loss_step_omni if self.cfg.omni_walk else self._loss_step
-        step_fn = getattr(self, "_loss_step_fn", None) or base
+        step_fn = base if eager else getattr(self, "_loss_step_fn", None) or base
         zero_a = torch.zeros_like(a_exec[0]) if self.cfg.omni_walk and a_exec_prev is None else None
         use_fk_loss = self.cfg.fk_foot_loss_weight > 0.0
         use_contact = self.contact_head is not None
@@ -255,6 +257,9 @@ class WorldModel(nn.Module):
                 s, sq, bce, logits = step_fn(s, a_exec[j], ap, xi_j, states[j + 1], t_tgt[j], refs[j].root_pos_w, refs[j].root_quat_w)
             else:
                 s, sq, bce, logits = step_fn(s, a_exec[j], xi_j, states[j + 1], t_tgt[j], refs[j].root_pos_w, refs[j].root_quat_w)
+            if trace is not None:
+                trace.setdefault("predictions", []).append(s.detach())
+                trace.setdefault("logits", []).append(logits.detach())
             if pred_states is not None:
                 pred_states.append(s)
             total_state = total_state + sq.sum(-1).mean()
@@ -269,7 +274,7 @@ class WorldModel(nn.Module):
         if need_fk:
             assert pred_states is not None
             kn = k * n
-            fk_fn = getattr(self, "_sole_fk_fn", None) or self._sole_kinematics_from_state
+            fk_fn = (None if eager else getattr(self, "_sole_fk_fn", None)) or self._sole_kinematics_from_state
             s_pred_all = torch.stack(pred_states, dim=0)  # (k, n, 71)
             true_pos = true_vel = true_cos = true_sin = None
             if use_fk_loss or (use_contact and contacts is None):

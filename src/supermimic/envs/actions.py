@@ -71,7 +71,9 @@ class NoisyJointPositionAction(JointPositionAction):
                 self._processed_actions, min=self._clip[:, :, 0], max=self._clip[:, :, 1]
             )
         if self.delay_max > 0:  # no stale set-point from the previous episode: a fresh env starts on its first action
-            self._prev_processed[self._fresh] = self._processed_actions[self._fresh]
+            self._prev_processed = torch.where(
+                self._fresh.unsqueeze(-1), self._processed_actions, self._prev_processed
+            )
             self._fresh[:] = False
 
     def apply_actions(self) -> None:

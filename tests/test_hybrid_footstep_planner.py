@@ -82,6 +82,7 @@ from supermimic.planner import (
     HYBRID_TIER_CAPTURE_STOP,
     HYBRID_TIER_CLOSING_SNAP,
     HYBRID_TIER_DS_STOP,
+    HYBRID_TIER_HOLD_STEP,
     HYBRID_TIER_SAMPLER_QP,
     MODE_DS_STOP,
     MODE_LEFT_SWING,
@@ -534,6 +535,7 @@ def test_planner_exports_and_tier1_sampler_qp_real_artifacts() -> None:
         "HYBRID_TIER_CAPTURE_STOP",
         "HYBRID_TIER_CLOSING_SNAP",
         "HYBRID_TIER_DS_STOP",
+        "HYBRID_TIER_HOLD_STEP",
         "HYBRID_TIER_SAMPLER_QP",
         "HybridFootstepPlanner",
         "HybridPlanDiagnostics",
@@ -551,6 +553,7 @@ def test_planner_exports_and_tier1_sampler_qp_real_artifacts() -> None:
         HYBRID_TIER_DS_STOP,
         HYBRID_TIER_CLOSING_SNAP,
         HYBRID_TIER_CACHED_QP,
+        HYBRID_TIER_HOLD_STEP,
     }
     assert SAMPLER_M3_NPZ.is_file(), f"Missing frozen M3 sampler: {SAMPLER_M3_NPZ}"
     assert LANDABILITY_NPZ.is_file(), f"Missing frozen M1 landability: {LANDABILITY_NPZ}"

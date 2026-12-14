@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
 from supermimic.data.replay_buffer import ReplayBuffer
 from supermimic.envs.mdp.motion_library import MotionLibrary
 from supermimic.imagination.objective import gae_targets, policy_objective
 from supermimic.imagination.rollout import ImagRollout, imagine
 from supermimic.policy.nets import Critic, Policy
-from supermimic.training.distributed import allreduce_grads
+from supermimic.training.distributed import (
+    nonfinite_flag,
+    reduce_tensor,
+    safe_optimizer_step,
+    world_size,
+)
+from supermimic.training.stability import StabilityCfg, StabilityGuard, named_tensors, rng_state
 from supermimic.world_model.world_model import WorldModel
 
 
@@ -113,8 +119,12 @@ class PolicyTrainer:
         goal_rollout_fn: Callable | None = None,
         default_joint_pos: torch.Tensor | None = None,
         amp_disc: torch.nn.Module | None = None,
+        guard: StabilityGuard | None = None,
     ):
         self.wm, self.policy, self.critic, self.lib, self.cfg = wm, policy, critic, lib, cfg
+        self.guard = guard
+        if cfg.footstep_walk and guard is None:
+            self.guard = StabilityGuard(StabilityCfg(), next(policy.parameters()).device)
         self.goal_rollout_fn = goal_rollout_fn
         self.amp_disc = amp_disc
         self.w_amp: float = 1.0 if ((cfg.free_walk or cfg.footstep_walk) and amp_disc is not None) else 0.0
@@ -217,15 +227,96 @@ class PolicyTrainer:
             else:
                 self.sync_target_critic()
 
-    def _critic_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    def _critic_loss(self, pred, target, mask=None, count=None):
+        reduction = "mean" if mask is None else "none"
         if self.cfg.critic_loss_type == "smooth_l1":
-            return F.smooth_l1_loss(pred, target, beta=float(self.cfg.critic_smooth_l1_beta))
-        return F.mse_loss(pred, target)
+            loss = F.smooth_l1_loss(pred, target, beta=float(self.cfg.critic_smooth_l1_beta), reduction=reduction)
+        else:
+            loss = F.mse_loss(pred, target, reduction=reduction)
+        if mask is None:
+            return loss
+        # allreduce_grads averages ranks. Scale the local sum by W / global valid count.
+        return torch.where(mask, loss, 0.0).sum() * (world_size() / max(count, 1))
 
     def _critic_inputs(self, ro: ImagRollout):
         H1, n, _ = ro.states.shape
         feat = self.wm.spec.canonical(ro.states.reshape(H1 * n, -1)).reshape(H1, n, -1)
         return feat, ro.goals, ro.e_root
+
+    def _actor_forward(self, start, xi_norm, imu, step_fn, critic_only, *, diagnostic=False):
+        cfg = self.cfg
+        ro = imagine(
+            self.wm,
+            self.policy,
+            self.lib,
+            start,
+            cfg.horizon,
+            cfg.future_frames,
+            obs_noise=cfg.obs_noise,
+            step_fn=step_fn,
+            stability=self.guard.cfg if self.guard else None,
+            anchor_obs=cfg.anchor_obs,
+            imu=imu,
+            omni_walk=cfg.omni_walk,
+            free_walk=cfg.free_walk,
+            footstep_walk=cfg.footstep_walk,
+            goal_rollout_fn=self.goal_rollout_fn,
+            split_mu_prob=cfg.split_mu_prob,
+            ema_alpha=cfg.ema_vel_alpha,
+            default_joint_pos=self.q0,
+            stand_pelvis_z=cfg.stand_pelvis_z,
+            amp_disc=self.amp_disc,
+            w_amp=self.w_amp,
+            imag_push_prob=self.imag_push_prob,
+            push_scale=self.push_scale,
+            push_dv_xy_max=cfg.push_dv_xy_max,
+            push_dw_max=cfg.push_dw_max,
+            step_scale=self.step_scale,
+            retarget_prob=self.retarget_prob,
+            imag_reward_min=cfg.imag_reward_min,
+            td_miss_threshold=cfg.footstep_td_miss_threshold,
+            body_contact_min_height=cfg.footstep_body_contact_min_height,
+        )
+        feat, goals, e_root = self._critic_inputs(ro)
+        terminal = None
+        if cfg.use_critic:
+            xi = ro.xi_norms
+            if ro.bootstrap_mask is None:
+                terminal = self._value_net()(feat[-1], goals[-1], xi[-1] if xi is not None else xi_norm, e_root[-1])
+            else:
+                t = ro.bootstrap_mask.long().argmax(0)
+                n = torch.arange(t.numel(), device=t.device)
+                terminal = self._value_net()(feat[t, n], goals[t, n], xi[t, n], e_root[t, n])
+        J = policy_objective(ro, terminal, cfg.gamma)
+        loss = -J / cfg.horizon
+        aux_loss = None
+        if (
+            not critic_only and (cfg.omni_walk or cfg.free_walk or cfg.footstep_walk)
+            and cfg.aux_contact_weight > 0.0 and ro.obs_hists is not None and ro.xi_norms is not None
+        ):
+            H, n, _ = ro.obs_hists.shape
+            pred = self.policy.predict_contact_xi(ro.obs_hists.detach().reshape(H * n, -1))
+            target = ro.xi_norms[:-1, :, :6].detach().reshape(H * n, 6)
+            if ro.valid_mask is None:
+                aux_loss = F.mse_loss(pred, target)
+            else:
+                mse = (pred - target).square().mean(-1).reshape(H, n)
+                count = ro.valid_mask.sum()
+                if not diagnostic:
+                    count = reduce_tensor(count)
+                aux_loss = torch.where(ro.valid_mask, mse, 0.0).sum() * world_size() / count.clamp_min(1)
+            loss = loss + cfg.aux_contact_weight * aux_loss
+        return ro, feat, goals, e_root, J, loss, aux_loss
+
+    def _diagnose(self, start, xi_norm, imu, critic_only):
+        # Isolated eager step cache. Never invoke distributed collectives during replay.
+        step = copy.copy(self.step_fn)
+        step.compile_mode = None
+        step._cl_step_cache = {}
+        step._fn = step._step_footstep_walk
+        ro, _, _, _, _, loss, _ = self._actor_forward(start, xi_norm, imu, step, critic_only, diagnostic=True)
+        grads = None if critic_only else torch.autograd.grad(loss, tuple(self.policy.parameters()), allow_unused=True)
+        return {"rollout": ro, "loss": loss, "gradients": grads}
 
     def update(self, buffer: ReplayBuffer, xi_norm_fn=None, *, critic_only: bool = False) -> dict[str, float]:
         cfg = self.cfg
@@ -249,103 +340,29 @@ class PolicyTrainer:
                 from supermimic.envs.imu_model import ImuImagCfg
 
                 imu = ImuImagCfg(cfg.imu_sat_prob, cfg.imu_gyro_limit, cfg.imu_accel_k_max, cfg.imu_init_tilt_deg)
-            aux_loss = None
+            guard = self.guard
+            checked = guard is not None and guard.check_finite
+            replay = None
+            if checked and cfg.compile and not guard.dumped:
+                replay = (rng_state(start.state.device), lambda: self._diagnose(start, xi_norm, imu, critic_only))
+            with torch.set_grad_enabled(not critic_only):
+                ro, feat, goals, e_root, J, loss, aux_loss = self._actor_forward(
+                    start, xi_norm, imu, self.step_fn, critic_only,
+                )
             if critic_only:
-                with torch.no_grad():
-                    ro = imagine(
-                        self.wm,
-                        self.policy,
-                        self.lib,
-                        start,
-                        cfg.horizon,
-                        cfg.future_frames,
-                        obs_noise=cfg.obs_noise,
-                        step_fn=self.step_fn,
-                        anchor_obs=cfg.anchor_obs,
-                        imu=imu,
-                        omni_walk=cfg.omni_walk,
-                        free_walk=cfg.free_walk,
-                        footstep_walk=cfg.footstep_walk,
-                        goal_rollout_fn=self.goal_rollout_fn,
-                        split_mu_prob=cfg.split_mu_prob,
-                        ema_alpha=cfg.ema_vel_alpha,
-                        default_joint_pos=self.q0,
-                        stand_pelvis_z=cfg.stand_pelvis_z,
-                        amp_disc=self.amp_disc,
-                        w_amp=self.w_amp,
-                        imag_push_prob=self.imag_push_prob,
-                        push_scale=self.push_scale,
-                        push_dv_xy_max=cfg.push_dv_xy_max,
-                        push_dw_max=cfg.push_dw_max,
-                        step_scale=self.step_scale,
-                        retarget_prob=self.retarget_prob,
-                        imag_reward_min=cfg.imag_reward_min,
-                        td_miss_threshold=cfg.footstep_td_miss_threshold,
-                        body_contact_min_height=cfg.footstep_body_contact_min_height,
-                    )
-                    feat, goals, e_root = self._critic_inputs(ro)
-                    xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
-                    v_H = vnet(feat[-1], goals[-1], xi_H, e_root[-1]) if cfg.use_critic else None
-                    J = policy_objective(ro, v_H, cfg.gamma)
+                if checked:
+                    guard.check("critic_rollout", {"rollout": ro, "loss": loss}, batch=start)
                 gn = 0.0
             else:
-                ro = imagine(
-                    self.wm,
-                    self.policy,
-                    self.lib,
-                    start,
-                    cfg.horizon,
-                    cfg.future_frames,
-                    obs_noise=cfg.obs_noise,
-                    step_fn=self.step_fn,
-                    anchor_obs=cfg.anchor_obs,
-                    imu=imu,
-                    omni_walk=cfg.omni_walk,
-                    free_walk=cfg.free_walk,
-                    footstep_walk=cfg.footstep_walk,
-                    goal_rollout_fn=self.goal_rollout_fn,
-                    split_mu_prob=cfg.split_mu_prob,
-                    ema_alpha=cfg.ema_vel_alpha,
-                    default_joint_pos=self.q0,
-                    stand_pelvis_z=cfg.stand_pelvis_z,
-                    amp_disc=self.amp_disc,
-                    w_amp=self.w_amp,
-                    imag_push_prob=self.imag_push_prob,
-                    push_scale=self.push_scale,
-                    push_dv_xy_max=cfg.push_dv_xy_max,
-                    push_dw_max=cfg.push_dw_max,
-                    step_scale=self.step_scale,
-                    retarget_prob=self.retarget_prob,
-                    imag_reward_min=cfg.imag_reward_min,
-                    td_miss_threshold=cfg.footstep_td_miss_threshold,
-                    body_contact_min_height=cfg.footstep_body_contact_min_height,
+                bad = nonfinite_flag((x for _, x in named_tensors(ro)), loss.device) if checked else None
+                gn = safe_optimizer_step(
+                    loss, self.policy, self.opt, cfg.grad_clip_norm, clip_value=cfg.grad_clip_value,
+                    guard=guard, name="actor", batch=start, outputs=ro, extra_bad=bad, replay=replay,
                 )
-                feat, goals, e_root = self._critic_inputs(ro)
-                xi_H = ro.xi_norms[-1] if ro.xi_norms is not None else xi_norm
-                if cfg.use_critic:
-                    v_H = vnet(feat[-1], goals[-1], xi_H, e_root[-1])
-                else:
-                    v_H = None
-                J = policy_objective(ro, v_H, cfg.gamma)
-                loss = -J / cfg.horizon
-                if (
-                    (cfg.omni_walk or cfg.free_walk or cfg.footstep_walk)
-                    and cfg.aux_contact_weight > 0.0
-                    and ro.obs_hists is not None
-                    and ro.xi_norms is not None
-                ):
-                    H, n, _ = ro.obs_hists.shape
-                    pred_xi6 = self.policy.predict_contact_xi(ro.obs_hists.detach().reshape(H * n, -1))
-                    target_xi6 = ro.xi_norms[:-1, :, :6].detach().reshape(H * n, 6)
-                    aux_loss = F.mse_loss(pred_xi6, target_xi6)
-                    loss = loss + cfg.aux_contact_weight * aux_loss
-
-                self.opt.zero_grad(set_to_none=True)
-                loss.backward()
-                allreduce_grads(self.policy)
-                gn = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.grad_clip_norm)
-                torch.nn.utils.clip_grad_value_(self.policy.parameters(), cfg.grad_clip_value)
-                self.opt.step()
+                if gn is None:
+                    return {}
+            if guard is not None and ro.raw_actions is not None:
+                guard.actions(ro.raw_actions, ro.actions, ro.valid_mask, ro.survival)
         finally:
             self.wm.requires_grad_(True)
             self.critic.requires_grad_(True)
@@ -369,6 +386,18 @@ class PolicyTrainer:
         for k, v in ro.reward_terms.items():
             metrics[f"imag_r/{k}"] = v
 
+        if ro.valid_mask is not None:
+            with torch.no_grad():
+                valid = ro.valid_mask
+                # Preserve the original fixed-horizon metrics; log valid-only means separately.
+                terms = torch.cat((ro.rewards[..., None], ro.reward_components), dim=-1)
+                sums = torch.where(valid[..., None], terms, 0.0).sum((0, 1))
+                counts = reduce_tensor(torch.cat([valid.sum().view(1), sums]))
+                averages = (counts[1:] / counts[0].clamp_min(1)).tolist()
+                metrics["imag_reward_valid_mean"] = averages[0]
+                for key, value in zip(ro.reward_terms, averages[1:]):
+                    metrics[f"imag_r_valid/{key}"] = value
+
         # ---- critic: fit to GAE targets of this rollout (targets fixed via EMA target critic when enabled) ---
         if cfg.use_critic:
             with torch.no_grad():
@@ -381,7 +410,7 @@ class PolicyTrainer:
                     xi_rep.reshape(H1 * n, -1),
                     e_root_d.reshape(H1 * n, -1),
                 ).reshape(H1, n)
-                targets = gae_targets(ro.rewards.detach(), ro.dhat[1:].detach(), values, cfg.gamma, cfg.gae_lambda)
+                targets = gae_targets(ro.rewards.detach(), ro.dhat[1:].detach(), values, cfg.gamma, cfg.gae_lambda, ro.valid_mask)
                 X_feat = feat_d[:-1].reshape(-1, feat_d.shape[-1])
                 X_goal = goals_d[:-1].reshape(-1, goals_d.shape[-1])
                 X_xi = xi_rep[:-1].reshape(-1, xi_rep.shape[-1])
@@ -394,26 +423,46 @@ class PolicyTrainer:
             last_v1_mean: torch.Tensor | None = None
             last_v2_mean: torch.Tensor | None = None
             last_twin_gap: torch.Tensor | None = None
-            for _ in range(cfg.critic_epochs):
+            valid_flat = ro.valid_mask.flatten() if ro.valid_mask is not None else None
+            if checked:
+                guard.check("critic_targets", {"values": values, "targets": targets}, batch=start)
+            for epoch in range(cfg.critic_epochs):
                 perm = torch.randperm(N, device=Y.device)
+                if valid_flat is not None:
+                    # One collective for the entire epoch, including empty local minibatches.
+                    batches = perm.tensor_split(cfg.critic_minibatches)
+                    masks = valid_flat[perm].tensor_split(cfg.critic_minibatches)
+                    counts = reduce_tensor(torch.stack([m.sum() for m in masks])).tolist()
                 for i in range(cfg.critic_minibatches):
-                    idx = perm[i * mb : (i + 1) * mb]
+                    mask = count = None
+                    if valid_flat is not None:
+                        idx, mask, count = batches[i], masks[i], counts[i]
+                        if count == 0:
+                            continue
+                    else:
+                        idx = perm[i * mb : (i + 1) * mb]
                     y_mb = Y[idx]
                     if is_twin:
                         v1, v2 = self.critic.forward_both(X_feat[idx], X_goal[idx], X_xi[idx], X_er[idx])
-                        closs = 0.5 * (self._critic_loss(v1, y_mb) + self._critic_loss(v2, y_mb))
+                        closs = 0.5 * (self._critic_loss(v1, y_mb, mask, count) + self._critic_loss(v2, y_mb, mask, count))
+                    else:
+                        pred = self.critic(X_feat[idx], X_goal[idx], X_xi[idx], X_er[idx])
+                        closs = self._critic_loss(pred, y_mb, mask, count)
+                    norm = safe_optimizer_step(
+                        closs, self.critic, self.critic_opt, cfg.critic_grad_clip,
+                        guard=guard, name="critic", minibatch=epoch * cfg.critic_minibatches + i,
+                        batch={"start": start, "indices": idx, "targets": y_mb, "rollout": ro},
+                        outputs=(v1, v2) if is_twin else pred,
+                    )
+                    if norm is None:
+                        continue
+                    if is_twin:
                         last_v1_mean = v1.detach().mean()
                         last_v2_mean = v2.detach().mean()
                         last_twin_gap = (v1.detach() - v2.detach()).abs().mean()
-                    else:
-                        pred = self.critic(X_feat[idx], X_goal[idx], X_xi[idx], X_er[idx])
-                        closs = self._critic_loss(pred, y_mb)
-                    self.critic_opt.zero_grad(set_to_none=True)
-                    closs.backward()
-                    allreduce_grads(self.critic)
-                    torch.nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.critic_grad_clip)
-                    self.critic_opt.step()
                     self._update_target_critic()
+                    if checked and self.target_critic is not None:
+                        guard.check("target_critic", self.target_critic.state_dict(), batch=start)
                     last = closs.detach()
             metrics["critic_loss"] = float(last)
             metrics["critic_value_mean"] = float(values.mean())

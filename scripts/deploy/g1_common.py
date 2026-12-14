@@ -20,7 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from supermimic.deploy.core import VelCommandFilterDeploy, project_feasible_vel_np  # noqa: E402, F401
+from supermimic.deploy.core import VelCommandFilterDeploy, project_feasible_vel_np  # noqa: F401
 
 NUM_JOINTS = 29
 NUM_MOTORS_HG = 35
@@ -96,7 +96,7 @@ def remote_axes(wireless_remote) -> dict[str, float]:
         else:
             return {"lx": 0.0, "rx": 0.0, "ry": 0.0, "l2": 0.0, "ly": 0.0}
     lx, rx, ry, l2, ly = struct.unpack_from("<5f", raw, 0)
-    clean = lambda v: float(np.clip(v, -1.0, 1.0)) if math.isfinite(v) else 0.0  # noqa: E731
+    clean = lambda v: float(np.clip(v, -1.0, 1.0)) if math.isfinite(v) else 0.0
     return {"lx": clean(lx), "rx": clean(rx), "ry": clean(ry), "l2": clean(l2), "ly": clean(ly)}
 
 
@@ -321,7 +321,7 @@ def sign_hints(cfg, mjcf: Path = DEFAULT_MJCF) -> dict[str, str]:
         axis, anchor = d.xaxis[j].copy(), d.xanchor[j].copy()
         b = m.jnt_bodyid[j]
         geoms = [g for g in range(m.ngeom) if _is_desc(m, m.geom_bodyid[g], b)]
-        lever = lambda g: np.linalg.norm(np.cross(axis, d.geom_xpos[g] - anchor))  # noqa: E731
+        lever = lambda g, ax_cur=axis, anc_cur=anchor: np.linalg.norm(np.cross(ax_cur, d.geom_xpos[g] - anc_cur))
         tip = max(geoms, key=lever)
         tip_name = (mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, m.geom_bodyid[tip]) or "").split("/")[-1]
         tip_name = f"farthest point of {tip_name}"
@@ -329,7 +329,7 @@ def sign_hints(cfg, mjcf: Path = DEFAULT_MJCF) -> dict[str, str]:
         order = np.argsort(-np.abs(v))
         parts = [words[k][0] if v[k] > 0 else words[k][1] for k in order[:2] if abs(v[k]) > 0.25 * np.abs(v).max()]
         ax = " ".join(f"{a:+.2f}" for a in axis)
-        sgn = lambda k: 1 if axis[k] > 0 else -1  # noqa: E731
+        sgn = lambda k, ax_cur=axis: 1 if ax_cur[k] > 0 else -1
         rot = ""
         if abs(axis[2]) > 0.8:
             rot = " (yaw: CCW seen from above, link turns to robot-left)" if sgn(2) > 0 else " (yaw: CW seen from above)"
@@ -389,6 +389,10 @@ def apply_mjcf_roughness_and_condim6(
     roughness: str = "flat",
     enable_condim6: bool = False,
     seed: int = 0,
+    *,
+    center_xy: tuple[float, float] = (0.0, 0.0),
+    half_x: float = 4.0,
+    half_y: float = 4.0,
 ):
     """Add millimeter-scale surface roughness heightfield / tile seams and/or 6D elliptic foot contacts to an ``MjSpec``."""
     import mujoco
@@ -408,8 +412,12 @@ def apply_mjcf_roughness_and_condim6(
         raise ValueError(f"unknown roughness profile {roughness!r}; expected {ROUGHNESS_PROFILES}")
 
     rng = np.random.default_rng(seed)
-    nrow, ncol = 160, 160
-    half_xy = 4.0  # 8 m x 8 m arena around origin
+    hx = max(0.5, float(half_x))
+    hy = max(0.5, float(half_y))
+    cx0 = float(center_xy[0])
+    cy0 = float(center_xy[1])
+    ncol = max(16, round(2.0 * hx / 0.05))
+    nrow = max(16, round(2.0 * hy / 0.05))
     if roughness in ("uniform_4mm", "uniform_8mm"):
         amp = 0.004 if roughness == "uniform_4mm" else 0.008
         raw = rng.uniform(-amp, amp, size=(nrow, ncol)).astype(np.float32)
@@ -417,12 +425,12 @@ def apply_mjcf_roughness_and_condim6(
         max_h = max(float(raw.max() - raw.min()), 0.001)
         z_off = float(raw.min())
     else:  # seams_6mm: crisp 6 mm raised/recessed tile grid with 2 cm grout seams every 0.50 m
-        xs = np.linspace(-half_xy, half_xy, ncol)
-        ys = np.linspace(-half_xy, half_xy, nrow)
+        xs = np.linspace(cx0 - hx, cx0 + hx, ncol)
+        ys = np.linspace(cy0 - hy, cy0 + hy, nrow)
         xx, yy = np.meshgrid(xs, ys)
         seam = (np.abs((xx % 0.50) - 0.25) < 0.02) | (np.abs((yy % 0.50) - 0.25) < 0.02)
-        tile_ix = np.floor((xx + half_xy) / 0.50).astype(int)
-        tile_iy = np.floor((yy + half_xy) / 0.50).astype(int)
+        tile_ix = np.floor((xx - (cx0 - hx)) / 0.50).astype(int)
+        tile_iy = np.floor((yy - (cy0 - hy)) / 0.50).astype(int)
         alt = ((tile_ix + tile_iy) % 2) * 0.004 - 0.002
         raw = np.where(seam, -0.004, alt + 0.002).astype(np.float32)
         elev = (raw - raw.min()) / max(float(raw.max() - raw.min()), 1e-6)
@@ -431,7 +439,7 @@ def apply_mjcf_roughness_and_condim6(
 
     hf = spec.add_hfield(
         name=f"sm_rough_{roughness}",
-        size=[half_xy, half_xy, max_h, 0.05],
+        size=[hx, hy, max_h, 0.05],
         nrow=nrow,
         ncol=ncol,
         userdata=elev.flatten().tolist(),
@@ -440,7 +448,8 @@ def apply_mjcf_roughness_and_condim6(
         name=f"sm_rough_geom_{roughness}",
         type=mujoco.mjtGeom.mjGEOM_HFIELD,
         hfieldname=hf.name,
-        pos=[0.0, 0.0, z_off],
+        pos=[cx0, cy0, z_off],
+        group=4,
         contype=1,
         conaffinity=1,
     )
@@ -477,7 +486,7 @@ class StepFrictionPatcher:
                 self.left_geoms.append(g)
             elif "right_foot" in gn or bn == "right_ankle_roll_link":
                 self.right_geoms.append(g)
-            elif bid == 0:
+            elif bid == 0 and not gn.startswith("ego_obs_"):
                 self.floor_geoms.append(g)
         if self.mode != "none":
             # Ensure floor geoms do not dominate MuJoCo's max-friction rule when priority==0 on both.
@@ -487,7 +496,7 @@ class StepFrictionPatcher:
 
     def mu_at(self, x: float, y: float) -> float:
         if self.mode == "checker":
-            ix, iy = int(math.floor(x / 0.80)), int(math.floor(y / 0.80))
+            ix, iy = math.floor(x / 0.80), math.floor(y / 0.80)
             return 0.30 if ((ix + iy) % 2) else 1.15
         if self.mode == "split_025_120":
             # Lateral split near origin (y < 0 -> 0.25, y >= 0 -> 1.20) transitioning to slick forward slab at x >= 0.40 m

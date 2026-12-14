@@ -20,10 +20,12 @@ import math
 import threading
 import time
 from dataclasses import dataclass
+from typing import Self
 
 import numpy as np
 from scipy.optimize import minimize
 
+from supermimic.planner.ego_esdf import DualESDF
 from supermimic.planner.spatiotemporal_astar import (
     SpatiotemporalFootstepAStar,
     check_step_kinematics,
@@ -39,6 +41,7 @@ from supermimic.planner.types import (
     FOOT_LEFT,
     FOOT_RIGHT,
     G1_FOOT_COLLISION_RADIUS,
+    G1_LOW_OBS_HEIGHT_MAX,
     G1_MAX_DPSI_INWARD,
     G1_MAX_DPSI_OUTWARD,
     G1_MAX_DX_BWD,
@@ -239,12 +242,11 @@ def solve_convex_qp_np(
                 gi_failed = True
                 break
             t2 = (float(b_r[q]) - float(n_plus @ w)) / denom
-            t_step = t1 if t1 < t2 else t2
+            t_step = min(t2, t1)
             if not math.isfinite(t_step) or t_step < -1e-9:
                 gi_failed = True
                 break
-            if t_step < 0.0:
-                t_step = 0.0
+            t_step = max(t_step, 0.0)
 
             w = w + t_step * dw
             if du is not None:
@@ -296,6 +298,7 @@ def compute_capture_stop_fallback(
     v_swing_max: float = G1_V_SWING_MAX,
     p_swing_cur: np.ndarray | None = None,
     omega_0: float = G1_OMEGA_0,
+    t1_duration: float | None = None,
 ) -> tuple[list[FootstepTarget], np.ndarray]:
     """Compute collision-free 2-step emergency capture-stop given touchdown DCM ``xi_td1`` (``xi_0``)."""
     f0 = parse_foot(stance_foot)
@@ -306,7 +309,7 @@ def compute_capture_stop_fallback(
     obs_list = obstacles or []
 
     f1 = 1 - f0
-    t1_dur = 0.32  # fast emergency capture swing
+    t1_dur = 0.32 if t1_duration is None else float(np.clip(t1_duration, 0.30, 0.55))
 
     if locked_step1 is not None and phi > 0.65:
         p1_xy = locked_step1.xy.copy()
@@ -321,7 +324,10 @@ def compute_capture_stop_fallback(
             t_td1 = t_now + (1.0 - float(np.clip(phi, 0.0, 1.0))) * t1_dur
             for obs in obs_list:
                 c = obs.center_at(t_td1)
-                r_safe = obs.radius_at(t_td1) + max(G1_FOOT_COLLISION_RADIUS, 0.20 if obs.height > 0.20 else 0.12)
+                r_safe = obs.radius_at(t_td1) + max(
+                    G1_FOOT_COLLISION_RADIUS,
+                    0.20 if obs.height > G1_LOW_OBS_HEIGHT_MAX else 0.12,
+                )
                 diff = p1_xy - c
                 dist = float(math.hypot(float(diff[0]), float(diff[1])))
                 if dist < r_safe:
@@ -402,6 +408,8 @@ def compute_capture_stop_fallback(
         )
         p2_cand_xy = p2_w[:2].copy()
 
+    t_cur = float(t_now)
+    dt_rem_1 = max(0.02, (1.0 - float(np.clip(phi, 0.0, 1.0))) * t1_dur)
     step1 = FootstepTarget(
         foot=f1,
         pos=np.array([p1_xy[0], p1_xy[1], ground_z], dtype=np.float64),
@@ -409,8 +417,8 @@ def compute_capture_stop_fallback(
         step_duration=t1_dur,
         ds_duration=ds1,
         is_stop=False,
-        t_start=t_now,
-        t_end=t_now + t1_dur + ds1,
+        t_start=t_cur,
+        t_end=t_cur + dt_rem_1 + ds1,
     )
     step2 = FootstepTarget(
         foot=f2,
@@ -559,15 +567,19 @@ class DCMFootstepQP:
         v_swing_max: float,
         p_swing_xy: np.ndarray | None,
         exact_midpoint_capture: bool,
+        prev_xy: np.ndarray | None = None,
+        prev_w: np.ndarray | None = None,
+        esdf: DualESDF | None = None,
     ) -> tuple[np.ndarray, bool]:
         n = len(feet)
         dim = 2 * n
+        has_lock_eq = locked_p1_xy is not None and phi > 0.65
         M_norm, d_norm, s_list = self._build_dcm_matrices(xi_0, durations, ds_durations)
 
         H = np.zeros((dim, dim), dtype=np.float64)
         g = np.zeros(dim, dtype=np.float64)
 
-        # 1. Reference foothold tracking + relative step smoothness + backward-normalized DCM centering
+        # 1. Reference foothold tracking + temporal prev-plan smoothing + relative step smoothness + DCM centering
         for k in range(n):
             i0 = 2 * k
             w_r = self.w_terminal if k >= n - 2 else self.w_ref
@@ -575,6 +587,15 @@ class DCMFootstepQP:
             H[i0 + 1, i0 + 1] += w_r
             g[i0] -= w_r * ref_xy[k, 0]
             g[i0 + 1] -= w_r * ref_xy[k, 1]
+
+            # Temporal smoothing toward shifted previous committed plan: 0.5 * w_prev_k * ||p_k - p_prev_k||_2^2
+            if prev_xy is not None and prev_w is not None and k < prev_xy.shape[0] and not (k == 0 and has_lock_eq):
+                w_pk = float(prev_w[k])
+                if w_pk > 0.0:
+                    H[i0, i0] += w_pk
+                    H[i0 + 1, i0 + 1] += w_pk
+                    g[i0] -= w_pk * float(prev_xy[k, 0])
+                    g[i0 + 1] -= w_pk * float(prev_xy[k, 1])
 
             # Step displacement regularization (p_k - p_{k-1}) ~ (ref_k - ref_{k-1})
             w_rs = self.w_rel_step
@@ -621,7 +642,6 @@ class DCMFootstepQP:
         self._last_H = H
 
         # 2. Linear Equality Constraints C z = d (preallocated, no vstack)
-        has_lock_eq = locked_p1_xy is not None and phi > 0.65
         n_eq = (2 if has_lock_eq else 0) + (2 if exact_midpoint_capture else 0)
         if n_eq > 0:
             C_mat: np.ndarray | None = np.zeros((n_eq, dim), dtype=np.float64)
@@ -640,6 +660,7 @@ class DCMFootstepQP:
 
         # 3. Linear Inequality Constraints A z <= b (single preallocated buffer)
         max_rows = 5 * n + 12 + 4 * n * len(obstacles)
+        max_rows += 2 * n if esdf is not None else 0
         A_buf = np.zeros((max_rows, dim), dtype=np.float64)
         b_buf = np.empty(max_rows, dtype=np.float64)
         ar = 0
@@ -742,7 +763,7 @@ class DCMFootstepQP:
             oox, ooy = float(obs.pos_xy[0]), float(obs.pos_xy[1])
             ovx, ovy = float(obs.vel_xy[0]), float(obs.vel_xy[1])
             orad, osv, ot0 = obs.radius, obs.sigma_v, obs.t0
-            is_tall = obs.height > 0.20
+            is_tall = obs.height > G1_LOW_OBS_HEIGHT_MAX
 
             f_nx = [0.0] * (n + 1); f_ny = [0.0] * (n + 1)
             f_beta = [0.0] * (n + 1); f_act = [False] * (n + 1)
@@ -752,8 +773,7 @@ class DCMFootstepQP:
             for k in range(n + 1):
                 tk = t_start_0 if k == 0 else float(t_landings[k - 1])
                 dt_o = tk - ot0
-                if dt_o < 0.0:
-                    dt_o = 0.0
+                dt_o = max(dt_o, 0.0)
                 ckx = oox + ovx * dt_o
                 cky = ooy + ovy * dt_o
                 rf_eff = orad + osv * dt_o + G1_FOOT_COLLISION_RADIUS + 0.01
@@ -838,6 +858,23 @@ class DCMFootstepQP:
                             b_buf[ar] = b_beta[idx_b] - one_minus_gamma * b_beta[idx_b - 1]
                             ar += 1
 
+        if esdf is not None:
+            for k, xy in enumerate(lin_xy):
+                prev = p0_xy if k == 0 else lin_xy[k - 1]
+                for body, query in ((False, xy), (True, 0.5 * (prev + xy))):
+                    distance, normal = esdf.sample(query, p0_xy, psi0, body=body)
+                    if distance >= 0.90 or np.linalg.norm(normal) <= 1e-4:
+                        continue
+                    ik = 2 * k
+                    weight = 0.5 if body else 1.0
+                    A_buf[ar, ik : ik + 2] = -weight * normal
+                    b_buf[ar] = distance - esdf.radius(body) - float(normal @ query)
+                    if body and k:
+                        A_buf[ar, ik - 2 : ik] = -weight * normal
+                    elif body:
+                        b_buf[ar] += 0.5 * float(normal @ p0_xy)
+                    ar += 1
+
         A_mat = A_buf[:ar] if ar > 0 else None
         b_vec = b_buf[:ar] if ar > 0 else None
 
@@ -857,6 +894,12 @@ class DCMFootstepQP:
         locked_step1: FootstepTarget | None = None,
         v_swing_max: float = G1_V_SWING_MAX,
         p_swing_cur: np.ndarray | None = None,
+        prev_steps_xy: np.ndarray | None = None,
+        prev_steps_mask: np.ndarray | None = None,
+        w_prev_step_0: float = 6.0,
+        w_prev_step_rest: float = 2.5,
+        esdf: DualESDF | None = None,
+        extend_reference: bool = False,
     ) -> DCMQPResult:
         """Solve the 4-Step DCM-DCBF Convex QP (<2 ms), with 2-Step Capture-Stop fallback."""
         t0_wall = time.perf_counter()
@@ -868,6 +911,9 @@ class DCMFootstepQP:
         xi = np.asarray(xi_0, dtype=np.float64)[:2].copy()
         obs_list = obstacles or []
         phi_c = float(np.clip(phi, 0.0, 1.0))
+
+        if esdf is not None and self.n_steps != 4:
+            raise ValueError("The dual ESDF QP requires four optimization steps")
 
         # Ensure exactly n_steps (default 4) reference steps
         work_refs = [s.copy() for s in ref_steps[: self.n_steps]]
@@ -923,12 +969,47 @@ class DCMFootstepQP:
         locked_xy = locked_step1.xy.copy() if (locked_step1 is not None and phi_c > 0.65) else None
         sw_xy = np.asarray(p_swing_cur, dtype=np.float64)[:2] if p_swing_cur is not None else None
 
+        prev_xy_use: np.ndarray | None = None
+        prev_w_use: np.ndarray | None = None
+        if prev_steps_xy is not None:
+            p_raw = np.asarray(prev_steps_xy, dtype=np.float64)
+            if p_raw.size > 0:
+                if p_raw.ndim == 1:
+                    if p_raw.size < 2:
+                        raise ValueError(f"prev_steps_xy 1D must have >= 2 elements, got shape {p_raw.shape}.")
+                    p_raw = p_raw[None, :2]
+                elif p_raw.ndim == 2 and p_raw.shape[1] >= 2:
+                    p_raw = p_raw[:, :2]
+                else:
+                    raise ValueError(f"Expected prev_steps_xy shape (L, 2+), got {p_raw.shape}.")
+                l_prev = min(int(p_raw.shape[0]), n)
+                if l_prev > 0:
+                    prev_xy_use = p_raw[:l_prev].copy()
+                    prev_w_use = np.zeros(l_prev, dtype=np.float64)
+                    mask_arr = (
+                        None
+                        if prev_steps_mask is None
+                        else np.asarray(prev_steps_mask).reshape(-1)
+                    )
+                    w0 = max(0.0, float(w_prev_step_0))
+                    wr = max(0.0, float(w_prev_step_rest))
+                    for k_p in range(l_prev):
+                        if k_p == 0 and locked_xy is not None:
+                            continue
+                        if mask_arr is not None and (k_p >= mask_arr.size or float(mask_arr[k_p]) <= 0.0):
+                            continue
+                        if np.all(np.isfinite(prev_xy_use[k_p])):
+                            prev_w_use[k_p] = w0 if k_p == 0 else wr
+                    if not bool(np.any(prev_w_use > 0.0)):
+                        prev_xy_use = None
+                        prev_w_use = None
+
         lin_xy = ref_xy.copy()
         z_sol = np.zeros(2 * n, dtype=np.float64)
         feasible = False
 
         # Sequential DCBF re-linearization passes (1 pass without obstacles, sqp_passes with obstacles)
-        n_passes = self.sqp_passes if obs_list else 1
+        n_passes = self.sqp_passes if obs_list or esdf is not None else 1
         for exact_mid in (True, False):
             lin_xy = ref_xy.copy()
             pass_ok = True
@@ -951,6 +1032,9 @@ class DCMFootstepQP:
                     v_swing_max=v_swing_max,
                     p_swing_xy=sw_xy,
                     exact_midpoint_capture=exact_mid,
+                    prev_xy=prev_xy_use,
+                    prev_w=prev_w_use,
+                    esdf=esdf,
                 )
                 if not ok:
                     pass_ok = False
@@ -961,14 +1045,14 @@ class DCMFootstepQP:
                     lin_xy = pts_cand.copy()
                     break
                 # Skip 2nd DCBF re-linearization pass when all footsteps are far from every obstacle
-                if n_passes > 1 and obs_list:
+                if n_passes > 1 and obs_list and esdf is None:
                     all_far = True
                     for kk in range(n):
                         tkk = float(t_landings[kk])
                         pkx, pky = float(pts_cand[kk, 0]), float(pts_cand[kk, 1])
                         for ob in obs_list:
                             dto = max(0.0, tkk - ob.t0)
-                            rc = ob.radius + ob.sigma_v * dto + (G1_UPPER_BODY_RADIUS if ob.height > 0.20 else G1_FOOT_COLLISION_RADIUS) + 0.15
+                            rc = ob.radius + ob.sigma_v * dto + (G1_UPPER_BODY_RADIUS if ob.height > G1_LOW_OBS_HEIGHT_MAX else G1_FOOT_COLLISION_RADIUS) + 0.15
                             if math.hypot(pkx - (float(ob.pos_xy[0]) + float(ob.vel_xy[0]) * dto), pky - (float(ob.pos_xy[1]) + float(ob.vel_xy[1]) * dto)) < rc:
                                 all_far = False
                                 break
@@ -978,6 +1062,8 @@ class DCMFootstepQP:
                         lin_xy = pts_cand.copy()
                         break
                 lin_xy = pts_cand.copy()
+            if pass_ok and esdf is not None:
+                pass_ok = esdf.clearance(z_sol.reshape(n, 2), p0_xy, psi0) >= -1e-3
             if pass_ok:
                 feasible = True
                 break
@@ -986,11 +1072,17 @@ class DCMFootstepQP:
         if feasible and obs_list:
             pts = z_sol.reshape(n, 2)
             for k in range(n):
-                if k == 0 and locked_xy is not None:
+                if k == 0 and locked_xy is not None and esdf is None:
                     continue
                 tk = float(t_landings[k])
                 for obs in obs_list:
-                    if obs.signed_distance(pts[k], tk, clearance=G1_FOOT_COLLISION_RADIUS - 0.005) < -1e-3:
+                    foot_clear = obs.signed_distance(pts[k], tk, clearance=G1_FOOT_COLLISION_RADIUS - 0.005)
+                    prev = p0_xy if k == 0 else pts[k - 1]
+                    body_collision = (
+                        esdf is not None and obs.height > G1_LOW_OBS_HEIGHT_MAX
+                        and obs.signed_distance(0.5 * (prev + pts[k]), tk, clearance=G1_UPPER_BODY_RADIUS) < -1e-3
+                    )
+                    if foot_clear < -1e-3 or body_collision:
                         feasible = False
                         break
                 if not feasible:
@@ -1035,7 +1127,7 @@ class DCMFootstepQP:
                     yaw=float(yaws[k]),
                     step_duration=float(durations[k]),
                     ds_duration=ref_s.ds_duration,
-                    is_stop=bool(ref_s.is_stop or k == n - 1),
+                    is_stop=bool(ref_s.is_stop or (k == n - 1 and not (extend_reference and len(ref_steps) > n))),
                     t_start=t_cur,
                     t_end=t_end,
                 )
@@ -1252,7 +1344,7 @@ class HierarchicalFootstepPlanner:
         """Alias for ``stop()`` for deterministic resource teardown."""
         self.stop()
 
-    def __enter__(self) -> "HierarchicalFootstepPlanner":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

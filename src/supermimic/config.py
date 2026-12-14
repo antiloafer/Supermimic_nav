@@ -18,6 +18,7 @@ from supermimic.training.schedule import (
     FreeWalkCurriculumCfg,
     Gen2MixedCmdCfg,
 )
+from supermimic.training.stability import StabilityCfg
 from supermimic.world_model.landability import LandabilityCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg
 from supermimic.world_model.world_model import WorldModelCfg
@@ -217,6 +218,7 @@ class ScheduleCfg:
     log_interval: int = 50  # iterations
     checkpoint_interval: int = 4000  # iterations
     max_hours: float | None = None
+    stop_at_iteration: int | None = None  # Absolute stop only, independent of schedule progress.
     lr_constant: float | None = None
 
 
@@ -237,6 +239,7 @@ class TrainConfig:
     critic: CriticCfg = field(default_factory=CriticCfg)
     policy_trainer: PolicyTrainerCfg = field(default_factory=PolicyTrainerCfg)
     schedule: ScheduleCfg = field(default_factory=ScheduleCfg)
+    stability: StabilityCfg = field(default_factory=StabilityCfg)
     resume: Path | None = None
     resume_reset_sampler: bool = False
     # V1 Omnidirectional Agile Walking preset & layer-0 warm-start checkpoint.
@@ -570,8 +573,6 @@ class TrainConfig:
         self._footstep_preset_applied = True
 
     def __post_init__(self) -> None:
-        self._cli_argv = _detect_tyro_cli_argv()
-        self._footstep_preset_applied = False
         want_omni = (
             self.omni_walk
             or self.env.omni_walk
@@ -608,7 +609,7 @@ class TrainConfig:
             if not self.gen2_mixed_cmd.sampler_ckpt:
                 raise ValueError("--gen2-mixed-cmd.enabled requires --gen2-mixed-cmd.sampler-ckpt")
         if want_footstep:
-            self.apply_footstep_walk_preset()
+            self.apply_footstep_walk_preset(argv=_detect_tyro_cli_argv())
         elif want_free:
             self.apply_free_walk_preset()
         elif want_omni:

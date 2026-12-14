@@ -8,7 +8,8 @@ import torch
 
 from supermimic.data.replay_buffer import ReplayBuffer, WindowBatch
 from supermimic.envs.mdp.motion_library import MotionLibrary
-from supermimic.training.distributed import allreduce_grads
+from supermimic.training.distributed import nonfinite_flag, safe_optimizer_step
+from supermimic.training.stability import rng_state
 from supermimic.world_model.heads import ReferenceFrame
 from supermimic.world_model.world_model import WorldModel
 
@@ -32,6 +33,7 @@ def reference_at(lib: MotionLibrary, frame: torch.Tensor) -> ReferenceFrame:
 
 class WorldModelTrainer:
     def __init__(self, wm: WorldModel, lib: MotionLibrary | None, cfg: WMTrainerCfg):
+        self.guard = None
         self.wm = wm
         self.lib = lib
         self.cfg = cfg
@@ -124,7 +126,7 @@ class WorldModelTrainer:
         for g in self.opt.param_groups:
             g["lr"] = base_lr if g.get("name") == "heads" else base_lr * bb_scale
 
-    def loss_on(self, w: WindowBatch):
+    def loss_on(self, w: WindowBatch, **kwargs):
         k, n = w.frame.shape
         if w.ref_root_pos is not None and w.ref_root_quat is not None:
             refs = [ReferenceFrame(None, None, None, None, w.ref_root_pos[j], w.ref_root_quat[j]) for j in range(k)]
@@ -144,24 +146,41 @@ class WorldModelTrainer:
             a_exec_prev=w.a_exec_prev,
             contacts=contacts,
             term_target=term_base,
+            **kwargs,
         )
+
+    def _diagnose(self, w):
+        trace = {}
+        loss, metrics = self.loss_on(w, trace=trace, eager=True)
+        grads = torch.autograd.grad(loss, tuple(self.wm.parameters()), allow_unused=True)
+        return {**{k: torch.stack(v) for k, v in trace.items()}, **metrics, "loss": loss, "grads": grads}
 
     def update(self, buffer: ReplayBuffer) -> dict[str, float]:
         agg: dict[str, torch.Tensor] = {}
-        for _ in range(self.cfg.batches_per_update):
+        successes = 0
+        checked = self.guard is not None and self.guard.check_finite
+        for i in range(self.cfg.batches_per_update):
             w = buffer.sample_windows(self.cfg.batch_size, self.cfg.window)
-            loss, m = self.loss_on(w)
-            self.opt.zero_grad(set_to_none=True)
-            loss.backward()
-            allreduce_grads(self.wm)
-            gn = torch.nn.utils.clip_grad_norm_(self.wm.parameters(), self.cfg.grad_clip)
-            self.opt.step()
+            trace = {} if checked else None
+            replay = None
+            if checked and self.cfg.compile and not self.guard.dumped:
+                replay = (rng_state(w.states.device), lambda w=w: self._diagnose(w))
+            loss, m = self.loss_on(w, trace=trace) if checked else self.loss_on(w)
+            outputs = {k: torch.stack(v) for k, v in trace.items()} if checked else {}
+            outputs.update(m)
+            gn = safe_optimizer_step(
+                loss, self.wm, self.opt, self.cfg.grad_clip, guard=self.guard, name="wm",
+                minibatch=i, batch=w, outputs=outputs, replay=replay,
+                extra_bad=nonfinite_flag(outputs.values(), loss.device) if checked else None,
+            )
+            if gn is None:
+                continue
+            successes += 1
             m["loss"] = loss.detach()
-            m["grad_norm"] = gn.detach()
+            m["grad_norm"] = gn
             for k, v in m.items():
                 agg[k] = agg.get(k, 0.0) + v
-        # Single host sync per update (keeps the CPU queuing GPU work across minibatches).
-        return {k: float(v) / self.cfg.batches_per_update for k, v in agg.items()}
+        return {k: float(v) / successes for k, v in agg.items()}
 
     @torch.no_grad()
     def online_error(self, buffer: ReplayBuffer, n: int = 1024, k: int = 8) -> torch.Tensor:

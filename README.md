@@ -156,6 +156,10 @@ RUN_NAME=footstep_walk_v3_2gpu bash scripts/train/train_footstep_walk.sh
 
 > 断点续训统一传入 `RESUME_CKPT=logs/<run>/ckpt_latest.pt`。算法与课程细节见 [docs/LOCOMOTION.md](docs/LOCOMOTION.md) 与 [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md)。
 
+Footstep-Walk 训练默认启用数值检查、想象动作软限幅和低存活概率轨迹截断。可在训练脚本后添加 `--stability.no-imag-action-soft-clamp`、`--stability.no-imag-truncate` 或 `--stability.no-enabled` 做消融。显式命令行参数优先于断点保存的配置。旧断点使用默认保护。首次异常的各卡现场保存在 `logs/<run>/diagnostics/`，请同时检查 TensorBoard 的 `health/` 和 `replay/`。
+
+`--schedule.stop-at-iteration 16000` 只设置本次运行的结束轮次，学习率和课程仍按总轮次计算。运行 `bash scripts/train/validate_footstep_stability.sh` 可从原 Gen2 第 8000 轮断点启动双卡验证，生成 `validation.json`。仅在指标达标且没有异常记录时，脚本才会从第 16000 轮断点继续训练至第 60000 轮。
+
 ### 评测与可视化
 
 ```bash

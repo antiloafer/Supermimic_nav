@@ -44,6 +44,7 @@ G1_OMEGA_0: float = math.sqrt(G1_GRAVITY / G1_COM_HEIGHT)  # ~3.59986790 rad/s
 G1_NOMINAL_STANCE_WIDTH: float = 0.24
 G1_UPPER_BODY_RADIUS: float = 0.32
 G1_FOOT_COLLISION_RADIUS: float = 0.10
+G1_LOW_OBS_HEIGHT_MAX: float = 0.20
 
 # Training-aligned discrete footstep bounds (single source of truth for planner, deploy & envs)
 G1_MIN_LATERAL_Y: float = 0.15

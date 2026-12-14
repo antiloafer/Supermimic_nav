@@ -13,13 +13,18 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 from torch.nn.utils import parametrize
 from torch.nn.utils.parametrizations import spectral_norm
 
-from supermimic.kinematics.rotations import heading_quat, projected_gravity, quat_apply_inverse, quat_normalize
-from supermimic.training.distributed import allreduce_grads
+from supermimic.kinematics.rotations import (
+    heading_quat,
+    projected_gravity,
+    quat_apply_inverse,
+    quat_normalize,
+)
+from supermimic.training.distributed import safe_optimizer_step
 from supermimic.world_model.state_spec import STATE_DIM, StateSpec
 
 AMP_FEAT_DIM: int = 36
@@ -168,6 +173,7 @@ class AMPTrainer:
     """BCE + R1 gradient-penalty trainer for ``AMPDiscriminator`` synchronized across DDP ranks."""
 
     def __init__(self, disc: AMPDiscriminator, expert: AMPExpertBuffer, cfg: AMPCfg | None = None):
+        self.guard = None
         self.disc = disc
         self.expert = expert
         self.cfg = cfg if cfg is not None else AMPCfg()
@@ -205,7 +211,8 @@ class AMPTrainer:
 
         agg: dict[str, torch.Tensor] = {}
         n_batches = max(1, int(self.cfg.batches_per_update))
-        for _ in range(n_batches):
+        successes = 0
+        for i in range(n_batches):
             w = buffer.sample_windows(self.cfg.batch_size, 1)
             with torch.no_grad():
                 s_t = w.states[0].to(device=dev, dtype=dtype)
@@ -234,11 +241,14 @@ class AMPTrainer:
             bce_pol = F.binary_cross_entropy_with_logits(d_pol, torch.zeros_like(d_pol))
             loss = bce_exp + bce_pol + self.cfg.gp_weight * gp
 
-            self.opt.zero_grad(set_to_none=True)
-            loss.backward()
-            allreduce_grads(self.disc)
-            gn = torch.nn.utils.clip_grad_norm_(self.disc.parameters(), self.cfg.grad_clip)
-            self.opt.step()
+            gn = safe_optimizer_step(
+                loss, self.disc, self.opt, self.cfg.grad_clip, guard=self.guard, name="amp",
+                minibatch=i, batch={"window": w, "expert": (phi_exp_t, phi_exp_tp1)},
+                outputs={"policy_score": d_pol, "expert_score": d_exp, "gp": gp},
+            )
+            if gn is None:
+                continue
+            successes += 1
 
             metrics = {
                 "loss": loss.detach(),
@@ -252,4 +262,4 @@ class AMPTrainer:
             for k, v in metrics.items():
                 agg[k] = agg[k] + v if k in agg else v
 
-        return {k: float(v) / n_batches for k, v in agg.items()}
+        return {k: float(v) / successes for k, v in agg.items()}

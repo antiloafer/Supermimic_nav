@@ -46,6 +46,7 @@ from supermimic.training.schedule import (
     footstep_walk_curriculum_at,
     free_walk_curriculum_at,
 )
+from supermimic.training.stability import StabilityGuard, atomic_save
 from supermimic.world_model.heads import AnalyticHeads
 from supermimic.world_model.wm_trainer import WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel
@@ -88,6 +89,8 @@ def _load_prior_resume_ckpt_metadata(resume_path: Path) -> dict | None:
         prior["footstep_curriculum"] = ck["footstep_curriculum"]
     if isinstance(ck.get("gen2_mixed_cmd"), dict):
         prior["gen2_mixed_cmd"] = ck["gen2_mixed_cmd"]
+    if isinstance(ck.get("stability"), dict):
+        prior["stability"] = ck["stability"]
     if "amp" in ck:
         prior["_ckpt_has_amp"] = True
     return prior if prior else None
@@ -140,6 +143,15 @@ def _restore_resume_metadata(
                 setattr(cfg, key, Path(str(val)))
                 restored.append(f"{key}={val}")
                 break
+    stability = prior.get("stability")
+    if cfg.footstep_walk and isinstance(stability, dict):
+        for key in cfg.stability.__dataclass_fields__:
+            if key in stability and not _cli_has_flag("stability", key, argv=argv):
+                value = stability[key]
+                if getattr(cfg.stability, key) != value:
+                    setattr(cfg.stability, key, value)
+                    restored.append(f"stability.{key}={value}")
+        cfg.stability.__post_init__()
     prior_fc = prior.get("footstep_curriculum")
     if cfg.footstep_walk and isinstance(prior_fc, dict):
         defaults = FootstepCurriculumCfg()
@@ -725,6 +737,17 @@ class Trainer:
         self._footstep_schedule: FootstepSchedule | None = None
         if cfg.resume is not None:
             self.load(cfg.resume)
+        self.guard = None
+        if cfg.footstep_walk:
+            guard = StabilityGuard(cfg.stability, self.device, self.log_dir, self._diagnostic_context)
+            self.policy_trainer.guard = guard
+            if cfg.stability.enabled:
+                self.guard = self.wm_trainer.guard = guard
+                if self.amp_trainer is not None:
+                    self.amp_trainer.guard = guard
+                if guard.check_finite:
+                    self.buffer.pending_checks = []
+                    guard.check("initial_state", self._training_state())
         self.start_iteration = self.iteration
         if self.is_main:
             if self._restored_resume_fields:
@@ -935,10 +958,14 @@ class Trainer:
 
     # ------------------------------------------------------------------ checkpoints
 
-    def save(self, name: str = "ckpt_latest.pt") -> None:
-        if not self.is_main:
-            return
-        sampler_dict = self.command.sampler_state() if hasattr(self.command, "sampler_state") else {}
+    def _diagnostic_context(self):
+        return {
+            "iteration": self.iteration, "update": self.num_updates, "learning_rates": self.effective_lrs(),
+            "gen2": asdict(self._gen2_ratios) if self._gen2_ratios else None,
+            "curriculum": asdict(self._footstep_schedule) if self._footstep_schedule else None,
+        }
+
+    def _training_state(self):
         amp_dict: dict = {}
         if self.amp_disc is not None:
             amp_dict["amp"] = self.amp_disc.state_dict()
@@ -952,7 +979,30 @@ class Trainer:
         target_critic = getattr(self.policy_trainer, "target_critic", None)
         if target_critic is not None:
             extra_dict["target_critic"] = target_critic.state_dict()
+        return {
+            "wm": self.wm.state_dict(),
+            "policy": self.policy.state_dict(),
+            "critic": self.critic.state_dict(),
+            "wm_opt": self.wm_trainer.opt.state_dict(),
+            "policy_opt": self.policy_trainer.opt.state_dict(),
+            "critic_opt": self.policy_trainer.critic_opt.state_dict(),
+            **amp_dict,
+            **extra_dict,
+        }
+
+    def save(self, name: str = "ckpt_latest.pt") -> None:
+        guard = getattr(self, "guard", None)
+        if not self.is_main and guard is None:
+            return
+        state = self._training_state()
+        if guard is not None:
+            guard.check("checkpoint", state, force=True)
+        if not self.is_main:
+            return
+        sampler_dict = self.command.sampler_state() if hasattr(self.command, "sampler_state") else {}
+        extra_dict = {}
         if self.cfg.footstep_walk:
+            extra_dict["stability"] = asdict(self.cfg.stability)
             extra_dict["footstep_curriculum"] = asdict(self.cfg.footstep_curriculum)
             g2_cfg = getattr(self.cfg, "gen2_mixed_cmd", None)
             if g2_cfg is not None and g2_cfg.enabled:
@@ -960,17 +1010,12 @@ class Trainer:
         reward_cfg = getattr(self, "reward_cfg", None)
         if reward_cfg is not None:
             extra_dict["reward_cfg"] = asdict(reward_cfg)
-        torch.save(
+        save = atomic_save if guard is not None else torch.save
+        save(
             {
                 "iteration": self.iteration,
                 "num_updates": self.num_updates,
-                "wm": self.wm.state_dict(),
-                "policy": self.policy.state_dict(),
-                "critic": self.critic.state_dict(),
-                "wm_opt": self.wm_trainer.opt.state_dict(),
-                "policy_opt": self.policy_trainer.opt.state_dict(),
-                "critic_opt": self.policy_trainer.critic_opt.state_dict(),
-                **amp_dict,
+                **state,
                 **extra_dict,
                 **sampler_dict,
                 "config": asdict(self.cfg),
@@ -1006,6 +1051,8 @@ class Trainer:
             ck_prior["footstep_curriculum"] = ck["footstep_curriculum"]
         if isinstance(ck.get("gen2_mixed_cmd"), dict):
             ck_prior["gen2_mixed_cmd"] = ck["gen2_mixed_cmd"]
+        if isinstance(ck.get("stability"), dict):
+            ck_prior["stability"] = ck["stability"]
         if ck_prior:
             cli_argv = getattr(self.cfg, "_cli_argv", None)
             extra_restored = _restore_resume_metadata(self.cfg, ck_prior, argv=cli_argv)
@@ -1127,6 +1174,16 @@ class Trainer:
         return self.policy(obs["policy"], obs["goal"])
 
     def run(self) -> None:
+        try:
+            self._run()
+        finally:
+            # On failure release the process group without saving a final checkpoint.
+            if self.writer is not None:
+                self.writer.close()
+            finalize()
+
+    def _run(self) -> None:
+        guard = self.guard
         cfg = self.cfg
         sch = cfg.schedule
         env = self.env
@@ -1147,12 +1204,24 @@ class Trainer:
         finished_lens: list[float] = []
         last_log = time.time()
 
-        while self.iteration < sch.total_iterations:
+        stop_at = sch.total_iterations
+        if sch.stop_at_iteration is not None:
+            stop_at = min(stop_at, sch.stop_at_iteration)
+        while self.iteration < stop_at:
             self._apply_curriculum(self.iteration)
             # ---------------- (1) collect one vectorised env step
             t0 = time.perf_counter()
             action = self.act(obs)
+            if guard is not None:
+                guard.check("simulation_input", {"obs": obs, "action": action, "state": self.recorder.prev_s,
+                                                 "xi": self.recorder.prev_xi})
+                guard.actions(action)
             obs, rew, term, tout, extras = env.step(action)
+            if guard is not None and guard.check_finite:
+                guard.check("simulation_output", {"obs": obs, "reward": rew, "state": self.recorder.prev_s,
+                                                   "xi": self.recorder.prev_xi, "rows": self.buffer.pending_checks},
+                            batch={"action": action, "terminated": term, "timeout": tout})
+                self.buffer.pending_checks.clear()
             self.ep_reward_sum += rew
             self.ep_len += 1
             done = term | tout
@@ -1171,8 +1240,14 @@ class Trainer:
             # ---------------- (2)+(3) updates at the configured update-to-data ratio
             if self.iteration - self.start_iteration >= sch.warmup_iterations:
                 self._utd_acc += sch.updates_per_env_step
+                ready = True
+                if guard is not None and guard.cfg.replay_guard and (self._utd_acc >= 1.0 or guard.empty_streak):
+                    ready = guard.replay_ready(self.buffer, cfg.wm_trainer.window)
                 while self._utd_acc >= 1.0:
                     self._utd_acc -= 1.0
+                    if not ready:
+                        guard.replay_skips += 1
+                        continue
                     lr = self.apply_lr(self.iteration)
                     t0 = time.perf_counter()
                     m_wm = self.wm_trainer.update(self.buffer)
@@ -1186,10 +1261,13 @@ class Trainer:
                         timers["amp"] += time.perf_counter() - t0
                     t0 = time.perf_counter()
                     critic_only = self.num_updates < sch.critic_warmup_updates
+                    m_pi = {}
                     for _ in range(sch.policy_updates_per_wm_update):
                         m_pi = self.policy_trainer.update(self.buffer, critic_only=critic_only)
                     torch.cuda.synchronize()
                     timers["policy"] += time.perf_counter() - t0
+                    if guard is not None and (not m_wm or (sch.policy_updates_per_wm_update and not m_pi)):
+                        continue
                     self.num_updates += 1
                     for k, v in m_wm.items():
                         agg[f"wm/{k}"] = agg.get(f"wm/{k}", 0.0) + v
@@ -1209,6 +1287,9 @@ class Trainer:
             if self.iteration % sch.log_interval == 0:
                 it = self.iteration
                 elapsed = time.time() - t_start
+                if guard is not None and guard.metrics:
+                    guard.window_counts(self.buffer, cfg.wm_trainer.window)
+                    guard.log(self.writer, it)
                 if self.world > 1:
                     tot = allreduce_mean(float(sum(finished_returns))) * self.world
                     cnt = allreduce_mean(float(len(finished_returns))) * self.world
@@ -1233,12 +1314,16 @@ class Trainer:
                 else:
                     tr = float("nan")
                 with torch.no_grad():
-                    if self.is_main and self.buffer.size > 2048:
+                    err = None
+                    if (self.is_main and self.buffer.size > 2048
+                            and (guard is None or self.buffer.window_stats(8)[0] > 0)):
                         err = self.wm_trainer.online_error(self.buffer, n=1024, k=8)
+                    if guard is not None:
+                        # Only rank zero evaluates, all ranks must participate in the stop decision.
+                        guard.check("online_error", {"nse": err})
+                    if err is not None:
                         self.writer.add_scalar("wm/online_nse_1step", float(err[0]), it)
                         self.writer.add_scalar("wm/online_nse_8step", float(err[-1]), it)
-                    else:
-                        err = None
                 if self.is_main:
                     for k, v in timers.items():
                         self.writer.add_scalar(f"time/{k}_s_per_iter", v / sch.log_interval, it)
@@ -1324,6 +1409,3 @@ class Trainer:
                         print("[INFO] max_hours reached, stopping")
                     break
         self.save("ckpt_latest.pt")
-        if self.writer is not None:
-            self.writer.flush()
-        finalize()

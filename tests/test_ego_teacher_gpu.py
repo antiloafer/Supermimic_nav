@@ -1,0 +1,1907 @@
+"""Comprehensive GPU Ego-Vision Teacher Unit, Parity, Zero-Sync & Integration Tests.
+
+Covers:
+  1. Wall/box obstacle layout invariants (``walled_box_corridor`` & updated
+     ``pillar_wall_corridor``), multiprocess ``collect_demonstrations`` determinism across
+     all 6 layouts with ``speed_range=(0.38, 0.68)``, and ``imitation_loss`` augmentations.
+  2. ``batched_esdf_2d_torch``, ``shift_ego_grid_torch``, ``shift_ego_intent_torch``, and
+     ``BatchedTorchEgoGrid`` exact numerical parity against pure-NumPy ``LocalEgoGridBuilder`` /
+     ``compute_esdf_2d_np`` / ``DualESDF``.
+  3. ``BatchedGpuCylinderSensors`` zero GPU->CPU syncs under
+     ``torch.cuda.set_sync_debug_mode("error")`` with ``degradation=True``.
+  4. Batched ``(T_max, B)`` recurrent PPO (``ppo_update_batched``): active gradients, exact zero
+     gradient on ``u_1`` when ``u1_locked_mask=True``, exact zero gradient on post-stop steps,
+     exact zero / positive ``kl_bc`` and frozen ``ref_actor`` immutability, masked GAE.
+  5. Export parity: ONNX (``ir_version <= 9``) & NumPy ``.npz`` max abs error ``< 1e-5`` for both
+     ``obs_dim=34`` and ``obs_dim=40``.
+  6. Strict import isolation for ``supermimic.planner`` and ``supermimic.deploy`` (zero ``torch``,
+     ``mjlab``, ``mujoco``).
+  7. Speed/density curriculum interpolation, async ``LayoutPrefetcher``, zero-sync GPU physical
+     rollout, single-GPU & 2-GPU ``torchrun`` DDP CLI + ``--resume`` end-to-end verification.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from supermimic.envs.ego_clutter_generator import (
+    GOAL_XY,
+    LAYOUTS,
+    N_CYLINDERS,
+    START_XY,
+    corridor_path,
+    cylinder_layout,
+    cylinder_rays,
+)
+from supermimic.envs.ego_grid_torch import (
+    BatchedTorchEgoGrid,
+    batched_esdf_2d_torch,
+    shift_ego_grid_torch,
+    shift_ego_intent_torch,
+)
+from supermimic.envs.ego_training_sensors import BatchedGpuCylinderSensors, CylinderSensors
+from supermimic.imagination.sampler_rl_trainer import (
+    snapshot_module_checksums,
+    verify_module_unchanged,
+)
+from supermimic.kinematics.ego_sensor_geometry import (
+    G1HeadSensorMountCfg,
+    d435_unit_rays,
+    mid360_unit_rays,
+    rpy_extrinsic_xyz_to_mat,
+)
+from supermimic.planner.ego_esdf import DualESDF
+from supermimic.planner.ego_grid import (
+    EGO_GRID_NX,
+    EGO_GRID_NY,
+    EGO_GRID_RES_M,
+    LocalEgoGridBuilder,
+    compute_esdf_2d_np,
+    make_ego_intent_np,
+)
+from supermimic.planner.ego_sampler_np import (
+    EGO_HIDDEN_DIM,
+    EGO_HORIZON,
+    EGO_INPUT_NAMES,
+    NumpyEgoFootstepSampler,
+    shift_ego_grid,
+    shift_ego_intent,
+)
+from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet, export_ego_teacher
+from supermimic.training.ego_imitation import collect_demonstrations, imitation_loss
+from supermimic.training.ego_physical_rollout import (
+    LayoutPrefetcher,
+    interpolate_curriculum_ranges,
+    resolve_layout_weights,
+)
+from supermimic.training.ego_ppo import (
+    EGO_PRIV_STATE_DIM,
+    EgoAsymmetricCritic,
+    EgoPPOConfig,
+    EgoRolloutBatch,
+    compute_masked_gae,
+    evaluate_ego_action_torch,
+    forward_ego_step_torch,
+    ppo_update_batched,
+    sample_ego_action_torch,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_ROOT = REPO_ROOT / "src"
+SCRIPTS_DEPLOY = REPO_ROOT / "scripts" / "deploy"
+
+
+def _device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+# ---------------------------------------------------------------------------
+# 1. Stage 1 Multiprocess Collect Determinism & BC Augmentations
+# ---------------------------------------------------------------------------
+
+
+def test_collect_demonstrations_workers_bit_identical() -> None:
+    """``workers=4`` must produce exact bit-identical arrays to ``workers=1`` on CPU."""
+    ref = collect_demonstrations(
+        seed=19,
+        sequences=4,
+        obs_dim=40,
+        device="cpu",
+        min_steps=8,
+        max_steps=10,
+        workers=1,
+    )
+    par = collect_demonstrations(
+        seed=19,
+        sequences=4,
+        obs_dim=40,
+        device="cpu",
+        min_steps=8,
+        max_steps=10,
+        workers=4,
+    )
+    assert set(ref.keys()) == set(par.keys())
+    expected_keys = {
+        "local_grid",
+        "obs_state",
+        "ego_intent",
+        "step_delta",
+        "prev_plan_shifted",
+        "steps",
+        "step_mask",
+        "first_left",
+        "blind",
+        "event",
+        "mask",
+        "seed",
+        "validation",
+    }
+    assert expected_keys.issubset(set(ref.keys()))
+    for key in sorted(ref.keys()):
+        assert ref[key].dtype == par[key].dtype, f"dtype mismatch on {key}"
+        assert ref[key].shape == par[key].shape, f"shape mismatch on {key}"
+        assert np.array_equal(ref[key], par[key]), f"non-identical values on {key}"
+
+
+def test_imitation_loss_augmentations_non_mutating() -> None:
+    """BC ``imitation_loss`` noise/dropout preserves input tensors and respects ``augment=False``."""
+    torch.manual_seed(11)
+    dev = _device()
+    model = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    t_len, bsz = 4, 3
+    obs = torch.zeros((t_len, bsz, 40), device=dev, dtype=torch.float32)
+    obs[..., 0] = 1.0  # one-hot mode
+    obs[..., 3] = 1.0  # cos(phi)
+    obs[..., 9] = 1.0  # cos(sw_yaw)
+    obs[..., 17] = 1.0  # cos(u1_yaw)
+    obs[..., 22] = 1.0  # cos(pel_yaw)
+    obs[..., 34:40] = 0.75  # xi_contact
+    obs_orig = obs.clone()
+
+    steps = torch.zeros((t_len, bsz, EGO_HORIZON, 5), device=dev, dtype=torch.float32)
+    steps[..., 0] = 0.20
+    steps[..., 1] = 0.24
+    steps[..., 3] = 0.42
+
+    data = {
+        "local_grid": torch.rand((t_len, bsz, 4, 64, 64), device=dev),
+        "obs_state": obs,
+        "ego_intent": torch.zeros((t_len, bsz, 10), device=dev),
+        "step_delta": torch.zeros((t_len, bsz, 3), device=dev),
+        "prev_plan_shifted": torch.zeros((t_len, bsz, 28), device=dev),
+        "steps": steps,
+        "step_mask": torch.ones((t_len, bsz, EGO_HORIZON), device=dev, dtype=torch.bool),
+        "first_left": torch.ones((t_len, bsz), device=dev, dtype=torch.bool),
+        "blind": torch.zeros((t_len, bsz, 2, 64, 64), device=dev, dtype=torch.bool),
+        "mask": torch.ones((t_len, bsz), device=dev, dtype=torch.bool),
+    }
+
+    with torch.no_grad():
+        loss_eval_a = imitation_loss(
+            model, data, augment=False, obs_noise_std=0.2, xi_noise_std=0.2, xi_dropout_prob=0.5
+        )
+        loss_eval_b = imitation_loss(model, data, augment=False)
+        loss_cal_a = imitation_loss(model, data, augment=False, calibrated_loss=True, obs_noise_std=0.2)
+        loss_cal_b = imitation_loss(model, data, augment=False, calibrated_loss=True)
+    torch.testing.assert_close(loss_eval_a, loss_eval_b, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(loss_cal_a, loss_cal_b, atol=0.0, rtol=0.0)
+    assert torch.isfinite(loss_cal_a)
+
+    loss_train = imitation_loss(
+        model, data, augment=True, obs_noise_std=0.05, xi_noise_std=0.05, xi_dropout_prob=0.5
+    )
+    assert torch.isfinite(loss_train)
+    loss_train.backward()
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.parameters())
+    torch.testing.assert_close(data["obs_state"], obs_orig, atol=0.0, rtol=0.0)
+
+
+# ---------------------------------------------------------------------------
+# 2. Batched GPU ESDF, Shift Ops & BatchedTorchEgoGrid Parity
+# ---------------------------------------------------------------------------
+
+
+def test_batched_esdf_2d_torch_parity() -> None:
+    """Exact match vs ``compute_esdf_2d_np`` on random, empty, full, single-cell, and vis masks."""
+    rng = np.random.default_rng(2026)
+    dev = _device()
+
+    masks: list[np.ndarray] = []
+    vis_list: list[np.ndarray] = []
+
+    # Empty, full, single-cell (interior & corners), dense interior blob, random masks
+    masks.append(np.zeros((EGO_GRID_NX, EGO_GRID_NY), dtype=bool))
+    vis_list.append(np.ones((EGO_GRID_NX, EGO_GRID_NY), dtype=np.float32))
+
+    masks.append(np.ones((EGO_GRID_NX, EGO_GRID_NY), dtype=bool))
+    vis_list.append(np.ones((EGO_GRID_NX, EGO_GRID_NY), dtype=np.float32))
+
+    # Full occ but zero visibility -> treated as empty (+1.0 m)
+    masks.append(np.ones((EGO_GRID_NX, EGO_GRID_NY), dtype=bool))
+    vis_list.append(np.zeros((EGO_GRID_NX, EGO_GRID_NY), dtype=np.float32))
+
+    for cx, cy in ((0, 0), (31, 32), (63, 63)):
+        m = np.zeros((EGO_GRID_NX, EGO_GRID_NY), dtype=bool)
+        m[cx, cy] = True
+        masks.append(m)
+        vis_list.append(np.ones((EGO_GRID_NX, EGO_GRID_NY), dtype=np.float32))
+
+    blob = np.zeros((EGO_GRID_NX, EGO_GRID_NY), dtype=bool)
+    blob[12:28, 20:38] = True
+    blob[0:8, 0:8] = True  # touches grid border (tests deep_occ border handling)
+    masks.append(blob)
+    vis_list.append(np.ones((EGO_GRID_NX, EGO_GRID_NY), dtype=np.float32))
+
+    for p in (0.02, 0.12, 0.45, 0.85):
+        masks.append(rng.random((EGO_GRID_NX, EGO_GRID_NY)) < p)
+        vis_list.append((rng.random((EGO_GRID_NX, EGO_GRID_NY)) > 0.15).astype(np.float32))
+
+    occ_np = np.stack(masks, axis=0)
+    vis_np = np.stack(vis_list, axis=0)
+
+    ref = np.stack(
+        [
+            compute_esdf_2d_np(occ_np[b], vis_np[b], resolution=EGO_GRID_RES_M)
+            for b in range(occ_np.shape[0])
+        ],
+        axis=0,
+    )
+    got = batched_esdf_2d_torch(
+        torch.as_tensor(occ_np, device=dev),
+        torch.as_tensor(vis_np, device=dev),
+        resolution=EGO_GRID_RES_M,
+    )
+    np.testing.assert_allclose(got.cpu().numpy(), ref, atol=1e-5, rtol=0.0)
+
+
+def test_shift_ego_grid_and_intent_torch_parity() -> None:
+    """Exact match of ``shift_ego_grid_torch`` and ``shift_ego_intent_torch`` vs NumPy refs."""
+    rng = np.random.default_rng(77)
+    dev = _device()
+    bsz = 6
+    grids_np = rng.random((bsz, 4, EGO_GRID_NX, EGO_GRID_NY)).astype(np.float32)
+    intents_np = np.stack(
+        [
+            make_ego_intent_np(
+                mode=b % 2,
+                v_x=float(rng.uniform(-0.2, 0.6)),
+                v_y=float(rng.uniform(-0.2, 0.2)),
+                w_z=float(rng.uniform(-0.4, 0.4)),
+                local_goal_xy=(float(rng.uniform(0.5, 3.0)), float(rng.uniform(-1.0, 1.0))),
+                local_goal_yaw=float(rng.uniform(-1.0, 1.0)),
+            )
+            for b in range(bsz)
+        ],
+        axis=0,
+    )
+    deltas_np = rng.uniform((-0.3, -0.3, -0.4), (0.3, 0.3, 0.4), (bsz, 3)).astype(np.float32)
+
+    ref_grids = np.stack([shift_ego_grid(grids_np[b], deltas_np[b]) for b in range(bsz)], axis=0)
+    ref_intents = np.stack(
+        [shift_ego_intent(intents_np[b], deltas_np[b]) for b in range(bsz)], axis=0
+    )
+
+    got_grids = shift_ego_grid_torch(
+        torch.as_tensor(grids_np, device=dev), torch.as_tensor(deltas_np, device=dev)
+    )
+    got_intents = shift_ego_intent_torch(
+        torch.as_tensor(intents_np, device=dev), torch.as_tensor(deltas_np, device=dev)
+    )
+    np.testing.assert_allclose(got_grids.cpu().numpy(), ref_grids, atol=1e-5, rtol=0.0)
+    np.testing.assert_allclose(got_intents.cpu().numpy(), ref_intents, atol=1e-5, rtol=0.0)
+
+
+def test_batched_torch_ego_grid_matches_local_builder() -> None:
+    """Exact parity vs ``LocalEgoGridBuilder`` on D435i & Mid-360 scans, roll, decay & ESDF query."""
+    dev = _device()
+    bsz = 3
+    mount = G1HeadSensorMountCfg()
+    d435_rays = d435_unit_rays(*mount.d435_res_wh, mount.d435_fov_h_deg, mount.d435_fov_v_deg)
+    d435_rays = d435_rays @ rpy_extrinsic_xyz_to_mat(*mount.d435_rpy).T
+    mid_rays = mid360_unit_rays(*mount.mid360_rings_az, *mount.mid360_sensor_el_deg)
+    mid_rays = mid_rays @ rpy_extrinsic_xyz_to_mat(*mount.mid360_rpy).T
+
+    # Distinct cylinder scenes per batch item (tall + low obstacles)
+    columns = torch.tensor(
+        [
+            [[1.15, -0.30, 0.14, 1.20, 0.0, 0.0], [0.85, 0.30, 0.16, 0.16, 0.0, 0.0]],
+            [[1.50, 0.25, 0.18, 1.40, 0.0, 0.0], [1.05, -0.45, 0.15, 0.15, 0.0, 0.0]],
+            [[0.95, 0.05, 0.12, 0.17, 0.0, 0.0], [1.90, -0.20, 0.22, 1.60, 0.0, 0.0]],
+        ],
+        device=dev,
+        dtype=torch.float32,
+    )
+    d435_orig = torch.tensor([[0.055, 0.018, 1.23]] * bsz, device=dev, dtype=torch.float32)
+    mid_orig = torch.tensor([[0.010, 0.000, 1.26]] * bsz, device=dev, dtype=torch.float32)
+
+    d435_dirs = torch.as_tensor(d435_rays, device=dev, dtype=torch.float32).unsqueeze(0).expand(
+        bsz, -1, -1
+    )
+    mid_dirs = torch.as_tensor(mid_rays, device=dev, dtype=torch.float32).unsqueeze(0).expand(
+        bsz, -1, -1
+    )
+
+    d_dist, d_geom = cylinder_rays(d435_orig, d435_dirs, columns, mount.d435_range_m[1])
+    d_pts = d435_orig.unsqueeze(1) + d_dist.unsqueeze(-1) * d435_dirs
+    d_hits = d_geom != -1
+    d_valid = d_dist >= mount.d435_range_m[0]
+
+    m_dist, m_geom = cylinder_rays(mid_orig, mid_dirs, columns, mount.mid360_range_m[1])
+    m_pts = mid_orig.unsqueeze(1) + m_dist.unsqueeze(-1) * mid_dirs
+    m_hits = m_geom != -1
+    m_valid = m_dist >= mount.mid360_range_m[0]
+
+    cpu_grids = [LocalEgoGridBuilder() for _ in range(bsz)]
+    gpu_grid = BatchedTorchEgoGrid(bsz, dev)
+
+    # 1. Integrate D435i x 2 + Mid-360 x 1
+    for _ in range(2):
+        gpu_grid.integrate_scan_torch(d435_orig, d_pts, d_hits, d_valid, sensor="d435")
+        for b in range(bsz):
+            v = d_valid[b].cpu().numpy()
+            cpu_grids[b].integrate_scan(
+                d435_orig[b].cpu().numpy(),
+                d_pts[b].cpu().numpy()[v],
+                d_hits[b].cpu().numpy()[v],
+                sensor="d435",
+            )
+
+    gpu_grid.integrate_scan_torch(mid_orig, m_pts, m_hits, m_valid, sensor="mid360")
+    for b in range(bsz):
+        v = m_valid[b].cpu().numpy()
+        cpu_grids[b].integrate_scan(
+            mid_orig[b].cpu().numpy(),
+            m_pts[b].cpu().numpy()[v],
+            m_hits[b].cpu().numpy()[v],
+            sensor="mid360",
+        )
+
+    ref_grid = np.stack([g.get_local_grid() for g in cpu_grids], axis=0)
+    np.testing.assert_allclose(gpu_grid.get_local_grid().cpu().numpy(), ref_grid, atol=1e-5, rtol=0.0)
+
+    ref_low_esdf = np.stack([g.get_dual_esdf_m()[0] for g in cpu_grids], axis=0)
+    ref_body_esdf = np.stack([g.get_dual_esdf_m()[1] for g in cpu_grids], axis=0)
+    got_low_esdf, got_body_esdf = gpu_grid.get_dual_esdf_m()
+    np.testing.assert_allclose(got_low_esdf.cpu().numpy(), ref_low_esdf, atol=1e-5, rtol=0.0)
+    np.testing.assert_allclose(got_body_esdf.cpu().numpy(), ref_body_esdf, atol=1e-5, rtol=0.0)
+
+    # 2. sample_dual_esdf_torch parity vs DualESDF.sample (in-bounds + OOB -> 1.0)
+    q_xy_np = np.array(
+        [
+            [[0.50, 0.10], [1.15, -0.30], [5.00, 0.00]],
+            [[1.45, 0.20], [0.00, 0.00], [-2.50, 1.00]],
+            [[0.90, 0.05], [1.85, -0.15], [0.20, 4.00]],
+        ],
+        dtype=np.float32,
+    )
+    q_xy = torch.as_tensor(q_xy_np, device=dev)
+    for body_flag in (False, True):
+        got_q = gpu_grid.sample_dual_esdf_torch(q_xy, body=body_flag).cpu().numpy()
+        for b in range(bsz):
+            dual = DualESDF(*cpu_grids[b].get_dual_esdf_m())
+            for k in range(q_xy_np.shape[1]):
+                ref_d, _ = dual.sample(q_xy_np[b, k], np.zeros(2), 0.0, body=body_flag)
+                assert abs(float(got_q[b, k]) - ref_d) < 1e-5
+
+    # 3. Selective roll_on_stance_switch (env 0 & 2 switch, env 1 does NOT)
+    deltas_xy_np = np.array([[0.25, -0.22], [0.30, 0.18], [0.18, 0.24]], dtype=np.float32)
+    deltas_yaw_np = np.array([0.12, -0.15, -0.08], dtype=np.float32)
+    switched_np = np.array([True, False, True], dtype=bool)
+    gpu_grid.roll_on_stance_switch_torch(
+        torch.as_tensor(deltas_xy_np, device=dev),
+        torch.as_tensor(deltas_yaw_np, device=dev),
+        torch.as_tensor(switched_np, device=dev),
+    )
+    for b in range(bsz):
+        if switched_np[b]:
+            cpu_grids[b].roll_on_stance_switch(deltas_xy_np[b], float(deltas_yaw_np[b]))
+    ref_after_roll = np.stack([g.get_local_grid() for g in cpu_grids], axis=0)
+    np.testing.assert_allclose(
+        gpu_grid.get_local_grid().cpu().numpy(), ref_after_roll, atol=1e-5, rtol=0.0
+    )
+
+    # 4. Partial decay + stale-cell eviction (vis_conf < 0.15 -> zeroed)
+    gpu_grid.decay(0.5)
+    for g in cpu_grids:
+        g.decay_step(0.5)
+    ref_after_decay = np.stack([g.get_local_grid() for g in cpu_grids], axis=0)
+    np.testing.assert_allclose(
+        gpu_grid.get_local_grid().cpu().numpy(), ref_after_decay, atol=1e-5, rtol=0.0
+    )
+
+    gpu_grid.decay(3.5)
+    for g in cpu_grids:
+        g.decay_step(3.5)
+    ref_evicted = np.stack([g.get_local_grid() for g in cpu_grids], axis=0)
+    got_evicted = gpu_grid.get_local_grid().cpu().numpy()
+    np.testing.assert_allclose(got_evicted, ref_evicted, atol=1e-5, rtol=0.0)
+    assert float(got_evicted[:, 0].max()) == 0.0
+    assert float(got_evicted[:, 1].max()) == 0.0
+    assert float(got_evicted[:, 3].max()) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. BatchedGpuCylinderSensors Zero-Sync Verification on CUDA
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sync debug check")
+def test_batched_gpu_cylinder_sensors_zero_sync_cuda() -> None:
+    """``BatchedGpuCylinderSensors`` with ``degradation=True`` has ZERO GPU->CPU syncs on CUDA."""
+    dev = torch.device("cuda")
+    bsz = 16
+    sensors = BatchedGpuCylinderSensors(bsz, dev, seed=13, degradation=True, dt=0.02)
+
+    columns = torch.zeros((bsz, 4, 6), device=dev, dtype=torch.float32)
+    columns[:, 0] = torch.tensor([1.3, 0.25, 0.16, 1.5, 0.0, 0.0], device=dev)
+    columns[:, 1] = torch.tensor([0.9, -0.35, 0.14, 0.16, 0.0, 0.0], device=dev)
+    columns[:, 2] = torch.tensor([2.1, 0.00, 0.035, 1.2, 0.0, -0.1], device=dev)  # thin pillar
+    columns[:, 3] = torch.tensor([1.8, -0.60, 0.20, 1.4, -0.1, 0.0], device=dev)
+
+    eye = torch.eye(3, device=dev, dtype=torch.float32).unsqueeze(0).expand(bsz, 3, 3).contiguous()
+    torso_pos = torch.tensor([0.0, 0.0, 1.15], device=dev).unsqueeze(0).expand(bsz, 3).contiguous()
+    stance_pos = torch.zeros((bsz, 3), device=dev, dtype=torch.float32)
+    stance_yaw = torch.zeros((bsz,), device=dev, dtype=torch.float32)
+    deltas_xy = torch.full((bsz, 2), 0.20, device=dev, dtype=torch.float32)
+    deltas_yaw = torch.full((bsz,), 0.05, device=dev, dtype=torch.float32)
+    switched_true = (torch.arange(bsz, device=dev) % 2) == 0
+    switched_false = torch.zeros((bsz,), device=dev, dtype=torch.bool)
+    reset_mask = (torch.arange(bsz, device=dev) % 4) == 0
+    query_xy = torch.zeros((bsz, 6, 2), device=dev, dtype=torch.float32)
+    query_xy[..., 0] = 1.0
+
+    # Warm up lazy caches (EDT tables) once before turning on strict error mode
+    sensors.update(
+        columns,
+        0.0,
+        0.02,
+        (torso_pos, eye),
+        (torso_pos, eye),
+        stance_pos,
+        stance_yaw,
+        deltas_xy,
+        deltas_yaw,
+        switched_false,
+        tick=0,
+    )
+    _ = sensors.get_local_grid()
+    _ = sensors.sample_dual_esdf_torch(query_xy, body=True)
+    torch.cuda.synchronize()
+
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for tick in range(1, 25):
+            t_now = 0.02 * tick
+            sw = switched_true if tick % 8 == 0 else switched_false
+            sensors.update(
+                columns,
+                t_now,
+                0.02,
+                (torso_pos, eye),
+                (torso_pos, eye),
+                stance_pos,
+                stance_yaw,
+                deltas_xy,
+                deltas_yaw,
+                sw,
+                tick=tick,
+            )
+            if tick == 15:
+                sensors.reset(reset_mask)
+            grid = sensors.get_local_grid()
+            esdf_low, esdf_body = sensors.get_dual_esdf_m()
+            _ = sensors.sample_dual_esdf_torch(query_xy, body=False)
+            _ = sensors.sample_dual_esdf_torch(query_xy, body=True)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+    assert grid.shape == (bsz, 4, EGO_GRID_NX, EGO_GRID_NY)
+    assert esdf_low.shape == (bsz, EGO_GRID_NX, EGO_GRID_NY)
+    assert esdf_body.shape == (bsz, EGO_GRID_NX, EGO_GRID_NY)
+    assert torch.isfinite(grid).all()
+    assert float(grid[:, 3].max().item()) > 0.5
+
+
+def test_batched_gpu_sensors_clean_parity_vs_cpu_cylinder_sensors() -> None:
+    """With ``degradation=False``, ``BatchedGpuCylinderSensors`` matches legacy ``CylinderSensors``."""
+    dev = _device()
+    bsz = 2
+    columns = torch.tensor(
+        [
+            [[1.25, -0.25, 0.15, 1.30, 0.0, 0.0], [0.90, 0.30, 0.15, 0.16, 0.0, 0.0]],
+            [[1.40, 0.30, 0.18, 1.20, 0.0, 0.0], [1.05, -0.30, 0.14, 0.15, 0.0, 0.0]],
+        ],
+        device=dev,
+        dtype=torch.float32,
+    )
+    gpu_s = BatchedGpuCylinderSensors(bsz, dev, seed=5, degradation=False, dt=0.02)
+    cpu_s = CylinderSensors(bsz, str(dev), seed=5, degradation=False)
+
+    t_pos = np.array([[0.0, 0.0, 1.15], [0.1, -0.05, 1.15]], dtype=np.float32)
+    t_rot = np.stack([rpy_extrinsic_xyz_to_mat(0.0, 0.0, 0.0), rpy_extrinsic_xyz_to_mat(0.0, 0.0, 0.15)])
+    s_pos = np.array([[0.0, 0.12, 0.0], [0.1, 0.07, 0.0]], dtype=np.float32)
+    s_yaw = np.array([0.0, 0.15], dtype=np.float32)
+
+    t_pos_t = torch.as_tensor(t_pos, device=dev)
+    t_rot_t = torch.as_tensor(t_rot, device=dev, dtype=torch.float32)
+    s_pos_t = torch.as_tensor(s_pos, device=dev)
+    s_yaw_t = torch.as_tensor(s_yaw, device=dev)
+
+    for tick in range(6):
+        t_now = 0.02 * tick
+        gpu_s.update(
+            columns, t_now, 0.02, (t_pos_t, t_rot_t), (t_pos_t, t_rot_t), s_pos_t, s_yaw_t, tick=tick
+        )
+        cpu_s.update(columns, t_now, 0.02, (t_pos, t_rot), (t_pos, t_rot), s_pos, s_yaw)
+
+    ref = np.stack([g.get_local_grid() for g in cpu_s.grids], axis=0)
+    got = gpu_s.get_local_grid().cpu().numpy()
+    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=0.0)
+
+
+# ---------------------------------------------------------------------------
+# 4. Batched (T_max, B) Recurrent PPO: Gradients, Exact Masks, KL-to-BC & GAE
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_rollout_batch(
+    model: EgoFootstepSamplerNet,
+    critic: EgoAsymmetricCritic,
+    *,
+    t_len: int = 6,
+    bsz: int = 8,
+    device: torch.device,
+    seed: int = 42,
+) -> EgoRolloutBatch:
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+    obs_dim = model.obs_dim
+
+    local_grid = torch.rand((t_len, bsz, 4, 64, 64), device=device, generator=gen)
+    obs_state = torch.randn((t_len, bsz, obs_dim), device=device, generator=gen) * 0.2
+    ego_intent = torch.zeros((t_len, bsz, 10), device=device)
+    ego_intent[..., 0] = 1.0
+    ego_intent[..., 2] = 0.45
+    ego_intent[..., 7] = 1.0
+    step_delta = torch.randn((t_len, bsz, 3), device=device, generator=gen) * 0.1
+    prev_plan = torch.zeros((t_len, bsz, 28), device=device)
+    priv_state = torch.randn((t_len, bsz, EGO_PRIV_STATE_DIM), device=device, generator=gen) * 0.3
+
+    valid_mask = torch.ones((t_len, bsz), device=device, dtype=torch.bool)
+    valid_mask[-2:, -2:] = False  # variable-length tail padding
+    done_mask = torch.zeros((t_len, bsz), device=device, dtype=torch.bool)
+    done_mask[2, 0] = True  # mid-sequence episode reset
+    done_mask[-1, :] = True
+
+    first_swing_mask = torch.zeros((t_len, bsz), device=device, dtype=torch.bool)
+    first_swing_mask[0, :] = True
+    first_swing_mask[3, 0] = True  # new episode after done_mask[2, 0]
+
+    u1_locked_mask = torch.zeros((t_len, bsz), device=device, dtype=torch.bool)
+    u1_locked_mask[1, ::2] = True
+    u1_locked_mask[2, 1::2] = True
+
+    mode = torch.zeros((t_len, bsz), device=device, dtype=torch.int64)
+    latent = torch.zeros((t_len, bsz, EGO_HORIZON, 4), device=device)
+    stops = torch.zeros((t_len, bsz, EGO_HORIZON), device=device)
+    first_foot = torch.zeros((t_len, bsz), device=device, dtype=torch.int64)
+    old_log_prob = torch.zeros((t_len, bsz), device=device)
+    old_value = torch.zeros((t_len, bsz), device=device)
+    rewards = torch.randn((t_len, bsz), device=device, generator=gen) * 0.5 + 0.2
+    bootstrap_value = torch.randn((bsz,), device=device, generator=gen) * 0.1
+
+    h = torch.zeros((bsz, EGO_HIDDEN_DIM), device=device)
+    with torch.no_grad():
+        for t in range(t_len):
+            raw_t, h_next, fs_logit_t, ff_t = forward_ego_step_torch(
+                model,
+                local_grid[t],
+                obs_state[t],
+                ego_intent[t],
+                step_delta[t],
+                prev_plan[t],
+                h,
+                first_swing_mask[t],
+                sample_first_foot=True,
+                generator=gen,
+            )
+            samp = sample_ego_action_torch(
+                raw_t,
+                fs_logit_t,
+                first_swing_mask[t],
+                u1_locked_mask[t],
+                first_foot=ff_t,
+                generator=gen,
+            )
+            h_step = torch.where(valid_mask[t, :, None], h_next, h)
+            val_t = critic(h_step, priv_state[t])
+            mode[t] = samp["mode"]
+            latent[t] = samp["latent"]
+            stops[t] = samp["stops"]
+            first_foot[t] = samp["first_foot"]
+            old_log_prob[t] = samp["log_prob"]
+            old_value[t] = val_t
+            h = torch.where((valid_mask[t] & done_mask[t])[:, None], torch.zeros_like(h), h_step)
+
+    return EgoRolloutBatch(
+        local_grid=local_grid,
+        obs_state=obs_state,
+        ego_intent=ego_intent,
+        step_delta=step_delta,
+        prev_plan_shifted=prev_plan,
+        priv_state=priv_state,
+        mode=mode,
+        latent=latent,
+        stops=stops,
+        first_foot=first_foot,
+        valid_mask=valid_mask,
+        done_mask=done_mask,
+        u1_locked_mask=u1_locked_mask,
+        first_swing_mask=first_swing_mask,
+        old_log_prob=old_log_prob,
+        old_value=old_value,
+        rewards=rewards,
+        bootstrap_value=bootstrap_value,
+    )
+
+
+def test_ppo_exact_u1_lock_and_post_stop_zero_gradients() -> None:
+    """Verify exact 0.0 gradient on ``u_1`` when ``u1_locked`` and on all post-stop steps."""
+    dev = _device()
+    torch.manual_seed(101)
+    bsz = 4
+    # Layout of raw_chosen (166), matching split_raw_sampler_output_torch:
+    #   [0:3]     pi_logits (3)
+    #   [3:147]   cont (3, 6, 4, 2) where [..., 0] = mu, [..., 1] = log_std
+    #   [147:165] stop_logits (3, 6)
+    #   [165]     first_swing_logit
+
+    # Case A: u1_locked_mask=True (phi > 0.65) and no stops -> k=0 MUST have exact 0.0 grad!
+    raw = (torch.randn((bsz, 166), device=dev) * 0.3).requires_grad_(True)
+    ref_raw = torch.randn((bsz, 166), device=dev) * 0.3
+    fs_logit = (torch.randn((bsz,), device=dev) * 0.3).requires_grad_(True)
+    ref_fs = torch.randn((bsz,), device=dev) * 0.3
+    mode = torch.tensor([0, 1, 2, 1], device=dev, dtype=torch.int64)
+    latent = torch.randn((bsz, EGO_HORIZON, 4), device=dev) * 0.2
+    stops = torch.zeros((bsz, EGO_HORIZON), device=dev)
+    first_foot = torch.zeros((bsz,), device=dev, dtype=torch.int64)
+    first_swing_mask = torch.zeros((bsz,), device=dev, dtype=torch.bool)
+    u1_locked_mask = torch.ones((bsz,), device=dev, dtype=torch.bool)
+
+    out = evaluate_ego_action_torch(
+        raw,
+        fs_logit,
+        mode,
+        latent,
+        stops,
+        first_foot,
+        first_swing_mask,
+        u1_locked_mask,
+        ref_raw_chosen=ref_raw,
+        ref_first_swing_logit=ref_fs,
+    )
+    total = (
+        out["log_prob"].sum()
+        + 0.1 * out["entropy_discrete"].sum()
+        + 0.1 * out["entropy_continuous"].sum()
+        - 0.2 * out["kl_bc"].sum()
+    )
+    total.backward()
+    assert raw.grad is not None and fs_logit.grad is not None
+    # k=0 across ALL modes (both chosen and KL-expected) must be strictly zero!
+    cont_g = raw.grad[:, 3:147].reshape(bsz, 3, EGO_HORIZON, 4, 2)
+    mu_g = cont_g[..., 0]
+    ls_g = cont_g[..., 1]
+    st_g = raw.grad[:, 147:165].reshape(bsz, 3, EGO_HORIZON)
+    assert float(mu_g[:, :, 0, :].abs().max().item()) == 0.0
+    assert float(ls_g[:, :, 0, :].abs().max().item()) == 0.0
+    assert float(st_g[:, :, 0].abs().max().item()) == 0.0
+    assert float(fs_logit.grad.abs().max().item()) == 0.0
+    # Active steps k=1..5 MUST have non-zero gradients
+    assert float(mu_g[:, :, 1:, :].abs().max().item()) > 0.0
+    assert float(ls_g[:, :, 1:, :].abs().max().item()) > 0.0
+    assert float(st_g[:, :, 1:].abs().max().item()) > 0.0
+
+    # Case B: monotone stop at k=1 -> stops=[0, 1, 1, 1, 1, 1]; post-stop k=2..5 MUST be exact 0.0!
+    raw_b = (torch.randn((bsz, 166), device=dev) * 0.3).requires_grad_(True)
+    fs_b = (torch.randn((bsz,), device=dev) * 0.3).requires_grad_(True)
+    stops_b = torch.tensor([[0.0, 1.0, 1.0, 1.0, 1.0, 1.0]] * bsz, device=dev)
+    u1_unlocked = torch.zeros((bsz,), device=dev, dtype=torch.bool)
+    out_b = evaluate_ego_action_torch(
+        raw_b,
+        fs_b,
+        mode,
+        latent,
+        stops_b,
+        first_foot,
+        first_swing_mask,
+        u1_unlocked,
+        ref_raw_chosen=ref_raw,
+        ref_first_swing_logit=ref_fs,
+    )
+    total_b = (
+        out_b["log_prob"].sum()
+        + 0.1 * out_b["entropy"].sum()
+        - 0.2 * out_b["kl_bc"].sum()
+    )
+    total_b.backward()
+    assert raw_b.grad is not None
+    cont_gb = raw_b.grad[:, 3:147].reshape(bsz, 3, EGO_HORIZON, 4, 2)
+    mu_gb = cont_gb[..., 0]
+    ls_gb = cont_gb[..., 1]
+    st_gb = raw_b.grad[:, 147:165].reshape(bsz, 3, EGO_HORIZON)
+    assert float(mu_gb[:, :, 2:, :].abs().max().item()) == 0.0
+    assert float(ls_gb[:, :, 2:, :].abs().max().item()) == 0.0
+    assert float(st_gb[:, :, 2:].abs().max().item()) == 0.0
+    # k=0 and stopping step k=1 remain active
+    assert float(mu_gb[:, :, :2, :].abs().max().item()) > 0.0
+    assert float(st_gb[:, :, :2].abs().max().item()) > 0.0
+
+    # Case C: DS-exit staying stopped (first_swing_mask=True, stops=[1,1,1,1,1,1]) ->
+    # zero continuous grad on all k=0..5, active stop_0 and first_swing_logit!
+    raw_c = (torch.randn((bsz, 166), device=dev) * 0.3).requires_grad_(True)
+    fs_c = (torch.randn((bsz,), device=dev) * 0.3).requires_grad_(True)
+    stops_c = torch.ones((bsz, EGO_HORIZON), device=dev)
+    fs_active = torch.ones((bsz,), device=dev, dtype=torch.bool)
+    out_c = evaluate_ego_action_torch(
+        raw_c,
+        fs_c,
+        mode,
+        latent,
+        stops_c,
+        first_foot,
+        fs_active,
+        u1_unlocked,
+        ref_raw_chosen=ref_raw,
+        ref_first_swing_logit=ref_fs,
+    )
+    (out_c["log_prob"].sum() + 0.1 * out_c["entropy"].sum() - 0.2 * out_c["kl_bc"].sum()).backward()
+    assert raw_c.grad is not None and fs_c.grad is not None
+    assert float(raw_c.grad[:, 3:147].abs().max().item()) == 0.0
+    assert float(raw_c.grad[:, 147:165].reshape(bsz, 3, EGO_HORIZON)[:, :, 1:].abs().max().item()) == 0.0
+    assert float(raw_c.grad[:, 147:165].reshape(bsz, 3, EGO_HORIZON)[:, :, 0].abs().max().item()) > 0.0
+    assert float(fs_c.grad.abs().max().item()) > 0.0
+
+
+def test_ppo_batched_kl_bc_and_active_gradients() -> None:
+    """Verify exact zero/positive ``kl_bc``, frozen ``ref_actor``, and active batched PPO updates."""
+    dev = _device()
+    torch.manual_seed(202)
+    model = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    ref_actor = copy.deepcopy(model).eval()
+    for p in ref_actor.parameters():
+        p.requires_grad_(False)
+    ref_snap = snapshot_module_checksums(ref_actor)
+
+    critic = EgoAsymmetricCritic(hidden_dim=EGO_HIDDEN_DIM, priv_dim=EGO_PRIV_STATE_DIM).to(dev)
+    batch = _make_synthetic_rollout_batch(model, critic, t_len=6, bsz=8, device=dev)
+
+    # 1. Exact zero kl_bc when model == ref_actor (using 0-lr optimizer to inspect initial kl_bc)
+    opt_zero = torch.optim.SGD([*model.parameters(), *critic.parameters()], lr=0.0)
+    cfg_check = EgoPPOConfig(epochs=1, num_minibatches=2, w_kl_bc=0.2, kl_bc_target=None)
+    m_eq = ppo_update_batched(model, critic, opt_zero, batch, ref_actor=ref_actor, cfg=cfg_check)
+    assert abs(m_eq["kl_bc"]) < 1e-7, f"Expected exact zero kl_bc when equal, got {m_eq['kl_bc']}"
+    assert math.isfinite(m_eq["loss"]) and m_eq["valid_decisions"] == float(batch.valid_mask.sum())
+
+    # 2. Real optimization step -> active gradients, weights move, kl_bc becomes strictly positive
+    optimizer = torch.optim.AdamW([*model.parameters(), *critic.parameters()], lr=3e-3)
+    cfg_train = EgoPPOConfig(epochs=2, num_minibatches=2, w_kl_bc=0.15, kl_bc_target=0.08)
+    before_head = model.head_out.weight.detach().clone()
+    before_critic = critic.mlp[-1].weight.detach().clone()
+
+    m_upd = ppo_update_batched(model, critic, optimizer, batch, ref_actor=ref_actor, cfg=cfg_train)
+    assert math.isfinite(m_upd["loss"])
+    assert (model.head_out.weight.detach() - before_head).abs().max().item() > 0.0
+    assert (critic.mlp[-1].weight.detach() - before_critic).abs().max().item() > 0.0
+
+    # After perturbing model away from ref_actor, kl_bc MUST be strictly positive
+    m_pert = ppo_update_batched(model, critic, opt_zero, batch, ref_actor=ref_actor, cfg=cfg_check)
+    assert m_pert["kl_bc"] > 1e-6, f"Expected positive kl_bc after update, got {m_pert['kl_bc']}"
+
+    # Frozen ref_actor MUST remain bit-for-bit unchanged
+    verify_module_unchanged(ref_actor, ref_snap, name="ref_actor")
+
+
+def test_compute_masked_gae_padding_and_resets() -> None:
+    """Verify ``compute_masked_gae`` passes bootstrap through tail padding and resets on done."""
+    dev = _device()
+    rewards = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 99.0]], device=dev)
+    values = torch.tensor([[0.5, 1.0], [1.5, 2.0], [2.5, 99.0]], device=dev)
+    valid = torch.tensor([[True, True], [True, True], [True, False]], device=dev)
+    done = torch.tensor([[False, False], [True, False], [False, False]], device=dev)
+    boot = torch.tensor([10.0, 20.0], device=dev)
+
+    adv, ret = compute_masked_gae(rewards, values, valid, done, boot, gamma=0.9, gae_lambda=0.5)
+    # Env 1 padded slot t=2 must be 0.0, while t=1 bootstraps from boot[1]=20.0!
+    assert float(adv[2, 1].item()) == 0.0
+    assert float(ret[2, 1].item()) == 0.0
+    exp_adv_1_1 = 4.0 + 0.9 * 20.0 - 2.0
+    assert abs(float(adv[1, 1].item()) - exp_adv_1_1) < 1e-5
+    # Env 0 done at t=1 does NOT bootstrap from t=2
+    exp_adv_1_0 = 3.0 - 1.5
+    assert abs(float(adv[1, 0].item()) - exp_adv_1_0) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 5. Export Parity (ONNX IR <= 9 & NumPy .npz, obs_dim=34 & 40)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("obs_dim", [34, 40])
+def test_export_parity_onnx_and_numpy(tmp_path: Path, obs_dim: int) -> None:
+    """Exported ONNX (``ir_version <= 9``) and ``.npz`` match PyTorch within ``< 1e-5``."""
+    pytest.importorskip("onnx")
+    torch.manual_seed(obs_dim + 7)
+    model = EgoFootstepSamplerNet(obs_dim=obs_dim)
+    report = export_ego_teacher(model, tmp_path / f"obs_{obs_dim}", verify=True)
+    assert int(report["ir_version"]) <= 9
+    assert float(report["numpy_max_abs_error"]) < 1e-5
+    assert float(report["onnx_max_abs_error"]) < 1e-5
+    with np.load(tmp_path / f"obs_{obs_dim}" / "teacher.npz", allow_pickle=False) as z:
+        assert int(z["obs_dim"]) == obs_dim
+        assert not any("critic" in k or "blind_occ" in k for k in z.files)
+
+
+# ---------------------------------------------------------------------------
+# 6. Strict Import Isolation (planner/ & deploy/ zero torch/mjlab/mujoco)
+# ---------------------------------------------------------------------------
+
+
+def test_strict_onboard_import_isolation() -> None:
+    """``supermimic.planner`` and ``supermimic.deploy`` import zero ``torch``/``mjlab``/``mujoco``."""
+    env = os.environ.copy()
+    env.pop("MUJOCO_GL", None)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{SRC_ROOT}{os.pathsep}{existing}" if existing else str(SRC_ROOT)
+
+    code_onboard = """
+import sys
+sys.modules["scipy.ndimage"] = None
+import supermimic.planner
+import supermimic.planner.ego_grid
+import supermimic.planner.ego_esdf
+import supermimic.planner.ego_sampler_np
+import supermimic.planner.hybrid_planner
+import supermimic.deploy
+import supermimic.deploy.core
+import supermimic.deploy.stance_estimator
+
+forbidden = ("torch", "mjlab", "mujoco", "scipy.ndimage")
+leaked = [
+    m for m, mod in sys.modules.items()
+    if mod is not None and any(m == f or m.startswith(f + ".") for f in forbidden)
+]
+assert not leaked, f"Forbidden modules leaked into planner/deploy: {leaked}"
+"""
+    p1 = subprocess.run(
+        [sys.executable, "-c", code_onboard],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p1.returncode == 0, f"Onboard isolation failed:\n{p1.stdout}\n{p1.stderr}"
+
+    code_sim = f"""
+import sys
+sys.path.insert(0, {str(SCRIPTS_DEPLOY)!r})
+import sim_sensors
+import sim2sim
+
+forbidden = ("torch", "mjlab")
+leaked = [m for m in sys.modules if any(m == f or m.startswith(f + ".") for f in forbidden)]
+assert not leaked, f"Forbidden modules leaked into sim2sim: {{leaked}}"
+"""
+    p2 = subprocess.run(
+        [sys.executable, "-c", code_sim],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p2.returncode == 0, f"sim2sim isolation failed:\n{p2.stdout}\n{p2.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 7. Real GPU Physical Rollout Zero-Sync & Frozen Asset Checksums
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU physical rollout")
+def test_collect_physics_gpu_zero_sync_and_frozen_assets() -> None:
+    """``collect_physics_gpu`` passes strict zero-sync mode & keeps frozen assets bit-identical."""
+    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_v3_2gpu" / "ckpt_0060000.pt"
+    land_ckpt = REPO_ROOT / "logs" / "landability_v3_mix2_merged_nopw" / "landability_ckpt.pt"
+    if not policy_ckpt.is_file() or not land_ckpt.is_file():
+        pytest.skip("Frozen v3 policy or landability checkpoint missing")
+
+    scripts_train = str(REPO_ROOT / "scripts" / "train")
+    if scripts_train not in sys.path:
+        sys.path.insert(0, scripts_train)
+    from train_footstep_sampler_rl import (
+        _load_validated_landability_head,
+        build_live_footstep_env,
+        load_v3_models_from_checkpoint,
+    )
+
+    from supermimic.imagination.sampler_rl_trainer import WorldModelRolloutBackend
+    from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
+    from supermimic.training.ego_physical_rollout import collect_physics_gpu
+
+    dev = "cuda"
+    assets = load_v3_models_from_checkpoint(policy_ckpt, device=dev)
+    landability, _, _ = _load_validated_landability_head(
+        str(land_ckpt),
+        no_landability=False,
+        expected_policy_ckpt_sha=assets["policy_ckpt_sha"],
+        require_sha_match=True,
+        device=dev,
+    )
+    world = WorldModelRolloutBackend(
+        assets["wm"],
+        assets["policy"],
+        assets["heads"],
+        assets["target_critic"],
+        imag_step=assets["imag_step"],
+    )
+    world_snap = world.snapshot_checksums()
+    policy_snap = snapshot_module_checksums(assets["policy"])
+    land_snap = snapshot_module_checksums(landability)
+
+    # Seed teacher with stable forward-cruising bias so the G1 actually takes steps cleanly
+    teacher = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    with torch.no_grad():
+        for p in teacher.parameters():
+            p.zero_()
+        bias = teacher.head_out.bias
+        bias[:3] = torch.tensor([0.4, 0.3, 0.3], device=dev)
+        cont_b = bias[3:147].view(3, EGO_HORIZON, 4, 2)
+        for m_idx, yaw in enumerate((0.0, 0.10, -0.10)):
+            mu_val = torch.as_tensor(
+                physical_to_pretanh_np(np.array((0.20, 0.24, yaw, 0.42), dtype=np.float32), sign_y=1.0),
+                device=dev,
+            )
+            cont_b[m_idx, :, :, 0] = mu_val
+            cont_b[m_idx, :, :, 1] = -2.2
+        bias[147:165] = -6.0
+        bias[-1] = 0.2
+    ref_actor = copy.deepcopy(teacher).eval()
+    for p in ref_actor.parameters():
+        p.requires_grad_(False)
+    ref_snap = snapshot_module_checksums(ref_actor)
+
+    critic = EgoAsymmetricCritic(hidden_dim=EGO_HIDDEN_DIM, priv_dim=EGO_PRIV_STATE_DIM).to(dev)
+    env = build_live_footstep_env(
+        assets["config"], num_envs=8, device=dev, seed=19, ego_clutter=True
+    )
+    try:
+        batch, report = collect_physics_gpu(
+            env,
+            assets["policy"],
+            world,
+            landability,
+            teacher,
+            critic,
+            seed=19,
+            steps=4,
+            sensor_dr=True,
+            w_wm=0.0,
+            w_landability=0.10,
+            w_clearance=1.5,
+            sync_debug=True,
+            layout_workers=1,
+        )
+    finally:
+        env.close()
+
+    assert isinstance(batch, EgoRolloutBatch)
+    assert report["total_touchdowns"] > 0
+    assert report["total_decisions"] > 0
+    assert report["fall_rate"] < 0.5
+    assert batch.priv_state.shape[-1] == EGO_PRIV_STATE_DIM
+    assert torch.isfinite(batch.priv_state).all()
+    assert torch.isfinite(batch.rewards).all()
+
+    # Run a real batched PPO update on the physically collected batch
+    opt = torch.optim.AdamW([*teacher.parameters(), *critic.parameters()], lr=3e-5)
+    ppo_metrics = ppo_update_batched(
+        teacher,
+        critic,
+        opt,
+        batch,
+        ref_actor=ref_actor,
+        cfg=EgoPPOConfig(epochs=2, num_minibatches=2, w_kl_bc=0.15),
+    )
+    assert math.isfinite(ppo_metrics["loss"])
+    assert ppo_metrics["valid_decisions"] > 0
+
+    # Frozen assets MUST remain bit-for-bit unchanged
+    world.verify_unchanged(world_snap)
+    verify_module_unchanged(assets["policy"], policy_snap, name="policy")
+    verify_module_unchanged(landability, land_snap, name="LandabilityHead_0")
+    verify_module_unchanged(ref_actor, ref_snap, name="ref_actor")
+
+
+# ---------------------------------------------------------------------------
+# 8. Checkpoint --resume Round-Trip (Unit + Real CLI on GPU)
+# ---------------------------------------------------------------------------
+
+
+def test_rl_checkpoint_save_load_roundtrip(tmp_path: Path) -> None:
+    """``save_rl_checkpoint`` -> ``load_rl_checkpoint`` restores step, optimizer, critic, w_kl_bc & ref_actor."""
+    scripts_train = str(REPO_ROOT / "scripts" / "train")
+    if scripts_train not in sys.path:
+        sys.path.insert(0, scripts_train)
+    from train_ego_footstep_teacher import (
+        _make_rl_lr_scheduler,
+        load_rl_checkpoint,
+        save_rl_checkpoint,
+    )
+
+    dev = _device()
+    torch.manual_seed(303)
+    model = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    ref_actor = copy.deepcopy(model).eval()
+    for p in ref_actor.parameters():
+        p.requires_grad_(False)
+    critic = EgoAsymmetricCritic(hidden_dim=EGO_HIDDEN_DIM, priv_dim=EGO_PRIV_STATE_DIM).to(dev)
+
+    opt = torch.optim.AdamW(
+        [
+            {"params": list(model.parameters()), "lr": 3e-5},
+            {"params": list(critic.parameters()), "lr": 1e-4},
+        ]
+    )
+    sched = _make_rl_lr_scheduler(opt, schedule="cosine", total_updates=10, min_lr_ratio=0.1)
+
+    batch = _make_synthetic_rollout_batch(model, critic, t_len=4, bsz=4, device=dev, seed=7)
+    metrics = ppo_update_batched(
+        model,
+        critic,
+        opt,
+        batch,
+        ref_actor=ref_actor,
+        cfg=EgoPPOConfig(epochs=1, num_minibatches=2, w_kl_bc=0.22, kl_bc_target=0.05),
+    )
+    sched.step()
+    sched.step()
+
+    ckpt_path = tmp_path / "stage2_step0002.pt"
+    saved_w_kl = float(metrics["w_kl_bc"])
+    save_rl_checkpoint(
+        ckpt_path,
+        model=model,
+        critic=critic,
+        ref_actor=ref_actor,
+        optimizer=opt,
+        scheduler=sched,
+        update=2,
+        w_kl_bc=saved_w_kl,
+        best_score=1.75,
+        best_update=2,
+        ema_return=1.65,
+    )
+
+    loaded = load_rl_checkpoint(
+        ckpt_path,
+        device=str(dev),
+        lr_actor=3e-5,
+        lr_critic=1e-4,
+        lr_schedule="cosine",
+        total_updates=10,
+        min_lr_ratio=0.1,
+    )
+    assert loaded["start_update"] == 2
+    assert loaded["w_kl_bc"] == pytest.approx(saved_w_kl, abs=1e-12)
+    assert loaded["best_score"] == pytest.approx(1.75, abs=1e-12)
+    assert loaded["best_update"] == 2
+    assert loaded["ema_return"] == pytest.approx(1.65, abs=1e-12)
+    assert loaded["scheduler"].last_epoch == sched.last_epoch
+    assert loaded["optimizer"].param_groups[0]["lr"] == pytest.approx(
+        opt.param_groups[0]["lr"], rel=1e-6
+    )
+    assert loaded["optimizer"].param_groups[1]["lr"] == pytest.approx(
+        opt.param_groups[1]["lr"], rel=1e-6
+    )
+
+    # Verify exact parameter restoration for model, critic, and frozen ref_actor
+    for name, ref_mod, got_mod in (
+        ("model", model, loaded["model"]),
+        ("critic", critic, loaded["critic"]),
+        ("ref_actor", ref_actor, loaded["ref_actor"]),
+    ):
+        for k, v in ref_mod.state_dict().items():
+            torch.testing.assert_close(got_mod.state_dict()[k], v, atol=0.0, rtol=0.0, msg=f"{name}.{k}")
+    assert all(not p.requires_grad for p in loaded["ref_actor"].parameters())
+
+    # Verify AdamW optimizer state (step, exp_avg, exp_avg_sq) restored and steppable
+    orig_opt_state = opt.state_dict()["state"]
+    load_opt_state = loaded["optimizer"].state_dict()["state"]
+    assert set(orig_opt_state.keys()) == set(load_opt_state.keys())
+    assert len(orig_opt_state) > 0
+    for pid in orig_opt_state:
+        for sk in ("step", "exp_avg", "exp_avg_sq"):
+            torch.testing.assert_close(
+                load_opt_state[pid][sk].cpu(), orig_opt_state[pid][sk].cpu(), atol=0.0, rtol=0.0
+            )
+    resumed_metrics = ppo_update_batched(
+        loaded["model"],
+        loaded["critic"],
+        loaded["optimizer"],
+        batch,
+        ref_actor=loaded["ref_actor"],
+        cfg=EgoPPOConfig(epochs=1, num_minibatches=2, w_kl_bc=loaded["w_kl_bc"]),
+    )
+    assert math.isfinite(resumed_metrics["loss"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CLI GPU resume test")
+def test_rl_cli_resume_roundtrip_gpu(tmp_path: Path) -> None:
+    """End-to-end CLI ``train_ego_footstep_teacher.py rl`` -> ``--resume`` restores state cleanly."""
+    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_gen2_stable_2gpu" / "ckpt_0060000.pt"
+    land_ckpt = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_ckpt.pt"
+    deploy_cfg = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "deploy_config.json"
+    if not policy_ckpt.is_file() or not land_ckpt.is_file() or not deploy_cfg.is_file():
+        pytest.skip("Frozen gen2_stable policy, deploy config, or landability checkpoint missing")
+
+    scripts_train = str(REPO_ROOT / "scripts" / "train")
+    if scripts_train not in sys.path:
+        sys.path.insert(0, scripts_train)
+    from train_ego_footstep_teacher import save_teacher
+
+    from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
+
+    # Create a clean Stage 1 BC fixture checkpoint
+    bc_model = EgoFootstepSamplerNet(obs_dim=40)
+    with torch.no_grad():
+        for p in bc_model.parameters():
+            p.zero_()
+        bias = bc_model.head_out.bias
+        bias[:3] = torch.tensor([0.4, 0.3, 0.3])
+        cont_b = bias[3:147].view(3, EGO_HORIZON, 4, 2)
+        for m_idx, yaw in enumerate((0.0, 0.10, -0.10)):
+            cont_b[m_idx, :, :, 0] = torch.as_tensor(
+                physical_to_pretanh_np(np.array((0.20, 0.24, yaw, 0.42), dtype=np.float32), sign_y=1.0)
+            )
+            cont_b[m_idx, :, :, 1] = -2.2
+        bias[147:165] = -6.0
+        bias[-1] = 0.2
+    bc_path = tmp_path / "stage1.pt"
+    save_teacher(bc_model, bc_path, stage="bc")
+
+    env = os.environ.copy()
+    env.pop("MUJOCO_GL", None)
+    cli_py = str(REPO_ROOT / "scripts" / "train" / "train_ego_footstep_teacher.py")
+
+    # Run 1: update 1 with --save-every 1 --sync-debug
+    cmd1 = [
+        sys.executable,
+        cli_py,
+        "rl",
+        "--out",
+        str(tmp_path),
+        "--device",
+        "cuda",
+        "--seed",
+        "19",
+        "--checkpoint",
+        str(bc_path),
+        "--steps",
+        "4",
+        "--batch",
+        "8",
+        "--updates",
+        "1",
+        "--epochs",
+        "2",
+        "--num-minibatches",
+        "2",
+        "--save-every",
+        "1",
+        "--sync-debug",
+        "--export",
+    ]
+    p1 = subprocess.run(cmd1, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    assert p1.returncode == 0, f"CLI RL run 1 failed:\nSTDOUT:\n{p1.stdout}\nSTDERR:\n{p1.stderr}"
+
+    ckpt_step1 = tmp_path / "stage2_step0001.pt"
+    assert ckpt_step1.is_file()
+    rl_json_1 = json.loads((tmp_path / "rl.json").read_text())
+    assert rl_json_1["updates_completed"] == 1
+    assert rl_json_1["frozen_verified"] is True
+
+    # Run 2: resume from stage2_step0001.pt -> update 2
+    cmd2 = [
+        sys.executable,
+        cli_py,
+        "rl",
+        "--out",
+        str(tmp_path),
+        "--device",
+        "cuda",
+        "--seed",
+        "19",
+        "--resume",
+        str(ckpt_step1),
+        "--steps",
+        "4",
+        "--batch",
+        "8",
+        "--updates",
+        "2",
+        "--epochs",
+        "2",
+        "--num-minibatches",
+        "2",
+        "--save-every",
+        "1",
+        "--sync-debug",
+        "--export",
+    ]
+    p2 = subprocess.run(cmd2, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    assert p2.returncode == 0, f"CLI RL resume failed:\nSTDOUT:\n{p2.stdout}\nSTDERR:\n{p2.stderr}"
+
+    rl_json_2 = json.loads((tmp_path / "rl.json").read_text())
+    assert rl_json_2["start_update"] == 1
+    assert rl_json_2["updates_ran"] == 1
+    assert rl_json_2["updates_completed"] == 2
+    assert rl_json_2["frozen_verified"] is True
+    assert (
+        rl_json_2["frozen_asset_tensor_sha256"]["ref_actor"]
+        == rl_json_1["frozen_asset_tensor_sha256"]["ref_actor"]
+    )
+    assert (tmp_path / "teacher.npz").is_file()
+    assert (tmp_path / "teacher_best.npz").is_file()
+    assert rl_json_2["export"]["ir_version"] <= 9
+    assert rl_json_2["export"]["numpy_max_abs_error"] < 1e-5
+    assert rl_json_2["export"]["onnx_max_abs_error"] < 1e-5
+    lines = [ln for ln in (tmp_path / "rl_metrics.jsonl").read_text().splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert json.loads(lines[0])["update"] == 1
+    assert json.loads(lines[1])["update"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 9. Wall/Box Layouts, 6-Layout Speed Collect, Curriculum, Prefetch & 2-GPU DDP
+# ---------------------------------------------------------------------------
+
+
+def test_walled_box_and_pillar_wall_corridor_layouts() -> None:
+    """Verify ``walled_box_corridor`` & updated ``pillar_wall_corridor`` invariants across seeds."""
+    assert N_CYLINDERS == 40
+    assert len(LAYOUTS) == 6
+    assert "walled_box_corridor" in LAYOUTS
+    assert "pillar_wall_corridor" in LAYOUTS
+
+    densities = (0.05, 0.18, 0.35, 0.45)
+
+    # 1. walled_box_corridor: zero failures, N_CYLINDERS=40, valid corridor_path, tall + low boxes
+    for seed in range(25):
+        for density in densities:
+            cols, path = cylinder_layout(seed, "walled_box_corridor", density)
+            assert cols.shape == (N_CYLINDERS, 6)
+            assert np.isfinite(cols).all()
+            assert path is not None and path.ndim == 2 and path.shape[0] >= 2
+            rechecked = corridor_path(cols, START_XY, GOAL_XY)
+            assert rechecked is not None and rechecked.shape[0] >= 2
+
+            active = cols[cols[:, 2] > 0.0]
+            heights = active[:, 3]
+            n_tall = int(np.sum(heights > 0.20))
+            n_low = int(np.sum((heights > 0.0) & (heights <= 0.20)))
+            assert n_tall >= 26, (
+                f"Expected two-sided tall wall/box obstacles (>=26) for seed={seed}, "
+                f"density={density}, got {n_tall}"
+            )
+            assert n_low >= 1, (
+                f"Expected >=1 low step-box obstacle (0 < h <= 0.20) for seed={seed}, "
+                f"density={density}, got {n_low}"
+            )
+
+    # 2. Updated pillar_wall_corridor: zero failures, valid corridor_path, tall + low boxes present
+    pillar_low_scenes = 0
+    pillar_interior_tall_scenes = 0
+    for seed in range(25):
+        for density in densities:
+            cols, path = cylinder_layout(seed, "pillar_wall_corridor", density)
+            assert cols.shape == (N_CYLINDERS, 6)
+            assert np.isfinite(cols).all()
+            assert path is not None and path.ndim == 2 and path.shape[0] >= 2
+            assert corridor_path(cols, START_XY, GOAL_XY) is not None
+
+            active = cols[cols[:, 2] > 0.0]
+            heights = active[:, 3]
+            # 3 pillar walls x min 3 pillars each = 9 minimum tall wall pillars
+            assert int(np.sum(heights > 0.20)) >= 9
+            if int(np.sum((heights > 0.0) & (heights <= 0.20))) >= 1:
+                pillar_low_scenes += 1
+            if int(np.sum((heights >= 1.0) & (heights <= 1.40))) >= 1:
+                pillar_interior_tall_scenes += 1
+    assert pillar_low_scenes > 0, (
+        "Expected updated pillar_wall_corridor to include low step-box obstacles across seeds"
+    )
+    assert pillar_interior_tall_scenes > 0, (
+        "Expected updated pillar_wall_corridor to include tall interior box obstacles across seeds"
+    )
+
+    # 3. All 6 families succeed cleanly at edge densities with N_CYLINDERS=40
+    for family in LAYOUTS:
+        for seed in range(5):
+            for density in (0.05, 0.45):
+                cols, path = cylinder_layout(seed, family, density)
+                assert cols.shape == (N_CYLINDERS, 6)
+                assert path is not None and corridor_path(cols, START_XY, GOAL_XY) is not None
+
+    # Regression: narrow_gates fallback must never fail at high density (seeds 102, 20033)
+    for seed in (102, 20033):
+        for density in (0.42, 0.45):
+            cols, path = cylinder_layout(seed, "narrow_gates", density)
+            assert cols.shape == (N_CYLINDERS, 6)
+            assert path is not None and corridor_path(cols, START_XY, GOAL_XY) is not None
+
+
+def test_collect_demonstrations_speed_range_all_6_layouts_determinism() -> None:
+    """``collect_demonstrations(..., speed_range=(0.38, 0.68), workers=4)`` matches ``workers=1``."""
+    # 12 sequences covers all 6 layouts x 2 intent modes (vel + local_goal)
+    ref = collect_demonstrations(
+        seed=23,
+        sequences=12,
+        obs_dim=40,
+        device="cpu",
+        min_steps=8,
+        max_steps=10,
+        workers=1,
+        speed_range=(0.38, 0.68),
+    )
+    par = collect_demonstrations(
+        seed=23,
+        sequences=12,
+        obs_dim=40,
+        device="cpu",
+        min_steps=8,
+        max_steps=10,
+        workers=4,
+        speed_range=(0.38, 0.68),
+    )
+    assert set(ref.keys()) == set(par.keys())
+    assert ref["mask"].shape[0] == 12
+    for key in sorted(ref.keys()):
+        assert ref[key].dtype == par[key].dtype, f"dtype mismatch on {key}"
+        assert ref[key].shape == par[key].shape, f"shape mismatch on {key}"
+        assert np.array_equal(ref[key], par[key]), f"non-identical values on {key}"
+
+    # Verify velocity-mode ego_intent commands honor brisk speed_range=(0.38, 0.68) when cruising,
+    # never pass local_goal gy, and handle stop_req=1.0 with zero velocity commands.
+    valid_vel = ref["mask"] & (ref["ego_intent"][..., 0] > 0.5)
+    assert valid_vel.any()
+    valid_vel_stop = valid_vel & (ref["ego_intent"][..., 9] > 0.5)
+    valid_vel_cruise = valid_vel & (~valid_vel_stop)
+    assert valid_vel_cruise.any()
+    assert float(np.abs(ref["ego_intent"][..., 6][valid_vel]).max()) == 0.0
+    vx_vals = ref["ego_intent"][..., 2][valid_vel_cruise]
+    assert float(vx_vals.max()) <= 0.68 + 1e-5
+    assert float(vx_vals.min()) >= 0.38 * 0.65 - 1e-4
+    assert float(vx_vals.max()) > 0.56, (
+        f"Expected speed_range=(0.38, 0.68) to sample speeds > 0.56 m/s, got max={vx_vals.max():.3f}"
+    )
+    if valid_vel_stop.any():
+        assert float(np.abs(ref["ego_intent"][..., 2][valid_vel_stop]).max()) == 0.0
+        assert float(np.abs(ref["ego_intent"][..., 4][valid_vel_stop]).max()) == 0.0
+
+
+def test_curriculum_interpolation_weights_and_layout_prefetcher() -> None:
+    """Verify curriculum range interpolation, layout weights, and dict-keyed ``LayoutPrefetcher``."""
+    p_lo, v_lo, d_lo = interpolate_curriculum_ranges(
+        -0.5,
+        speed_range_start=(0.40, 0.56),
+        speed_range_end=(0.52, 0.68),
+        density_range_start=(0.08, 0.30),
+        density_range_end=(0.15, 0.42),
+    )
+    assert p_lo == 0.0
+    assert v_lo == pytest.approx((0.40, 0.56))
+    assert d_lo == pytest.approx((0.08, 0.30))
+
+    p_mid, v_mid, d_mid = interpolate_curriculum_ranges(
+        0.5,
+        speed_range_start=(0.40, 0.56),
+        speed_range_end=(0.52, 0.68),
+        density_range_start=(0.08, 0.30),
+        density_range_end=(0.15, 0.42),
+    )
+    assert p_mid == 0.5
+    assert v_mid == pytest.approx((0.46, 0.62))
+    assert d_mid == pytest.approx((0.115, 0.36))
+
+    p_hi, v_hi, d_hi = interpolate_curriculum_ranges(
+        1.7,
+        speed_range_start=(0.40, 0.56),
+        speed_range_end=(0.52, 0.68),
+        density_range_start=(0.08, 0.30),
+        density_range_end=(0.15, 0.42),
+    )
+    assert p_hi == 1.0
+    assert v_hi == pytest.approx((0.52, 0.68))
+    assert d_hi == pytest.approx((0.15, 0.42))
+
+    weights = dict(resolve_layout_weights(walled_box_weight=0.25))
+    assert set(weights.keys()) == set(LAYOUTS)
+    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-9)
+    assert weights["walled_box_corridor"] == pytest.approx(0.25, abs=1e-9)
+    assert all(w > 0.0 for w in weights.values())
+
+    # Dict-keyed prefetcher must overlap two submitted batches without clobbering
+    with LayoutPrefetcher(layout_workers=2) as prefetcher:
+        prefetcher.submit(101, 12, density_range=(0.08, 0.30))
+        prefetcher.submit(202, 12, density_range=(0.15, 0.42))
+        cols_a, fams_a, seeds_a = prefetcher.get(101, 12, density_range=(0.08, 0.30))
+        cols_b, fams_b, seeds_b = prefetcher.get(202, 12, density_range=(0.15, 0.42))
+        assert prefetcher.hits == 2
+        assert prefetcher.misses == 0
+        assert cols_a.shape == (12, N_CYLINDERS, 6)
+        assert cols_b.shape == (12, N_CYLINDERS, 6)
+        assert "walled_box_corridor" in fams_a
+        assert "walled_box_corridor" in fams_b
+        assert len(seeds_a) == 12 and len(seeds_b) == 12
+
+        # Unsubmitted key counts as a miss and still returns exact deterministic layout
+        cols_miss, fams_miss, seeds_miss = prefetcher.get(101, 12, density_range=(0.08, 0.30))
+        assert prefetcher.misses == 1
+        assert np.array_equal(cols_miss, cols_a)
+        assert fams_miss == fams_a
+        assert seeds_miss == seeds_a
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU curriculum rollout")
+def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
+    """``collect_physics_gpu`` honors speed/density curriculum + ``LayoutPrefetcher`` with zero syncs."""
+    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_v3_2gpu" / "ckpt_0060000.pt"
+    land_ckpt = REPO_ROOT / "logs" / "landability_v3_mix2_merged_nopw" / "landability_ckpt.pt"
+    if not policy_ckpt.is_file() or not land_ckpt.is_file():
+        pytest.skip("Frozen v3 policy or landability checkpoint missing")
+
+    scripts_train = str(REPO_ROOT / "scripts" / "train")
+    if scripts_train not in sys.path:
+        sys.path.insert(0, scripts_train)
+    from train_footstep_sampler_rl import (
+        _load_validated_landability_head,
+        build_live_footstep_env,
+        load_v3_models_from_checkpoint,
+    )
+
+    from supermimic.imagination.sampler_rl_trainer import WorldModelRolloutBackend
+    from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
+    from supermimic.training.ego_physical_rollout import collect_physics_gpu
+
+    dev = "cuda"
+    assets = load_v3_models_from_checkpoint(policy_ckpt, device=dev)
+    landability, _, _ = _load_validated_landability_head(
+        str(land_ckpt),
+        no_landability=False,
+        expected_policy_ckpt_sha=assets["policy_ckpt_sha"],
+        require_sha_match=True,
+        device=dev,
+    )
+    world = WorldModelRolloutBackend(
+        assets["wm"],
+        assets["policy"],
+        assets["heads"],
+        assets["target_critic"],
+        imag_step=assets["imag_step"],
+    )
+
+    teacher = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    with torch.no_grad():
+        for p in teacher.parameters():
+            p.zero_()
+        bias = teacher.head_out.bias
+        bias[:3] = torch.tensor([0.4, 0.3, 0.3], device=dev)
+        cont_b = bias[3:147].view(3, EGO_HORIZON, 4, 2)
+        for m_idx, yaw in enumerate((0.0, 0.10, -0.10)):
+            cont_b[m_idx, :, :, 0] = torch.as_tensor(
+                physical_to_pretanh_np(
+                    np.array((0.20, 0.24, yaw, 0.42), dtype=np.float32), sign_y=1.0
+                ),
+                device=dev,
+            )
+            cont_b[m_idx, :, :, 1] = -2.2
+        bias[147:165] = -6.0
+        bias[-1] = 0.2
+    critic = EgoAsymmetricCritic(hidden_dim=EGO_HIDDEN_DIM, priv_dim=EGO_PRIV_STATE_DIM).to(dev)
+
+    speed_start = (0.40, 0.56)
+    speed_end = (0.52, 0.68)
+    density_start = (0.08, 0.30)
+    density_end = (0.15, 0.42)
+
+    env = build_live_footstep_env(
+        assets["config"], num_envs=12, device=dev, seed=41, ego_clutter=True
+    )
+    try:
+        with LayoutPrefetcher(layout_workers=2) as prefetcher:
+            prefetcher.submit(41, 12, density_range=density_start)
+            prefetcher.submit(42, 12, density_range=density_end)
+
+            batch_0, rep_0 = collect_physics_gpu(
+                env,
+                assets["policy"],
+                world,
+                landability,
+                teacher,
+                critic,
+                seed=41,
+                steps=4,
+                sensor_dr=True,
+                w_wm=0.0,
+                w_landability=0.10,
+                w_clearance=1.5,
+                sync_debug=True,
+                curriculum_progress=0.0,
+                speed_range_start=speed_start,
+                speed_range_end=speed_end,
+                density_range_start=density_start,
+                density_range_end=density_end,
+                layout_prefetch=prefetcher,
+            )
+            batch_1, rep_1 = collect_physics_gpu(
+                env,
+                assets["policy"],
+                world,
+                landability,
+                teacher,
+                critic,
+                seed=42,
+                steps=4,
+                sensor_dr=True,
+                w_wm=0.0,
+                w_landability=0.10,
+                w_clearance=1.5,
+                sync_debug=True,
+                curriculum_progress=1.0,
+                speed_range_start=speed_start,
+                speed_range_end=speed_end,
+                density_range_start=density_start,
+                density_range_end=density_end,
+                layout_prefetch=prefetcher,
+            )
+            assert prefetcher.hits == 2
+            assert prefetcher.misses == 0
+    finally:
+        env.close()
+
+    assert rep_0["curriculum_progress"] == pytest.approx(0.0)
+    assert rep_1["curriculum_progress"] == pytest.approx(1.0)
+    assert speed_start[0] <= rep_0["speed_target_mean"] <= speed_start[1]
+    assert speed_end[0] <= rep_1["speed_target_mean"] <= speed_end[1]
+    assert rep_1["speed_target_mean"] > rep_0["speed_target_mean"]
+    assert density_start[0] <= rep_0["density_target_mean"] <= density_start[1]
+    assert density_end[0] <= rep_1["density_target_mean"] <= density_end[1]
+    assert "walled_box_corridor" in rep_0["layout_counts"]
+    assert "walled_box_corridor" in rep_1["layout_counts"]
+    assert "vel_track" in rep_0["reward_components"]
+    assert "corridor_lat" in rep_0["reward_components"]
+    assert "heading_align" in rep_0["reward_components"]
+    assert math.isfinite(rep_0["reward_components"]["corridor_lat"])
+    assert math.isfinite(rep_0["reward_components"]["heading_align"])
+    assert rep_0["reward_components"]["corridor_lat"] <= 0.0
+    assert rep_0["total_touchdowns"] > 0 and rep_1["total_touchdowns"] > 0
+    assert torch.isfinite(batch_0.rewards).all() and torch.isfinite(batch_1.rewards).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required for physics_dr GPU rollout test"
+)
+def test_build_live_footstep_env_physics_dr_toggle_and_zero_sync() -> None:
+    """``build_live_footstep_env`` preserves default behavior and enables ``_sm_tribology`` cleanly under DR."""
+    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_gen2_stable_2gpu" / "ckpt_0060000.pt"
+    land_ckpt = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_ckpt.pt"
+    deploy_cfg = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "deploy_config.json"
+    if not policy_ckpt.is_file() or not land_ckpt.is_file() or not deploy_cfg.is_file():
+        pytest.skip("Frozen gen2_stable policy, deploy config, or landability checkpoint missing")
+
+    scripts_train = str(REPO_ROOT / "scripts" / "train")
+    if scripts_train not in sys.path:
+        sys.path.insert(0, scripts_train)
+    from train_footstep_sampler_rl import (
+        _load_validated_landability_head,
+        build_live_footstep_env,
+        load_v3_models_from_checkpoint,
+    )
+
+    from supermimic.imagination.sampler_rl_trainer import WorldModelRolloutBackend
+    from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
+    from supermimic.training.ego_physical_rollout import collect_physics_gpu
+
+    dev = "cuda"
+    assets = load_v3_models_from_checkpoint(policy_ckpt, device=dev)
+    landability, _, _ = _load_validated_landability_head(
+        str(land_ckpt),
+        no_landability=False,
+        expected_policy_ckpt_sha=assets["policy_ckpt_sha"],
+        require_sha_match=True,
+        device=dev,
+    )
+    world = WorldModelRolloutBackend(
+        assets["wm"],
+        assets["policy"],
+        assets["heads"],
+        assets["target_critic"],
+        imag_step=assets["imag_step"],
+    )
+
+    # 1. Default args remain backward-compatible (domain_randomization=False -> no tribology)
+    env_default = build_live_footstep_env(
+        assets["config"], num_envs=4, device=dev, seed=7, ego_clutter=True
+    )
+    try:
+        assert getattr(env_default, "_sm_tribology", None) is None
+    finally:
+        env_default.close()
+
+    # 2. Physics DR enabled attaches SpatialFootTribology, omits velocity pushes, runs zero-sync
+    teacher = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    with torch.no_grad():
+        for p in teacher.parameters():
+            p.zero_()
+        bias = teacher.head_out.bias
+        bias[:3] = torch.tensor([0.4, 0.3, 0.3], device=dev)
+        cont_b = bias[3:147].view(3, EGO_HORIZON, 4, 2)
+        for m_idx, yaw in enumerate((0.0, 0.10, -0.10)):
+            cont_b[m_idx, :, :, 0] = torch.as_tensor(
+                physical_to_pretanh_np(
+                    np.array((0.20, 0.24, yaw, 0.42), dtype=np.float32), sign_y=1.0
+                ),
+                device=dev,
+            )
+            cont_b[m_idx, :, :, 1] = -2.2
+        bias[147:165] = -6.0
+        bias[-1] = 0.2
+    critic = EgoAsymmetricCritic(hidden_dim=EGO_HIDDEN_DIM, priv_dim=EGO_PRIV_STATE_DIM).to(dev)
+
+    env_dr = build_live_footstep_env(
+        assets["config"],
+        num_envs=8,
+        device=dev,
+        seed=7,
+        ego_clutter=True,
+        domain_randomization=True,
+        obs_noise=True,
+    )
+    try:
+        assert getattr(env_dr, "_sm_tribology", None) is not None
+        assert "random_velocity_impulse" not in env_dr.cfg.events
+        assert "random_velocity_impulse" not in env_dr.event_manager.active_terms
+        batch, report = collect_physics_gpu(
+            env_dr,
+            assets["policy"],
+            world,
+            landability,
+            teacher,
+            critic,
+            seed=7,
+            steps=4,
+            sensor_dr=True,
+            w_wm=0.0,
+            w_landability=0.10,
+            w_clearance=1.5,
+            sync_debug=True,
+            checkpoint_config=deploy_cfg,
+            layout_workers=1,
+        )
+    finally:
+        env_dr.close()
+
+    assert report["total_touchdowns"] > 0
+    assert torch.isfinite(batch.rewards).all()
+    assert "corridor_lat" in report["reward_components"]
+    assert "heading_align" in report["reward_components"]
+    assert math.isfinite(report["reward_components"]["corridor_lat"])
+    assert math.isfinite(report["reward_components"]["heading_align"])
+    assert report["reward_components"]["corridor_lat"] <= 0.0
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < 2, reason="Dual CUDA GPUs required for 2-GPU DDP integration test"
+)
+def test_rl_cli_ddp_2gpu_and_resume(tmp_path: Path) -> None:
+    """2-GPU ``torchrun`` DDP ``rl`` (updates 1..2) + ``--resume`` (update 3) with export parity."""
+    onnx = pytest.importorskip("onnx")
+    from onnx.reference import ReferenceEvaluator
+
+    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_gen2_stable_2gpu" / "ckpt_0060000.pt"
+    land_ckpt = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_ckpt.pt"
+    deploy_cfg = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "deploy_config.json"
+    if not policy_ckpt.is_file() or not land_ckpt.is_file() or not deploy_cfg.is_file():
+        pytest.skip("Frozen gen2_stable policy, deploy config, or landability checkpoint missing")
+
+    scripts_train = str(REPO_ROOT / "scripts" / "train")
+    if scripts_train not in sys.path:
+        sys.path.insert(0, scripts_train)
+    from train_ego_footstep_teacher import load_teacher, save_teacher
+
+    from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
+
+    bc_model = EgoFootstepSamplerNet(obs_dim=40)
+    with torch.no_grad():
+        for p in bc_model.parameters():
+            p.zero_()
+        bias = bc_model.head_out.bias
+        bias[:3] = torch.tensor([0.4, 0.3, 0.3])
+        cont_b = bias[3:147].view(3, EGO_HORIZON, 4, 2)
+        for m_idx, yaw in enumerate((0.0, 0.10, -0.10)):
+            cont_b[m_idx, :, :, 0] = torch.as_tensor(
+                physical_to_pretanh_np(
+                    np.array((0.20, 0.24, yaw, 0.42), dtype=np.float32), sign_y=1.0
+                )
+            )
+            cont_b[m_idx, :, :, 1] = -2.2
+        bias[147:165] = -6.0
+        bias[-1] = 0.2
+    bc_path = tmp_path / "stage1.pt"
+    save_teacher(bc_model, bc_path, stage="bc")
+
+    torchrun_bin = Path(sys.executable).with_name("torchrun")
+    assert torchrun_bin.is_file(), f"torchrun not found next to {sys.executable}"
+
+    env = os.environ.copy()
+    env.pop("MUJOCO_GL", None)
+    env["NCCL_P2P_DISABLE"] = "1"
+    env["NCCL_SOCKET_IFNAME"] = "lo"
+    env.setdefault("TRITON_CACHE_DIR", str(tmp_path / "triton_cache"))
+    cli_py = str(REPO_ROOT / "scripts" / "train" / "train_ego_footstep_teacher.py")
+    base_torchrun = [
+        str(torchrun_bin),
+        "--standalone",
+        "--local-addr=127.0.0.1",
+        "--nproc_per_node=2",
+        cli_py,
+        "rl",
+    ]
+
+    # Run 1: 2-GPU DDP updates 1..2 with --save-every 1 --sync-debug --export
+    cmd1 = [
+        *base_torchrun,
+        "--out",
+        str(tmp_path),
+        "--device",
+        "cuda",
+        "--seed",
+        "19",
+        "--checkpoint",
+        str(bc_path),
+        "--batch",
+        "16",
+        "--steps",
+        "8",
+        "--updates",
+        "2",
+        "--epochs",
+        "2",
+        "--num-minibatches",
+        "2",
+        "--save-every",
+        "1",
+        "--sync-debug",
+        "--export",
+    ]
+    p1 = subprocess.run(cmd1, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    assert p1.returncode == 0, f"2-GPU DDP run 1 failed:\nSTDOUT:\n{p1.stdout}\nSTDERR:\n{p1.stderr}"
+
+    ckpt_step2 = tmp_path / "stage2_step0002.pt"
+    best_ckpt = tmp_path / "stage2_best.pt"
+    assert ckpt_step2.is_file()
+    assert best_ckpt.is_file()
+    assert (tmp_path / "teacher_best.onnx").is_file()
+    assert (tmp_path / "teacher_best.npz").is_file()
+
+    rl_json_1 = json.loads((tmp_path / "rl.json").read_text())
+    assert rl_json_1["world_size"] == 2
+    assert rl_json_1["global_batch"] == 16
+    assert rl_json_1["local_batch"] == 8
+    assert rl_json_1["updates_completed"] == 2
+    assert rl_json_1["frozen_verified"] is True
+    assert rl_json_1["layout_prefetch"]["hits"] >= 2
+    assert rl_json_1["layout_prefetch"]["misses"] == 0
+    assert rl_json_1["best_export"]["ir_version"] <= 9
+    assert rl_json_1["best_export"]["numpy_max_abs_error"] < 1e-5
+    assert rl_json_1["best_export"]["onnx_max_abs_error"] < 1e-5
+
+    # Run 2: 2-GPU DDP --resume from stage2_step0002.pt -> update 3
+    cmd2 = [
+        *base_torchrun,
+        "--out",
+        str(tmp_path),
+        "--device",
+        "cuda",
+        "--seed",
+        "19",
+        "--resume",
+        str(ckpt_step2),
+        "--batch",
+        "16",
+        "--steps",
+        "8",
+        "--updates",
+        "3",
+        "--epochs",
+        "2",
+        "--num-minibatches",
+        "2",
+        "--save-every",
+        "1",
+        "--sync-debug",
+        "--export",
+    ]
+    p2 = subprocess.run(cmd2, cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+    assert p2.returncode == 0, f"2-GPU DDP resume failed:\nSTDOUT:\n{p2.stdout}\nSTDERR:\n{p2.stderr}"
+
+    rl_json_2 = json.loads((tmp_path / "rl.json").read_text())
+    assert rl_json_2["world_size"] == 2
+    assert rl_json_2["global_batch"] == 16
+    assert rl_json_2["local_batch"] == 8
+    assert rl_json_2["start_update"] == 2
+    assert rl_json_2["updates_ran"] == 1
+    assert rl_json_2["updates_completed"] == 3
+    assert rl_json_2["frozen_verified"] is True
+    for key in ("policy", "landability", "ref_actor"):
+        assert (
+            rl_json_2["frozen_asset_tensor_sha256"][key]
+            == rl_json_1["frozen_asset_tensor_sha256"][key]
+        )
+    assert rl_json_2["export"]["ir_version"] <= 9
+    assert rl_json_2["export"]["numpy_max_abs_error"] < 1e-5
+    assert rl_json_2["export"]["onnx_max_abs_error"] < 1e-5
+
+    lines = [
+        json.loads(ln)
+        for ln in (tmp_path / "rl_metrics.jsonl").read_text().splitlines()
+        if ln.strip()
+    ]
+    assert [row["update"] for row in lines] == [1, 2, 3]
+    for row in lines:
+        assert row["world_size"] == 2
+        assert row["global_batch"] == 16
+        assert row["local_batch"] == 8
+        assert row["total_decisions"] > 0
+
+    # Directly validate stage2_best.pt against exported teacher_best.{onnx,npz} (< 1e-5)
+    best_model, best_payload = load_teacher(best_ckpt, "cpu")
+    assert best_payload["stage"] == "rl"
+    best_model.eval()
+
+    best_npz = NumpyEgoFootstepSampler.load_npz(tmp_path / "teacher_best.npz")
+    best_graph = onnx.load(tmp_path / "teacher_best.onnx")
+    assert best_graph.ir_version <= 9
+    onnx.checker.check_model(best_graph)
+    evaluator = ReferenceEvaluator(best_graph)
+
+    rng = np.random.default_rng(77)
+    h_ref = h_np = h_onnx = np.zeros((2, EGO_HIDDEN_DIM), dtype=np.float32)
+    for _ in range(3):
+        inputs = tuple(
+            rng.normal(0.0, 0.5, (2, *s)).astype(np.float32) for s in best_model.input_shapes[:-1]
+        )
+        with torch.inference_mode():
+            out_ref, h_ref = (
+                v.numpy() for v in best_model(*(torch.from_numpy(v) for v in (*inputs, h_ref)))
+            )
+        out_np, h_np = best_npz.forward_raw(*inputs, h_np)
+        out_onnx, h_onnx = evaluator.run(
+            None, dict(zip(EGO_INPUT_NAMES, (*inputs, h_onnx), strict=True))
+        )
+        assert float(np.max(np.abs(out_np - out_ref))) < 1e-5
+        assert float(np.max(np.abs(h_np - h_ref))) < 1e-5
+        assert float(np.max(np.abs(out_onnx - out_ref))) < 1e-5
+        assert float(np.max(np.abs(h_onnx - h_ref))) < 1e-5

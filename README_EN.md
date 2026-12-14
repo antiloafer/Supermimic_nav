@@ -150,6 +150,10 @@ RUN_NAME=footstep_walk_v1_2gpu bash scripts/train/train_footstep_walk.sh
 
 > Resume any script by setting `RESUME_CKPT=logs/<run>/ckpt_latest.pt`.
 
+Footstep Walk enables finite checks, soft action limits in imagination and survival-based truncation by default. Append `--stability.no-imag-action-soft-clamp`, `--stability.no-imag-truncate` or `--stability.no-enabled` for ablations. Explicit flags override saved settings. Older checkpoints inherit the defaults. Inspect the first failure per rank under `logs/<run>/diagnostics/` and the TensorBoard groups `health/` and `replay/`.
+
+`--schedule.stop-at-iteration 16000` ends the run without changing the learning rate or curriculum schedule. Run `bash scripts/train/validate_footstep_stability.sh` to validate the original Gen2 iteration 8000 checkpoint on two GPUs. The script writes `validation.json` and resumes from iteration 16000 to 60000 only if the thresholds pass and no failures were recorded.
+
 ### Evaluation and visualization
 
 ```bash
