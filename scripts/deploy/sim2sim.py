@@ -58,6 +58,7 @@ import argparse
 import copy
 import dataclasses
 import hashlib
+import heapq
 import json
 import math
 import multiprocessing as mp
@@ -3277,6 +3278,11 @@ FOOTSTEP_EGO_PROFILES: tuple[str, ...] = (
     "ego_dynamic_crowd",
     "ego_wall_box_gen",
 )
+FOOTSTEP_EGO_OMNI_PROFILES: tuple[str, ...] = (
+    "ego_inplace_turn",
+    "ego_lateral_strafe",
+    "ego_backward_escape",
+)
 FOOTSTEP_PATH_PROFILE_ALIASES: dict[str, str] = {
     "path_curve": "path_arc",
 }
@@ -3712,6 +3718,443 @@ def _fs_scene_obs_to_gt_tubes(
                 )
                 oid += 1
     return tubes
+
+
+def _fs_eval_polyline_at_s(
+    poly_xy: np.ndarray,
+    poly_s: np.ndarray,
+    s_q: float,
+) -> tuple[np.ndarray, float]:
+    """Evaluate 2D point and tangent yaw at arc length ``s_q`` along a polyline."""
+    pts = np.asarray(poly_xy, dtype=np.float64)[:, :2]
+    s_arr = np.asarray(poly_s, dtype=np.float64)
+    if pts.shape[0] <= 1:
+        return pts[0].copy(), 0.0
+    s_c = float(np.clip(float(s_q), float(s_arr[0]), float(s_arr[-1])))
+    idx = int(np.clip(np.searchsorted(s_arr, s_c, side="right") - 1, 0, pts.shape[0] - 2))
+    ds = float(s_arr[idx + 1] - s_arr[idx])
+    alpha = (s_c - float(s_arr[idx])) / ds if ds > 1e-9 else 0.0
+    pt = (1.0 - alpha) * pts[idx] + alpha * pts[idx + 1]
+    yaw = math.atan2(float(pts[idx + 1, 1] - pts[idx, 1]), float(pts[idx + 1, 0] - pts[idx, 0]))
+    return pt, yaw
+
+
+def _fs_static_obs_sdf(
+    pts_xy: np.ndarray,
+    cyls: tuple[tuple[float, float, float], ...],
+    boxes: tuple[tuple[float, float, float, float, float], ...],
+) -> np.ndarray:
+    """Exact vectorized 2D signed Euclidean distance to static cylinders and oriented boxes."""
+    pts = np.asarray(pts_xy, dtype=np.float64)
+    sd = np.full((pts.shape[0],), 1e6, dtype=np.float64)
+    if cyls:
+        x = pts[:, 0]
+        y = pts[:, 1]
+        for cx, cy, r in cyls:
+            d = np.hypot(x - cx, y - cy) - r
+            np.minimum(sd, d, out=sd)
+    if boxes:
+        x = pts[:, 0]
+        y = pts[:, 1]
+        for cx, cy, hx, hy, yaw in boxes:
+            c_y = math.cos(yaw)
+            s_y = math.sin(yaw)
+            dx = x - cx
+            dy = y - cy
+            lx = c_y * dx + s_y * dy
+            ly = -s_y * dx + c_y * dy
+            qx = np.abs(lx) - hx
+            qy = np.abs(ly) - hy
+            out_d = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+            in_d = np.minimum(np.maximum(qx, qy), 0.0)
+            np.minimum(sd, out_d + in_d, out=sd)
+    return sd
+
+
+def _fs_dist_to_polyline(pts_xy: np.ndarray, poly_xy: np.ndarray) -> np.ndarray:
+    """Vectorized minimum 2D distance from query points to a piecewise-linear polyline."""
+    pts = np.asarray(pts_xy, dtype=np.float64)
+    poly = np.asarray(poly_xy, dtype=np.float64)[:, :2]
+    if poly.shape[0] <= 1:
+        return np.hypot(pts[:, 0] - poly[0, 0], pts[:, 1] - poly[0, 1])
+    best = np.full((pts.shape[0],), np.inf, dtype=np.float64)
+    for k in range(poly.shape[0] - 1):
+        ax, ay = float(poly[k, 0]), float(poly[k, 1])
+        bx, by = float(poly[k + 1, 0]), float(poly[k + 1, 1])
+        vx, vy = bx - ax, by - ay
+        v2 = vx * vx + vy * vy
+        if v2 < 1e-12:
+            d2 = (pts[:, 0] - ax) ** 2 + (pts[:, 1] - ay) ** 2
+        else:
+            t = np.clip(((pts[:, 0] - ax) * vx + (pts[:, 1] - ay) * vy) / v2, 0.0, 1.0)
+            qx = ax + t * vx
+            qy = ay + t * vy
+            d2 = (pts[:, 0] - qx) ** 2 + (pts[:, 1] - qy) ** 2
+        np.minimum(best, d2, out=best)
+    return np.sqrt(np.maximum(0.0, best))
+
+
+def _fs_build_collision_free_se2_path(
+    ego_obstacles: Sequence[ss.EgoSceneObstacle],
+    start_xy: Sequence[float] | np.ndarray,
+    goal_xy: Sequence[float] | np.ndarray,
+    corridor_xy: Sequence[Sequence[float]] | np.ndarray,
+    *,
+    resolution: float = 0.20,
+    margin: float = 0.44,
+    max_lat_m: float = 1.38,
+) -> SE2Path:
+    """Build a pure-NumPy collision-free global ``SE2Path`` (``v_ref = 0``) around static cylinders and boxes."""
+    start = np.asarray(start_xy, dtype=np.float64)[:2]
+    goal = np.asarray(goal_xy, dtype=np.float64)[:2]
+    corr = np.asarray(corridor_xy, dtype=np.float64)[:, :2]
+    h = max(0.05, float(resolution))
+
+    cyls = tuple(
+        (float(ob.pos_xy[0]), float(ob.pos_xy[1]), float(ob.radius))
+        for ob in ego_obstacles
+        if not ob.is_dynamic and ob.shape == "cylinder"
+    )
+    boxes = tuple(
+        (
+            float(ob.pos_xy[0]),
+            float(ob.pos_xy[1]),
+            float(ob.half_extents_xy[0]),
+            float(ob.half_extents_xy[1]),
+            float(ob.yaw),
+        )
+        for ob in ego_obstacles
+        if not ob.is_dynamic and ob.shape != "cylinder"
+    )
+
+    all_xy = np.vstack((corr, start[None, :], goal[None, :]))
+    pad = max(1.6, float(max_lat_m) + 0.3)
+    x_min = float(np.min(all_xy[:, 0])) - pad
+    x_max = float(np.max(all_xy[:, 0])) + pad
+    y_min = float(np.min(all_xy[:, 1])) - pad
+    y_max = float(np.max(all_xy[:, 1])) + pad
+
+    xs = np.arange(x_min, x_max + 0.5 * h, h, dtype=np.float64)
+    ys = np.arange(y_min, y_max + 0.5 * h, h, dtype=np.float64)
+    nx, ny = int(xs.shape[0]), int(ys.shape[0])
+    gx_arr, gy_arr = np.meshgrid(xs, ys, indexing="ij")
+    flat_pts = np.column_stack((gx_arr.reshape(-1), gy_arr.reshape(-1)))
+
+    rx = gx_arr.copy()
+    ry = gy_arr.copy()
+    sd_grid = _fs_static_obs_sdf(flat_pts, cyls, boxes).reshape(nx, ny)
+    corr_grid = _fs_dist_to_polyline(flat_pts, corr).reshape(nx, ny)
+
+    # Sub-cell gradient snapping for narrow gates (e.g. 0.90 m gate where gap center sits between grid lines)
+    snap_mask = (corr_grid <= max_lat_m + 0.35) & (sd_grid >= margin - 0.70 * h) & (sd_grid < margin + 0.02)
+    snap_ix, snap_iy = np.where(snap_mask)
+    if snap_ix.size > 0:
+        eps = 0.015
+        half_c = 0.49 * h
+        for ix_k, iy_k in zip(snap_ix.tolist(), snap_iy.tolist(), strict=True):
+            cx_k, cy_k = float(xs[ix_k]), float(ys[iy_k])
+            px, py = cx_k, cy_k
+            sd_best = float(sd_grid[ix_k, iy_k])
+            cd_best = float(corr_grid[ix_k, iy_k])
+            for step_sz in (0.045, 0.035, 0.025, 0.015, 0.010):
+                probe = np.array(
+                    [[px + eps, py], [px - eps, py], [px, py + eps], [px, py - eps]],
+                    dtype=np.float64,
+                )
+                sp = _fs_static_obs_sdf(probe, cyls, boxes)
+                gx_s = (float(sp[0]) - float(sp[1])) / (2.0 * eps)
+                gy_s = (float(sp[2]) - float(sp[3])) / (2.0 * eps)
+                gnorm = math.hypot(gx_s, gy_s)
+                if gnorm < 1e-6:
+                    break
+                nx_p = float(np.clip(px + step_sz * gx_s / gnorm, cx_k - half_c, cx_k + half_c))
+                ny_p = float(np.clip(py + step_sz * gy_s / gnorm, cy_k - half_c, cy_k + half_c))
+                cand = np.array([[nx_p, ny_p]], dtype=np.float64)
+                sd_cand = float(_fs_static_obs_sdf(cand, cyls, boxes)[0])
+                cd_cand = float(_fs_dist_to_polyline(cand, corr)[0])
+                if sd_cand > sd_best and cd_cand <= max_lat_m + 0.25:
+                    px, py, sd_best, cd_best = nx_p, ny_p, sd_cand, cd_cand
+            rx[ix_k, iy_k] = px
+            ry[ix_k, iy_k] = py
+            sd_grid[ix_k, iy_k] = sd_best
+            corr_grid[ix_k, iy_k] = cd_best
+
+    six = int(np.clip(round((float(start[0]) - x_min) / h), 0, nx - 1))
+    siy = int(np.clip(round((float(start[1]) - y_min) / h), 0, ny - 1))
+    gix = int(np.clip(round((float(goal[0]) - x_min) / h), 0, nx - 1))
+    giy = int(np.clip(round((float(goal[1]) - y_min) / h), 0, ny - 1))
+
+    def _run_astar(eff_margin: float, eff_lat: float) -> list[tuple[int, int]] | None:
+        passable = (sd_grid >= eff_margin) & (corr_grid <= eff_lat)
+        passable[six, siy] = True
+        passable[gix, giy] = True
+        # Ensure start/goal cells use actual start/goal points when near margin
+        start_id = six * ny + siy
+        goal_id = gix * ny + giy
+        gx_t, gy_t = float(rx[gix, giy]), float(ry[gix, giy])
+        g_score = np.full((nx * ny,), np.inf, dtype=np.float64)
+        parent = np.full((nx * ny,), -1, dtype=np.int32)
+        g_score[start_id] = 0.0
+        pq: list[tuple[float, int]] = [(math.hypot(float(rx[six, siy]) - gx_t, float(ry[six, siy]) - gy_t), start_id)]
+        nbrs = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
+        while pq:
+            f_cur, u = heapq.heappop(pq)
+            if u == goal_id:
+                path_cells: list[tuple[int, int]] = []
+                cur = u
+                while cur >= 0:
+                    path_cells.append((cur // ny, cur % ny))
+                    cur = int(parent[cur])
+                path_cells.reverse()
+                return path_cells
+            ux, uy = u // ny, u % ny
+            if f_cur > g_score[u] + math.hypot(float(rx[ux, uy]) - gx_t, float(ry[ux, uy]) - gy_t) + 1e-9:
+                continue
+            px_u, py_u = float(rx[ux, uy]), float(ry[ux, uy])
+            sd_u = float(sd_grid[ux, uy])
+            for dx_i, dy_i in nbrs:
+                vx, vy = ux + dx_i, uy + dy_i
+                if vx < 0 or vx >= nx or vy < 0 or vy >= ny or not passable[vx, vy]:
+                    continue
+                px_v, py_v = float(rx[vx, vy]), float(ry[vx, vy])
+                mid_sd = float(
+                    _fs_static_obs_sdf(
+                        np.array([[0.5 * (px_u + px_v), 0.5 * (py_u + py_v)]], dtype=np.float64),
+                        cyls,
+                        boxes,
+                    )[0]
+                )
+                if mid_sd < eff_margin - 0.03 and not (ux == six and uy == siy) and not (vx == gix and vy == giy):
+                    continue
+                step_d = math.hypot(px_v - px_u, py_v - py_u)
+                min_edge_sd = min(sd_u, float(sd_grid[vx, vy]), mid_sd)
+                rep_pen = 3.5 * max(0.0, (margin + 0.25) - min_edge_sd) ** 2
+                lat_pen = 0.04 * float(corr_grid[vx, vy])
+                cand_g = g_score[u] + step_d * (1.0 + rep_pen + lat_pen)
+                vid = vx * ny + vy
+                if cand_g < g_score[vid] - 1e-9:
+                    g_score[vid] = cand_g
+                    parent[vid] = u
+                    heu = math.hypot(px_v - gx_t, py_v - gy_t)
+                    heapq.heappush(pq, (cand_g + heu, vid))
+        return None
+
+    cells: list[tuple[int, int]] | None = None
+    used_margin = float(margin)
+    used_lat = float(max_lat_m)
+    for m_try, l_try in (
+        (margin, max_lat_m),
+        (margin - 0.04, max_lat_m),
+        (margin - 0.08, max_lat_m),
+        (margin - 0.14, max_lat_m + 0.45),
+        (0.18, max_lat_m + 0.90),
+    ):
+        cells = _run_astar(m_try, l_try)
+        if cells is not None:
+            used_margin = m_try
+            used_lat = l_try
+            break
+
+    if cells is None:
+        raw_pts = np.vstack((start[None, :], corr[1:-1] if corr.shape[0] > 2 else np.empty((0, 2)), goal[None, :]))
+    else:
+        pts_list = [start.copy()]
+        for cx_i, cy_i in cells[1:-1]:
+            pts_list.append(np.array([float(rx[cx_i, cy_i]), float(ry[cx_i, cy_i])], dtype=np.float64))
+        pts_list.append(goal.copy())
+        raw_pts = np.asarray(pts_list, dtype=np.float64)
+
+    def _seg_clear(pa: np.ndarray, pb: np.ndarray, min_sd: float) -> bool:
+        d = float(np.linalg.norm(pb - pa))
+        n_chk = max(2, math.ceil(d / 0.06) + 1)
+        ts = np.linspace(0.0, 1.0, n_chk, dtype=np.float64)[:, None]
+        samples = (1.0 - ts) * pa[None, :] + ts * pb[None, :]
+        sd_s = _fs_static_obs_sdf(samples, cyls, boxes)
+        cd_s = _fs_dist_to_polyline(samples, corr)
+        return bool(np.min(sd_s) >= min_sd - 1e-6 and np.max(cd_s) <= used_lat + 1e-6)
+
+    # Greedy safe shortcutting preserving strict clearance (no corner-hugging cuts)
+    sc_margin = min(margin + 0.02, used_margin)
+    sc_pts = [raw_pts[0]]
+    i_cur = 0
+    while i_cur < raw_pts.shape[0] - 1:
+        j_best = i_cur + 1
+        for j_try in range(raw_pts.shape[0] - 1, i_cur + 1, -1):
+            if _seg_clear(raw_pts[i_cur], raw_pts[j_try], sc_margin):
+                j_best = j_try
+                break
+        sc_pts.append(raw_pts[j_best])
+        i_cur = j_best
+    poly = np.asarray(sc_pts, dtype=np.float64)
+
+    # Resample to ~0.20 m knots then elastic-smooth while keeping exact static clearance >= used_margin
+    seg_l = np.hypot(np.diff(poly[:, 0]), np.diff(poly[:, 1]))
+    poly_s = np.concatenate(([0.0], np.cumsum(seg_l)))
+    tot_l = float(poly_s[-1])
+    if tot_l > 1e-6:
+        n_dense = max(3, math.ceil(tot_l / 0.18) + 1)
+        s_u = np.linspace(0.0, tot_l, n_dense, dtype=np.float64)
+        sm = np.column_stack((np.interp(s_u, poly_s, poly[:, 0]), np.interp(s_u, poly_s, poly[:, 1])))
+        for _ in range(10):
+            nxt = sm.copy()
+            for k in range(1, sm.shape[0] - 1):
+                cand = 0.60 * sm[k] + 0.20 * (sm[k - 1] + sm[k + 1])
+                if (
+                    float(_fs_static_obs_sdf(cand[None, :], cyls, boxes)[0]) >= used_margin
+                    and float(_fs_dist_to_polyline(cand[None, :], corr)[0]) <= used_lat
+                    and _seg_clear(nxt[k - 1], cand, used_margin - 0.01)
+                    and _seg_clear(cand, sm[k + 1], used_margin - 0.01)
+                ):
+                    nxt[k] = cand
+            sm = nxt
+    else:
+        sm = poly
+
+    # Final uniform ~0.15 m resampling + smooth tangent heading
+    seg_sm = np.hypot(np.diff(sm[:, 0]), np.diff(sm[:, 1]))
+    s_sm = np.concatenate(([0.0], np.cumsum(seg_sm)))
+    tot_sm = float(s_sm[-1])
+    if tot_sm > 1e-6:
+        n_out = max(4, math.ceil(tot_sm / 0.15) + 1)
+        s_out = np.linspace(0.0, tot_sm, n_out, dtype=np.float64)
+        xy_out = np.column_stack((np.interp(s_out, s_sm, sm[:, 0]), np.interp(s_out, s_sm, sm[:, 1])))
+    else:
+        xy_out = np.vstack((start, goal))
+    dxy = np.diff(xy_out, axis=0)
+    raw_seg_psi = np.arctan2(dxy[:, 1], dxy[:, 0])
+    node_psi = np.empty((xy_out.shape[0],), dtype=np.float64)
+    node_psi[0] = float(raw_seg_psi[0])
+    node_psi[-1] = float(raw_seg_psi[-1])
+    if xy_out.shape[0] > 2:
+        # Smooth tangent vectors continuously across interior knots
+        tx = np.empty((xy_out.shape[0],), dtype=np.float64)
+        ty = np.empty((xy_out.shape[0],), dtype=np.float64)
+        tx[0], ty[0] = math.cos(raw_seg_psi[0]), math.sin(raw_seg_psi[0])
+        tx[-1], ty[-1] = math.cos(raw_seg_psi[-1]), math.sin(raw_seg_psi[-1])
+        mid_dx = xy_out[2:, 0] - xy_out[:-2, 0]
+        mid_dy = xy_out[2:, 1] - xy_out[:-2, 1]
+        mid_n = np.maximum(1e-9, np.hypot(mid_dx, mid_dy))
+        tx[1:-1] = mid_dx / mid_n
+        ty[1:-1] = mid_dy / mid_n
+        tx_s = tx.copy()
+        ty_s = ty.copy()
+        tx_s[1:-1] = 0.25 * tx[:-2] + 0.50 * tx[1:-1] + 0.25 * tx[2:]
+        ty_s[1:-1] = 0.25 * ty[:-2] + 0.50 * ty[1:-1] + 0.25 * ty[2:]
+        node_psi[1:-1] = np.arctan2(ty_s[1:-1], tx_s[1:-1])
+    v_zero = np.zeros((xy_out.shape[0],), dtype=np.float64)
+    return SE2Path(xy=xy_out, psi=node_psi, v_ref=v_zero)
+
+
+def _fs_align_map_path_to_odom(
+    path_map: SE2Path,
+    p_odom_td: np.ndarray,
+    psi_odom_td: float,
+    p_st_map: np.ndarray,
+    psi_st_map: float,
+    dpsi_slip: float,
+) -> SE2Path:
+    """Rigidly align a world/map ``SE2Path`` into ``odom`` via ``T_odom_map = T_odom_td @ inv(T_map_td)``."""
+    psi_map_td = float(wrap_to_pi_np(float(psi_st_map) - float(dpsi_slip)))
+    dpsi = float(wrap_to_pi_np(float(psi_odom_td) - psi_map_td))
+    c_d = math.cos(dpsi)
+    s_d = math.sin(dpsi)
+    dx = path_map.xy[:, 0] - float(p_st_map[0])
+    dy = path_map.xy[:, 1] - float(p_st_map[1])
+    xy_odom = np.column_stack(
+        (
+            float(p_odom_td[0]) + c_d * dx - s_d * dy,
+            float(p_odom_td[1]) + s_d * dx + c_d * dy,
+        )
+    )
+    psi_odom = np.asarray(wrap_to_pi_np(path_map.psi + dpsi), dtype=np.float64)
+    return SE2Path(xy=xy_odom, psi=psi_odom, v_ref=path_map.v_ref, s=path_map.s)
+
+
+def _fs_build_ego_omni_profiles(*, duration_override_s: float | None = None) -> dict[str, dict]:
+    """Build Suite C practical omnidirectional SE(2) profiles (in-place turn, lateral strafe, backward escape)."""
+
+    def _dur(nom_s: float) -> float:
+        return float(duration_override_s) if duration_override_s is not None else float(nom_s)
+
+    turn_yaw = 2.0 * math.pi / 3.0  # +120 deg
+    turn_psis = np.linspace(0.0, turn_yaw, 16, dtype=np.float64)
+    turn_knots = [[0.0, 0.0, float(p), 0.0] for p in turn_psis]
+    turn_obs = [
+        ss.EgoSceneObstacle("turn_pillar_FL", "cylinder", (1.05, 0.35), height=1.70, radius=0.18),
+        ss.EgoSceneObstacle("turn_pillar_L", "cylinder", (0.25, 1.05), height=1.70, radius=0.18),
+        ss.EgoSceneObstacle("turn_pillar_RL", "cylinder", (-0.95, 0.45), height=1.70, radius=0.18),
+        ss.EgoSceneObstacle("turn_pillar_R", "cylinder", (-0.35, -1.05), height=1.70, radius=0.18),
+    ]
+
+    strafe_ys = np.linspace(0.0, 1.20, 13, dtype=np.float64)
+    strafe_knots = [[0.0, float(y), 0.0, 0.0] for y in strafe_ys]
+    strafe_obs = [
+        ss.EgoSceneObstacle("strafe_low_0", "cylinder", (0.42, 0.65), height=0.18, radius=0.15),
+    ]
+
+    bwd_xs = np.linspace(0.0, -1.20, 13, dtype=np.float64)
+    bwd_knots = [[float(x), 0.0, 0.0, 0.0] for x in bwd_xs]
+    bwd_obs = [
+        ss.EgoSceneObstacle("bwd_rear_L", "cylinder", (-0.60, 0.72), height=1.70, radius=0.16),
+        ss.EgoSceneObstacle("bwd_rear_R", "cylinder", (-1.05, -0.72), height=1.70, radius=0.16),
+    ]
+
+    return {
+        "ego_inplace_turn": {
+            "kind": "ego",
+            "omni_suite": True,
+            "omni_mode": "inplace_turn",
+            "omni_knots": turn_knots,
+            "target_s_m": 0.0,
+            "target_yaw_rad": turn_yaw,
+            "corridor_xy": [[0.0, 0.0], [0.0, 0.0]],
+            "corridor_half_width_m": 0.50,
+            "v_des_mps": 0.0,
+            "ego_obstacles": turn_obs,
+            "rough_bounds": ((0.0, 0.0), 4.0, 4.0),
+            "terminal_pos_tol_m": 0.12,
+            "terminal_yaw_tol_deg": 10.0,
+            "duration_s": _dur(12.0),
+            "init_dwell_s": 0.30,
+            "post_stop_hold_s": 0.80,
+        },
+        "ego_lateral_strafe": {
+            "kind": "ego",
+            "omni_suite": True,
+            "omni_mode": "lateral_strafe",
+            "omni_knots": strafe_knots,
+            "target_s_m": 1.20,
+            "target_yaw_rad": 0.0,
+            "corridor_xy": [[0.0, 0.0], [0.0, 1.20]],
+            "corridor_half_width_m": 0.80,
+            "v_des_mps": 0.35,
+            "ego_obstacles": strafe_obs,
+            "rough_bounds": ((0.0, 0.0), 4.0, 4.0),
+            "terminal_pos_tol_m": 0.12,
+            "terminal_yaw_tol_deg": 10.0,
+            "duration_s": _dur(14.0),
+            "init_dwell_s": 0.30,
+            "post_stop_hold_s": 0.80,
+        },
+        "ego_backward_escape": {
+            "kind": "ego",
+            "omni_suite": True,
+            "omni_mode": "backward_escape",
+            "omni_knots": bwd_knots,
+            "target_s_m": 1.20,
+            "target_yaw_rad": 0.0,
+            "corridor_xy": [[0.0, 0.0], [-1.20, 0.0]],
+            "corridor_half_width_m": 0.80,
+            "v_des_mps": 0.35,
+            "ego_obstacles": bwd_obs,
+            "rough_bounds": ((0.0, 0.0), 4.0, 4.0),
+            "terminal_pos_tol_m": 0.12,
+            "terminal_yaw_tol_deg": 10.0,
+            "duration_s": _dur(14.0),
+            "init_dwell_s": 0.30,
+            "post_stop_hold_s": 0.80,
+        },
+    }
 
 
 def _fs_build_ego_profiles(
@@ -4259,6 +4702,7 @@ def build_footstep_profiles(
     path_suite: bool = False,
     path_duration_s: float | None = None,
     ego_suite: bool = False,
+    ego_omni_suite: bool = False,
     ego_long: bool = False,
 ) -> tuple[dict[str, dict], list[str]]:
     """Build standard ``footstep_walk`` Sim2Sim gate scenarios and choose which profile(s) to record."""
@@ -4447,6 +4891,7 @@ def build_footstep_profiles(
     }
 
     ego_profiles = _fs_build_ego_profiles(ego_long=ego_long, duration_override_s=path_duration_s)
+    omni_profiles = _fs_build_ego_omni_profiles(duration_override_s=path_duration_s)
     local_profiles = {}
     for name, goal, columns, phase in (
         ("ego_goal_direct", (0.72, 0.0, 0.0), [], None),
@@ -4477,7 +4922,7 @@ def build_footstep_profiles(
                "target_s_m": 1.25, "v_des_mps": 0.50, "duration_s": path_duration_s or 10.0}
         for name, columns in short_profiles.items()
     }
-    catalog = {**all_profiles, **path_profiles, **ego_profiles, **local_profiles, **smoke_profiles}
+    catalog = {**all_profiles, **path_profiles, **ego_profiles, **omni_profiles, **local_profiles, **smoke_profiles}
 
     if profiles_filter:
         selected: dict[str, dict] = {}
@@ -4489,12 +4934,14 @@ def build_footstep_profiles(
                 selected.update(path_profiles)
             elif p == "ego_suite":
                 selected.update(ego_profiles)
+            elif p == "ego_omni_suite":
+                selected.update(omni_profiles)
             elif p == "all_with_paths":
                 selected.update({**all_profiles, **path_profiles})
             elif p in catalog:
                 selected[p] = catalog[p]
             else:
-                avail = list(catalog.keys()) + ["all", "path_suite", "ego_suite", "all_with_paths"]
+                avail = list(catalog.keys()) + ["all", "path_suite", "ego_suite", "ego_omni_suite", "all_with_paths"]
                 raise ValueError(f"Unknown footstep profile {raw_p!r}; available: {avail}")
         if record_all:
             rec_list = list(selected.keys())
@@ -4502,11 +4949,19 @@ def build_footstep_profiles(
             rec_list = ["sequence"]
         elif "path_suite" in profiles_filter and len(profiles_filter) == 1:
             rec_list = ["path_obs_static"] if "path_obs_static" in selected else [next(iter(selected))]
-        elif "ego_suite" in profiles_filter and len(profiles_filter) == 1:
+        elif ("ego_suite" in profiles_filter or "ego_omni_suite" in profiles_filter) and len(profiles_filter) == 1:
             rec_list = list(selected.keys())
         else:
             rec_list = list(selected.keys())
         return selected, rec_list
+
+    if ego_suite and ego_omni_suite:
+        combined = {**ego_profiles, **omni_profiles}
+        return combined, list(combined.keys())
+
+    if ego_omni_suite:
+        rec_list = list(omni_profiles.keys())
+        return omni_profiles, rec_list
 
     if ego_suite:
         rec_list = list(ego_profiles.keys())
@@ -4630,6 +5085,9 @@ def _footstep_run_trial(job: dict) -> dict:
     mid360_upright = bool(job.get("mid360_upright", False))
     vis_raycast = bool(job.get("vis_raycast", False))
     ego_long = bool(job.get("ego_long", False))
+    mock_mapless = bool(job.get("mock_mapless", False))
+    is_omni = bool(prof.get("omni_suite", False))
+    is_stat_turn = bool(prof.get("omni_mode") == "inplace_turn")
     push_spec = job.get("push")
     rec_cfg = job.get("record")
 
@@ -4652,7 +5110,7 @@ def _footstep_run_trial(job: dict) -> dict:
     if kind == "ego":
         raw_ego_obs = prof.get("ego_obstacles", [])
         ego_scene_obs = ss.transform_scene_obstacles(raw_ego_obs, (0.0, 0.0), yaw0_pre)
-        rough_bounds = ((10.0, 0.0), 12.0, 8.0) if ego_long else ((7.0, 0.0), 9.0, 8.0)
+        rough_bounds = prof.get("rough_bounds") or (((10.0, 0.0), 12.0, 8.0) if ego_long else ((7.0, 0.0), 9.0, 8.0))
 
     m = unitree_model(
         dr["extra_mass"],
@@ -4786,6 +5244,25 @@ def _footstep_run_trial(job: dict) -> dict:
     sensor_sim: ss.G1DualSensorSimulator | None = None
     last_local_tubes: list[DynamicObstacleTube] = []
     last_ego_grid_sim_t: float = -1e9
+    pelvis_pose_ring: list[tuple[float, np.ndarray, float]] = []
+    omni_target_yaw_rad: float = float(prof.get("target_yaw_rad", 0.0))
+    omni_yaw_traveled_rad: float = 0.0
+    omni_prev_yaw: float | None = None
+    omni_goal_pose_w: np.ndarray | None = None
+    omni_path_map: SE2Path | None = None
+    ego_goal_seeded: bool = False
+    ego_stop_trajectory_sent: bool = False
+    rng_mapless = np.random.default_rng((int(dr["trial_seed"]) ^ 0x5A17B007) & 0xFFFFFFFF)
+    mapless_next_pub_t: float = -1e9
+    mapless_last_pub_t: float = -1e9
+    mapless_mode: str = "traj"
+    mapless_phase_end_t: float = float(init_dwell_s) + float(rng_mapless.uniform(2.5, 3.8))
+    mapless_in_dropout: bool = False
+    mapless_dropout_done: bool = False
+    mapless_dropout_tested: bool = False
+    mapless_watchdog_safe_stop: bool = False
+    mapless_saw_ds_stop_in_dropout: bool = False
+    mapless_stop_sent: bool = False
 
     try:
         core.reset(0)
@@ -4892,7 +5369,29 @@ def _footstep_run_trial(job: dict) -> dict:
             ego_corridor_s = np.concatenate([[0.0], np.cumsum(seg_ds)])
             if "local_goal" in prof:
                 gx, gy, yaw_goal = prof["local_goal"]
-                ego_goal_world = np.array([*(mid0_xy + rot_pre @ np.array([gx, gy])), yaw0_pre + yaw_goal])
+                ego_goal_world = np.array([*(mid0_xy + rot_pre @ np.array([gx, gy])), wrap_to_pi_np(yaw0_pre + yaw_goal)])
+            elif is_omni and "omni_knots" in prof:
+                omni_path_map = _fs_transform_se2_path(prof["omni_knots"], mid0_xy, yaw0)
+                omni_goal_pose_w = np.array(
+                    [float(omni_path_map.xy[-1, 0]), float(omni_path_map.xy[-1, 1]), float(omni_path_map.psi[-1])],
+                    dtype=np.float64,
+                )
+                if not mock_mapless:
+                    se2_path = omni_path_map
+            elif not mock_mapless:
+                goal_s_map = min(float(ego_corridor_s[-1]), float(ego_target_s_m) + 0.30)
+                goal_xy_map, _ = _fs_eval_polyline_at_s(ego_corridor_xy, ego_corridor_s, goal_s_map)
+                se2_path = _fs_build_collision_free_se2_path(
+                    ego_scene_obs,
+                    mid0_xy,
+                    goal_xy_map,
+                    ego_corridor_xy,
+                    resolution=0.20,
+                    margin=0.44,
+                )
+            if se2_path is not None and not mock_mapless and feedback == "estimator":
+                aligned0 = _fs_align_map_path_to_odom(se2_path, p_l0, psi_l0, p_l0, psi_l0, 0.0)
+                src.set_path(aligned0, s_cursor=0.0, reset_state=True, is_terminal=True)
             if ego_sensor != "none":
                 grid_builder = LocalEgoGridBuilder()
                 mount_cfg = ss.G1HeadSensorMountCfg(mid360_inverted=(not mid360_upright))
@@ -5090,6 +5589,17 @@ def _footstep_run_trial(job: dict) -> dict:
 
                 p_l_pre, psi_l_pre = _fs_sole_pose_mj(rob.d, l_ankle_id)
                 p_r_pre, psi_r_pre = _fs_sole_pose_mj(rob.d, r_ankle_id)
+                t_sim_pre = float(rob.d.time)
+                pel_xy_pre = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1])], dtype=np.float64)
+                pel_q_pre = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
+                pel_yaw_pre = math.atan2(
+                    2.0 * (float(pel_q_pre[0]) * float(pel_q_pre[3]) + float(pel_q_pre[1]) * float(pel_q_pre[2])),
+                    1.0 - 2.0 * (float(pel_q_pre[2]) ** 2 + float(pel_q_pre[3]) ** 2),
+                )
+                if kind == "ego" and (not pelvis_pose_ring or t_sim_pre > pelvis_pose_ring[-1][0] + 1e-9):
+                    pelvis_pose_ring.append((t_sim_pre, pel_xy_pre, float(pel_yaw_pre)))
+                    if len(pelvis_pose_ring) > 160:
+                        pelvis_pose_ring.pop(0)
 
                 q, dq, gyro, quat = rob.state()
                 if imu is not None:
@@ -5300,60 +5810,233 @@ def _footstep_run_trial(job: dict) -> dict:
                         else:
                             vis_valid = False
 
-                    ego_intent_step: np.ndarray | None = None
                     ego_obs_override: list[DynamicObstacleTube] | None = None
                     ego_perc_cb = None
                     if kind == "ego" and ego_corridor_xy is not None and ego_corridor_s is not None:
-                        from supermimic.planner.ego_grid import make_ego_intent_np
-
                         mid_pre = 0.5 * (p_l_pre[:2] + p_r_pre[:2])
-                        s_proj_pre, lat_pre, psi_des_w, _ = _fs_project_corridor(
-                            mid_pre, ego_corridor_xy, ego_corridor_s, ego_actual_s
-                        )
-                        if advance_now:
-                            ego_actual_s = max(ego_actual_s, float(s_proj_pre))
-                            ego_max_corridor_lat_m = max(ego_max_corridor_lat_m, float(lat_pre))
-                            if ego_actual_s >= ego_target_s_m:
-                                ego_reached_target_s = True
-                        psi_st_compass = psi_r_pre if src.active_mode == MODE_L_SWING else psi_l_pre
-                        if ego_reached_target_s:
-                            ego_intent_step = make_ego_intent_np(v_x=0.0, v_y=0.0, w_z=0.0, stop_req=1.0)
-                        else:
-                            wz_cmd = float(
-                                np.clip(1.2 * float(wrap_to_pi_np(psi_des_w - psi_st_compass)), -0.60, 0.60)
+                        if not is_stat_turn:
+                            s_proj_pre, lat_pre, _, _ = _fs_project_corridor(
+                                mid_pre, ego_corridor_xy, ego_corridor_s, ego_actual_s
                             )
-                            ego_intent_step = make_ego_intent_np(
-                                v_x=ego_v_des_mps,
-                                v_y=0.0,
-                                w_z=wz_cmd,
-                                stop_req=0.0,
-                            )
+                            if advance_now:
+                                ego_actual_s = max(ego_actual_s, float(s_proj_pre))
+                                ego_max_corridor_lat_m = max(ego_max_corridor_lat_m, float(lat_pre))
+                                if ego_actual_s >= ego_target_s_m:
+                                    ego_reached_target_s = True
+
+                        def _lookup_sim_pelvis(
+                            t_q: float,
+                            _fb_xy: np.ndarray = pel_xy_pre,
+                            _fb_yaw: float = pel_yaw_pre,
+                        ) -> tuple[np.ndarray, float]:
+                            if not pelvis_pose_ring:
+                                return _fb_xy.copy(), float(_fb_yaw)
+                            if float(t_q) <= pelvis_pose_ring[0][0]:
+                                return pelvis_pose_ring[0][1].copy(), float(pelvis_pose_ring[0][2])
+                            if float(t_q) >= pelvis_pose_ring[-1][0]:
+                                return pelvis_pose_ring[-1][1].copy(), float(pelvis_pose_ring[-1][2])
+                            lo, hi = 0, len(pelvis_pose_ring) - 1
+                            while hi - lo > 1:
+                                mid_i = (lo + hi) // 2
+                                if pelvis_pose_ring[mid_i][0] <= t_q:
+                                    lo = mid_i
+                                else:
+                                    hi = mid_i
+                            t0_r, xy0_r, y0_r = pelvis_pose_ring[lo]
+                            t1_r, xy1_r, y1_r = pelvis_pose_ring[hi]
+                            alp = float(np.clip((float(t_q) - t0_r) / max(t1_r - t0_r, 1e-9), 0.0, 1.0))
+                            xy_i = (1.0 - alp) * xy0_r + alp * xy1_r
+                            yaw_i = float(wrap_to_pi_np(y0_r + alp * float(wrap_to_pi_np(y1_r - y0_r))))
+                            return xy_i, yaw_i
 
                         stop_phase = prof.get("stop_phase")
                         if (
-                            advance_now and stop_phase is not None and not ego_stop_sent
-                            and src.step_id >= 2 and src.active_mode != MODE_DS_STOP
+                            advance_now
+                            and stop_phase is not None
+                            and not ego_stop_sent
+                            and src.step_id >= 2
+                            and src.active_mode != MODE_DS_STOP
                             and src.phi >= float(stop_phase)
                         ):
                             ego_stop_sent = True
                             ego_stop_injection = {"phi": float(src.phi), "step_id": src.step_id, "time_s": float(rob.d.time)}
 
-                        def _make_local_goal(p_td, yaw_td, stopping=ego_stop_sent):
-                            local, yaw_rel = world_to_local_pose_np(
-                                np.array([*ego_goal_world[:2], p_td[2]]),
-                                float(ego_goal_world[2]), p_td, yaw_td,
+                        def _publish_ego_local_goal(
+                            p_base_w: np.ndarray, yaw_base_w: float, t_obs_g: float
+                        ) -> None:
+                            assert ego_goal_world is not None
+                            g_loc, g_yaw_loc = world_to_local_pose_np(
+                                np.array([float(ego_goal_world[0]), float(ego_goal_world[1]), 0.0], dtype=np.float64),
+                                float(ego_goal_world[2]),
+                                np.array([float(p_base_w[0]), float(p_base_w[1]), 0.0], dtype=np.float64),
+                                float(yaw_base_w),
                             )
-                            return make_ego_intent_np(
-                                mode="LOCAL_GOAL", v_x=0.35, local_goal_xy=local[:2],
-                                local_goal_yaw=yaw_rel, stop_req=float(stopping),
+                            src.set_local_subgoal(
+                                g_loc[:2],
+                                yaw=float(g_yaw_loc),
+                                t_obs=float(t_obs_g),
+                                stop_on_arrival=True,
+                                timeout_s=2.0,
                             )
 
-                        if ego_goal_world is not None:
-                            previous_est = src.last_estimate
-                            ego_intent_step = _make_local_goal(
-                                p_l0 if previous_est is None else src.estimator.stance_pos_odom,
-                                psi_l0 if previous_est is None else src.estimator.stance_yaw_odom,
+                        if ego_goal_world is not None and advance_now and src.last_estimate is not None:
+                            t_obs_prev, pel_xy_prev, pel_yaw_prev = (
+                                pelvis_pose_ring[-2] if len(pelvis_pose_ring) >= 2 else pelvis_pose_ring[-1]
                             )
+                            if ego_stop_sent:
+                                if not ego_stop_trajectory_sent:
+                                    src.set_local_trajectory(
+                                        np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
+                                        t_obs=float(t_obs_prev),
+                                        is_terminal=True,
+                                        stop_req=True,
+                                        timeout_s=2.0,
+                                    )
+                                    ego_stop_trajectory_sent = True
+                            elif not ego_goal_seeded or sensor_sim is None:
+                                _publish_ego_local_goal(pel_xy_prev, pel_yaw_prev, t_obs_prev)
+                                ego_goal_seeded = True
+
+                        if (
+                            mock_mapless
+                            and ego_goal_world is None
+                            and feedback == "estimator"
+                            and advance_now
+                            and src.last_estimate is not None
+                        ):
+                            if ego_reached_target_s:
+                                if not mapless_stop_sent:
+                                    t_obs_stop = max(0.0, t_sim_pre - 0.04)
+                                    src.set_local_trajectory(
+                                        np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
+                                        t_obs=t_obs_stop,
+                                        is_terminal=True,
+                                        stop_req=True,
+                                        timeout_s=2.0,
+                                    )
+                                    mapless_stop_sent = True
+                                    mapless_in_dropout = False
+                            else:
+                                if mapless_in_dropout:
+                                    silence_s = t_sim_pre - mapless_last_pub_t
+                                    if src.active_mode == MODE_DS_STOP and silence_s >= 2.0:
+                                        mapless_saw_ds_stop_in_dropout = True
+                                    if silence_s >= 2.40 and (mapless_saw_ds_stop_in_dropout or silence_s >= 3.20):
+                                        no_col_drop = (
+                                            contact_tracker is None or contact_tracker.collision_events == 0
+                                        ) and (not fell(rob))
+                                        mapless_watchdog_safe_stop = bool(mapless_saw_ds_stop_in_dropout and no_col_drop)
+                                        mapless_in_dropout = False
+                                        mapless_dropout_done = True
+                                        mapless_next_pub_t = t_sim_pre
+                                        mapless_mode = "traj"
+                                        mapless_phase_end_t = t_sim_pre + float(rng_mapless.uniform(2.5, 3.8))
+                                elif (not mapless_dropout_done) and (not is_omni) and mapless_last_pub_t > -1e8:
+                                    dropout_min_s = 2.0 if duration_s < 24.0 else 3.0
+                                    if ego_actual_s >= dropout_min_s and (duration_s - t_sim_pre) >= 4.5:
+                                        mapless_in_dropout = True
+                                        mapless_dropout_tested = True
+                                        mapless_saw_ds_stop_in_dropout = False
+
+                                if (not mapless_in_dropout) and (t_sim_pre >= mapless_next_pub_t - 1e-6):
+                                    if t_sim_pre >= mapless_phase_end_t:
+                                        if mapless_mode == "traj":
+                                            mapless_mode = "vlm"
+                                            mapless_phase_end_t = t_sim_pre + float(rng_mapless.uniform(0.8, 1.5))
+                                        else:
+                                            mapless_mode = "traj"
+                                            mapless_phase_end_t = t_sim_pre + float(rng_mapless.uniform(2.5, 4.0))
+                                    delay_s = float(rng_mapless.uniform(0.15, 0.30))
+                                    t_obs = max(0.0, t_sim_pre - delay_s)
+                                    pel_obs_xy, pel_obs_yaw = _lookup_sim_pelvis(t_obs)
+                                    c_o, s_o = math.cos(pel_obs_yaw), math.sin(pel_obs_yaw)
+                                    if is_omni and omni_path_map is not None:
+                                        if is_stat_turn:
+                                            rem_yaw = float(
+                                                wrap_to_pi_np(float(omni_goal_pose_w[2]) - float(pel_obs_yaw))
+                                            )
+                                            src.set_local_subgoal(
+                                                np.zeros((2,), dtype=np.float64),
+                                                yaw=rem_yaw,
+                                                t_obs=t_obs,
+                                                stop_on_arrival=True,
+                                                timeout_s=2.0,
+                                            )
+                                        else:
+                                            dx_m = omni_path_map.xy[:, 0] - float(pel_obs_xy[0])
+                                            dy_m = omni_path_map.xy[:, 1] - float(pel_obs_xy[1])
+                                            xb_m = c_o * dx_m + s_o * dy_m
+                                            yb_m = -s_o * dx_m + c_o * dy_m
+                                            psib_m = np.asarray(wrap_to_pi_np(omni_path_map.psi - pel_obs_yaw), dtype=np.float64)
+                                            src.set_local_trajectory(
+                                                np.column_stack((xb_m, yb_m, psib_m)),
+                                                t_obs=t_obs,
+                                                is_terminal=True,
+                                                stop_req=False,
+                                                timeout_s=2.0,
+                                            )
+                                    else:
+                                        s_obs, _, _, _ = _fs_project_corridor(
+                                            pel_obs_xy, ego_corridor_xy, ego_corridor_s, max(0.0, ego_actual_s - 0.8)
+                                        )
+                                        s_anchor = min(float(ego_corridor_s[-1]), float(s_obs) + 3.5)
+                                        anc_xy, _ = _fs_eval_polyline_at_s(ego_corridor_xy, ego_corridor_s, s_anchor)
+                                        dx_a = float(anc_xy[0]) - float(pel_obs_xy[0])
+                                        dy_a = float(anc_xy[1]) - float(pel_obs_xy[1])
+                                        gx_b = c_o * dx_a + s_o * dy_a
+                                        gy_b = -s_o * dx_a + c_o * dy_a
+                                        lat_drift = float(rng_mapless.uniform(-0.20, 0.20))
+                                        yaw_drift = float(rng_mapless.uniform(-0.10, 0.10))
+                                        c_d, s_d = math.cos(yaw_drift), math.sin(yaw_drift)
+                                        gx_pert = c_d * gx_b - s_d * gy_b
+                                        gy_pert = s_d * gx_b + c_d * gy_b + lat_drift
+                                        if mapless_mode == "vlm":
+                                            src.set_local_subgoal(
+                                                np.array([gx_pert, gy_pert], dtype=np.float64),
+                                                yaw=None,
+                                                t_obs=t_obs,
+                                                stop_on_arrival=False,
+                                                timeout_s=2.0,
+                                            )
+                                        else:
+                                            alphas = np.linspace(0.0, 1.0, 8, dtype=np.float64)
+                                            wps_b = np.column_stack((alphas * gx_pert, alphas * gy_pert))
+                                            src.set_local_trajectory(
+                                                wps_b,
+                                                t_obs=t_obs,
+                                                is_terminal=False,
+                                                stop_req=False,
+                                                timeout_s=2.0,
+                                            )
+                                    mapless_last_pub_t = t_sim_pre
+                                    mapless_next_pub_t = t_sim_pre + float(rng_mapless.uniform(0.20, 0.50))
+
+                        def _maybe_align_map_path_in_cb(
+                            est_c,
+                            p_td_c: np.ndarray,
+                            psi_td_c: float,
+                            pl_c: np.ndarray,
+                            psil_c: float,
+                            pr_c: np.ndarray,
+                            psir_c: float,
+                            s_cursor_c: float = actual_path_s,
+                        ) -> None:
+                            if se2_path is not None and (not mock_mapless) and bool(est_c.stance_switched):
+                                p_st_m, psi_st_m = (pr_c, psir_c) if int(est_c.stance_foot) == FOOT_RIGHT else (pl_c, psil_c)
+                                aligned = _fs_align_map_path_to_odom(
+                                    se2_path,
+                                    p_td_c,
+                                    psi_td_c,
+                                    p_st_m,
+                                    psi_st_m,
+                                    float(est_c.dpsi_slip),
+                                )
+                                src.set_path(
+                                    aligned,
+                                    s_cursor=float(s_cursor_c),
+                                    reset_state=False,
+                                    is_terminal=True,
+                                )
 
                         if sensor_sim is not None and grid_builder is not None:
                             def _ego_perc_hook(
@@ -5368,6 +6051,9 @@ def _footstep_run_trial(job: dict) -> dict:
                                 _adv: bool = advance_now,
                                 _q: np.ndarray = q,
                                 _quat: np.ndarray = quat,
+                                _pel_xy: np.ndarray = pel_xy_pre,
+                                _pel_yaw: float = pel_yaw_pre,
+                                _stop_sent: bool = ego_stop_sent,
                             ) -> list[DynamicObstacleTube]:
                                 nonlocal last_local_tubes, last_ego_grid_sim_t
                                 p_st_true, psi_st_true = (
@@ -5378,21 +6064,17 @@ def _footstep_run_trial(job: dict) -> dict:
                                 t_sim_cur = float(rob.d.time)
                                 is_repeat_tick = abs(t_sim_cur - last_ego_grid_sim_t) <= 1e-9
                                 last_ego_grid_sim_t = t_sim_cur
+                                _maybe_align_map_path_in_cb(
+                                    est_cur, _p_td_cur, _psi_td_cur, _pl, _psil, _pr, _psir
+                                )
                                 t_g0 = time.perf_counter()
                                 torso_odom = None
                                 if teacher_npz is not None:
                                     torso_odom = _ego_estimated_torso_pose(_q, _quat, est_cur)
                                     p_st_true = _p_td_cur
                                     psi_st_true = _psi_td_cur + est_cur.dpsi_slip
-                                if ego_goal_world is not None:
-                                    # The fixed target marker supplies an external relative goal
-                                    # observation. Obstacle perception continues to use only rays.
-                                    marker_ref, marker_yaw = (
-                                        (_pr, _psir) if est_cur.stance_foot == FOOT_RIGHT else (_pl, _psil)
-                                    )
-                                    src.set_ego_velocity_intent(
-                                        _make_local_goal(marker_ref, marker_yaw - est_cur.dpsi_slip)
-                                    )
+                                if ego_goal_world is not None and not _stop_sent:
+                                    _publish_ego_local_goal(_pel_xy, _pel_yaw, t_sim_cur)
                                 tubes_loc = sensor_sim.update_ego_grid(
                                     rob.d,
                                     grid_builder,
@@ -5428,6 +6110,22 @@ def _footstep_run_trial(job: dict) -> dict:
                             ego_perc_cb = _ego_perc_hook
                         else:
                             ego_obs_override = _fs_scene_obs_to_gt_tubes(ego_scene_obs, float(rob.d.time))
+                            if feedback == "estimator" and se2_path is not None and not mock_mapless:
+                                def _ego_align_only_hook(
+                                    est_cur,
+                                    _p_td_cur: np.ndarray,
+                                    _psi_td_cur: float,
+                                    _t_plan_cur: float,
+                                    _pl: np.ndarray = p_l_pre,
+                                    _psil: float = psi_l_pre,
+                                    _pr: np.ndarray = p_r_pre,
+                                    _psir: float = psi_r_pre,
+                                ) -> None:
+                                    _maybe_align_map_path_in_cb(
+                                        est_cur, _p_td_cur, _psi_td_cur, _pl, _psil, _pr, _psir
+                                    )
+
+                                ego_perc_cb = _ego_align_only_hook
 
                     r = core.step(
                         q, dq, gyro, quat,
@@ -5437,7 +6135,6 @@ def _footstep_run_trial(job: dict) -> dict:
                         vis_obj_rel_stance=vis_rel,
                         vis_valid=vis_valid,
                         obstacles=ego_obs_override,
-                        ego_intent=ego_intent_step,
                         ego_perception_cb=ego_perc_cb,
                         t_now=float(rob.d.time),
                     )
@@ -5617,19 +6314,39 @@ def _footstep_run_trial(job: dict) -> dict:
 
                 if kind == "ego" and ego_corridor_xy is not None and ego_corridor_s is not None and advance_now:
                     mid_xy_ego = 0.5 * (p_l_now[:2] + p_r_now[:2])
-                    s_p_now, lat_p_now, psi_c_now, tan_c_now = _fs_project_corridor(
-                        mid_xy_ego, ego_corridor_xy, ego_corridor_s, ego_actual_s
-                    )
-                    ego_actual_s = max(ego_actual_s, float(s_p_now))
-                    ego_max_corridor_lat_m = max(ego_max_corridor_lat_m, float(lat_p_now))
-                    if ego_actual_s >= ego_target_s_m:
-                        ego_reached_target_s = True
                     pel_yaw_ego = math.atan2(
                         2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]),
                         1.0 - 2.0 * (quat_now[2] * quat_now[2] + quat_now[3] * quat_now[3]),
                     )
-                    path_lat_errs.append(float(lat_p_now))
-                    path_yaw_errs_rad.append(abs(float(wrap_to_pi_np(pel_yaw_ego - psi_c_now))))
+                    if omni_prev_yaw is None:
+                        omni_prev_yaw = pel_yaw_ego
+                    else:
+                        omni_yaw_traveled_rad += float(wrap_to_pi_np(pel_yaw_ego - omni_prev_yaw))
+                        omni_prev_yaw = pel_yaw_ego
+                    if is_stat_turn:
+                        lat_turn_m = float(np.linalg.norm(mid_xy_ego - mid0_xy))
+                        ego_max_corridor_lat_m = max(ego_max_corridor_lat_m, lat_turn_m)
+                        if (
+                            abs(omni_yaw_traveled_rad) >= abs(omni_target_yaw_rad) - math.radians(5.0)
+                            and omni_goal_pose_w is not None
+                            and abs(float(wrap_to_pi_np(pel_yaw_ego - float(omni_goal_pose_w[2])))) < math.radians(10.0)
+                        ):
+                            ego_reached_target_s = True
+                        if se2_path is None:
+                            path_lat_errs.append(lat_turn_m)
+                            tgt_psi_turn = float(omni_goal_pose_w[2]) if omni_goal_pose_w is not None else 0.0
+                            path_yaw_errs_rad.append(abs(float(wrap_to_pi_np(pel_yaw_ego - tgt_psi_turn))))
+                    else:
+                        s_p_now, lat_p_now, psi_c_now, tan_c_now = _fs_project_corridor(
+                            mid_xy_ego, ego_corridor_xy, ego_corridor_s, ego_actual_s
+                        )
+                        ego_actual_s = max(ego_actual_s, float(s_p_now))
+                        ego_max_corridor_lat_m = max(ego_max_corridor_lat_m, float(lat_p_now))
+                        if ego_actual_s >= ego_target_s_m:
+                            ego_reached_target_s = True
+                        if se2_path is None:
+                            path_lat_errs.append(float(lat_p_now))
+                            path_yaw_errs_rad.append(abs(float(wrap_to_pi_np(pel_yaw_ego - psi_c_now))))
 
                     if is_switch and exec_mode in (MODE_L_SWING, MODE_R_SWING):
                         cur_st_psi = psi_r_now if exec_mode == MODE_L_SWING else psi_l_now
@@ -5646,33 +6363,56 @@ def _footstep_run_trial(job: dict) -> dict:
 
                     if not ego_reached_target_s:
                         ego_active_cruise_steps += 1
-                        mujoco.mj_subtreeVel(m, rob.d)
-                        v_com_ego = rob.d.subtree_linvel[rob.pelvis, :2]
-                        v_fwd_corr = float(v_com_ego[0]) * tan_c_now[0] + float(v_com_ego[1]) * tan_c_now[1]
-                        if v_fwd_corr < 0.08 or ego_step_yaw_osc:
-                            ego_hesitation_steps += 1
+                        if is_stat_turn:
+                            wz_ego = abs(float(rob.d.qvel[rob.fv + 5]))
+                            if wz_ego < 0.08 or ego_step_yaw_osc:
+                                ego_hesitation_steps += 1
+                        else:
+                            mujoco.mj_subtreeVel(m, rob.d)
+                            v_com_ego = rob.d.subtree_linvel[rob.pelvis, :2]
+                            v_fwd_corr = float(v_com_ego[0]) * tan_c_now[0] + float(v_com_ego[1]) * tan_c_now[1]
+                            if v_fwd_corr < 0.08 or ego_step_yaw_osc:
+                                ego_hesitation_steps += 1
                 if se2_path is not None and advance_now:
                     mid_xy_now = 0.5 * (p_l_now[:2] + p_r_now[:2])
                     pelvis_yaw_now = math.atan2(
                         2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]),
                         1.0 - 2.0 * (quat_now[2] * quat_now[2] + quat_now[3] * quat_now[3]),
                     )
-                    s_lo = max(float(se2_path.s_start), actual_path_s - 0.15)
-                    s_hi = min(float(se2_path.s_end), actual_path_s + 1.00)
-                    s_proj, lat_err_m, _ = se2_path.project_cursor(mid_xy_now, s_min=s_lo, s_max=s_hi)
-                    actual_path_s = max(actual_path_s, float(s_proj))
-                    psi_ref = _fs_eval_se2_path_heading_at_s(se2_path, s_proj)
+                    if se2_path.is_stationary:
+                        lat_err_m = float(
+                            math.hypot(float(mid_xy_now[0] - se2_path.xy[0, 0]), float(mid_xy_now[1] - se2_path.xy[0, 1]))
+                        )
+                        if se2_path.total_length > 1e-6 and se2_path.s is not None:
+                            lo_i = int(np.clip(np.searchsorted(se2_path.s, actual_path_s, side="left"), 0, len(se2_path) - 1))
+                            hi_s_t = min(float(se2_path.s_end), actual_path_s + 0.80)
+                            hi_i = int(np.clip(np.searchsorted(se2_path.s, hi_s_t, side="right"), lo_i + 1, len(se2_path)))
+                            y_errs_s = np.abs(wrap_to_pi_np(se2_path.psi[lo_i:hi_i] - pelvis_yaw_now))
+                            best_i = lo_i + int(np.argmin(y_errs_s))
+                            actual_path_s = max(actual_path_s, float(se2_path.s[best_i]))
+                        psi_ref = _fs_eval_se2_path_heading_at_s(se2_path, actual_path_s)
+                    else:
+                        s_lo = max(float(se2_path.s_start), actual_path_s - 0.15)
+                        s_hi = min(float(se2_path.s_end), actual_path_s + 1.00)
+                        s_proj, lat_err_m, _ = se2_path.project_cursor(mid_xy_now, s_min=s_lo, s_max=s_hi)
+                        actual_path_s = max(actual_path_s, float(s_proj))
+                        psi_ref = _fs_eval_se2_path_heading_at_s(se2_path, s_proj)
                     yaw_err_r = abs(float(wrap_to_pi_np(pelvis_yaw_now - psi_ref)))
                     path_lat_errs.append(float(lat_err_m))
                     path_yaw_errs_rad.append(float(yaw_err_r))
 
                 did_fall = fell(rob)
                 step_done = bool(orc_done and exec_mode == MODE_DS_STOP) if feedback == "oracle" else bool(r.done)
-                if kind != "standby" and advance_now and step_done and not did_fall:
+                if kind != "standby" and advance_now and step_done and not did_fall and not mapless_in_dropout:
                     if not ds_converged:
                         ds_converged = True
                         ds_converge_time_s = round((st + 1) * cfg.control_dt, 4)
                     ds_hold_count += 1
+                elif not step_done and not (ds_converged and ds_hold_count >= post_hold_steps):
+                    ds_hold_count = 0
+                    if mock_mapless and not ego_reached_target_s:
+                        ds_converged = False
+                        ds_converge_time_s = None
 
                 # Compute world u_1 marker for recording / sidecar
                 p_st_now, psi_st_now = (p_r_now, psi_r_now) if exec_mode == MODE_L_SWING else (p_l_now, psi_l_now)
@@ -5870,6 +6610,14 @@ def _footstep_run_trial(job: dict) -> dict:
             and (term_path_yaw_err_deg <= yaw_tol)
         )
 
+    elif omni_goal_pose_w is not None:
+        mid_end_xy = 0.5 * (p_l_end[:2] + p_r_end[:2])
+        mid_end_yaw = math.atan2(math.sin(psi_l_end) + math.sin(psi_r_end), math.cos(psi_l_end) + math.cos(psi_r_end))
+        term_path_pos_err_m = float(
+            math.hypot(float(mid_end_xy[0] - omni_goal_pose_w[0]), float(mid_end_xy[1] - omni_goal_pose_w[1]))
+        )
+        term_path_yaw_err_deg = float(math.degrees(abs(wrap_to_pi_np(mid_end_yaw - float(omni_goal_pose_w[2])))))
+
     n_run = st + 1
     crossover_count = int(sum(1 for y in anti_cross_vals if y < G1_MIN_ANTI_CROSSOVER_Y))
     tilt_gt_20_steps = int(sum(1 for t in tilt_deg_vals if t > 20.0))
@@ -5894,23 +6642,59 @@ def _footstep_run_trial(job: dict) -> dict:
     forward_efficiency: float | None = None
     hesitation_time_frac: float | None = None
     if kind == "ego":
-        ego_progress_frac = float(np.clip(ego_actual_s / max(ego_target_s_m, 1e-6), 0.0, 1.0))
         n_col_ev = int(phys_col_dict["physical_collision_events"])
         n_col_1k = int(phys_col_dict["physical_contact_steps_1khz"])
-        contacts_per_m = float(n_col_ev / max(ego_actual_s, 0.10))
-        collision_events_per_10m = float(10.0 * contacts_per_m)
         t_active_ego_s = max(cfg.control_dt, float(ego_active_cruise_steps) * cfg.control_dt)
-        forward_efficiency = float((ego_actual_s / t_active_ego_s) / max(ego_v_des_mps, 1e-3))
         hesitation_time_frac = float(ego_hesitation_steps / max(1, ego_active_cruise_steps))
-        ego_completed = bool(
-            (fall_step < 0)
-            and (len(aborts) == 0)
-            and (crossover_count == 0)
-            and (ego_actual_s >= ego_target_s_m)
-            and (ego_max_corridor_lat_m <= ego_corridor_half_w_m)
-            and (n_col_ev == 0)
-            and (n_col_1k == 0)
-        )
+        if is_stat_turn:
+            ego_progress_frac = float(
+                np.clip(abs(omni_yaw_traveled_rad) / max(abs(omni_target_yaw_rad), 1e-6), 0.0, 1.0)
+            )
+            contacts_per_m = float(n_col_ev / max(abs(omni_yaw_traveled_rad), 0.10))
+            collision_events_per_10m = float(10.0 * contacts_per_m)
+            forward_efficiency = None
+        else:
+            ego_progress_frac = float(np.clip(ego_actual_s / max(ego_target_s_m, 1e-6), 0.0, 1.0))
+            contacts_per_m = float(n_col_ev / max(ego_actual_s, 0.10))
+            collision_events_per_10m = float(10.0 * contacts_per_m)
+            forward_efficiency = float((ego_actual_s / t_active_ego_s) / max(ego_v_des_mps, 1e-3))
+
+        if is_omni:
+            term_pos_tol = float(prof.get("terminal_pos_tol_m", 0.12))
+            term_yaw_tol = float(prof.get("terminal_yaw_tol_deg", 10.0))
+            in_ds_stop = bool(
+                (orc_done and exec_mode == MODE_DS_STOP)
+                if feedback == "oracle"
+                else (ds_converged and exec_mode == MODE_DS_STOP)
+            )
+            pos_ok = term_path_pos_err_m is not None and term_path_pos_err_m < term_pos_tol
+            yaw_ok = term_path_yaw_err_deg is not None and term_path_yaw_err_deg < term_yaw_tol
+            ego_completed = bool(
+                (fall_step < 0)
+                and (len(aborts) == 0)
+                and (crossover_count == 0)
+                and in_ds_stop
+                and pos_ok
+                and yaw_ok
+                and (n_col_ev == 0)
+                and (n_col_1k == 0)
+            )
+            if not math.isfinite(term_err_xy) and term_path_pos_err_m is not None:
+                term_err_xy = float(term_path_pos_err_m)
+            if not math.isfinite(term_err_yaw_deg) and term_path_yaw_err_deg is not None:
+                term_err_yaw_deg = float(term_path_yaw_err_deg)
+        else:
+            dropout_ok = (not mapless_dropout_tested) or bool(mapless_watchdog_safe_stop)
+            ego_completed = bool(
+                (fall_step < 0)
+                and (len(aborts) == 0)
+                and (crossover_count == 0)
+                and (ego_actual_s >= ego_target_s_m)
+                and (ego_max_corridor_lat_m <= ego_corridor_half_w_m)
+                and (n_col_ev == 0)
+                and (n_col_1k == 0)
+                and dropout_ok
+            )
 
     # Normalize hybrid/path planner diagnostics
     tier_counts: dict[str, int] | None = None
@@ -6041,6 +6825,10 @@ def _footstep_run_trial(job: dict) -> dict:
         "path_completed": path_completed,
         "ego_sensor": ego_sensor if kind == "ego" else None,
         "sensor_dr": sensor_dr,
+        "mock_mapless": bool(mock_mapless) if kind == "ego" else False,
+        "omni_suite": bool(is_omni) if kind == "ego" else False,
+        "watchdog_dropout_tested": bool(mapless_dropout_tested) if kind == "ego" else False,
+        "watchdog_safe_stop": bool(mapless_watchdog_safe_stop) if kind == "ego" else False,
         "teacher_npz": teacher_npz,
         "teacher_trace": [] if teacher_npz is None or trial_planner is None else trial_planner.teacher_trace,
         "executed_touchdowns": executed_touchdowns,
@@ -6315,6 +7103,8 @@ def _aggregate_footstep_profile(name: str, prof: dict, trs: list[dict]) -> dict:
         "collision_events_per_10m_mean": _finite_mean([r.get("collision_events_per_10m") for r in trs]) if is_ego else None,
         "forward_efficiency_mean": _finite_mean([r.get("forward_efficiency") for r in trs]) if is_ego else None,
         "hesitation_time_frac_mean": _finite_mean([r.get("hesitation_time_frac") for r in trs]) if is_ego else None,
+        "watchdog_dropout_tested_trials": int(sum(1 for r in trs if r.get("watchdog_dropout_tested"))) if is_ego else 0,
+        "watchdog_safe_stop_trials": int(sum(1 for r in trs if r.get("watchdog_safe_stop"))) if is_ego else 0,
         "terminal_path_pos_err_mean_m": term_path_pos["mean"],
         "terminal_path_yaw_err_mean_deg": term_path_yaw["mean"],
         "path_lat_err_mean_m": path_lat_stats["mean"],
@@ -6414,11 +7204,17 @@ def _print_footstep_summary(res: dict, elapsed_s: float) -> None:
             pt = (r.get("planner_timing_ms") or {}).get("planner_step_ms") or {}
             gt = (r.get("planner_timing_ms") or {}).get("ego_grid_ms") or {}
             tc = r.get("tier_counts") or {}
+            term_extra = ""
+            if r.get("terminal_path_pos_err_mean_m") is not None and math.isfinite(float(r["terminal_path_pos_err_mean_m"])):
+                term_extra = f" term={fmt(r['terminal_path_pos_err_mean_m'], 3)}m/{fmt(r['terminal_path_yaw_err_mean_deg'], 1)}deg"
+            wd_extra = ""
+            if int(r.get("watchdog_dropout_tested_trials", 0)) > 0:
+                wd_extra = f" wd={r['watchdog_safe_stop_trials']}/{r['watchdog_dropout_tested_trials']}"
             print(
                 f"    -> ego: comp={ecomp_s} s={fmt(r.get('ego_actual_s_mean_m'), 2)}m({eprog_s}) "
                 f"phys_ev={r.get('physical_collision_events_total', 0)}({fmt(r.get('contacts_per_m_mean'), 3)}/m) "
                 f"imp={fmt(r.get('peak_normal_impulse_max_ns'), 3)}Ns "
-                f"eff={fmt(r.get('forward_efficiency_mean'), 3)} hes={100 * (r.get('hesitation_time_frac_mean') or 0.0):.1f}% "
+                f"eff={fmt(r.get('forward_efficiency_mean'), 3)} hes={100 * (r.get('hesitation_time_frac_mean') or 0.0):.1f}%{term_extra}{wd_extra} "
                 f"| tiers(smp/hold/ast/cs)={tc.get('sampler_qp', 0)}/{tc.get('hold_step', 0)}/{tc.get('astar_qp', 0)}/{tc.get('capture_stop', 0)} "
                 f"t_plan={fmt(pt.get('med'), 2)}ms t_grid={fmt(gt.get('med'), 2)}ms",
                 flush=True,
@@ -6480,7 +7276,9 @@ def footstep_gate(
     path_suite: bool = False,
     path_duration_s: float | None = None,
     ego_suite: bool = False,
+    ego_omni_suite: bool = False,
     ego_long: bool = False,
+    mock_mapless: bool = False,
     ego_sensor: str = "both",
     mid360_upright: bool = False,
     event_hold: bool = False,
@@ -6573,6 +7371,7 @@ def footstep_gate(
         path_suite=path_suite,
         path_duration_s=path_duration_s,
         ego_suite=ego_suite,
+        ego_omni_suite=ego_omni_suite,
         ego_long=ego_long,
     )
     profile_order = list(profiles.keys())
@@ -6613,6 +7412,7 @@ def footstep_gate(
                 "mid360_upright": bool(mid360_upright),
                 "vis_raycast": bool(vis_raycast),
                 "ego_long": bool(ego_long),
+                "mock_mapless": bool(mock_mapless),
                 "push": push_spec,
                 "record": rec_cfg,
             }
@@ -6699,6 +7499,8 @@ def footstep_gate(
     # Strip private pooled sample lists from trial_rows so returned dict matches written JSON cleanly
     clean_trial_rows = [{k: v for k, v in r.items() if not k.startswith("_")} for r in trial_rows]
 
+    wd_tested = [r for r in ego_trials if r.get("watchdog_dropout_tested")]
+    wd_safe = [r for r in wd_tested if r.get("watchdog_safe_stop")]
     summary = {
         "total_trials": total_trials,
         "total_survived": total_survived,
@@ -6719,6 +7521,9 @@ def footstep_gate(
         "overall_contacts_per_m_mean": _finite_mean([r.get("contacts_per_m") for r in ego_trials]) if ego_trials else None,
         "overall_forward_efficiency_mean": _finite_mean([r.get("forward_efficiency") for r in ego_trials]) if ego_trials else None,
         "overall_hesitation_time_frac_mean": _finite_mean([r.get("hesitation_time_frac") for r in ego_trials]) if ego_trials else None,
+        "watchdog_dropout_tested_trials": len(wd_tested),
+        "watchdog_safe_stop_trials": len(wd_safe),
+        "watchdog_safe_stop_rate": float(len(wd_safe) / len(wd_tested)) if wd_tested else None,
         "overall_path_lat_err_mean_m": path_lat_all["mean"],
         "overall_path_lat_err_p95_m": path_lat_all["p95"],
         "overall_path_lat_err_max_m": path_lat_all["max"],
@@ -6765,9 +7570,11 @@ def footstep_gate(
         "sensor_dr": sensor_dr,
         "landability_npz": landability_path if planner == "hybrid" else None,
         "async_astar": bool(async_astar),
-        "event_hold": bool(event_hold or ego_suite or any(r.get("event_hold") for r in trial_rows)),
+        "event_hold": bool(event_hold or ego_suite or ego_omni_suite or any(r.get("event_hold") for r in trial_rows)),
         "ego_suite": bool(ego_suite),
+        "ego_omni_suite": bool(ego_omni_suite),
         "ego_long": bool(ego_long),
+        "mock_mapless": bool(mock_mapless),
         "ego_sensor": str(ego_sensor),
         "mid360_inverted": not bool(mid360_upright),
         "vis_raycast": bool(vis_raycast),
@@ -6874,7 +7681,9 @@ def footstep_ab_compare(
     path_suite: bool = True,
     path_duration_s: float | None = None,
     ego_suite: bool = False,
+    ego_omni_suite: bool = False,
     ego_long: bool = False,
+    mock_mapless: bool = False,
     ego_sensor: str = "both",
     mid360_upright: bool = False,
     event_hold: bool = False,
@@ -6902,7 +7711,11 @@ def footstep_ab_compare(
 ) -> dict:
     """Run matched ``astar`` vs ``hybrid`` 1 kHz Sim2Sim benchmarks on identical seeds, profiles, and physics."""
     t0 = time.time()
-    use_path_suite = bool(path_suite) if (profiles_filter is None and footstep_file is None and not ego_suite) else False
+    use_path_suite = (
+        bool(path_suite)
+        if (profiles_filter is None and footstep_file is None and not ego_suite and not ego_omni_suite)
+        else False
+    )
     common_kw = {
         "profiles_filter": profiles_filter,
         "footstep_file": footstep_file,
@@ -6911,7 +7724,9 @@ def footstep_ab_compare(
         "path_suite": use_path_suite,
         "path_duration_s": path_duration_s,
         "ego_suite": ego_suite,
+        "ego_omni_suite": ego_omni_suite,
         "ego_long": ego_long,
+        "mock_mapless": mock_mapless,
         "ego_sensor": ego_sensor,
         "sensor_dr": sensor_dr,
         "mid360_upright": mid360_upright,
@@ -7106,13 +7921,18 @@ def main() -> None:
     ap.add_argument("--footstep-profiles", nargs="+", default=None,
                     help=f"--cmd footstep: subset of profiles to run (default suite: {', '.join(FOOTSTEP_DEFAULT_PROFILES)}; "
                          f"path suite: {', '.join(FOOTSTEP_PATH_PROFILES)}; ego suite: {', '.join(FOOTSTEP_EGO_PROFILES)}; "
-                         "presets: all, path_suite, ego_suite, all_with_paths)")
+                         f"omni suite: {', '.join(FOOTSTEP_EGO_OMNI_PROFILES)}; "
+                         "presets: all, path_suite, ego_suite, ego_omni_suite, all_with_paths)")
     ap.add_argument("--footstep-path-suite", action="store_true",
                     help=f"--cmd footstep: shortcut to run all {len(FOOTSTEP_PATH_PROFILES)} SE(2) path-following profiles ({', '.join(FOOTSTEP_PATH_PROFILES)})")
     ap.add_argument("--footstep-ego-suite", action="store_true",
                     help=f"--cmd footstep: shortcut to run all {len(FOOTSTEP_EGO_PROFILES)} multi-obstacle ego-vision profiles ({', '.join(FOOTSTEP_EGO_PROFILES)})")
+    ap.add_argument("--footstep-ego-omni-suite", action="store_true",
+                    help=f"--cmd footstep: shortcut to run all {len(FOOTSTEP_EGO_OMNI_PROFILES)} Suite C omnidirectional SE(2) profiles ({', '.join(FOOTSTEP_EGO_OMNI_PROFILES)})")
     ap.add_argument("--ego-long", action="store_true",
                     help="--cmd footstep: extend ego_suite endurance target from 12-14 m (36-42 s) to 20.0 m / 60 s")
+    ap.add_argument("--mock-mapless", action="store_true",
+                    help="--cmd footstep: run ego_suite without global SE2Path localization (Suite B simulated async delayed mapless upstream + Watchdog dropout)")
     ap.add_argument("--ego-sensor", choices=ss.EGO_SENSOR_MODES, default="both",
                     help="--cmd footstep: simulated head raycast sensor suite for ego_suite ('none', 'd435', 'mid360', 'both'; default: 'both')")
     ap.add_argument("--mid360-upright", action="store_true",
@@ -7261,10 +8081,15 @@ def main() -> None:
                     footstep_file=a.footstep_file,
                     duration_s=a.footstep_duration,
                     seq_duration_s=a.footstep_seq_duration,
-                    path_suite=bool(a.footstep_path_suite or (a.footstep_profiles is None and a.footstep_file is None and not a.footstep_ego_suite)),
+                    path_suite=bool(
+                        a.footstep_path_suite
+                        or (a.footstep_profiles is None and a.footstep_file is None and not a.footstep_ego_suite and not a.footstep_ego_omni_suite)
+                    ),
                     path_duration_s=a.footstep_path_duration,
                     ego_suite=a.footstep_ego_suite,
+                    ego_omni_suite=a.footstep_ego_omni_suite,
                     ego_long=a.ego_long,
+                    mock_mapless=a.mock_mapless,
                     ego_sensor=a.ego_sensor,
                     mid360_upright=a.mid360_upright,
                     event_hold=a.footstep_event_hold,
@@ -7304,7 +8129,9 @@ def main() -> None:
                     path_suite=a.footstep_path_suite,
                     path_duration_s=a.footstep_path_duration,
                     ego_suite=a.footstep_ego_suite,
+                    ego_omni_suite=a.footstep_ego_omni_suite,
                     ego_long=a.ego_long,
+                    mock_mapless=a.mock_mapless,
                     ego_sensor=a.ego_sensor,
                     mid360_upright=a.mid360_upright,
                     event_hold=a.footstep_event_hold,

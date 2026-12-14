@@ -3,9 +3,9 @@
 #
 # Hardware-tuned defaults for 128-core CPU + Dual RTX 4090 (2 x 24 GB, torchrun DDP).
 # Runs the full 4-stage pipeline in order:
-#   1. `collect` : Multiprocess 6-family cylinder/walled-box curriculum (0.38..0.68 m/s) + ~15% intra-step events -> demonstrations.npz
+#   1. `collect` : Multiprocess 75/25 forward+omni A* path curriculum (9 layouts) + ~15% intra-step events -> demonstrations.npz
 #   2. `bc`      : Teacher-Forced BPTT + Cosine LR + periodic val best checkpoint                                  -> stage1.pt, stage1_best.pt, stage1_last.pt
-#   3. `rl`      : Dual-GPU DDP (`torchrun`) Full-GPU vectorized mjlab rollout + Speed/Density Curriculum +
+#   3. `rl`      : Dual-GPU DDP (`torchrun`) Full-GPU vectorized mjlab rollout + Density Curriculum +
 #                  Async Layout Prefetch + Batched Recurrent PPO + Asymmetric Critic + KL-to-BC +
 #                  GPU Landability + ONNX/NumPy export                                                             -> stage2.pt, stage2_best.pt, teacher{,_best}.{onnx,npz}
 #   4. `eval`    : 1 kHz sim2sim.py 5-scene ego_suite (Flat + RealG1 sensor DR)                                    -> ego_{flat,realg1_dr}.json
@@ -26,13 +26,11 @@ NUM_GPUS=${NUM_GPUS:-2}
 SEED=${SEED:-19}
 OBS_DIM=${OBS_DIM:-40}
 
-# Stage 1 (collect): multiprocess CPU A* across 6 layouts (incl. walled_box_corridor) x 2 intent modes.
+# Stage 1 (collect): multiprocess CPU A* across 9 layouts (75% forward + 25% omni, incl. walled_box_corridor).
 COLLECT_WORKERS=${COLLECT_WORKERS:-64}
 SEQUENCES=${SEQUENCES:-2000}
 MIN_STEPS=${MIN_STEPS:-8}
 MAX_STEPS=${MAX_STEPS:-16}
-COLLECT_SPEED_MIN=${COLLECT_SPEED_MIN:-0.38}
-COLLECT_SPEED_MAX=${COLLECT_SPEED_MAX:-0.68}
 DATASET=${DATASET:-$OUT_DIR/demonstrations.npz}
 SKIP_COLLECT=${SKIP_COLLECT:-0}
 
@@ -48,7 +46,7 @@ BC_XI_DROPOUT_PROB=${BC_XI_DROPOUT_PROB:-0.15}
 STAGE1_CKPT=${STAGE1_CKPT:-$OUT_DIR/stage1.pt}
 SKIP_BC=${SKIP_BC:-0}
 
-# Stage 3 (rl + export): dual-GPU DDP full-GPU vectorized rollout, speed/density curriculum, & recurrent PPO.
+# Stage 3 (rl + export): dual-GPU DDP full-GPU vectorized rollout, density curriculum, & recurrent PPO.
 POLICY_CKPT=${POLICY_CKPT:-logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt}
 LANDABILITY_CKPT=${LANDABILITY_CKPT:-logs/landability_gen2_stable_nopw/landability_ckpt.pt}
 LANDABILITY_NPZ=${LANDABILITY_NPZ:-logs/landability_gen2_stable_nopw/landability_np.npz}
@@ -71,10 +69,6 @@ RL_W_WM=${RL_W_WM:-0.0}
 RL_W_LANDABILITY=${RL_W_LANDABILITY:-0.10}
 RL_W_CLEARANCE=${RL_W_CLEARANCE:-1.5}
 RL_SAVE_EVERY=${RL_SAVE_EVERY:-25}
-RL_SPEED_START_MIN=${RL_SPEED_START_MIN:-0.40}
-RL_SPEED_START_MAX=${RL_SPEED_START_MAX:-0.56}
-RL_SPEED_END_MIN=${RL_SPEED_END_MIN:-0.52}
-RL_SPEED_END_MAX=${RL_SPEED_END_MAX:-0.68}
 RL_DENSITY_START_MIN=${RL_DENSITY_START_MIN:-0.08}
 RL_DENSITY_START_MAX=${RL_DENSITY_START_MAX:-0.30}
 RL_DENSITY_END_MIN=${RL_DENSITY_END_MIN:-0.15}
@@ -149,8 +143,8 @@ elif [[ "$DEVICE" != cuda* ]] && [ "$NUM_GPUS" -gt 1 ]; then
   NUM_GPUS=1
 fi
 
-if [ "$SEQUENCES" -lt 4 ] || [ $((SEQUENCES % 2)) -ne 0 ]; then
-  echo "[train_ego_teacher] SEQUENCES must be even and >= 4, got $SEQUENCES" >&2
+if [ "$SEQUENCES" -lt 4 ]; then
+  echo "[train_ego_teacher] SEQUENCES must be >= 4, got $SEQUENCES" >&2
   exit 1
 fi
 if [ "$COLLECT_WORKERS" -lt 1 ]; then
@@ -222,7 +216,7 @@ log "OUT_DIR=$OUT_DIR DEVICE=$DEVICE NUM_GPUS=$NUM_GPUS SEED=$SEED OBS_DIM=$OBS_
 log "POLICY_CKPT=$POLICY_CKPT LANDABILITY_CKPT=$LANDABILITY_CKPT"
 
 if [ "$SKIP_COLLECT" != "1" ]; then
-  log "[Stage 1/4] Collecting demonstrations (sequences=$SEQUENCES, workers=$COLLECT_WORKERS, steps=${MIN_STEPS}..${MAX_STEPS}, speed=${COLLECT_SPEED_MIN}..${COLLECT_SPEED_MAX} m/s)..."
+  log "[Stage 1/4] Collecting demonstrations (sequences=$SEQUENCES, workers=$COLLECT_WORKERS, steps=${MIN_STEPS}..${MAX_STEPS})..."
   run_py scripts/train/train_ego_footstep_teacher.py collect \
     --out "$OUT_DIR" \
     --device "$DEVICE" \
@@ -231,8 +225,6 @@ if [ "$SKIP_COLLECT" != "1" ]; then
     --obs-dim "$OBS_DIM" \
     --min-steps "$MIN_STEPS" \
     --max-steps "$MAX_STEPS" \
-    --speed-min "$COLLECT_SPEED_MIN" \
-    --speed-max "$COLLECT_SPEED_MAX" \
     --workers "$COLLECT_WORKERS"
 else
   [ -f "$DATASET" ] || { echo "[train_ego_teacher] SKIP_COLLECT=1 but missing DATASET: $DATASET" >&2; exit 1; }
@@ -304,10 +296,6 @@ if [ "$SKIP_RL" != "1" ]; then
     --w-landability "$RL_W_LANDABILITY"
     --w-clearance "$RL_W_CLEARANCE"
     --save-every "$RL_SAVE_EVERY"
-    --speed-start-min "$RL_SPEED_START_MIN"
-    --speed-start-max "$RL_SPEED_START_MAX"
-    --speed-end-min "$RL_SPEED_END_MIN"
-    --speed-end-max "$RL_SPEED_END_MAX"
     --density-start-min "$RL_DENSITY_START_MIN"
     --density-start-max "$RL_DENSITY_START_MAX"
     --density-end-min "$RL_DENSITY_END_MIN"
@@ -330,7 +318,7 @@ if [ "$SKIP_RL" != "1" ]; then
   fi
 
   local_batch=$((RL_BATCH / NUM_GPUS))
-  log "[Stage 3/4] Training Stage 2 Full-GPU Recurrent PPO (gpus=$NUM_GPUS, global_batch=$RL_BATCH [${NUM_GPUS}x${local_batch}], updates=$RL_UPDATES, steps=$RL_STEPS, epochs=$RL_EPOCHS, mb=$RL_NUM_MINIBATCHES, lr=$RL_LR/$RL_LR_CRITIC, w_kl_bc=$RL_W_KL_BC, kl_target=$RL_KL_BC_TARGET, speed=${RL_SPEED_START_MIN}..${RL_SPEED_START_MAX}->${RL_SPEED_END_MIN}..${RL_SPEED_END_MAX}, density=${RL_DENSITY_START_MIN}..${RL_DENSITY_START_MAX}->${RL_DENSITY_END_MIN}..${RL_DENSITY_END_MAX}, ramp=$RL_CURRICULUM_RAMP_FRAC, $dr_flag, $phys_dr_flag, resume=${RESUME_CKPT:-none})..."
+  log "[Stage 3/4] Training Stage 2 Full-GPU Recurrent PPO (gpus=$NUM_GPUS, global_batch=$RL_BATCH [${NUM_GPUS}x${local_batch}], updates=$RL_UPDATES, steps=$RL_STEPS, epochs=$RL_EPOCHS, mb=$RL_NUM_MINIBATCHES, lr=$RL_LR/$RL_LR_CRITIC, w_kl_bc=$RL_W_KL_BC, kl_target=$RL_KL_BC_TARGET, density=${RL_DENSITY_START_MIN}..${RL_DENSITY_START_MAX}->${RL_DENSITY_END_MIN}..${RL_DENSITY_END_MAX}, ramp=$RL_CURRICULUM_RAMP_FRAC, $dr_flag, $phys_dr_flag, resume=${RESUME_CKPT:-none})..."
   if [ "$NUM_GPUS" -gt 1 ] && [[ "$DEVICE" == cuda* ]]; then
     run_torchrun scripts/train/train_ego_footstep_teacher.py rl "${rl_args[@]}"
   else

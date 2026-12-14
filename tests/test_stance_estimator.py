@@ -25,9 +25,9 @@ from supermimic.deploy.stance_estimator import (
     MODE_L_SWING,
     MODE_R_SWING,
     OMEGA_0,
-    SOLE_CENTER_OFFSET,
     SOLE_OFFSETS,
     FootImuReading,
+    StanceEstimatorCfg,
     StanceStateEstimator,
     build_footstep_goal_np,
     compensate_u1_slip,
@@ -37,12 +37,12 @@ from supermimic.deploy.stance_estimator import (
     g1_leg_jacobian_np,
     heading_yaw_np,
     quat_apply_inverse_np,
-    quat_apply_np,
     quat_from_angle_axis_np,
     quat_mul_np,
     quat_normalize_np,
     tilt_rotation_from_up_np,
     world_to_frame_np,
+    wrap_to_pi_np,
 )
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import heading_yaw, quat_apply
@@ -58,12 +58,12 @@ def _signed_quat_max_err(q: np.ndarray, q_ref: np.ndarray) -> float:
 
 
 def test_zero_torch_or_mjlab_imports_in_stance_estimator():
-    """Verify stance_estimator imports cleanly with zero torch/mjlab/mujoco loaded (PC2 Orin NX requirement)."""
+    """Verify stance_estimator imports cleanly with zero torch/mjlab/mujoco/scipy loaded (PC2 Orin NX requirement)."""
     code = (
         "import sys; "
         "import supermimic.deploy.stance_estimator as se; "
-        "bad = [m for m in sys.modules if m in ('torch', 'mjlab', 'mujoco') "
-        "or m.startswith(('torch.', 'mjlab.', 'mujoco.'))]; "
+        "bad = [m for m in sys.modules if m in ('torch', 'mjlab', 'mujoco', 'scipy') "
+        "or m.startswith(('torch.', 'mjlab.', 'mujoco.', 'scipy.'))]; "
         "assert not bad, f'Forbidden imports loaded: {bad}'; "
         "assert se.SOLE_CENTER_OFFSET.shape == (3,)"
     )
@@ -510,7 +510,7 @@ def test_c_bridge_shm_ctypes_parity_and_live_udp_foot_imu(tmp_path: Path):
 
     sys.path.insert(0, str(BRIDGE_SRC_DIR.parent))
     sys.path.insert(0, str(BRIDGE_SRC_DIR))
-    import g1_bridge_io as gb  # noqa: PLC0415
+    import g1_bridge_io as gb
 
     # Verify ctypes size & field offset parity across SNAP_DTYPE, RING_DTYPE, STATUS_DTYPE, FOOT_IMU_DTYPE, FOOT_IMU_PKT:
     lib = gb._load_client(client_so)
@@ -665,8 +665,8 @@ def test_c_bridge_v2_ring_buffer_retains_burst(tmp_path: Path):
 
 def test_c_bridge_client_v2_ring_and_counts_python_wrapper(tmp_path: Path):
     """H4: verify g1_bridge_client.cpp + g1_bridge_io.Bridge drain v2 64-slot ring & 3-counter (ok, bad, ooo)."""
-    import ctypes  # noqa: PLC0415
-    import types  # noqa: PLC0415
+    import ctypes
+    import types
 
     gpp = shutil.which("g++")
     if gpp is None:
@@ -722,7 +722,7 @@ def test_c_bridge_client_v2_ring_and_counts_python_wrapper(tmp_path: Path):
 
     sys.path.insert(0, str(BRIDGE_SRC_DIR.parent))
     sys.path.insert(0, str(BRIDGE_SRC_DIR))
-    import g1_bridge_io as gb  # noqa: PLC0415
+    import g1_bridge_io as gb
 
     lib = gb._load_client(client_so)
     shm_ptr = wlib.make_shm()
@@ -887,3 +887,269 @@ def test_straight_knee_grf_recovery_dt_scaled_log_odds_and_no_z_ratchet():
         est_z._apply_stance_switch_odom(1 - est_z.stance_foot, (0.2, 0.24 if k % 2 == 0 else -0.24, dz), 0.0)
         zs_rand.append(float(est_z.stance_pos_odom[2]))
     assert abs(float(np.mean(zs_rand))) < 0.008 and max(abs(z) for z in zs_rand) < 0.04
+
+
+def test_base_pose_odom_fk_accuracy_mode_a_and_dorsal_mode_b():
+    """Verify base_pos_odom and base_yaw_odom match exact 3D FK in Mode A, Mode B (tilted ground), and stance switch."""
+    q = DEFAULT_JOINT_POS_29.copy()
+    q[0], q[1], q[2], q[3], q[4], q[5] = -0.42, 0.09, -0.18, 0.72, -0.35, -0.06
+    q[6], q[7], q[8], q[9], q[10], q[11] = -0.20, -0.08, 0.22, 0.58, -0.31, 0.05
+    dq = np.zeros(29, dtype=np.float64)
+
+    q_roll = quat_from_angle_axis_np(math.radians(4.5), np.array([1.0, 0.0, 0.0]))
+    q_pitch = quat_from_angle_axis_np(math.radians(-3.8), np.array([0.0, 1.0, 0.0]))
+    for root_yaw in (1.23, -2.95):
+        q_yaw = quat_from_angle_axis_np(root_yaw, np.array([0.0, 0.0, 1.0]))
+        q_root_true = quat_normalize_np(quat_mul_np(q_yaw, quat_mul_np(q_roll, q_pitch)))
+        p_root_true = np.array([1.35, -0.82, 0.79], dtype=np.float64)
+
+        fk_true = g1_leg_fk_np(q[:12], root_pos=p_root_true, root_quat=q_root_true)
+        psi_root_true = float(heading_yaw_np(q_root_true))
+        acc_pelvis_true = quat_apply_inverse_np(q_root_true, np.array([0.0, 0.0, GRAVITY]))
+        acc_foot_l = quat_apply_inverse_np(fk_true["left_ankle_quat"], np.array([0.0, 0.0, GRAVITY]))
+        acc_foot_r = quat_apply_inverse_np(fk_true["right_ankle_quat"], np.array([0.0, 0.0, GRAVITY]))
+
+        for st_foot in (FOOT_LEFT, FOOT_RIGHT):
+            sole_key = "left_sole_pos" if st_foot == FOOT_LEFT else "right_sole_pos"
+            yaw_key = "left_yaw" if st_foot == FOOT_LEFT else "right_yaw"
+            p_st_w = fk_true[sole_key]
+            psi_st_w = float(fk_true[yaw_key])
+
+            f_l = np.array([0.0, 0.0, 343.0 if st_foot == FOOT_LEFT else 0.0])
+            f_r = np.array([0.0, 0.0, 343.0 if st_foot == FOOT_RIGHT else 0.0])
+            tau_eq = compute_static_leg_torque_np(q[:12], f_l, f_r, root_quat=q_root_true)
+
+            # Mode A: exact pelvis IMU
+            est_a = StanceStateEstimator()
+            est_a.reset(stance_foot=st_foot, stance_pos_xy=(float(p_st_w[0]), float(p_st_w[1])), stance_yaw=psi_st_w)
+            out_a = est_a.update(
+                q, dq, tau_eq, quat_wxyz=q_root_true, acc_b=acc_pelvis_true,
+                dt=0.02, t_now=0.5, allow_stance_switch=False,
+            )
+            np.testing.assert_allclose(out_a.base_pos_odom, p_root_true[:2], atol=1e-10)
+            assert abs(float(wrap_to_pi_np(out_a.base_yaw_odom - psi_root_true))) < 1e-10
+
+            # Mode B: corrupted pelvis IMU + true 1 kHz dorsal foot IMUs -> base pose remains exact!
+            q_pelvis_corrupt = quat_from_angle_axis_np(math.radians(4.0), np.array([1.0, 0.0, 0.0]))
+            est_b = StanceStateEstimator()
+            est_b.reset(stance_foot=st_foot, stance_pos_xy=(float(p_st_w[0]), float(p_st_w[1])), stance_yaw=psi_st_w)
+            for k in range(10):
+                l_imu = FootImuReading(np.zeros(3), acc_foot_l, seq=k + 1, valid=True, t_rx=1.0 + k * 0.02)
+                r_imu = FootImuReading(np.zeros(3), acc_foot_r, seq=k + 1, valid=True, t_rx=1.0 + k * 0.02)
+                out_b = est_b.update(
+                    q, dq, tau_eq, quat_wxyz=q_pelvis_corrupt,
+                    dt=0.02, t_now=1.0 + k * 0.02,
+                    left_foot_imu=l_imu, right_foot_imu=r_imu, allow_stance_switch=False,
+                )
+            assert bool(out_b.dorsal_imu_active[st_foot])
+            np.testing.assert_allclose(out_b.base_pos_odom, p_root_true[:2], atol=1e-6)
+            assert abs(float(wrap_to_pi_np(out_b.base_yaw_odom - psi_root_true))) < 1e-6
+
+            # Continuity across a forced stance switch at the same physical configuration
+            other_foot = FOOT_RIGHT if st_foot == FOOT_LEFT else FOOT_LEFT
+            est_a.force_stance_foot(other_foot)
+            f_sw_l = np.array([0.0, 0.0, 343.0 if other_foot == FOOT_LEFT else 0.0])
+            f_sw_r = np.array([0.0, 0.0, 343.0 if other_foot == FOOT_RIGHT else 0.0])
+            tau_sw = compute_static_leg_torque_np(q[:12], f_sw_l, f_sw_r, root_quat=q_root_true)
+            out_sw = est_a.update(
+                q, dq, tau_sw, quat_wxyz=q_root_true, acc_b=acc_pelvis_true,
+                dt=0.02, t_now=0.502, allow_stance_switch=False,
+            )
+            assert out_sw.stance_switched
+            np.testing.assert_allclose(out_sw.base_pos_odom, p_root_true[:2], atol=1e-9)
+            assert abs(float(wrap_to_pi_np(out_sw.base_yaw_odom - psi_root_true))) < 1e-9
+
+
+def test_pose_ring_50hz_and_500hz_retention_and_se2_interpolation():
+    """Verify 50 Hz & 500 Hz 1.5 s retention, 128-slot wrap-around, and < 1e-4 m SE(2) interpolation across +-pi."""
+    dq = np.zeros(29, dtype=np.float64)
+    p_st = np.array([0.6, -0.4, 0.0], dtype=np.float64)
+    psi_st = 3.10  # close to +pi so hip-yaw sweeps base_yaw_odom cleanly across +pi / -pi!
+
+    def _q_at(t: float) -> np.ndarray:
+        q = DEFAULT_JOINT_POS_29.copy()
+        s = t / 3.20
+        q[0] = -0.35 + 0.22 * s
+        q[1] = -0.05 + 0.12 * s
+        q[2] = 0.22 - 0.44 * s  # base_yaw_odom sweeps ~2.88 -> +pi -> -2.96
+        q[3] = 0.669 - 0.10 * s
+        q[4] = -0.363 + 0.05 * s
+        return q
+
+    def _true_base_pose_at(t: float) -> tuple[np.ndarray, float]:
+        q = _q_at(t)
+        fk_rel = g1_leg_fk_np(q[:12])
+        p_l = fk_rel["left_sole_pos"]
+        psi_l = float(fk_rel["left_yaw"])
+        yaw_root = float(wrap_to_pi_np(psi_st - psi_l))
+        c, s = math.cos(yaw_root), math.sin(yaw_root)
+        px = float(p_st[0]) - (c * float(p_l[0]) - s * float(p_l[1]))
+        py = float(p_st[1]) - (s * float(p_l[0]) + c * float(p_l[1]))
+        return np.array([px, py], dtype=np.float64), yaw_root
+
+    for hz, dt in ((50.0, 0.02), (500.0, 0.002)):
+        est = StanceStateEstimator()
+        est.reset(stance_foot=FOOT_LEFT, stance_pos_xy=(float(p_st[0]), float(p_st[1])), stance_yaw=psi_st)
+        n_steps = round(3.20 / dt) + 1
+        t_end = 0.0
+        for step in range(n_steps):
+            t = step * dt
+            t_end = t
+            q = _q_at(t)
+            _, yaw_root = _true_base_pose_at(t)
+            q_root = quat_from_angle_axis_np(yaw_root, np.array([0.0, 0.0, 1.0]))
+            tau = compute_static_leg_torque_np(q[:12], np.array([0.0, 0.0, 343.0]), np.zeros(3), root_quat=q_root)
+            est.update(q, dq, tau, quat_wxyz=q_root, dt=dt, t_now=t, allow_stance_switch=False)
+
+        # Both 50 Hz and 500 Hz must stay downsampled to 128 slots (~2.54 s >= 1.5 s)
+        assert est._pose_ring_count == 128, f"{hz} Hz ring count={est._pose_ring_count}"
+
+        for age in (0.003, 0.011, 0.017, 0.123, 0.487, 0.777, 1.111, 1.495, 1.500):
+            t_q = t_end - age
+            pos_q, yaw_q, ok = est.lookup_base_pose(t_q)
+            assert ok, f"{hz} Hz lookup failed at age={age}"
+            pos_true, yaw_true = _true_base_pose_at(t_q)
+            pos_err = float(np.linalg.norm(pos_q - pos_true))
+            yaw_err = abs(float(wrap_to_pi_np(yaw_q - yaw_true)))
+            assert pos_err < 1e-4, f"{hz} Hz age={age}: pos_err={pos_err:.6f} >= 1e-4"
+            assert yaw_err < 1e-4, f"{hz} Hz age={age}: yaw_err={yaw_err:.6f} >= 1e-4"
+
+    # Dedicated shortest-arc +-pi branch-cut check between two 50 Hz samples (+3.12 -> -3.12)
+    est_wrap = StanceStateEstimator()
+    est_wrap.reset(stance_foot=FOOT_LEFT, stance_pos_xy=(0.0, 0.0), stance_yaw=3.12)
+    q0 = DEFAULT_JOINT_POS_29.copy()
+    tau0 = compute_static_leg_torque_np(q0[:12], np.array([0.0, 0.0, 343.0]), np.zeros(3))
+    est_wrap.update(q0, dq, tau0, quat_wxyz=quat_from_angle_axis_np(3.12, np.array([0.0, 0.0, 1.0])), dt=0.02, t_now=0.00, allow_stance_switch=False)
+    # Force an exact 0.02 s step whose base_yaw_odom wraps to -3.12 (delta = +0.043185 rad across +pi)
+    est_wrap.stance_yaw_odom = -3.12
+    est_wrap.update(q0, dq, tau0, quat_wxyz=quat_from_angle_axis_np(-3.12, np.array([0.0, 0.0, 1.0])), dt=0.02, t_now=0.02, allow_stance_switch=False)
+    _, yaw_mid, ok_mid = est_wrap.lookup_base_pose(0.01)
+    assert ok_mid
+    # Midpoint on the circle is +-pi (NOT 0.0!)
+    assert abs(float(wrap_to_pi_np(yaw_mid - math.pi))) < 1e-3
+
+
+def test_pose_ring_out_of_range_clock_reset_and_overwrite():
+    """Verify out-of-range (>1.5 s, <t_oldest-0.05, >t_ref+0.10), clock reset, and same-timestamp overwrite."""
+    q = DEFAULT_JOINT_POS_29.copy()
+    dq = np.zeros(29, dtype=np.float64)
+    tau = compute_static_leg_torque_np(q[:12], np.array([0.0, 0.0, 343.0]), np.zeros(3))
+
+    # 1. Empty & non-finite guards
+    est = StanceStateEstimator()
+    p0, y0, ok0 = est.lookup_base_pose(0.0)
+    assert not ok0 and y0 == 0.0 and np.all(p0 == 0.0)
+    est.update(q, dq, tau, dt=0.02, t_now=1.0, allow_stance_switch=False)
+    for bad_t in (float("nan"), float("inf"), float("-inf")):
+        pb, yb, okb = est.lookup_base_pose(bad_t)
+        assert not okb and yb == 0.0 and np.all(pb == 0.0)
+    _, _, ok_bad_now = est.lookup_base_pose(1.0, t_now=float("nan"))
+    assert not ok_bad_now
+
+    # 2. Custom short ring (20 slots -> ~0.38 s span) to verify t_oldest - 0.05 and t_ref + 0.10 bounds
+    est_short = StanceStateEstimator(StanceEstimatorCfg(pose_ring_capacity=20, pose_ring_min_dt=0.02, pose_ring_max_age_s=1.5))
+    est_short.reset(stance_foot=FOOT_LEFT)
+    for k in range(1, 41):
+        est_short.update(q, dq, tau, dt=0.02, t_now=0.02 * k, allow_stance_switch=False)
+    # Oldest retained sample is 0.42 s, latest is 0.80 s
+    _, _, ok_in_left = est_short.lookup_base_pose(0.38)  # t_oldest - 0.04 >= t_oldest - 0.05
+    _, _, ok_out_left = est_short.lookup_base_pose(0.369)  # < t_oldest - 0.05
+    _, _, ok_in_right = est_short.lookup_base_pose(0.89)  # <= t_ref + 0.10
+    _, _, ok_out_right = est_short.lookup_base_pose(0.901)  # > t_ref + 0.10
+    assert ok_in_left and not ok_out_left
+    assert ok_in_right and not ok_out_right
+
+    # 3. Full 128-slot ring (> 1.5 s span) to verify > 1.5 s max age rejection & t_now override
+    est_long = StanceStateEstimator()
+    est_long.reset(stance_foot=FOOT_LEFT)
+    for k in range(1, 121):  # t = 0.02 .. 2.40 (120 samples <= 128)
+        est_long.update(q, dq, tau, dt=0.02, t_now=0.02 * k, allow_stance_switch=False)
+    assert est_long.lookup_base_pose(0.90)[2] is True     # age = 1.50 s
+    assert est_long.lookup_base_pose(0.899)[2] is False   # age = 1.501 s > 1.5 s
+    assert est_long.lookup_base_pose(0.95, t_now=2.40)[2] is True
+    assert est_long.lookup_base_pose(0.95, t_now=2.50)[2] is False
+
+    # 4. Backward clock reset clears previous epoch cleanly
+    est_long.update(q, dq, tau, dt=0.02, t_now=0.10, allow_stance_switch=False)
+    assert est_long._pose_ring_count == 1
+    assert est_long.lookup_base_pose(2.00)[2] is False
+    assert est_long.lookup_base_pose(0.10)[2] is True
+
+    # 5. Same-timestamp switched_this_step overwrites latest slot in-place without incrementing count
+    est_ow = StanceStateEstimator()
+    est_ow.reset(stance_foot=FOOT_LEFT)
+    est_ow.update(q, dq, tau, dt=0.02, t_now=1.00, allow_stance_switch=False)
+    assert est_ow._pose_ring_count == 1
+    est_ow.force_stance_foot(FOOT_RIGHT)
+    q_shifted = q.copy()
+    q_shifted[8] = 0.25  # rotate right hip yaw so right-stance base_yaw_odom differs visibly
+    out_ow = est_ow.update(q_shifted, dq, tau, dt=0.02, t_now=1.00, allow_stance_switch=False)
+    assert est_ow._pose_ring_count == 1
+    p_ow, yaw_ow, ok_ow = est_ow.lookup_base_pose(1.00)
+    assert ok_ow
+    np.testing.assert_allclose(p_ow, out_ow.base_pos_odom, atol=1e-12)
+    assert abs(float(wrap_to_pi_np(yaw_ow - out_ow.base_yaw_odom))) < 1e-12
+
+
+def test_locked_touchdown_frame_separated_from_slipped_stance_yaw():
+    """Verify self.stance_pos_odom / self.stance_yaw_odom remain locked without dpsi_slip while est.stance_yaw_odom slips."""
+    q = DEFAULT_JOINT_POS_29.copy()
+    dq = np.zeros(29, dtype=np.float64)
+    tau_l = compute_static_leg_torque_np(q[:12], np.array([0.0, 0.0, 343.0]), np.zeros(3))
+
+    td_xy = (0.8, -0.3)
+    td_yaw = 0.35
+    est = StanceStateEstimator()
+    est.reset(stance_foot=FOOT_LEFT, stance_pos_xy=td_xy, stance_yaw=td_yaw)
+
+    l_rest = FootImuReading(np.zeros(3), np.array([0.0, 0.0, GRAVITY]), seq=1, valid=True, t_rx=1.0)
+    out_pre = est.update(q, dq, tau_l, dt=0.002, t_now=1.0, left_foot_imu=l_rest, mode=MODE_R_SWING, phi=0.1)
+
+    # Inject +0.22 rad stance yaw slip on left foot over 400 ms at 1 kHz
+    for k in range(401):
+        est.ingest_foot_imu(
+            FOOT_LEFT,
+            gyro=np.array([0.0, 0.0, 0.55]),
+            acc=np.array([0.0, 0.0, GRAVITY]),
+            dt=0.001,
+            t_rx=1.0 + 0.001 * k,
+            timestamp_ns=1_000_000_000 + k * 1_000_000,
+            seq=10 + k,
+        )
+    assert abs(est.dpsi_slip - 0.22) < 5e-3
+
+    out_slip = est.update(q, dq, tau_l, dt=0.002, t_now=1.40, mode=MODE_R_SWING, phi=0.5)
+
+    # Locked touchdown frame on estimator MUST NOT include dpsi_slip
+    np.testing.assert_allclose(est.stance_pos_odom, [td_xy[0], td_xy[1], 0.0], atol=1e-12)
+    assert abs(est.stance_yaw_odom - td_yaw) < 1e-12
+    # Slipped live yaw on StanceEstimate MUST include dpsi_slip
+    expected_slipped_yaw = float(wrap_to_pi_np(td_yaw + est.dpsi_slip))
+    assert abs(float(wrap_to_pi_np(out_slip.stance_yaw_odom - expected_slipped_yaw))) < 1e-12
+    assert abs(float(wrap_to_pi_np(out_slip.stance_yaw_odom - est.stance_yaw_odom)) - est.dpsi_slip) < 1e-12
+    # Live base yaw advances by slip, while ring lookup at t_obs=1.0 returns pre-slip base pose
+    assert abs(float(wrap_to_pi_np(out_slip.base_yaw_odom - out_pre.base_yaw_odom)) - est.dpsi_slip) < 1e-9
+    p_obs, yaw_obs, ok_obs = est.lookup_base_pose(1.0)
+    assert ok_obs
+    np.testing.assert_allclose(p_obs, out_pre.base_pos_odom, atol=1e-12)
+    assert abs(float(wrap_to_pi_np(yaw_obs - out_pre.base_yaw_odom))) < 1e-12
+
+    # Upstream local point at t_obs=1.0 aligned via lookup_base_pose -> locked F_stance_td stays slip-invariant
+    p_loc_obs = np.array([1.2, -0.35], dtype=np.float64)
+    c_obs, s_obs = math.cos(yaw_obs), math.sin(yaw_obs)
+    p_odom = np.array([p_obs[0] + c_obs * p_loc_obs[0] - s_obs * p_loc_obs[1], p_obs[1] + s_obs * p_loc_obs[0] + c_obs * p_loc_obs[1]])
+    c_td, s_td = math.cos(est.stance_yaw_odom), math.sin(est.stance_yaw_odom)
+    dp_td = p_odom - est.stance_pos_odom[:2]
+    p_in_td = np.array([c_td * dp_td[0] + s_td * dp_td[1], -s_td * dp_td[0] + c_td * dp_td[1]])
+
+    c_pre, s_pre = math.cos(out_pre.base_yaw_odom), math.sin(out_pre.base_yaw_odom)
+    p_odom_ref = np.array([out_pre.base_pos_odom[0] + c_pre * p_loc_obs[0] - s_pre * p_loc_obs[1], out_pre.base_pos_odom[1] + s_pre * p_loc_obs[0] + c_pre * p_loc_obs[1]])
+    c_t0, s_t0 = math.cos(td_yaw), math.sin(td_yaw)
+    dp_ref = p_odom_ref - np.array(td_xy)
+    p_in_td_ref = np.array([c_t0 * dp_ref[0] + s_t0 * dp_ref[1], -s_t0 * dp_ref[0] + c_t0 * dp_ref[1]])
+    np.testing.assert_allclose(p_in_td, p_in_td_ref, atol=1e-12)
+
+    # Misusing slipped out_slip.stance_yaw_odom would rotate p_in_td by -0.22 rad (> 0.20 m error!)
+    c_sl, s_sl = math.cos(out_slip.stance_yaw_odom), math.sin(out_slip.stance_yaw_odom)
+    p_in_slipped = np.array([c_sl * dp_td[0] + s_sl * dp_td[1], -s_sl * dp_td[0] + c_sl * dp_td[1]])
+    assert float(np.linalg.norm(p_in_slipped - p_in_td_ref)) > 0.20

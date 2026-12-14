@@ -5,11 +5,14 @@ from __future__ import annotations
 import heapq
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
 
 from supermimic.kinematics.ego_sensor_geometry import mid360_unit_rays
+from supermimic.planner.path_utils import compute_arc_length_np, compute_se2_progress_np
+from supermimic.planner.types import wrap_to_pi_np
 
 LAYOUTS = (
     "sparse_slalom",
@@ -19,9 +22,16 @@ LAYOUTS = (
     "mixed_height_dynamic",
     "walled_box_corridor",
 )
+OMNI_LAYOUTS = (
+    "omni_inplace_turn",
+    "omni_lateral_strafe",
+    "omni_backward_escape",
+)
+ALL_LAYOUTS = LAYOUTS + OMNI_LAYOUTS
 N_CYLINDERS = 40
-FIELD_MIN = np.array((0.0, -4.0))
-FIELD_MAX = np.array((16.0, 4.0))
+PATH_SAFE_MAX_NODES: int = 32
+FIELD_MIN = np.array((-3.0, -4.5))
+FIELD_MAX = np.array((16.0, 4.5))
 START_XY = np.array((1.0, 0.0))
 GOAL_XY = np.array((14.5, 0.0))
 
@@ -59,6 +69,9 @@ def corridor_path(
     delta = np.stack((x, y), axis=-1)[..., None, :] - active[:, :2]
     blocked = (np.linalg.norm(delta, axis=-1) < active[:, 2] + 0.44 + resolution / 2).any(axis=-1)
     src, dst = (tuple(np.rint((p - FIELD_MIN) / resolution).astype(int)) for p in (start, goal))
+    for ix, iy in (src, dst):
+        if not (0 <= ix < blocked.shape[0] and 0 <= iy < blocked.shape[1]):
+            return None
     if blocked[src] or blocked[dst]:
         return None
     costs = {src: 0.0}
@@ -88,7 +101,9 @@ def corridor_path(
     return None
 
 
-def _sample_polyline_points(vertices: tuple[np.ndarray, ...], count: int) -> np.ndarray:
+def _sample_polyline_points(
+    vertices: tuple[np.ndarray, ...] | np.ndarray, count: int
+) -> np.ndarray:
     """Sample ``count`` evenly spaced points by arc length along a 2D polyline."""
     pts = np.asarray(vertices, dtype=np.float64)
     segs = np.linalg.norm(np.diff(pts, axis=0), axis=-1)
@@ -103,7 +118,26 @@ def _sample_polyline_points(vertices: tuple[np.ndarray, ...], count: int) -> np.
         seg_len = max(float(segs[idx]), 1e-9)
         alpha = float(np.clip((s - cum[idx]) / seg_len, 0.0, 1.0))
         out[i] = (1.0 - alpha) * pts[idx] + alpha * pts[idx + 1]
+    out[0] = pts[0]
+    out[-1] = pts[-1]
     return out
+
+
+def downsample_path_safe(
+    path_xy: np.ndarray, *, max_nodes: int = PATH_SAFE_MAX_NODES
+) -> np.ndarray:
+    """Preserve exact endpoints and cap a 2D path to at most ``max_nodes`` knots."""
+    pts = np.asarray(path_xy, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or pts.shape[0] < 1:
+        raise ValueError(f"Expected path_xy with shape (K, 2), got {pts.shape}.")
+    cap = int(max_nodes)
+    if cap < 2 and pts.shape[0] >= 2:
+        raise ValueError(f"max_nodes must be >= 2 for multi-knot paths, got {max_nodes}.")
+    if cap < 1:
+        raise ValueError(f"max_nodes must be >= 1, got {max_nodes}.")
+    if pts.shape[0] <= cap:
+        return pts.copy()
+    return _sample_polyline_points(pts, cap)
 
 
 def _walled_box_corridor(
@@ -136,7 +170,7 @@ def _walled_box_corridor(
             n_side = int(rng.integers(14, 16))
         else:
             n_side = int(rng.integers(13, 16))
-        bend_rad = bend_sign * math.radians(float(rng.uniform(15.0, 28.0)))
+        bend_rad = bend_sign * math.radians(float(rng.uniform(15.0, 38.0)))
         total_len = (n_side - 1) * spacing
         seg1_frac = float(rng.uniform(0.40, 0.46))
         seg2_frac = float(rng.uniform(0.30, 0.36))
@@ -435,9 +469,177 @@ def _path_inside_walled_corridor(columns: np.ndarray, path: np.ndarray) -> bool:
     return True
 
 
+def _point_to_segment_distance(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """Euclidean distance from 2D point ``pt`` to line segment ``[a, b]``."""
+    ab = b - a
+    l2 = float(ab[0] * ab[0] + ab[1] * ab[1])
+    if l2 <= 1e-12:
+        return float(math.hypot(float(pt[0] - a[0]), float(pt[1] - a[1])))
+    t = float(np.clip(((pt[0] - a[0]) * ab[0] + (pt[1] - a[1]) * ab[1]) / l2, 0.0, 1.0))
+    proj = a + t * ab
+    return float(math.hypot(float(pt[0] - proj[0]), float(pt[1] - proj[1])))
+
+
+def _omni_columns(
+    rng: np.random.Generator,
+    density: float,
+    goal_xy: np.ndarray,
+    *,
+    fallback: bool,
+) -> np.ndarray:
+    """Place sparse lateral & rear high/low cylinders around ``START_XY`` for omni scenarios."""
+    rows: list[tuple[float, ...]] = []
+    target_count = int(np.clip(round(32 * density), 4, 16))
+    for _ in range(240):
+        if len(rows) >= target_count:
+            break
+        if len(rows) % 3 != 2:
+            # Bias 2/3 of cylinders into rear/lateral sectors to match 360-deg Mid-360 coverage.
+            x = float(rng.uniform(-2.5, 1.8))
+            y = float(rng.uniform(-3.5, 3.5))
+        else:
+            x = float(rng.uniform(-2.5, 4.5))
+            y = float(rng.uniform(-3.5, 3.5))
+        r = float(rng.uniform(0.10, 0.22))
+        if math.hypot(x - float(START_XY[0]), y - float(START_XY[1])) - r < 1.20:
+            continue
+        if math.hypot(x - float(goal_xy[0]), y - float(goal_xy[1])) - r < 0.72:
+            continue
+        if fallback and _point_to_segment_distance(np.array((x, y)), START_XY, goal_xy) - r < 1.10:
+            continue
+        if any(math.hypot(x - a, y - b) < r + rr + 0.18 for a, b, rr, *_ in rows):
+            continue
+        height = float(rng.uniform(0.12, 0.19)) if len(rows) % 2 == 0 else float(rng.uniform(1.10, 1.70))
+        rows.append((x, y, r, height, 0.0, 0.0))
+    result = np.zeros((N_CYLINDERS, 6), dtype=np.float32)
+    result[: len(rows)] = rows[:N_CYLINDERS]
+    return result
+
+
+def _generate_omni_scene(seed: int, family: str, density: float) -> dict[str, Any]:
+    """Generate a deterministic, collision-validated omni SE(2) clutter + path scenario."""
+    rng = np.random.default_rng(seed)
+    if family == "omni_inplace_turn":
+        init_yaw = float(rng.uniform(-0.35, 0.35))
+        turn_sign = -1.0 if rng.random() < 0.5 else 1.0
+        delta_psi = turn_sign * math.radians(float(rng.uniform(45.0, 150.0)))
+        path_xy = np.tile(START_XY.astype(np.float64), (12, 1))
+        path_psi = np.asarray(
+            wrap_to_pi_np(init_yaw + np.linspace(0.0, delta_psi, 12)), dtype=np.float64
+        )
+        path_s = compute_se2_progress_np(path_xy, path_psi, stationary_yaw_scale=0.5)
+        for fallback in (False, True):
+            for _ in range(10 if not fallback else 1):
+                columns = _omni_columns(rng, density, START_XY, fallback=fallback)
+                active = columns[:, 2] > 0.0
+                if active.any():
+                    clr = np.linalg.norm(columns[active, :2] - START_XY, axis=-1) - columns[active, 2]
+                    if float(clr.min()) < 0.95:
+                        continue
+                return {
+                    "columns": columns,
+                    "path_xy": path_xy,
+                    "path_psi": path_psi,
+                    "path_s": path_s,
+                    "is_omni": True,
+                    "is_stationary": True,
+                    "is_terminal": True,
+                    "init_yaw": init_yaw,
+                }
+        raise RuntimeError(f"Validated fallback unavailable for {family}")
+
+    if family == "omni_lateral_strafe":
+        init_yaw = float(rng.uniform(-0.20, 0.20))
+        strafe_sign = -1.0 if rng.random() < 0.5 else 1.0
+        strafe_dist = float(rng.uniform(0.5, 1.5))
+        goal_xy = np.array(
+            [
+                float(START_XY[0]) - strafe_sign * strafe_dist * math.sin(init_yaw),
+                float(START_XY[1]) + strafe_sign * strafe_dist * math.cos(init_yaw),
+            ],
+            dtype=np.float64,
+        )
+        end_yaw_off = float(rng.uniform(-0.15, 0.15))
+    elif family == "omni_backward_escape":
+        init_yaw = float(rng.uniform(-0.20, 0.20))
+        bwd_dist = float(rng.uniform(0.6, 1.6))
+        goal_xy = np.array(
+            [float(START_XY[0]) - bwd_dist, float(rng.uniform(-0.15, 0.15))],
+            dtype=np.float64,
+        )
+        end_yaw_off = float(rng.uniform(-0.20, 0.20))
+    else:
+        raise ValueError(f"Unknown omni layout family {family!r}")
+
+    for fallback in (False, True):
+        for _ in range(10 if not fallback else 1):
+            columns = _omni_columns(rng, density, goal_xy, fallback=fallback)
+            active = columns[:, 2] > 0.0
+            if active.any():
+                clr_start = np.linalg.norm(columns[active, :2] - START_XY, axis=-1) - columns[active, 2]
+                if float(clr_start.min()) < 1.20:
+                    continue
+            raw_path = corridor_path(columns, START_XY, goal_xy)
+            if raw_path is None:
+                continue
+            path_xy = downsample_path_safe(raw_path, max_nodes=PATH_SAFE_MAX_NODES)
+            path_psi = np.asarray(
+                wrap_to_pi_np(init_yaw + np.linspace(0.0, end_yaw_off, len(path_xy))),
+                dtype=np.float64,
+            )
+            path_s = compute_se2_progress_np(path_xy, path_psi)
+            return {
+                "columns": columns,
+                "path_xy": path_xy,
+                "path_psi": path_psi,
+                "path_s": path_s,
+                "is_omni": True,
+                "is_stationary": False,
+                "is_terminal": True,
+                "init_yaw": init_yaw,
+            }
+    raise RuntimeError(f"Validated fallback unavailable for {family}")
+
+
+def _smooth_tangent_headings(path_xy: np.ndarray, path_s: np.ndarray, *, window_m: float = 0.55) -> np.ndarray:
+    """Compute smooth chord-window tangent headings along a polyline without grid-staircase jitter."""
+    if len(path_xy) == 1 or float(path_s[-1]) <= 1e-9:
+        return np.zeros((len(path_xy),), dtype=np.float64)
+    s_lo = np.maximum(0.0, path_s - float(window_m))
+    s_hi = np.minimum(float(path_s[-1]), path_s + float(window_m))
+    x_lo = np.interp(s_lo, path_s, path_xy[:, 0])
+    y_lo = np.interp(s_lo, path_s, path_xy[:, 1])
+    x_hi = np.interp(s_hi, path_s, path_xy[:, 0])
+    y_hi = np.interp(s_hi, path_s, path_xy[:, 1])
+    dx = x_hi - x_lo
+    dy = y_hi - y_lo
+    valid = (dx * dx + dy * dy) > 1e-12
+    psi = np.zeros((len(path_xy),), dtype=np.float64)
+    psi[valid] = np.arctan2(dy[valid], dx[valid])
+    return np.asarray(wrap_to_pi_np(psi), dtype=np.float64)
+
+
+def _truncate_path_by_arc_length(path_xy: np.ndarray, max_len_m: float) -> np.ndarray:
+    """Truncate a 2D polyline to ``max_len_m`` arc length, interpolating the terminal point."""
+    pts = np.asarray(path_xy, dtype=np.float64)
+    s = compute_arc_length_np(pts)
+    if len(pts) <= 1 or float(s[-1]) <= max_len_m:
+        return pts.copy()
+    idx = int(np.searchsorted(s, max_len_m, side="right"))
+    idx = max(1, min(idx, len(pts) - 1))
+    s_a, s_b = float(s[idx - 1]), float(s[idx])
+    alpha = float(np.clip((max_len_m - s_a) / max(s_b - s_a, 1e-9), 0.0, 1.0))
+    end_pt = (1.0 - alpha) * pts[idx - 1] + alpha * pts[idx]
+    out = np.vstack((pts[:idx], end_pt[None, :]))
+    return downsample_path_safe(out, max_nodes=PATH_SAFE_MAX_NODES)
+
+
 def cylinder_layout(seed: int, family: str, density: float = 0.18) -> tuple[np.ndarray, np.ndarray]:
-    if family not in LAYOUTS or not 0.05 <= density <= 0.45:
+    if family not in ALL_LAYOUTS or not 0.05 <= density <= 0.45:
         raise ValueError("Invalid cylinder curriculum family or density")
+    if family in OMNI_LAYOUTS:
+        scene = _generate_omni_scene(seed, family, density)
+        return scene["columns"], scene["path_xy"]
     rng = np.random.default_rng(seed)
     for fallback in (False, True):
         for _ in range(10 if not fallback else 1):
@@ -457,8 +659,83 @@ def cylinder_layout(seed: int, family: str, density: float = 0.18) -> tuple[np.n
                     columns, path
                 ):
                     continue
-                return columns, path
+                return columns, downsample_path_safe(path, max_nodes=PATH_SAFE_MAX_NODES)
     raise RuntimeError(f"Validated fallback unavailable for {family}")
+
+
+def sample_path_scenario(seed: int, family: str, density: float = 0.18) -> dict[str, Any]:
+    """Sample a complete SE(2) clutter + path scenario across all forward and omni layouts."""
+    if family not in ALL_LAYOUTS or not 0.05 <= density <= 0.45:
+        raise ValueError("Invalid cylinder curriculum family or density")
+    if family in OMNI_LAYOUTS:
+        return _generate_omni_scene(seed, family, density)
+
+    columns, full_corridor = cylinder_layout(seed, family, density)
+    rng = np.random.default_rng(np.random.SeedSequence([int(seed), 1]))
+    is_terminal = bool(rng.random() < 0.50)
+    init_yaw = float(rng.uniform(-0.35, 0.35))
+    path_xy: np.ndarray | None = None
+
+    if family == "walled_box_corridor":
+        target_len = float(rng.uniform(5.5, 9.5)) if is_terminal else float(rng.uniform(8.5, 13.5))
+        path_xy = _truncate_path_by_arc_length(full_corridor, target_len)
+    else:
+        target_len = float(rng.uniform(3.5, 9.0)) if is_terminal else float(rng.uniform(7.5, 13.5))
+        sign = -1.0 if rng.random() < 0.5 else 1.0
+        u_shape = float(rng.random())
+        if u_shape < 0.25:
+            goal_y = float(rng.uniform(-0.6, 0.6))
+            mid_y: float | None = None
+        elif u_shape < 0.65:
+            goal_y = sign * float(rng.uniform(0.7, 2.0))
+            mid_y = None
+        else:
+            mid_y = sign * float(rng.uniform(0.7, 1.8))
+            goal_y = -sign * float(rng.uniform(0.5, 1.8))
+
+        dx = math.sqrt(max(2.5**2, target_len**2 - goal_y**2))
+        goal_x = min(float(GOAL_XY[0]), float(START_XY[0]) + dx)
+        goal_xy = np.array((goal_x, goal_y), dtype=np.float64)
+
+        if mid_y is not None and (goal_x - float(START_XY[0])) >= 4.0:
+            mid_x = 0.5 * (float(START_XY[0]) + goal_x)
+            for dy_try in (0.0, 0.4, -0.4):
+                mid_pt = np.array((mid_x, float(np.clip(mid_y + dy_try, -2.0, 2.0))), dtype=np.float64)
+                seg1 = corridor_path(columns, START_XY, mid_pt)
+                if seg1 is None:
+                    continue
+                seg2 = corridor_path(columns, mid_pt, goal_xy)
+                if seg2 is not None:
+                    path_xy = downsample_path_safe(
+                        np.concatenate((seg1, seg2[1:]), axis=0), max_nodes=PATH_SAFE_MAX_NODES
+                    )
+                    break
+
+        if path_xy is None:
+            for dy_try in (0.0, 0.4, -0.4, 0.8, -0.8):
+                cand_goal = np.array(
+                    (goal_x, float(np.clip(goal_y + dy_try, -2.0, 2.0))), dtype=np.float64
+                )
+                seg = corridor_path(columns, START_XY, cand_goal)
+                if seg is not None:
+                    path_xy = downsample_path_safe(seg, max_nodes=PATH_SAFE_MAX_NODES)
+                    break
+
+        if path_xy is None:
+            path_xy = _truncate_path_by_arc_length(full_corridor, target_len)
+
+    path_s = compute_arc_length_np(path_xy)
+    path_psi = _smooth_tangent_headings(path_xy, path_s)
+    return {
+        "columns": columns,
+        "path_xy": path_xy,
+        "path_psi": path_psi,
+        "path_s": path_s,
+        "is_omni": False,
+        "is_stationary": False,
+        "is_terminal": is_terminal,
+        "init_yaw": init_yaw,
+    }
 
 
 def advance_cylinders(columns: torch.Tensor, dt: float) -> None:
@@ -468,7 +745,7 @@ def advance_cylinders(columns: torch.Tensor, dt: float) -> None:
     proposed = xy + vel * dt
     low = columns.new_tensor((2.40, -3.85)) + radius.unsqueeze(-1)
     high = columns.new_tensor((13.30, 3.85)) - radius.unsqueeze(-1)
-    reflect = ((proposed < low) | (proposed > high)) & moving.unsqueeze(-1)
+    reflect = (((proposed < low) & (vel < 0)) | ((proposed > high) & (vel > 0))) & moving.unsqueeze(-1)
     vel.copy_(torch.where(reflect, -vel, vel))
     proposed = xy + vel * dt
 

@@ -1,11 +1,9 @@
 """Recurrent PPO for sampled Teacher actions and shielded physical transitions.
 
-Provides both:
-  * Full-GPU batched ``(T_max, B)`` recurrent PPO with an asymmetric privileged critic
-    (:class:`EgoAsymmetricCritic`), exact hybrid action masking (``phi > 0.65`` ``u_1`` lock,
-    monotone ``stop_flag_k``, and DS-stop dual-row ``first_swing_logit``), and exact analytical
-    ``KL-to-BC`` trust region (:func:`ppo_update_batched`).
-  * Backward-compatible legacy ``Decision`` / ``RolloutTeacher`` / ``ppo_update`` API.
+Provides full-GPU batched ``(T_max, B)`` recurrent PPO with an asymmetric privileged critic
+(:class:`EgoAsymmetricCritic`), exact hybrid action masking (``phi > 0.65`` ``u_1`` lock,
+monotone ``stop_flag_k``, and DS-stop dual-row ``first_swing_logit``), and exact analytical
+``KL-to-BC`` trust region (:func:`ppo_update_batched`).
 """
 
 from __future__ import annotations
@@ -14,20 +12,21 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
-from torch.distributions import Bernoulli, Categorical, Normal
 
-from supermimic.imagination.sampler_rl_trainer import compute_gae
-from supermimic.planner.ego_sampler_np import EGO_HIDDEN_DIM, EGO_HORIZON
+from supermimic.planner.ego_sampler_np import (
+    EGO_HIDDEN_DIM,
+    EGO_HORIZON,
+    EGO_PATH_NUM_WAYPOINTS,
+    EGO_PATH_WAYPOINT_DIM,
+)
 from supermimic.planner.footstep_sampler_np import (
     SAMPLER_DEFAULT_LOG_STD_MAX,
     SAMPLER_DEFAULT_LOG_STD_MIN,
     SAMPLER_NUM_MODES,
-    split_raw_sampler_output_np,
 )
 from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet
 from supermimic.policy.footstep_planner_net import split_raw_sampler_output_torch
@@ -44,20 +43,20 @@ _LOG_2PI: float = math.log(2.0 * math.pi)
 _LOG_2: float = math.log(2.0)
 
 _ShiftGridFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-_ShiftIntentFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
-_SHIFT_FNS_CACHE: tuple[_ShiftGridFn, _ShiftIntentFn] | None = None
+_ShiftRefPathFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+_SHIFT_FNS_CACHE: tuple[_ShiftGridFn, _ShiftRefPathFn] | None = None
 
 
-def _get_ego_shift_fns() -> tuple[_ShiftGridFn, _ShiftIntentFn]:
+def _get_ego_shift_fns() -> tuple[_ShiftGridFn, _ShiftRefPathFn]:
     """Lazily resolve GPU shift helpers from ``supermimic.envs.ego_grid_torch``."""
     global _SHIFT_FNS_CACHE
     if _SHIFT_FNS_CACHE is None:
         from supermimic.envs.ego_grid_torch import (
             shift_ego_grid_torch,
-            shift_ego_intent_torch,
+            shift_ref_path_torch,
         )
 
-        _SHIFT_FNS_CACHE = (shift_ego_grid_torch, shift_ego_intent_torch)
+        _SHIFT_FNS_CACHE = (shift_ego_grid_torch, shift_ref_path_torch)
     return _SHIFT_FNS_CACHE
 
 
@@ -72,7 +71,7 @@ class EgoRolloutBatch:
 
     local_grid: torch.Tensor  # (T, B, 4, 64, 64) float32 (pre-shift Left-stance when first_swing_mask=True)
     obs_state: torch.Tensor  # (T, B, obs_dim) float32
-    ego_intent: torch.Tensor  # (T, B, 10) float32 (pre-shift Left-stance when first_swing_mask=True)
+    local_ref_path: torch.Tensor  # (T, B, 12, 5) float32 (pre-shift Left-stance when first_swing_mask=True)
     step_delta: torch.Tensor  # (T, B, 3) float32 (left_to_right when first_swing_mask=True, else stance delta or 0)
     prev_plan_shifted: torch.Tensor  # (T, B, 28) float32
     priv_state: torch.Tensor  # (T, B, priv_dim) float32
@@ -341,7 +340,7 @@ def forward_ego_step_torch(
     model: EgoFootstepSamplerNet,
     local_grid: torch.Tensor,
     obs_state: torch.Tensor,
-    ego_intent: torch.Tensor,
+    local_ref_path: torch.Tensor,
     step_delta: torch.Tensor,
     prev_plan_shifted: torch.Tensor,
     h_prev: torch.Tensor,
@@ -359,7 +358,7 @@ def forward_ego_step_torch(
         uses ``step_delta = 0`` and ``prev_plan_shifted = 0`` where ``first_swing_mask=True``;
         yields ``raw_0, h_0`` and ``first_swing_logit = raw_0[..., -1]``.
       * Row 1 (Right-stance hypothesis for ``first_swing_mask=True``):
-        shifts ``local_grid`` and ``ego_intent`` by ``step_delta`` (``left_to_right``) with
+        shifts ``local_grid`` and ``local_ref_path`` by ``step_delta`` (``left_to_right``) with
         ``prev_plan_shifted = 0``; selected via ``torch.where`` when
         ``first_swing_mask & (first_foot == 1)`` (Left swings first -> Right foot is stance).
 
@@ -377,16 +376,16 @@ def forward_ego_step_torch(
     prev_0 = torch.where(fs_col, zeros_prev, prev_plan_shifted)
 
     if check_ds_exit:
-        shift_grid_fn, shift_intent_fn = _get_ego_shift_fns()
+        shift_grid_fn, shift_ref_path_fn = _get_ego_shift_fns()
         # Keep non-DS rows at zero delta so shift ops remain strictly finite everywhere.
         delta_1 = torch.where(fs_col, step_delta, zeros_delta)
         grid_1 = shift_grid_fn(local_grid, delta_1)
-        intent_1 = shift_intent_fn(ego_intent, delta_1)
+        ref_1 = shift_ref_path_fn(local_ref_path, delta_1)
 
         raw_2b, h_2b = model(
             torch.cat((local_grid, grid_1), dim=0),
             torch.cat((obs_state, obs_state), dim=0),
-            torch.cat((ego_intent, intent_1), dim=0),
+            torch.cat((local_ref_path, ref_1), dim=0),
             torch.cat((delta_0, delta_1), dim=0),
             torch.cat((prev_0, zeros_prev), dim=0),
             torch.cat((h_prev, h_prev), dim=0),
@@ -394,7 +393,7 @@ def forward_ego_step_torch(
         raw_0, raw_1 = raw_2b.chunk(2, dim=0)
         h_0, h_1 = h_2b.chunk(2, dim=0)
     else:
-        raw_0, h_0 = model(local_grid, obs_state, ego_intent, delta_0, prev_0, h_prev)
+        raw_0, h_0 = model(local_grid, obs_state, local_ref_path, delta_0, prev_0, h_prev)
         raw_1, h_1 = raw_0, h_0
 
     first_swing_logit = raw_0[..., -1]
@@ -763,30 +762,28 @@ def _encode_ego_features(
     actor: EgoFootstepSamplerNet,
     local_grid: torch.Tensor,
     obs_state: torch.Tensor,
-    ego_intent: torch.Tensor,
+    local_ref_path: torch.Tensor,
     step_delta: torch.Tensor,
     prev_plan_shifted: torch.Tensor,
 ) -> torch.Tensor:
-    """Fused CNN + state MLP feature encoder matching ``EgoFootstepSamplerNet.forward``."""
+    """Fused CNN + PathHeatmapSplat + PathEncoder + StateEncoder matching ``actor.encode_features``."""
     lead = local_grid.shape[:-3]
     n = math.prod(lead)
-    grid = local_grid.reshape(n, *local_grid.shape[-3:])
-    for conv in actor.convs:
-        grid = F.silu(conv(grid))
-    grid = torch.cat((grid, actor.grid_coordinates.expand(n, -1, -1, -1)), dim=1)
-    grid_features = actor.grid_proj(F.silu(actor.bottleneck(grid)).flatten(1))
-    state = torch.cat((obs_state, ego_intent, step_delta, prev_plan_shifted), dim=-1).reshape(
-        n, -1
+    feats = actor.encode_features(
+        local_grid.reshape(n, *local_grid.shape[-3:]),
+        obs_state.reshape(n, obs_state.shape[-1]),
+        local_ref_path.reshape(n, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM),
+        step_delta.reshape(n, step_delta.shape[-1]),
+        prev_plan_shifted.reshape(n, prev_plan_shifted.shape[-1]),
     )
-    state = F.silu(actor.state_fc2(F.silu(actor.state_fc1(state))))
-    return torch.cat((grid_features, state), dim=-1).reshape(*lead, -1)
+    return feats.reshape(*lead, -1)
 
 
 def _rollout_recurrent_sequence(
     actor: EgoFootstepSamplerNet,
     local_grid: torch.Tensor,
     obs_state: torch.Tensor,
-    ego_intent: torch.Tensor,
+    local_ref_path: torch.Tensor,
     step_delta: torch.Tensor,
     prev_plan_shifted: torch.Tensor,
     first_swing_mask: torch.Tensor,
@@ -810,8 +807,8 @@ def _rollout_recurrent_sequence(
         delta_0 = torch.where(fs_col, zeros_delta, step_delta)
         prev_0 = torch.where(fs_col, zeros_prev, prev_plan_shifted)
 
-        # Fused (T * B_mb) CNN + state MLP pass for Row 0.
-        feat_0 = _encode_ego_features(actor, local_grid, obs_state, ego_intent, delta_0, prev_0)
+        # Fused (T * B_mb) CNN + PathEncoder + state MLP pass for Row 0.
+        feat_0 = _encode_ego_features(actor, local_grid, obs_state, local_ref_path, delta_0, prev_0)
 
         ds_steps = (
             list(range(t_len))
@@ -821,11 +818,11 @@ def _rollout_recurrent_sequence(
         ds_pos: dict[int, int] = {}
         feat_1_ds: torch.Tensor | None = None
         if ds_steps:
-            shift_grid_fn, shift_intent_fn = _get_ego_shift_fns()
+            shift_grid_fn, shift_ref_path_fn = _get_ego_shift_fns()
             ds_idx = torch.tensor(ds_steps, device=dev, dtype=torch.int64)
             g_ds = local_grid.index_select(0, ds_idx)
             o_ds = obs_state.index_select(0, ds_idx)
-            i_ds = ego_intent.index_select(0, ds_idx)
+            r_ds = local_ref_path.index_select(0, ds_idx)
             d_raw = step_delta.index_select(0, ds_idx)
             d_ds = torch.where(
                 first_swing_mask.index_select(0, ds_idx).unsqueeze(-1),
@@ -836,14 +833,15 @@ def _rollout_recurrent_sequence(
             g_shift = shift_grid_fn(
                 g_ds.reshape(n_ds, *local_grid.shape[-3:]), d_ds.reshape(n_ds, 3)
             ).reshape(len(ds_steps), mb_b, *local_grid.shape[-3:])
-            i_shift = shift_intent_fn(i_ds.reshape(n_ds, 10), d_ds.reshape(n_ds, 3)).reshape(
-                len(ds_steps), mb_b, 10
-            )
+            r_shift = shift_ref_path_fn(
+                r_ds.reshape(n_ds, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM),
+                d_ds.reshape(n_ds, 3),
+            ).reshape(len(ds_steps), mb_b, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
             feat_1_ds = _encode_ego_features(
                 actor,
                 g_shift,
                 o_ds,
-                i_shift,
+                r_shift,
                 d_ds,
                 torch.zeros((len(ds_steps), mb_b, 28), device=dev, dtype=dtype),
             )
@@ -892,7 +890,7 @@ def _rollout_recurrent_sequence(
             actor,
             local_grid[t],
             obs_state[t],
-            ego_intent[t],
+            local_ref_path[t],
             step_delta[t],
             prev_plan_shifted[t],
             h,
@@ -934,7 +932,7 @@ def ppo_update_batched(
 
     local_grid = batch.local_grid.to(device=device, dtype=dtype)
     obs_state = batch.obs_state.to(device=device, dtype=dtype)
-    ego_intent = batch.ego_intent.to(device=device, dtype=dtype)
+    local_ref_path = batch.local_ref_path.to(device=device, dtype=dtype)
     step_delta = batch.step_delta.to(device=device, dtype=dtype)
     prev_plan_shifted = batch.prev_plan_shifted.to(device=device, dtype=dtype)
     priv_state = batch.priv_state.to(device=device, dtype=dtype)
@@ -1066,7 +1064,7 @@ def ppo_update_batched(
 
             mb_grid = local_grid[:, mb_idx]
             mb_obs = obs_state[:, mb_idx]
-            mb_intent = ego_intent[:, mb_idx]
+            mb_ref_path = local_ref_path[:, mb_idx]
             mb_delta = step_delta[:, mb_idx]
             mb_prev = prev_plan_shifted[:, mb_idx]
             mb_priv = priv_state[:, mb_idx]
@@ -1079,7 +1077,7 @@ def ppo_update_batched(
                 model,
                 mb_grid,
                 mb_obs,
-                mb_intent,
+                mb_ref_path,
                 mb_delta,
                 mb_prev,
                 mb_fs_mask,
@@ -1097,7 +1095,7 @@ def ppo_update_batched(
                         ref_actor,
                         mb_grid,
                         mb_obs,
-                        mb_intent,
+                        mb_ref_path,
                         mb_delta,
                         mb_prev,
                         mb_fs_mask,
@@ -1310,186 +1308,15 @@ def ppo_update_batched(
     return metrics
 
 
-# ---------------------------------------------------------------------------
-# Legacy Per-Decision API (Backward Compatible)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class Decision:
-    inputs: tuple[np.ndarray, ...]
-    row: int
-    mode: int
-    latent: np.ndarray
-    stops: np.ndarray
-    first_foot: int | None
-    log_prob: float
-    value: float
-    reward: float = 0.0
-    terminal: bool = False
-
-
-def _log_prob(
-    raw: torch.Tensor,
-    decision: Decision,
-    canonical_raw: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    pi, mean, std, stop, _ = split_raw_sampler_output_torch(raw, horizon_steps=EGO_HORIZON)
-    mode_dist = Categorical(logits=pi)
-    mode = torch.as_tensor(decision.mode, device=raw.device)
-    normal = Normal(mean[mode], std[mode].exp())
-    bernoulli = Bernoulli(logits=stop[mode, :, 0])
-    log_prob = (
-        mode_dist.log_prob(mode)
-        + normal.log_prob(torch.as_tensor(decision.latent, device=raw.device)).sum()
-        + bernoulli.log_prob(torch.as_tensor(decision.stops, device=raw.device)).sum()
-    )
-    entropy = mode_dist.entropy() + normal.entropy().sum() + bernoulli.entropy().sum()
-    if decision.first_foot is not None:
-        assert canonical_raw is not None
-        foot = Bernoulli(logits=canonical_raw[-1])
-        log_prob += foot.log_prob(raw.new_tensor(decision.first_foot))
-        entropy += foot.entropy()
-    return log_prob, entropy
-
-
-class RolloutTeacher:
-    """Planner-facing actor. Store unprojected actions before the planner resolves them."""
-
-    def __init__(self, model: EgoFootstepSamplerNet, value: nn.Linear, seed: int) -> None:
-        self.model = model
-        self.value = value
-        self.rng = np.random.default_rng(seed)
-        self.obs_dim = model.obs_dim
-        self.decisions: list[Decision] = []
-        self.preferred_mode: int | None = None
-
-    @torch.no_grad()
-    def forward_raw(self, *inputs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        device = next(self.model.parameters()).device
-        single = inputs[0].ndim == 3
-        inputs = tuple((x[None] if single else x) for x in inputs)
-        raw, hidden = self.model(
-            *(torch.tensor(x, device=device, dtype=torch.float32) for x in inputs)
-        )
-        raw_np = raw.cpu().numpy().copy()
-        first = None if single else int(self.rng.random() < torch.sigmoid(raw[0, -1]).item())
-        row = 0 if first is None else first
-        pi, mu, log_std, stops, _ = split_raw_sampler_output_np(
-            raw_np[row], horizon_steps=EGO_HORIZON
-        )
-        probs = np.exp(pi - pi.max())
-        mode = int(self.rng.choice(len(probs), p=probs / probs.sum()))
-        latent = (
-            mu[mode] + np.exp(log_std[mode]) * self.rng.standard_normal(mu[mode].shape)
-        ).astype(np.float32)
-        prob_stop = torch.sigmoid(torch.from_numpy(stops[mode, :, 0])).numpy()
-        stop = (self.rng.random(EGO_HORIZON) < prob_stop).astype(np.float32)
-        decision = Decision(
-            inputs=tuple(x.copy() for x in inputs[:-1]),
-            row=row,
-            mode=mode,
-            latent=latent,
-            stops=stop,
-            first_foot=first,
-            log_prob=0.0,
-            value=float(self.value(hidden[row]).item()),
-        )
-        decision.log_prob = float(_log_prob(raw[row], decision, raw[0])[0].item())
-        self.decisions.append(decision)
-        self.preferred_mode = mode
-
-        # Keep the safety layer's alternate proposals deterministic. Encode the selected
-        # proposal in the same raw layout so deployment and training share projection.
-        block = EGO_HORIZON * 4
-        raw_np[row, 3 + mode * block : 3 + (mode + 1) * block] = latent.reshape(-1)
-        stop_start = 3 + 2 * 3 * block + mode * EGO_HORIZON
-        raw_np[row, stop_start : stop_start + EGO_HORIZON] = np.where(stop > 0, 12.0, -12.0)
-        if first is not None:
-            raw_np[:, -1] = 12.0 if first else -12.0
-        h_np = hidden.cpu().numpy()
-        if single:
-            return raw_np[0], h_np[0]
-        return raw_np, h_np
-
-
-def ppo_update(
-    model: EgoFootstepSamplerNet,
-    value: nn.Linear,
-    optimizer: torch.optim.Optimizer,
-    sequences: list[list[Decision]],
-    *,
-    epochs: int = 2,
-) -> dict[str, float]:
-    """Replay each decision chronologically from reset, including intra-step events."""
-    device = next(model.parameters()).device
-    batches = []
-    for sequence in sequences:
-        if not sequence:
-            continue
-        rewards = torch.as_tensor([[d.reward] for d in sequence], device=device)
-        values = torch.as_tensor([[d.value] for d in sequence], device=device)
-        done = torch.as_tensor([[d.terminal] for d in sequence], device=device)
-        advantage, returns = compute_gae(rewards, values, done)
-        batches.append((sequence, advantage[:, 0], returns[:, 0]))
-    if not batches:
-        raise RuntimeError("Rollout contains no Teacher decisions")
-    all_adv = torch.cat([batch[1] for batch in batches])
-    mean, scale = all_adv.mean(), all_adv.std(unbiased=False).clamp_min(1e-6)
-    metrics: dict[str, float] = {}
-    for _ in range(epochs):
-        losses, value_losses, entropies, ratios = [], [], [], []
-        for sequence, advantage, target in batches:
-            hidden = torch.zeros((1, EGO_HIDDEN_DIM), device=device)
-            for i, decision in enumerate(sequence):
-                inputs = tuple(
-                    torch.as_tensor(x, device=device, dtype=torch.float32) for x in decision.inputs
-                )
-                raw, h = model(*inputs, hidden.expand(inputs[0].shape[0], -1))
-                hidden = h[decision.row : decision.row + 1]
-                lp, entropy = _log_prob(raw[decision.row], decision, raw[0])
-                ratio = (lp - decision.log_prob).clamp(-20, 20).exp()
-                adv = (advantage[i] - mean) / scale
-                losses.append(-torch.minimum(ratio * adv, ratio.clamp(0.8, 1.2) * adv))
-                value_losses.append((value(hidden)[0, 0] - target[i]).square())
-                entropies.append(entropy)
-                ratios.append(ratio.detach())
-                if decision.terminal:
-                    hidden = torch.zeros_like(hidden)
-        policy_loss = torch.stack(losses).mean()
-        value_loss = torch.stack(value_losses).mean()
-        entropy = torch.stack(entropies).mean()
-        loss = policy_loss + 0.5 * value_loss - 0.001 * entropy
-        if not torch.isfinite(loss):
-            raise RuntimeError("Non-finite recurrent PPO loss")
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        nn.utils.clip_grad_norm_(
-            [*model.parameters(), *value.parameters()], 1.0, error_if_nonfinite=True
-        )
-        optimizer.step()
-        metrics = {
-            "loss": loss.item(),
-            "policy_loss": policy_loss.item(),
-            "value_loss": value_loss.item(),
-            "entropy": entropy.item(),
-            "mean_ratio": torch.stack(ratios).mean().item(),
-        }
-    return metrics
-
-
 __all__ = [
     "EGO_PRIV_STATE_DIM",
-    "Decision",
     "EgoAsymmetricCritic",
     "EgoPPOConfig",
     "EgoRolloutBatch",
-    "RolloutTeacher",
     "compute_action_masks_torch",
     "compute_masked_gae",
     "evaluate_ego_action_torch",
     "forward_ego_step_torch",
-    "ppo_update",
     "ppo_update_batched",
     "sample_ego_action_torch",
 ]

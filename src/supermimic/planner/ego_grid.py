@@ -32,16 +32,11 @@ import numpy as np
 from supermimic.planner.types import (
     G1_LOW_OBS_HEIGHT_MAX,
     DynamicObstacleTube,
-    wrap_to_pi_np,
 )
 
 # ---------------------------------------------------------------------------
-# Locked Ego-Intent & BEV Grid Constants (§3.1, §3.3)
+# Locked BEV Grid Constants (§3.3)
 # ---------------------------------------------------------------------------
-
-EGO_INTENT_DIM: int = 10
-EGO_INTENT_MODE_VEL_HEADING: int = 0
-EGO_INTENT_MODE_LOCAL_GOAL: int = 1
 
 EGO_GRID_CHANNELS: int = 4
 EGO_GRID_NX: int = 64
@@ -53,141 +48,6 @@ EGO_GRID_Y_MIN: float = -2.24
 EGO_GRID_Y_MAX: float = EGO_GRID_Y_MIN + EGO_GRID_NY * EGO_GRID_RES_M  # +2.24 m
 
 _LOG_ODDS_OCC_THRESH: float = float(math.log(3.0))  # tanh(L/2) > 0.5 <=> L > ln(3) ~ 1.0986123
-
-
-# ---------------------------------------------------------------------------
-# 10-D Ego-Centric Intent Helpers (§3.1)
-# ---------------------------------------------------------------------------
-
-
-def make_ego_intent_np(
-    *,
-    mode: int | str = EGO_INTENT_MODE_VEL_HEADING,
-    vx_des: float | None = None,
-    vy_des: float | None = None,
-    wz_des: float | None = None,
-    v_x: float | None = None,
-    v_y: float | None = None,
-    w_z: float | None = None,
-    local_goal_xy: Sequence[float] | np.ndarray | None = None,
-    local_goal_yaw: float = 0.0,
-    stop_req: float | bool = False,
-) -> np.ndarray:
-    """Construct canonical ``10-D float32`` ``ego_intent`` in ``F_stance`` (§3.1)."""
-    if isinstance(mode, str):
-        key = mode.strip().lower().replace("-", "_")
-        if key in ("vel", "vel_heading", "velocity"):
-            m_idx = EGO_INTENT_MODE_VEL_HEADING
-        elif key in ("goal", "local_goal", "target"):
-            m_idx = EGO_INTENT_MODE_LOCAL_GOAL
-        else:
-            raise ValueError(f"Unknown ego_intent mode {mode!r}; expected 'vel_heading' or 'local_goal'.")
-    else:
-        m_idx = int(mode)
-        if m_idx not in (EGO_INTENT_MODE_VEL_HEADING, EGO_INTENT_MODE_LOCAL_GOAL):
-            raise ValueError(f"Invalid ego_intent mode {mode!r}; expected 0 or 1.")
-
-    vx_in = 0.0 if vx_des is None and v_x is None else (float(v_x) if vx_des is None else float(vx_des))
-    vy_in = 0.0 if vy_des is None and v_y is None else (float(v_y) if vy_des is None else float(vy_des))
-    wz_in = 0.0 if wz_des is None and w_z is None else (float(w_z) if wz_des is None else float(wz_des))
-    vx = float(np.clip(vx_in, -0.30, 0.80))
-    vy = float(np.clip(vy_in, -0.30, 0.30))
-    wz = float(np.clip(wz_in, -0.80, 0.80))
-    stop_val = 1.0 if (bool(stop_req) if isinstance(stop_req, bool) else float(stop_req) >= 0.5) else 0.0
-
-    out = np.zeros(EGO_INTENT_DIM, dtype=np.float32)
-    out[m_idx] = np.float32(1.0)
-    out[2] = np.float32(vx)
-    out[3] = np.float32(vy)
-    out[4] = np.float32(wz)
-
-    if m_idx == EGO_INTENT_MODE_LOCAL_GOAL:
-        if local_goal_xy is None:
-            gx, gy = 0.0, 0.0
-        else:
-            g_arr = np.asarray(local_goal_xy, dtype=np.float64).reshape(-1)
-            gx, gy = float(g_arr[0]), float(g_arr[1])
-        dist = math.hypot(gx, gy)
-        if dist > 4.0 and dist > 1e-9:
-            scale = 4.0 / dist
-            gx *= scale
-            gy *= scale
-        g_psi = float(wrap_to_pi_np(float(local_goal_yaw)))
-        out[5] = np.float32(gx)
-        out[6] = np.float32(gy)
-        out[7] = np.float32(math.cos(g_psi))
-        out[8] = np.float32(math.sin(g_psi))
-    else:
-        v_xy = math.hypot(vx, vy)
-        if local_goal_xy is not None:
-            g_arr = np.asarray(local_goal_xy, dtype=np.float64).reshape(-1)
-            gx, gy = float(g_arr[0]), float(g_arr[1])
-            dist = math.hypot(gx, gy)
-            if dist > 4.0 and dist > 1e-9:
-                gx *= 4.0 / dist
-                gy *= 4.0 / dist
-            g_psi = float(wrap_to_pi_np(float(local_goal_yaw)))
-            out[5] = np.float32(gx)
-            out[6] = np.float32(gy)
-            out[7] = np.float32(math.cos(g_psi))
-            out[8] = np.float32(math.sin(g_psi))
-        elif v_xy >= 0.05:
-            th_v = math.atan2(vy, vx)
-            dpsi_g = float(
-                wrap_to_pi_np(th_v + float(np.clip(wz * 1.0, -math.pi / 3.0, math.pi / 3.0)))
-            )
-            out[5] = np.float32(2.5 * math.cos(th_v))
-            out[6] = np.float32(2.5 * math.sin(th_v))
-            out[7] = np.float32(math.cos(dpsi_g))
-            out[8] = np.float32(math.sin(dpsi_g))
-        elif abs(wz) >= 0.05:
-            dpsi_g = float(np.clip(wz * 1.5, -0.5 * math.pi, 0.5 * math.pi))
-            out[5] = np.float32(0.0)
-            out[6] = np.float32(0.0)
-            out[7] = np.float32(math.cos(dpsi_g))
-            out[8] = np.float32(math.sin(dpsi_g))
-        else:
-            out[5] = np.float32(0.0)
-            out[6] = np.float32(0.0)
-            out[7] = np.float32(1.0)
-            out[8] = np.float32(0.0)
-
-    out[9] = np.float32(stop_val)
-    return out
-
-
-def sanitize_ego_intent_np(ego_intent: Sequence[float] | np.ndarray) -> np.ndarray:
-    """Validate and canonicalize a ``(10,)`` ``ego_intent`` vector into finite ``float32``."""
-    arr = np.asarray(ego_intent, dtype=np.float64).reshape(-1)
-    if arr.size != EGO_INTENT_DIM:
-        raise ValueError(f"Expected ego_intent of length {EGO_INTENT_DIM}, got shape {arr.shape}.")
-    clean = np.where(np.isfinite(arr), arr, 0.0)
-    is_goal = float(clean[1]) > float(clean[0])
-    out = np.zeros(EGO_INTENT_DIM, dtype=np.float32)
-    out[1 if is_goal else 0] = np.float32(1.0)
-    out[2] = np.float32(np.clip(clean[2], -0.30, 0.80))
-    out[3] = np.float32(np.clip(clean[3], -0.30, 0.30))
-    out[4] = np.float32(np.clip(clean[4], -0.80, 0.80))
-
-    gx, gy = float(clean[5]), float(clean[6])
-    dist = math.hypot(gx, gy)
-    if dist > 4.0 and dist > 1e-9:
-        gx *= 4.0 / dist
-        gy *= 4.0 / dist
-    out[5] = np.float32(gx)
-    out[6] = np.float32(gy)
-
-    cg, sg = float(clean[7]), float(clean[8])
-    cn = math.hypot(cg, sg)
-    if cn > 1e-6:
-        out[7] = np.float32(cg / cn)
-        out[8] = np.float32(sg / cn)
-    else:
-        out[7] = np.float32(1.0)
-        out[8] = np.float32(0.0)
-
-    out[9] = np.float32(1.0 if float(clean[9]) >= 0.5 else 0.0)
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1495,15 +1355,10 @@ __all__ = [
     "EGO_GRID_X_MIN",
     "EGO_GRID_Y_MAX",
     "EGO_GRID_Y_MIN",
-    "EGO_INTENT_DIM",
-    "EGO_INTENT_MODE_LOCAL_GOAL",
-    "EGO_INTENT_MODE_VEL_HEADING",
     "ClusterSegment",
     "LocalEgoGridBuilder",
     "LocalEgoGridCfg",
     "compute_esdf_2d_np",
     "edt_2d_np",
     "extract_bounded_obstacle_tubes",
-    "make_ego_intent_np",
-    "sanitize_ego_intent_np",
 ]

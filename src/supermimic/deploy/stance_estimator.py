@@ -1187,6 +1187,9 @@ class StanceEstimatorCfg:
     z_ground: float = 0.0
     z_odom_leak: float = 0.85
     z_odom_max_dev: float = 0.50
+    pose_ring_capacity: int = 128
+    pose_ring_min_dt: float = 0.02
+    pose_ring_max_age_s: float = 1.5
 
 
 @dataclass
@@ -1221,6 +1224,8 @@ class StanceEstimate:
     last_step_delta_xy: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
     last_step_delta_yaw: float = 0.0
     stance_switched: bool = False
+    base_pos_odom: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
+    base_yaw_odom: float = 0.0
 
 
 class _FootDorsalTracker:
@@ -1349,8 +1354,20 @@ class StanceStateEstimator:
         self._last_step_delta_yaw: float = 0.0
         self._pending_forced_switch: bool = False
         self._last_estimate: StanceEstimate | None = None
+        self._reset_pose_ring()
         for tracker in self._dorsal:
             tracker.reset()
+
+    def _reset_pose_ring(self) -> None:
+        """Initialize or clear the 50 Hz downsampled base-odometry SE(2) ring buffer."""
+        cap = max(1, int(self.cfg.pose_ring_capacity))
+        self._pose_ring_t: np.ndarray = np.zeros(cap, dtype=np.float64)
+        self._pose_ring_x: np.ndarray = np.zeros(cap, dtype=np.float64)
+        self._pose_ring_y: np.ndarray = np.zeros(cap, dtype=np.float64)
+        self._pose_ring_yaw: np.ndarray = np.zeros(cap, dtype=np.float64)
+        self._pose_ring_head: int = 0
+        self._pose_ring_count: int = 0
+        self._pose_ring_last_t: float = -1e18
 
     def _update_odom_z(self, z_prev: float, dz: float) -> float:
         """Leaky symmetric Z odometry update avoiding the ``max(0, z)`` upward drift ratchet."""
@@ -1453,6 +1470,74 @@ class StanceStateEstimator:
     @property
     def last_estimate(self) -> StanceEstimate | None:
         return self._last_estimate
+
+    def lookup_base_pose(
+        self,
+        t_obs: float,
+        *,
+        t_now: float | None = None,
+    ) -> tuple[np.ndarray, float, bool]:
+        """Look up SE(2) base odometry pose ``(base_pos_odom[2], base_yaw_odom, ok)`` at ``t_obs``."""
+        t_obs_f = float(t_obs)
+        if self._pose_ring_count == 0 or not math.isfinite(t_obs_f):
+            return np.zeros(2, dtype=np.float64), 0.0, False
+        if t_now is not None and not math.isfinite(float(t_now)):
+            return np.zeros(2, dtype=np.float64), 0.0, False
+
+        ring_t = self._pose_ring_t
+        ring_x = self._pose_ring_x
+        ring_y = self._pose_ring_y
+        ring_yaw = self._pose_ring_yaw
+        cap = ring_t.shape[0]
+        count = self._pose_ring_count
+        start = (self._pose_ring_head - count) % cap
+
+        t_oldest = float(ring_t[start])
+        t_latest = float(ring_t[(start + count - 1) % cap])
+        t_ref = max(t_latest, self._clock if t_now is None else float(t_now))
+
+        if (
+            t_obs_f < t_oldest - 0.05
+            or t_obs_f > t_ref + 0.10
+            or (t_ref - t_obs_f) > (float(self.cfg.pose_ring_max_age_s) + 1e-6)
+        ):
+            return np.zeros(2, dtype=np.float64), 0.0, False
+
+        if count == 1:
+            return (
+                np.array([float(ring_x[start]), float(ring_y[start])], dtype=np.float64),
+                float(ring_yaw[start]),
+                True,
+            )
+
+        t_q = float(np.clip(t_obs_f, t_oldest, t_latest))
+        lo = 0
+        hi = count - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) >> 1
+            if float(ring_t[(start + mid) % cap]) <= t_q:
+                lo = mid
+            else:
+                hi = mid
+
+        i0 = (start + lo) % cap
+        i1 = (start + hi) % cap
+        t0 = float(ring_t[i0])
+        t1 = float(ring_t[i1])
+        dt = t1 - t0
+        alpha = 0.0 if dt <= 1e-12 else min(1.0, max(0.0, (t_q - t0) / dt))
+
+        x0 = float(ring_x[i0])
+        y0 = float(ring_y[i0])
+        x = x0 + alpha * (float(ring_x[i1]) - x0)
+        y = y0 + alpha * (float(ring_y[i1]) - y0)
+
+        yaw0 = float(ring_yaw[i0])
+        yaw1 = float(ring_yaw[i1])
+        dyaw = math.atan2(math.sin(yaw1 - yaw0), math.cos(yaw1 - yaw0))
+        raw_yaw = yaw0 + alpha * dyaw
+        yaw = math.atan2(math.sin(raw_yaw), math.cos(raw_yaw))
+        return np.array([x, y], dtype=np.float64), float(yaw), True
 
     def reset_slip(self) -> None:
         self.dpsi_slip = 0.0
@@ -2029,6 +2114,37 @@ class StanceStateEstimator:
             dtype=np.float64,
         )
 
+        # Pelvis (base) SE(2) pose in continuous local odometry reusing rp_t and p_st_b (zero extra FK).
+        ppx_s = -(rp00 * p_st_b[0] + rp01 * p_st_b[1] + rp02 * p_st_b[2])
+        ppy_s = -(rp10 * p_st_b[0] + rp11 * p_st_b[1] + rp12 * p_st_b[2])
+        base_pos_odom = np.array(
+            [spx + c_st * ppx_s - s_st * ppy_s, spy + s_st * ppx_s + c_st * ppy_s],
+            dtype=np.float64,
+        )
+        raw_base_yaw = psi_st_live + math.atan2(rp10, rp00)
+        base_yaw_odom = math.atan2(math.sin(raw_base_yaw), math.cos(raw_base_yaw))
+
+        if math.isfinite(now_s):
+            if self._pose_ring_count > 0 and now_s < self._pose_ring_last_t - 1e-6:
+                self._reset_pose_ring()
+            if (
+                self._pose_ring_count == 0
+                or switched_this_step
+                or (now_s - self._pose_ring_last_t) >= (self.cfg.pose_ring_min_dt - 1e-4)
+            ):
+                cap = self._pose_ring_t.shape[0]
+                if self._pose_ring_count > 0 and abs(now_s - self._pose_ring_last_t) <= 1e-9:
+                    idx = (self._pose_ring_head - 1) % cap
+                else:
+                    idx = self._pose_ring_head
+                    self._pose_ring_head = (idx + 1) % cap
+                    self._pose_ring_count = min(cap, self._pose_ring_count + 1)
+                self._pose_ring_t[idx] = now_s
+                self._pose_ring_x[idx] = float(base_pos_odom[0])
+                self._pose_ring_y[idx] = float(base_pos_odom[1])
+                self._pose_ring_yaw[idx] = base_yaw_odom
+                self._pose_ring_last_t = now_s
+
         est = StanceEstimate(
             contact_prob=contact_prob,
             contact_state=self._contact_state.copy(),
@@ -2063,6 +2179,8 @@ class StanceStateEstimator:
             last_step_delta_xy=self._last_step_delta_xy.copy(),
             last_step_delta_yaw=float(self._last_step_delta_yaw),
             stance_switched=switched_this_step,
+            base_pos_odom=base_pos_odom,
+            base_yaw_odom=base_yaw_odom,
         )
         self._last_estimate = est
         return est

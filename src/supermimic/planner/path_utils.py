@@ -600,6 +600,147 @@ class SE2Path:
         )
 
 
+def _extract_chord_tangent_headings_np(
+    pts: np.ndarray,
+    *,
+    min_seg_len_m: float = 0.05,
+    fallback_yaw: float | None = None,
+) -> np.ndarray:
+    """Compute per-knot 2D tangent headings, inheriting across ``< min_seg_len_m`` chords."""
+    m = pts.shape[0]
+    default_yaw = 0.0 if fallback_yaw is None else float(fallback_yaw)
+    if m == 1:
+        return np.array([default_yaw], dtype=np.float64)
+
+    dxy = np.diff(pts, axis=0)
+    seg_len = np.hypot(dxy[:, 0], dxy[:, 1])
+    valid = seg_len >= float(min_seg_len_m)
+    seg_yaw = np.arctan2(dxy[:, 1], dxy[:, 0])
+
+    # Pre-scan first valid segment for leading short chords; if none exist, keep default_yaw.
+    valid_indices = np.flatnonzero(valid)
+    first_valid_yaw = float(seg_yaw[int(valid_indices[0])]) if valid_indices.size > 0 else default_yaw
+
+    psi_loc = np.empty((m,), dtype=np.float64)
+    prev_valid: float | None = None
+    for k in range(m - 1):
+        if valid[k]:
+            prev_valid = float(seg_yaw[k])
+            psi_loc[k] = prev_valid
+        elif prev_valid is not None:
+            psi_loc[k] = prev_valid
+        else:
+            psi_loc[k] = first_valid_yaw
+    psi_loc[m - 1] = psi_loc[m - 2]
+    return psi_loc
+
+
+def local_trajectory_to_se2_path_np(
+    waypoints: np.ndarray,
+    base_pos_odom: np.ndarray,
+    base_yaw_odom: float,
+    *,
+    fallback_yaw: float | None = None,
+) -> SE2Path:
+    """Convert ``(M, 2)`` or ``(M, 3)`` ``F_base(t_obs)`` waypoints into an odom ``SE2Path``."""
+    wp = np.asarray(waypoints, dtype=np.float64)
+    if wp.ndim != 2 or wp.shape[1] not in (2, 3):
+        raise ValueError(f"Expected waypoints with shape (M, 2) or (M, 3), got {wp.shape}.")
+    m = wp.shape[0]
+    if m < 1:
+        raise ValueError(f"Expected at least 1 waypoint (M >= 1), got M={m}.")
+    if not np.all(np.isfinite(wp)):
+        raise ValueError("waypoints must contain finite values.")
+
+    p_base = _as_point_xy(base_pos_odom, "base_pos_odom")
+    if not np.all(np.isfinite(p_base)):
+        raise ValueError("base_pos_odom must contain finite values.")
+    psi_base = float(base_yaw_odom)
+    if not math.isfinite(psi_base):
+        raise ValueError(f"base_yaw_odom must be finite, got {base_yaw_odom}.")
+    if fallback_yaw is not None and not math.isfinite(float(fallback_yaw)):
+        raise ValueError(f"fallback_yaw must be finite, got {fallback_yaw}.")
+
+    if wp.shape[1] == 3:
+        psi_loc = wp[:, 2]
+    else:
+        psi_loc = _extract_chord_tangent_headings_np(wp[:, :2], fallback_yaw=fallback_yaw)
+
+    c_b = math.cos(psi_base)
+    s_b = math.sin(psi_base)
+    x_odom = p_base[0] + c_b * wp[:, 0] - s_b * wp[:, 1]
+    y_odom = p_base[1] + s_b * wp[:, 0] + c_b * wp[:, 1]
+    xy_odom = np.stack((x_odom, y_odom), axis=1)
+    psi_odom = np.asarray(wrap_to_pi_np(psi_base + psi_loc), dtype=np.float64)
+    v_ref = np.zeros((m,), dtype=np.float64)
+    return SE2Path(xy=xy_odom, psi=psi_odom, v_ref=v_ref)
+
+
+def resample_ref_path_5d_np(
+    path: SE2Path | None,
+    p_td_xy: np.ndarray,
+    psi_td: float,
+    *,
+    s_cursor: float = 0.0,
+    num_waypoints: int = 12,
+    lookahead_m: float = 3.0,
+    stop_req: bool = False,
+    p_mid_xy: np.ndarray | None = None,
+    mid_yaw: float | None = None,
+    is_terminal: bool = True,
+    dtype: np.dtype | type = np.float32,
+) -> np.ndarray:
+    """Resample ``SE2Path`` into ``(12, 5)`` ``[x, y, cos_psi, sin_psi, is_terminal]`` in ``F_td``."""
+    n = int(num_waypoints)
+    if n <= 0:
+        raise ValueError(f"num_waypoints must be >= 1, got {num_waypoints}.")
+    lh = float(lookahead_m)
+    if lh < 0.0:
+        raise ValueError(f"lookahead_m must be >= 0, got {lookahead_m}.")
+
+    p_td = _as_point_xy(p_td_xy, "p_td_xy")
+    psi_td_f = float(psi_td)
+
+    if bool(stop_req) or path is None:
+        p_stop = p_td if p_mid_xy is None else _as_point_xy(p_mid_xy, "p_mid_xy")
+        psi_stop = psi_td_f if mid_yaw is None else float(mid_yaw)
+        dx = p_stop[0] - p_td[0]
+        dy = p_stop[1] - p_td[1]
+        c_td = math.cos(psi_td_f)
+        s_td = math.sin(psi_td_f)
+        x_s = c_td * dx + s_td * dy
+        y_s = -s_td * dx + c_td * dy
+        psi_s = float(wrap_to_pi_np(psi_stop - psi_td_f))
+        row = np.array(
+            [x_s, y_s, math.cos(psi_s), math.sin(psi_s), 1.0],
+            dtype=np.float64,
+        )
+        out = np.broadcast_to(row, (n, 5)).copy()
+        return out.astype(dtype, copy=False)
+
+    wp6 = resample_path_local_np(
+        path.xy,
+        path.psi,
+        path.v_ref,
+        p_td,
+        psi_td_f,
+        s_cursor=s_cursor,
+        num_waypoints=n,
+        lookahead_m=lh,
+        path_s=path.s,
+        include_current=True,
+        dtype=np.float64,
+    )
+    out = wp6[:, (0, 1, 2, 3, 5)].copy()
+    if not is_terminal:
+        out[:, 4] = 0.0
+    norm = np.hypot(out[:, 2], out[:, 3])
+    safe_norm = np.where(norm > 1e-12, norm, 1.0)
+    out[:, 2] = np.where(norm > 1e-12, out[:, 2] / safe_norm, 1.0)
+    out[:, 3] = np.where(norm > 1e-12, out[:, 3] / safe_norm, 0.0)
+    return out.astype(dtype, copy=False)
+
+
 __all__ = [
     "DEFAULT_OBS_NUM_SLOTS",
     "DEFAULT_PATH_LOOKAHEAD_M",
@@ -611,6 +752,8 @@ __all__ = [
     "compute_arc_length_np",
     "compute_se2_progress_np",
     "encode_obstacles_local_np",
+    "local_trajectory_to_se2_path_np",
     "project_cursor_onto_path_np",
     "resample_path_local_np",
+    "resample_ref_path_5d_np",
 ]

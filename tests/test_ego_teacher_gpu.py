@@ -3,21 +3,22 @@
 Covers:
   1. Wall/box obstacle layout invariants (``walled_box_corridor`` & updated
      ``pillar_wall_corridor``), multiprocess ``collect_demonstrations`` determinism across
-     all 6 layouts with ``speed_range=(0.38, 0.68)``, and ``imitation_loss`` augmentations.
-  2. ``batched_esdf_2d_torch``, ``shift_ego_grid_torch``, ``shift_ego_intent_torch``, and
-     ``BatchedTorchEgoGrid`` exact numerical parity against pure-NumPy ``LocalEgoGridBuilder`` /
-     ``compute_esdf_2d_np`` / ``DualESDF``.
+     75/25 forward + omni scenarios, and ``imitation_loss`` augmentations.
+  2. ``batched_esdf_2d_torch``, ``shift_ego_grid_torch``, ``shift_ref_path_torch``,
+     ``slice_ref_path_5d_torch``, ``BatchedTorchEgoGrid``, ``project_se2_cursor_torch``,
+     and ``build_decoupled_ref_path_torch`` parity & zero-sync checks.
   3. ``BatchedGpuCylinderSensors`` zero GPU->CPU syncs under
      ``torch.cuda.set_sync_debug_mode("error")`` with ``degradation=True``.
-  4. Batched ``(T_max, B)`` recurrent PPO (``ppo_update_batched``): active gradients, exact zero
-     gradient on ``u_1`` when ``u1_locked_mask=True``, exact zero gradient on post-stop steps,
-     exact zero / positive ``kl_bc`` and frozen ``ref_actor`` immutability, masked GAE.
+  4. Batched ``(T_max, B)`` recurrent PPO (``ppo_update_batched``) & ``_encode_ego_features``
+     fast/slow parity: active gradients, exact zero gradient on ``u_1`` when
+     ``u1_locked_mask=True``, exact zero gradient on post-stop steps, exact zero / positive
+     ``kl_bc`` and frozen ``ref_actor`` immutability, masked GAE.
   5. Export parity: ONNX (``ir_version <= 9``) & NumPy ``.npz`` max abs error ``< 1e-5`` for both
      ``obs_dim=34`` and ``obs_dim=40``.
   6. Strict import isolation for ``supermimic.planner`` and ``supermimic.deploy`` (zero ``torch``,
      ``mjlab``, ``mujoco``).
-  7. Speed/density curriculum interpolation, async ``LayoutPrefetcher``, zero-sync GPU physical
-     rollout, single-GPU & 2-GPU ``torchrun`` DDP CLI + ``--resume`` end-to-end verification.
+  7. Density curriculum interpolation, async ``LayoutPrefetcher`` packing ``path_safe``, zero-sync
+     GPU physical rollout, single-GPU & 2-GPU ``torchrun`` DDP CLI + ``--resume`` end-to-end.
 """
 
 from __future__ import annotations
@@ -35,9 +36,12 @@ import pytest
 import torch
 
 from supermimic.envs.ego_clutter_generator import (
+    ALL_LAYOUTS,
     GOAL_XY,
     LAYOUTS,
     N_CYLINDERS,
+    OMNI_LAYOUTS,
+    PATH_SAFE_MAX_NODES,
     START_XY,
     corridor_path,
     cylinder_layout,
@@ -46,8 +50,12 @@ from supermimic.envs.ego_clutter_generator import (
 from supermimic.envs.ego_grid_torch import (
     BatchedTorchEgoGrid,
     batched_esdf_2d_torch,
+    build_decoupled_ref_path_torch,
+    project_se2_cursor_torch,
+    sample_path_point_at_s_torch,
     shift_ego_grid_torch,
-    shift_ego_intent_torch,
+    shift_ref_path_torch,
+    slice_ref_path_5d_torch,
 )
 from supermimic.envs.ego_training_sensors import BatchedGpuCylinderSensors, CylinderSensors
 from supermimic.imagination.sampler_rl_trainer import (
@@ -67,16 +75,18 @@ from supermimic.planner.ego_grid import (
     EGO_GRID_RES_M,
     LocalEgoGridBuilder,
     compute_esdf_2d_np,
-    make_ego_intent_np,
 )
 from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
     EGO_HORIZON,
     EGO_INPUT_NAMES,
+    EGO_PATH_NUM_WAYPOINTS,
+    EGO_PATH_WAYPOINT_DIM,
     NumpyEgoFootstepSampler,
     shift_ego_grid,
-    shift_ego_intent,
+    shift_ref_path_np,
 )
+from supermimic.planner.path_utils import SE2Path, compute_se2_progress_np, resample_ref_path_5d_np
 from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet, export_ego_teacher
 from supermimic.training.ego_imitation import collect_demonstrations, imitation_loss
 from supermimic.training.ego_physical_rollout import (
@@ -89,6 +99,7 @@ from supermimic.training.ego_ppo import (
     EgoAsymmetricCritic,
     EgoPPOConfig,
     EgoRolloutBatch,
+    _encode_ego_features,
     compute_masked_gae,
     evaluate_ego_action_torch,
     forward_ego_step_torch,
@@ -131,10 +142,12 @@ def test_collect_demonstrations_workers_bit_identical() -> None:
         workers=4,
     )
     assert set(ref.keys()) == set(par.keys())
+    assert "ego_intent" not in ref
     expected_keys = {
         "local_grid",
         "obs_state",
-        "ego_intent",
+        "local_ref_path",
+        "is_omni",
         "step_delta",
         "prev_plan_shifted",
         "steps",
@@ -147,6 +160,9 @@ def test_collect_demonstrations_workers_bit_identical() -> None:
         "validation",
     }
     assert expected_keys.issubset(set(ref.keys()))
+    assert ref["local_ref_path"].shape[2:] == (EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
+    assert ref["local_ref_path"].dtype == np.float32
+    assert ref["is_omni"].shape == ref["mask"].shape
     for key in sorted(ref.keys()):
         assert ref[key].dtype == par[key].dtype, f"dtype mismatch on {key}"
         assert ref[key].shape == par[key].shape, f"shape mismatch on {key}"
@@ -173,10 +189,16 @@ def test_imitation_loss_augmentations_non_mutating() -> None:
     steps[..., 1] = 0.24
     steps[..., 3] = 0.42
 
+    local_ref = torch.zeros((t_len, bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM), device=dev)
+    local_ref[..., 0] = torch.linspace(0.0, 2.5, EGO_PATH_NUM_WAYPOINTS, device=dev)
+    local_ref[..., 2] = 1.0
+    ref_orig = local_ref.clone()
+
     data = {
         "local_grid": torch.rand((t_len, bsz, 4, 64, 64), device=dev),
         "obs_state": obs,
-        "ego_intent": torch.zeros((t_len, bsz, 10), device=dev),
+        "local_ref_path": local_ref,
+        "is_omni": torch.zeros((t_len, bsz), device=dev, dtype=torch.bool),
         "step_delta": torch.zeros((t_len, bsz, 3), device=dev),
         "prev_plan_shifted": torch.zeros((t_len, bsz, 28), device=dev),
         "steps": steps,
@@ -204,6 +226,7 @@ def test_imitation_loss_augmentations_non_mutating() -> None:
     loss_train.backward()
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.parameters())
     torch.testing.assert_close(data["obs_state"], obs_orig, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(data["local_ref_path"], ref_orig, atol=0.0, rtol=0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -264,41 +287,163 @@ def test_batched_esdf_2d_torch_parity() -> None:
     np.testing.assert_allclose(got.cpu().numpy(), ref, atol=1e-5, rtol=0.0)
 
 
-def test_shift_ego_grid_and_intent_torch_parity() -> None:
-    """Exact match of ``shift_ego_grid_torch`` and ``shift_ego_intent_torch`` vs NumPy refs."""
+def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
+    """Exact match of ``shift_ego_grid_torch``, ``shift_ref_path_torch``, and ``slice_ref_path_5d_torch`` vs NumPy refs."""
     rng = np.random.default_rng(77)
     dev = _device()
     bsz = 6
     grids_np = rng.random((bsz, 4, EGO_GRID_NX, EGO_GRID_NY)).astype(np.float32)
-    intents_np = np.stack(
+    angles_np = rng.uniform(-math.pi, math.pi, (bsz, EGO_PATH_NUM_WAYPOINTS))
+    refs_np = np.stack(
         [
-            make_ego_intent_np(
-                mode=b % 2,
-                v_x=float(rng.uniform(-0.2, 0.6)),
-                v_y=float(rng.uniform(-0.2, 0.2)),
-                w_z=float(rng.uniform(-0.4, 0.4)),
-                local_goal_xy=(float(rng.uniform(0.5, 3.0)), float(rng.uniform(-1.0, 1.0))),
-                local_goal_yaw=float(rng.uniform(-1.0, 1.0)),
-            )
-            for b in range(bsz)
+            rng.uniform(-2.0, 4.0, (bsz, EGO_PATH_NUM_WAYPOINTS)),
+            rng.uniform(-2.0, 2.0, (bsz, EGO_PATH_NUM_WAYPOINTS)),
+            np.cos(angles_np),
+            np.sin(angles_np),
+            (rng.random((bsz, EGO_PATH_NUM_WAYPOINTS)) < 0.25).astype(np.float32),
         ],
-        axis=0,
-    )
+        axis=-1,
+    ).astype(np.float32)
     deltas_np = rng.uniform((-0.3, -0.3, -0.4), (0.3, 0.3, 0.4), (bsz, 3)).astype(np.float32)
 
     ref_grids = np.stack([shift_ego_grid(grids_np[b], deltas_np[b]) for b in range(bsz)], axis=0)
-    ref_intents = np.stack(
-        [shift_ego_intent(intents_np[b], deltas_np[b]) for b in range(bsz)], axis=0
-    )
+    ref_paths = np.stack([shift_ref_path_np(refs_np[b], deltas_np[b]) for b in range(bsz)], axis=0)
 
     got_grids = shift_ego_grid_torch(
         torch.as_tensor(grids_np, device=dev), torch.as_tensor(deltas_np, device=dev)
     )
-    got_intents = shift_ego_intent_torch(
-        torch.as_tensor(intents_np, device=dev), torch.as_tensor(deltas_np, device=dev)
+    got_paths = shift_ref_path_torch(
+        torch.as_tensor(refs_np, device=dev), torch.as_tensor(deltas_np, device=dev)
     )
     np.testing.assert_allclose(got_grids.cpu().numpy(), ref_grids, atol=1e-5, rtol=0.0)
-    np.testing.assert_allclose(got_intents.cpu().numpy(), ref_intents, atol=1e-5, rtol=0.0)
+    np.testing.assert_allclose(got_paths.cpu().numpy(), ref_paths, atol=1e-6, rtol=0.0)
+
+    # Parity for slice_ref_path_5d_torch vs resample_ref_path_5d_np across padded paths (K <= 32)
+    k_max = PATH_SAFE_MAX_NODES
+    path_xy_b = np.zeros((bsz, k_max, 2), dtype=np.float32)
+    path_psi_b = np.zeros((bsz, k_max), dtype=np.float32)
+    path_s_b = np.zeros((bsz, k_max), dtype=np.float32)
+    path_len_b = np.zeros((bsz,), dtype=np.int64)
+    p_td_b = np.zeros((bsz, 2), dtype=np.float32)
+    psi_td_b = np.zeros((bsz,), dtype=np.float32)
+    p_mid_b = np.zeros((bsz, 2), dtype=np.float32)
+    mid_yaw_b = np.zeros((bsz,), dtype=np.float32)
+    s_cur_b = np.zeros((bsz,), dtype=np.float32)
+    is_term_b = np.array([True, False, True, False, True, True], dtype=bool)
+    stop_req_b = np.array([False, False, False, False, True, False], dtype=bool)
+    ref_slices = []
+
+    for b in range(bsz):
+        if b == 5:
+            # 12-knot stationary turn in place
+            k = 12
+            psi_k = np.linspace(-0.2, 1.4, k)
+            xy_k = np.repeat(np.array([[1.0, 0.0]], dtype=np.float64), k, axis=0)
+            s_k = compute_se2_progress_np(xy_k, psi_k, stationary_yaw_scale=0.5)
+        else:
+            k = int(4 + b * 5)
+            ts = np.linspace(0.0, 1.0, k)
+            xy_k = np.stack((1.0 + 4.5 * ts, 0.7 * np.sin(2.5 * ts) + 0.1 * b), axis=-1)
+            dxy = np.gradient(xy_k, axis=0)
+            psi_k = np.arctan2(dxy[:, 1], dxy[:, 0])
+            s_k = compute_se2_progress_np(xy_k, psi_k, stationary_yaw_scale=0.5)
+        se2 = SE2Path(xy=xy_k, psi=psi_k, v_ref=np.full(k, 0.5), s=s_k)
+        s_cur_b[b] = float(0.35 * s_k[-1])
+        p_td_b[b] = xy_k[min(k - 1, k // 3)] + rng.uniform(-0.1, 0.1, 2)
+        psi_td_b[b] = float(psi_k[min(k - 1, k // 3)] + rng.uniform(-0.15, 0.15))
+        p_mid_b[b] = p_td_b[b] + rng.uniform(-0.1, 0.1, 2)
+        mid_yaw_b[b] = float(psi_td_b[b] + rng.uniform(-0.1, 0.1))
+
+        path_xy_b[b, :k] = xy_k.astype(np.float32)
+        path_xy_b[b, k:] = xy_k[-1].astype(np.float32)
+        path_psi_b[b, :k] = psi_k.astype(np.float32)
+        path_psi_b[b, k:] = psi_k[-1]
+        path_s_b[b, :k] = s_k.astype(np.float32)
+        path_s_b[b, k:] = s_k[-1]
+        path_len_b[b] = k
+
+        ref_slices.append(
+            resample_ref_path_5d_np(
+                se2,
+                p_td_b[b],
+                float(psi_td_b[b]),
+                s_cursor=float(s_cur_b[b]),
+                stop_req=bool(stop_req_b[b]),
+                p_mid_xy=p_mid_b[b],
+                mid_yaw=float(mid_yaw_b[b]),
+                is_terminal=bool(is_term_b[b]),
+            )
+        )
+
+    got_slices = slice_ref_path_5d_torch(
+        torch.as_tensor(path_xy_b, device=dev),
+        torch.as_tensor(path_psi_b, device=dev),
+        torch.as_tensor(path_s_b, device=dev),
+        torch.as_tensor(path_len_b, device=dev),
+        torch.as_tensor(p_td_b, device=dev),
+        torch.as_tensor(psi_td_b, device=dev),
+        torch.as_tensor(s_cur_b, device=dev),
+        is_terminal=torch.as_tensor(is_term_b, device=dev),
+        stop_req=torch.as_tensor(stop_req_b, device=dev),
+        p_mid_xy=torch.as_tensor(p_mid_b, device=dev),
+        mid_yaw=torch.as_tensor(mid_yaw_b, device=dev),
+    )
+    np.testing.assert_allclose(got_slices.cpu().numpy(), np.stack(ref_slices, axis=0), atol=1e-5, rtol=0.0)
+
+    # Zero-sync cursor projection & decoupled ref construction check (CUDA strict sync mode if available)
+    is_stat_t = torch.tensor([False, False, False, False, False, True], device=dev)
+    is_omni_t = torch.tensor([False, False, True, False, True, True], device=dev)
+    path_xy_t = torch.as_tensor(path_xy_b, device=dev)
+    path_psi_t = torch.as_tensor(path_psi_b, device=dev)
+    path_s_t = torch.as_tensor(path_s_b, device=dev)
+    path_len_t = torch.as_tensor(path_len_b, device=dev)
+    s_cur_t = torch.as_tensor(s_cur_b, device=dev)
+    p_td_t = torch.as_tensor(p_td_b, device=dev)
+    psi_td_t = torch.as_tensor(psi_td_b, device=dev)
+    is_term_t = torch.as_tensor(is_term_b, device=dev)
+    stop_req_t = torch.as_tensor(stop_req_b, device=dev)
+    p_mid_t = torch.as_tensor(p_mid_b, device=dev)
+    mid_yaw_t = torch.as_tensor(mid_yaw_b, device=dev)
+    use_coarse_t = torch.tensor([False, True, False, True, False, True], device=dev)
+    noise_xy_t = torch.zeros((bsz, 2), device=dev)
+    noise_yaw_t = torch.zeros((bsz,), device=dev)
+    trunc_lh_t = torch.full((bsz,), 2.4, device=dev)
+
+    if dev.type == "cuda":
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        s_new, e_lat, e_psi, tgt_psi = project_se2_cursor_torch(
+            p_td_t, psi_td_t, path_xy_t, path_psi_t, path_s_t, path_len_t, s_cur_t, is_stat_t
+        )
+        sampled_xy, sampled_psi = sample_path_point_at_s_torch(
+            path_xy_t, path_psi_t, path_s_t, path_len_t, s_new
+        )
+        decoupled = build_decoupled_ref_path_torch(
+            path_xy_t,
+            path_psi_t,
+            path_s_t,
+            path_len_t,
+            p_td_t,
+            psi_td_t,
+            s_new,
+            is_omni=is_omni_t,
+            is_stationary=is_stat_t,
+            is_terminal=is_term_t,
+            stop_req=stop_req_t,
+            p_mid_xy=p_mid_t,
+            mid_yaw=mid_yaw_t,
+            use_coarse=use_coarse_t,
+            noise_xy=noise_xy_t,
+            noise_yaw=noise_yaw_t,
+            trunc_lh=trunc_lh_t,
+        )
+    finally:
+        if dev.type == "cuda":
+            torch.cuda.set_sync_debug_mode("default")
+    assert sampled_xy.shape == (bsz, 2) and sampled_psi.shape == (bsz,)
+    assert torch.isfinite(e_lat).all() and torch.isfinite(e_psi).all() and torch.isfinite(tgt_psi).all()
+    assert decoupled.shape == (bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
+    assert torch.isfinite(decoupled).all()
 
 
 def test_batched_torch_ego_grid_matches_local_builder() -> None:
@@ -569,10 +714,11 @@ def _make_synthetic_rollout_batch(
 
     local_grid = torch.rand((t_len, bsz, 4, 64, 64), device=device, generator=gen)
     obs_state = torch.randn((t_len, bsz, obs_dim), device=device, generator=gen) * 0.2
-    ego_intent = torch.zeros((t_len, bsz, 10), device=device)
-    ego_intent[..., 0] = 1.0
-    ego_intent[..., 2] = 0.45
-    ego_intent[..., 7] = 1.0
+    local_ref_path = torch.zeros(
+        (t_len, bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM), device=device
+    )
+    local_ref_path[..., 0] = torch.linspace(0.0, 2.5, EGO_PATH_NUM_WAYPOINTS, device=device)
+    local_ref_path[..., 2] = 1.0
     step_delta = torch.randn((t_len, bsz, 3), device=device, generator=gen) * 0.1
     prev_plan = torch.zeros((t_len, bsz, 28), device=device)
     priv_state = torch.randn((t_len, bsz, EGO_PRIV_STATE_DIM), device=device, generator=gen) * 0.3
@@ -607,7 +753,7 @@ def _make_synthetic_rollout_batch(
                 model,
                 local_grid[t],
                 obs_state[t],
-                ego_intent[t],
+                local_ref_path[t],
                 step_delta[t],
                 prev_plan[t],
                 h,
@@ -636,7 +782,7 @@ def _make_synthetic_rollout_batch(
     return EgoRolloutBatch(
         local_grid=local_grid,
         obs_state=obs_state,
-        ego_intent=ego_intent,
+        local_ref_path=local_ref_path,
         step_delta=step_delta,
         prev_plan_shifted=prev_plan,
         priv_state=priv_state,
@@ -771,6 +917,41 @@ def test_ppo_exact_u1_lock_and_post_stop_zero_gradients() -> None:
     assert float(raw_c.grad[:, 147:165].reshape(bsz, 3, EGO_HORIZON)[:, :, 1:].abs().max().item()) == 0.0
     assert float(raw_c.grad[:, 147:165].reshape(bsz, 3, EGO_HORIZON)[:, :, 0].abs().max().item()) > 0.0
     assert float(fs_c.grad.abs().max().item()) > 0.0
+
+
+def test_encode_ego_features_matches_forward_step() -> None:
+    """Fast-path ``_encode_ego_features`` matches ``forward_ego_step_torch`` slow path (< 1e-5)."""
+    dev = _device()
+    torch.manual_seed(111)
+    model = EgoFootstepSamplerNet(obs_dim=40).to(dev).eval()
+    t_len, bsz = 3, 4
+    local_grid = torch.rand((t_len, bsz, 4, 64, 64), device=dev)
+    obs_state = torch.randn((t_len, bsz, 40), device=dev) * 0.2
+    local_ref_path = torch.zeros((t_len, bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM), device=dev)
+    local_ref_path[..., 0] = torch.linspace(0.0, 2.5, EGO_PATH_NUM_WAYPOINTS, device=dev)
+    local_ref_path[..., 2] = 1.0
+    step_delta = torch.randn((t_len, bsz, 3), device=dev) * 0.1
+    prev_plan = torch.randn((t_len, bsz, 28), device=dev) * 0.1
+    fs_mask = torch.zeros((bsz,), device=dev, dtype=torch.bool)
+    with torch.inference_mode():
+        fused = _encode_ego_features(model, local_grid, obs_state, local_ref_path, step_delta, prev_plan)
+        for t in range(t_len):
+            h0 = torch.zeros((bsz, EGO_HIDDEN_DIM), device=dev)
+            h_fast = model.gru(fused[t], h0)
+            raw_fast = model.head_out(torch.nn.functional.silu(model.head_fc(h_fast)))
+            raw_slow, h_slow, _, _ = forward_ego_step_torch(
+                model,
+                local_grid[t],
+                obs_state[t],
+                local_ref_path[t],
+                step_delta[t],
+                prev_plan[t],
+                h0,
+                fs_mask,
+                check_ds_exit=False,
+            )
+            torch.testing.assert_close(h_fast, h_slow, atol=1e-5, rtol=0.0)
+            torch.testing.assert_close(raw_fast, raw_slow, atol=1e-5, rtol=0.0)
 
 
 def test_ppo_batched_kl_bc_and_active_gradients() -> None:
@@ -919,11 +1100,20 @@ assert not leaked, f"Forbidden modules leaked into sim2sim: {{leaked}}"
 # ---------------------------------------------------------------------------
 
 
+def _resolve_policy_and_landability_ckpts() -> tuple[Path, Path]:
+    v3_p = REPO_ROOT / "logs" / "footstep_walk_v3_2gpu" / "ckpt_0060000.pt"
+    v3_l = REPO_ROOT / "logs" / "landability_v3_mix2_merged_nopw" / "landability_ckpt.pt"
+    if v3_p.is_file() and v3_l.is_file():
+        return v3_p, v3_l
+    g2_p = REPO_ROOT / "logs" / "footstep_walk_gen2_stable_2gpu" / "ckpt_0060000.pt"
+    g2_l = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_ckpt.pt"
+    return g2_p, g2_l
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU physical rollout")
 def test_collect_physics_gpu_zero_sync_and_frozen_assets() -> None:
     """``collect_physics_gpu`` passes strict zero-sync mode & keeps frozen assets bit-identical."""
-    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_v3_2gpu" / "ckpt_0060000.pt"
-    land_ckpt = REPO_ROOT / "logs" / "landability_v3_mix2_merged_nopw" / "landability_ckpt.pt"
+    policy_ckpt, land_ckpt = _resolve_policy_and_landability_ckpts()
     if not policy_ckpt.is_file() or not land_ckpt.is_file():
         pytest.skip("Frozen v3 policy or landability checkpoint missing")
 
@@ -1274,7 +1464,7 @@ def test_rl_cli_resume_roundtrip_gpu(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Wall/Box Layouts, 6-Layout Speed Collect, Curriculum, Prefetch & 2-GPU DDP
+# 9. Wall/Box Layouts, 75/25 Path Collect, Density Curriculum & 2-GPU DDP
 # ---------------------------------------------------------------------------
 
 
@@ -1352,9 +1542,8 @@ def test_walled_box_and_pillar_wall_corridor_layouts() -> None:
             assert path is not None and corridor_path(cols, START_XY, GOAL_XY) is not None
 
 
-def test_collect_demonstrations_speed_range_all_6_layouts_determinism() -> None:
-    """``collect_demonstrations(..., speed_range=(0.38, 0.68), workers=4)`` matches ``workers=1``."""
-    # 12 sequences covers all 6 layouts x 2 intent modes (vel + local_goal)
+def test_collect_demonstrations_75_25_all_layouts_determinism() -> None:
+    """``collect_demonstrations(..., workers=4)`` matches ``workers=1`` across 75/25 forward+omni paths."""
     ref = collect_demonstrations(
         seed=23,
         sequences=12,
@@ -1363,7 +1552,6 @@ def test_collect_demonstrations_speed_range_all_6_layouts_determinism() -> None:
         min_steps=8,
         max_steps=10,
         workers=1,
-        speed_range=(0.38, 0.68),
     )
     par = collect_demonstrations(
         seed=23,
@@ -1373,104 +1561,118 @@ def test_collect_demonstrations_speed_range_all_6_layouts_determinism() -> None:
         min_steps=8,
         max_steps=10,
         workers=4,
-        speed_range=(0.38, 0.68),
     )
     assert set(ref.keys()) == set(par.keys())
-    assert ref["mask"].shape[0] == 12
+    assert "ego_intent" not in ref
+    assert ref["mask"].shape[1] == 12
+    assert ref["local_ref_path"].shape[2:] == (EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
+    assert ref["local_ref_path"].dtype == np.float32
     for key in sorted(ref.keys()):
         assert ref[key].dtype == par[key].dtype, f"dtype mismatch on {key}"
         assert ref[key].shape == par[key].shape, f"shape mismatch on {key}"
         assert np.array_equal(ref[key], par[key]), f"non-identical values on {key}"
 
-    # Verify velocity-mode ego_intent commands honor brisk speed_range=(0.38, 0.68) when cruising,
-    # never pass local_goal gy, and handle stop_req=1.0 with zero velocity commands.
-    valid_vel = ref["mask"] & (ref["ego_intent"][..., 0] > 0.5)
-    assert valid_vel.any()
-    valid_vel_stop = valid_vel & (ref["ego_intent"][..., 9] > 0.5)
-    valid_vel_cruise = valid_vel & (~valid_vel_stop)
-    assert valid_vel_cruise.any()
-    assert float(np.abs(ref["ego_intent"][..., 6][valid_vel]).max()) == 0.0
-    vx_vals = ref["ego_intent"][..., 2][valid_vel_cruise]
-    assert float(vx_vals.max()) <= 0.68 + 1e-5
-    assert float(vx_vals.min()) >= 0.38 * 0.65 - 1e-4
-    assert float(vx_vals.max()) > 0.56, (
-        f"Expected speed_range=(0.38, 0.68) to sample speeds > 0.56 m/s, got max={vx_vals.max():.3f}"
-    )
-    if valid_vel_stop.any():
-        assert float(np.abs(ref["ego_intent"][..., 2][valid_vel_stop]).max()) == 0.0
-        assert float(np.abs(ref["ego_intent"][..., 4][valid_vel_stop]).max()) == 0.0
+    valid = ref["mask"]
+    assert valid.any()
+    is_omni_seq = ref["is_omni"].any(axis=0)
+    assert int(np.sum(is_omni_seq)) == 3 and int(np.sum(~is_omni_seq)) == 9
+    term_flags = ref["local_ref_path"][..., 4][valid]
+    assert np.all(np.isfinite(ref["local_ref_path"][valid]))
+    assert bool(np.any(term_flags > 0.5))
+    assert bool(np.any(term_flags < 0.5))
 
 
 def test_curriculum_interpolation_weights_and_layout_prefetcher() -> None:
-    """Verify curriculum range interpolation, layout weights, and dict-keyed ``LayoutPrefetcher``."""
-    p_lo, v_lo, d_lo = interpolate_curriculum_ranges(
+    """Verify density-only curriculum, 75/25 ``ALL_LAYOUTS`` weights, and ``LayoutPrefetcher``."""
+    p_lo, d_lo = interpolate_curriculum_ranges(
         -0.5,
-        speed_range_start=(0.40, 0.56),
-        speed_range_end=(0.52, 0.68),
         density_range_start=(0.08, 0.30),
         density_range_end=(0.15, 0.42),
     )
     assert p_lo == 0.0
-    assert v_lo == pytest.approx((0.40, 0.56))
     assert d_lo == pytest.approx((0.08, 0.30))
 
-    p_mid, v_mid, d_mid = interpolate_curriculum_ranges(
+    p_mid, d_mid = interpolate_curriculum_ranges(
         0.5,
-        speed_range_start=(0.40, 0.56),
-        speed_range_end=(0.52, 0.68),
         density_range_start=(0.08, 0.30),
         density_range_end=(0.15, 0.42),
     )
     assert p_mid == 0.5
-    assert v_mid == pytest.approx((0.46, 0.62))
     assert d_mid == pytest.approx((0.115, 0.36))
 
-    p_hi, v_hi, d_hi = interpolate_curriculum_ranges(
+    p_hi, d_hi = interpolate_curriculum_ranges(
         1.7,
-        speed_range_start=(0.40, 0.56),
-        speed_range_end=(0.52, 0.68),
         density_range_start=(0.08, 0.30),
         density_range_end=(0.15, 0.42),
     )
     assert p_hi == 1.0
-    assert v_hi == pytest.approx((0.52, 0.68))
     assert d_hi == pytest.approx((0.15, 0.42))
 
     weights = dict(resolve_layout_weights(walled_box_weight=0.25))
-    assert set(weights.keys()) == set(LAYOUTS)
+    assert set(weights.keys()) == set(ALL_LAYOUTS)
     assert sum(weights.values()) == pytest.approx(1.0, abs=1e-9)
-    assert weights["walled_box_corridor"] == pytest.approx(0.25, abs=1e-9)
+    assert sum(weights[f] for f in OMNI_LAYOUTS) == pytest.approx(0.25, abs=1e-9)
+    assert weights["omni_inplace_turn"] == pytest.approx(0.10, abs=1e-9)
+    assert weights["omni_lateral_strafe"] == pytest.approx(0.08, abs=1e-9)
+    assert weights["omni_backward_escape"] == pytest.approx(0.07, abs=1e-9)
+    assert weights["walled_box_corridor"] == pytest.approx(0.75 * 0.25, abs=1e-9)
     assert all(w > 0.0 for w in weights.values())
+
+    fwd_only = dict(resolve_layout_weights(walled_box_weight=0.25, layouts=LAYOUTS))
+    assert set(fwd_only.keys()) == set(LAYOUTS)
+    assert fwd_only["walled_box_corridor"] == pytest.approx(0.25, abs=1e-9)
+    assert sum(fwd_only.values()) == pytest.approx(1.0, abs=1e-9)
 
     # Dict-keyed prefetcher must overlap two submitted batches without clobbering
     with LayoutPrefetcher(layout_workers=2) as prefetcher:
-        prefetcher.submit(101, 12, density_range=(0.08, 0.30))
-        prefetcher.submit(202, 12, density_range=(0.15, 0.42))
-        cols_a, fams_a, seeds_a = prefetcher.get(101, 12, density_range=(0.08, 0.30))
-        cols_b, fams_b, seeds_b = prefetcher.get(202, 12, density_range=(0.15, 0.42))
+        prefetcher.submit(101, 20, density_range=(0.08, 0.30))
+        prefetcher.submit(202, 20, density_range=(0.15, 0.42))
+        cols_a, scen_a, fams_a, seeds_a = prefetcher.get(101, 20, density_range=(0.08, 0.30))
+        cols_b, scen_b, fams_b, seeds_b = prefetcher.get(202, 20, density_range=(0.15, 0.42))
         assert prefetcher.hits == 2
         assert prefetcher.misses == 0
-        assert cols_a.shape == (12, N_CYLINDERS, 6)
-        assert cols_b.shape == (12, N_CYLINDERS, 6)
+        assert cols_a.shape == (20, N_CYLINDERS, 6)
+        assert cols_b.shape == (20, N_CYLINDERS, 6)
         assert "walled_box_corridor" in fams_a
         assert "walled_box_corridor" in fams_b
-        assert len(seeds_a) == 12 and len(seeds_b) == 12
+        assert len(seeds_a) == 20 and len(seeds_b) == 20
+        for scen in (scen_a, scen_b):
+            assert scen["path_xy"].shape == (20, PATH_SAFE_MAX_NODES, 2)
+            assert scen["path_psi"].shape == (20, PATH_SAFE_MAX_NODES)
+            assert scen["path_s"].shape == (20, PATH_SAFE_MAX_NODES)
+            assert scen["path_len"].shape == (20,)
+            assert np.all((1 <= scen["path_len"]) & (scen["path_len"] <= PATH_SAFE_MAX_NODES))
+            assert bool(scen["is_omni"].any()) and bool((~scen["is_omni"]).any())
+            assert bool(scen["is_stationary"].any()) and bool(scen["is_terminal"].any())
+            for row, k in enumerate(scen["path_len"]):
+                if k < PATH_SAFE_MAX_NODES:
+                    np.testing.assert_allclose(
+                        scen["path_xy"][row, k:],
+                        np.broadcast_to(scen["path_xy"][row, k - 1], scen["path_xy"][row, k:].shape),
+                    )
+                    np.testing.assert_allclose(
+                        scen["path_s"][row, k:],
+                        np.broadcast_to(scen["path_s"][row, k - 1], scen["path_s"][row, k:].shape),
+                    )
 
         # Unsubmitted key counts as a miss and still returns exact deterministic layout
-        cols_miss, fams_miss, seeds_miss = prefetcher.get(101, 12, density_range=(0.08, 0.30))
+        cols_miss, scen_miss, fams_miss, seeds_miss = prefetcher.get(
+            101, 20, density_range=(0.08, 0.30)
+        )
         assert prefetcher.misses == 1
         assert np.array_equal(cols_miss, cols_a)
+        for sk in scen_a:
+            assert np.array_equal(scen_miss[sk], scen_a[sk])
         assert fams_miss == fams_a
         assert seeds_miss == seeds_a
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU curriculum rollout")
 def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
-    """``collect_physics_gpu`` honors speed/density curriculum + ``LayoutPrefetcher`` with zero syncs."""
-    policy_ckpt = REPO_ROOT / "logs" / "footstep_walk_v3_2gpu" / "ckpt_0060000.pt"
-    land_ckpt = REPO_ROOT / "logs" / "landability_v3_mix2_merged_nopw" / "landability_ckpt.pt"
+    """``collect_physics_gpu`` honors density curriculum + ``LayoutPrefetcher`` with zero syncs."""
+    policy_ckpt, land_ckpt = _resolve_policy_and_landability_ckpts()
     if not policy_ckpt.is_file() or not land_ckpt.is_file():
-        pytest.skip("Frozen v3 policy or landability checkpoint missing")
+        pytest.skip("Frozen policy or landability checkpoint missing")
 
     scripts_train = str(REPO_ROOT / "scripts" / "train")
     if scripts_train not in sys.path:
@@ -1521,8 +1723,6 @@ def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
         bias[-1] = 0.2
     critic = EgoAsymmetricCritic(hidden_dim=EGO_HIDDEN_DIM, priv_dim=EGO_PRIV_STATE_DIM).to(dev)
 
-    speed_start = (0.40, 0.56)
-    speed_end = (0.52, 0.68)
     density_start = (0.08, 0.30)
     density_end = (0.15, 0.42)
 
@@ -1549,8 +1749,6 @@ def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
                 w_clearance=1.5,
                 sync_debug=True,
                 curriculum_progress=0.0,
-                speed_range_start=speed_start,
-                speed_range_end=speed_end,
                 density_range_start=density_start,
                 density_range_end=density_end,
                 layout_prefetch=prefetcher,
@@ -1570,8 +1768,6 @@ def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
                 w_clearance=1.5,
                 sync_debug=True,
                 curriculum_progress=1.0,
-                speed_range_start=speed_start,
-                speed_range_end=speed_end,
                 density_range_start=density_start,
                 density_range_end=density_end,
                 layout_prefetch=prefetcher,
@@ -1583,19 +1779,20 @@ def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
 
     assert rep_0["curriculum_progress"] == pytest.approx(0.0)
     assert rep_1["curriculum_progress"] == pytest.approx(1.0)
-    assert speed_start[0] <= rep_0["speed_target_mean"] <= speed_start[1]
-    assert speed_end[0] <= rep_1["speed_target_mean"] <= speed_end[1]
-    assert rep_1["speed_target_mean"] > rep_0["speed_target_mean"]
+    assert "speed_target_mean" not in rep_0
     assert density_start[0] <= rep_0["density_target_mean"] <= density_start[1]
     assert density_end[0] <= rep_1["density_target_mean"] <= density_end[1]
     assert "walled_box_corridor" in rep_0["layout_counts"]
     assert "walled_box_corridor" in rep_1["layout_counts"]
-    assert "vel_track" in rep_0["reward_components"]
-    assert "corridor_lat" in rep_0["reward_components"]
-    assert "heading_align" in rep_0["reward_components"]
-    assert math.isfinite(rep_0["reward_components"]["corridor_lat"])
-    assert math.isfinite(rep_0["reward_components"]["heading_align"])
-    assert rep_0["reward_components"]["corridor_lat"] <= 0.0
+    assert any(k in rep_0["layout_counts"] for k in OMNI_LAYOUTS)
+    assert batch_0.local_ref_path.shape[-2:] == (EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
+    assert torch.isfinite(batch_0.local_ref_path).all()
+    assert "progress" in rep_0["reward_components"]
+    assert "track" in rep_0["reward_components"]
+    for legacy_key in ("vel_track", "corridor_lat", "heading_align"):
+        assert legacy_key not in rep_0["reward_components"]
+    assert math.isfinite(rep_0["reward_components"]["track"])
+    assert rep_0["reward_components"]["track"] <= 0.0
     assert rep_0["total_touchdowns"] > 0 and rep_1["total_touchdowns"] > 0
     assert torch.isfinite(batch_0.rewards).all() and torch.isfinite(batch_1.rewards).all()
 
@@ -1705,11 +1902,12 @@ def test_build_live_footstep_env_physics_dr_toggle_and_zero_sync() -> None:
 
     assert report["total_touchdowns"] > 0
     assert torch.isfinite(batch.rewards).all()
-    assert "corridor_lat" in report["reward_components"]
-    assert "heading_align" in report["reward_components"]
-    assert math.isfinite(report["reward_components"]["corridor_lat"])
-    assert math.isfinite(report["reward_components"]["heading_align"])
-    assert report["reward_components"]["corridor_lat"] <= 0.0
+    assert "progress" in report["reward_components"]
+    assert "track" in report["reward_components"]
+    for legacy_key in ("vel_track", "corridor_lat", "heading_align"):
+        assert legacy_key not in report["reward_components"]
+    assert math.isfinite(report["reward_components"]["track"])
+    assert report["reward_components"]["track"] <= 0.0
 
 
 @pytest.mark.skipif(

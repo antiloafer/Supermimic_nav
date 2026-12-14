@@ -46,17 +46,16 @@ from supermimic.planner.dcm_dcbf_qp import (
     compute_capture_stop_fallback,
 )
 from supermimic.planner.ego_esdf import DualESDF
-from supermimic.planner.ego_grid import (
-    sanitize_ego_intent_np,
-)
 from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
+    EGO_PATH_LOOKAHEAD_M,
+    EGO_PATH_NUM_WAYPOINTS,
     EgoSampler,
     NumpyEgoFootstepSampler,
     PlanKStep,
     decode_ego_output,
     shift_ego_grid,
-    shift_ego_intent,
+    shift_ref_path_np,
 )
 from supermimic.planner.footstep_sampler_np import (
     SAMPLER_CONTACT_XI_DIM,
@@ -89,12 +88,13 @@ from supermimic.planner.path_utils import (
     DEFAULT_OBS_NUM_SLOTS,
     DEFAULT_PATH_LOOKAHEAD_M,
     DEFAULT_PATH_NUM_WAYPOINTS,
-    DEFAULT_YAW_PROGRESS_SCALE,
     SE2Path,
     compute_arc_length_np,
     encode_obstacles_local_np,
+    local_trajectory_to_se2_path_np,
     project_cursor_onto_path_np,
     resample_path_local_np,
+    resample_ref_path_5d_np,
 )
 from supermimic.planner.spatiotemporal_astar import (
     SpatiotemporalFootstepAStar,
@@ -901,10 +901,13 @@ class HybridFootstepPlanner:
         self._committed_clr: float = 10.0
         self._last_qp_r_cop0_local: tuple[float, float] = (0.0, 0.0)
 
-        # Phase 1: Ego-centric 10-D intent state (§3.1)
-        self._ego_intent: np.ndarray | None = None
-        self._committed_ego_intent: np.ndarray | None = None
-        self._intent_stop_flipped: bool = False
+        # Unified v2-Path local/global reference state (§3.3)
+        self._path_expire_t: float | None = None
+        self._stop_req: bool = False
+        self._path_is_terminal: bool = True
+        self._committed_local_ref_path: np.ndarray | None = None
+        self._committed_stop_req: bool = False
+        self._stop_req_flipped: bool = False
 
         # Exact zero-drift step-1 lock state (mirrors MidSwingTargetLock + stop_1)
         self._locked_u1_local: np.ndarray | None = None
@@ -1296,8 +1299,9 @@ class HybridFootstepPlanner:
         self._t1_commit = 0.42
         self._committed_clr = 10.0
         self._last_qp_r_cop0_local = (0.0, 0.0)
-        self._committed_ego_intent = None
-        self._intent_stop_flipped = False
+        self._committed_local_ref_path = None
+        self._committed_stop_req = False
+        self._stop_req_flipped = False
         self._locked_u1_local = None
         self._locked_u1_yaw = 0.0
         self._locked_t1 = 0.42
@@ -1317,7 +1321,9 @@ class HybridFootstepPlanner:
             self._obj_goal_lio = None
             self._terminal_stance = None
             self._direct_goal_pair = None
-            self._ego_intent = None
+            self._path_expire_t = None
+            self._stop_req = False
+            self._path_is_terminal = True
         self.reset_runtime_state()
 
     def set_path(
@@ -1327,11 +1333,16 @@ class HybridFootstepPlanner:
         s_cursor: float = 0.0,
         reset_state: bool = True,
         terminal_stance_width: float = G1_NOMINAL_STANCE_WIDTH,
+        is_terminal: bool = True,
     ) -> SE2Path:
-        """Configure a world-frame decoupled :class:`SE2Path` reference for closed-loop following."""
+        """Configure a world/odom-frame decoupled :class:`SE2Path` reference for closed-loop following."""
         se2 = _coerce_se2_path(path)
         self._path = se2
-        self._ego_intent = None
+        self._path_expire_t = None
+        if self._committed_stop_req and not reset_state:
+            self._stop_req_flipped = True
+        self._stop_req = False
+        self._path_is_terminal = bool(is_terminal)
         self._obj_goal_lio = None
         self._terminal_stance = None
         self._direct_goal_pair = None
@@ -1344,19 +1355,114 @@ class HybridFootstepPlanner:
         self._path_terminal_pair = (p_l, float(psi_l), p_r, float(psi_r))
         if reset_state:
             self.reset_runtime_state()
+            self._last_replan_time = -1e9
+            self._last_astar_time = -1e9
         self._path_s_cursor = float(np.clip(float(s_cursor), se2.s_start, se2.s_end))
         self._cursor_initialized = False
-        self._last_replan_time = -1e9
-        self._last_astar_time = -1e9
         return se2
 
     def clear_path(self) -> None:
-        """Clear the active :class:`SE2Path` reference and ego intent."""
+        """Clear the active :class:`SE2Path` reference and path stop/watchdog state."""
         self._path = None
         self._path_terminal_pair = None
-        self._ego_intent = None
+        self._path_expire_t = None
+        self._stop_req = False
+        self._path_is_terminal = True
+        self._committed_local_ref_path = None
+        self._committed_stop_req = False
+        self._stop_req_flipped = False
         self._path_s_cursor = 0.0
         self._cursor_initialized = False
+
+    def set_local_trajectory(
+        self,
+        waypoints: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        t_obs: float,
+        base_pos_odom: Sequence[float] | np.ndarray | None = None,
+        base_yaw_odom: float | None = None,
+        estimator: Any | None = None,
+        t_now: float | None = None,
+        is_terminal: bool = False,
+        stop_req: bool = False,
+        timeout_s: float = 2.0,
+    ) -> SE2Path | None:
+        """Align ``F_base(t_obs)`` trajectory into odom ``SE2Path`` and load without resetting gait state."""
+        if estimator is not None:
+            p_base, yaw_base, ok = estimator.lookup_base_pose(t_obs, t_now=t_now)
+            if not ok:
+                if stop_req:
+                    self._stop_req = True
+                    self._stop_req_flipped = True
+                return None
+        else:
+            p_base = (
+                np.zeros(2, dtype=np.float64)
+                if base_pos_odom is None
+                else np.asarray(base_pos_odom, dtype=np.float64)[:2]
+            )
+            yaw_base = 0.0 if base_yaw_odom is None else float(base_yaw_odom)
+
+        se2 = local_trajectory_to_se2_path_np(
+            np.asarray(waypoints, dtype=np.float64),
+            p_base,
+            yaw_base,
+        )
+        self.set_path(se2, reset_state=False, is_terminal=is_terminal)
+        t_cur = float(t_obs if t_now is None else t_now)
+        self._path_expire_t = t_cur + float(timeout_s)
+        new_stop = bool(stop_req)
+        self._stop_req = new_stop
+        self._stop_req_flipped = bool(new_stop != self._committed_stop_req)
+        return se2
+
+    def set_local_subgoal(
+        self,
+        xy: Sequence[float] | np.ndarray,
+        *,
+        yaw: float | None = None,
+        t_obs: float,
+        base_pos_odom: Sequence[float] | np.ndarray | None = None,
+        base_yaw_odom: float | None = None,
+        estimator: Any | None = None,
+        t_now: float | None = None,
+        stop_on_arrival: bool = True,
+        timeout_s: float = 2.0,
+    ) -> SE2Path | None:
+        """Convert a ``F_base(t_obs)`` subgoal (<= 4.0 m) into a local trajectory and load into ``self._path``."""
+        xy_arr = np.asarray(xy, dtype=np.float64).reshape(-1)
+        if xy_arr.size < 2 or not np.all(np.isfinite(xy_arr[:2])):
+            raise ValueError(f"Expected finite (2,) xy subgoal, got {xy!r}.")
+        gx, gy = float(xy_arr[0]), float(xy_arr[1])
+        dist = math.hypot(gx, gy)
+        if dist > 4.0:
+            scale = 4.0 / dist
+            gx *= scale
+            gy *= scale
+            dist = 4.0
+        if yaw is None:
+            yaw_loc = math.atan2(gy, gx) if dist >= 0.45 else 0.0
+        else:
+            yaw_f = float(yaw)
+            if not math.isfinite(yaw_f):
+                raise ValueError(f"Subgoal yaw must be finite, got {yaw!r}.")
+            yaw_loc = float(wrap_to_pi_np(yaw_f))
+
+        if dist < 0.05 and abs(yaw_loc) > 0.05:
+            u = np.linspace(0.0, 1.0, 8, dtype=np.float64)
+            waypoints = np.stack([np.zeros_like(u), np.zeros_like(u), u * yaw_loc], axis=1)
+        else:
+            waypoints = np.array([[0.0, 0.0, 0.0], [gx, gy, yaw_loc]], dtype=np.float64)
+        return self.set_local_trajectory(
+            waypoints,
+            t_obs=t_obs,
+            base_pos_odom=base_pos_odom,
+            base_yaw_odom=base_yaw_odom,
+            estimator=estimator,
+            t_now=t_now,
+            is_terminal=stop_on_arrival,
+            timeout_s=timeout_s,
+        )
 
     def set_obstacles(self, obstacles: Sequence[DynamicObstacleTube]) -> None:
         """Update moving/static :class:`DynamicObstacleTube` list without clearing trajectory continuity (§4.1.1)."""
@@ -1385,36 +1491,22 @@ class HybridFootstepPlanner:
         if path_wp is not None and path_wp.shape[0] > 0:
             wp_x = path_wp[:, 0].astype(np.float64, copy=False)
             wp_y = path_wp[:, 1].astype(np.float64, copy=False)
-        elif self._ego_intent is not None:
-            intent = self._ego_intent
-            if float(intent[1]) > float(intent[0]):
-                gx, gy = float(intent[5]), float(intent[6])
-                wp_x = np.linspace(0.0, gx, 6, dtype=np.float64)
-                wp_y = np.linspace(0.0, gy, 6, dtype=np.float64)
-            else:
-                vx_d, vy_d, wz_d = float(intent[2]), float(intent[3]), float(intent[4])
-                vm = math.hypot(vx_d, vy_d)
-                su = np.linspace(0.0, 2.4, 7, dtype=np.float64)
-                if vm >= 0.05:
-                    ux, uy = vx_d / vm, vy_d / vm
-                    if abs(wz_d) > 0.05:
-                        kap = float(np.clip(wz_d / max(vm, 0.25), -0.95, 0.95))
-                        th_cap = min(abs(wz_d) * 1.0, math.pi / 3.0)
-                        s_arc = th_cap / max(abs(kap), 1e-6)
-                        su_arc = np.minimum(su, s_arc)
-                        ds_tan = np.maximum(0.0, su - s_arc)
-                        th = kap * su_arc
-                        th_end = math.copysign(th_cap, kap)
-                        dp_par = np.sin(th) / kap + ds_tan * math.cos(th_end)
-                        dp_prp = (1.0 - np.cos(th)) / kap + ds_tan * math.sin(th_end)
-                        wp_x = dp_par * ux - dp_prp * uy
-                        wp_y = dp_par * uy + dp_prp * ux
-                    else:
-                        wp_x = su * ux
-                        wp_y = su * uy
-                else:
-                    wp_x = np.zeros(2, dtype=np.float64)
-                    wp_y = np.zeros(2, dtype=np.float64)
+        elif self._path is not None:
+            s_use = (
+                self._path_s_cursor
+                if self._cursor_initialized
+                else self._path.project_cursor(ps_xy, s_min=self._path.s_start)[0]
+            )
+            wp_loc = self._path.resample_local(
+                ps_xy,
+                psis,
+                s_cursor=s_use,
+                num_waypoints=8,
+                lookahead_m=2.4,
+                dtype=np.float64,
+            )
+            wp_x = wp_loc[:, 0]
+            wp_y = wp_loc[:, 1]
         else:
             wp_x = np.linspace(0.0, 2.4, 7, dtype=np.float64)
             wp_y = np.zeros(7, dtype=np.float64)
@@ -1510,166 +1602,45 @@ class HybridFootstepPlanner:
         self._obstacles_dirty = True
         return ranked
 
-    @property
-    def ego_intent(self) -> np.ndarray | None:
-        return None if self._ego_intent is None else self._ego_intent.copy()
-
-    @staticmethod
-    def _is_intent_stop_or_idle(intent: np.ndarray) -> bool:
-        if float(intent[9]) >= 0.5:
-            return True
-        is_goal = float(intent[1]) > float(intent[0])
-        if not is_goal:
-            v_xy = math.hypot(float(intent[2]), float(intent[3]))
-            if v_xy < 0.05 and abs(float(intent[4])) < 0.05:
-                return True
-        return False
-
-    def set_ego_intent(self, ego_intent: Sequence[float] | np.ndarray | None) -> np.ndarray | None:
-        """Set or clear the ``10-D`` ego-centric intent vector in ``F_stance`` (§3.1)."""
-        if ego_intent is None:
-            if self._ego_intent is not None:
-                self._intent_stop_flipped = True
-            self._ego_intent = None
-            return None
-
-        clean = sanitize_ego_intent_np(ego_intent)
-        prev_ref = self._committed_ego_intent if self._committed_ego_intent is not None else self._ego_intent
-        if prev_ref is not None:
-            if self._is_intent_stop_or_idle(clean) != self._is_intent_stop_or_idle(prev_ref):
-                self._intent_stop_flipped = True
-        elif self._is_intent_stop_or_idle(clean):
-            self._intent_stop_flipped = True
-
-        self._ego_intent = clean
-        self._path = None
-        self._path_terminal_pair = None
-        self._obj_goal_lio = None
-        self._terminal_stance = None
-        self._direct_goal_pair = None
-        return clean
-
-    def _synthesize_ego_virtual_path(
+    def _build_local_ref_path(
         self,
-        mid_xy: np.ndarray,
         ps: np.ndarray,
         psis: float,
-    ) -> tuple[SE2Path | None, bool, bool, bool, tuple[np.ndarray, float, np.ndarray, float] | None]:
-        """Synthesize rolling ``2.25 m`` virtual ``SE2Path`` from ``self._ego_intent`` (§3.1(2)).
-
-        Returns ``(virt_path, is_vel_cruise, is_stop_req, local_goal_near, goal_pair)``.
-        """
-        if self._ego_intent is None or self._path is not None:
-            return None, False, False, False, None
-
-        intent = self._ego_intent
-        is_local_goal = float(intent[1]) > float(intent[0])
-        vx_des = float(intent[2])
-        vy_des = float(intent[3])
-        wz_des = float(intent[4])
-        dx_g = float(intent[5])
-        dy_g = float(intent[6])
-        dpsi_g = math.atan2(float(intent[8]), float(intent[7]))
-        stop_req = self._is_intent_stop_or_idle(intent)
-
-        if stop_req:
-            return None, False, True, False, None
-
-        c_st = math.cos(float(psis))
-        s_st = math.sin(float(psis))
-        ground_z = float(ps[2])
-
-        if is_local_goal:
-            # Anchor virtual path endpoint at [dx_g, dy_g, dpsi_g] in F_stance_td -> odom
-            gx_w = float(ps[0]) + c_st * dx_g - s_st * dy_g
-            gy_w = float(ps[1]) + s_st * dx_g + c_st * dy_g
-            gyaw_w = float(wrap_to_pi_np(float(psis) + dpsi_g))
-            dist_g = math.hypot(gx_w - float(mid_xy[0]), gy_w - float(mid_xy[1]))
-            near_goal = dist_g < 0.45
-
-            n_k = 12
-            u = np.linspace(0.0, 1.0, n_k, dtype=np.float64)
-            xy = np.stack(
-                [
-                    float(mid_xy[0]) + u * (gx_w - float(mid_xy[0])),
-                    float(mid_xy[1]) + u * (gy_w - float(mid_xy[1])),
-                ],
-                axis=1,
-            )
-            dp_yaw = float(wrap_to_pi_np(gyaw_w - float(psis)))
-            psi_arr = np.asarray(wrap_to_pi_np(float(psis) + u * dp_yaw), dtype=np.float64)
-            v_nom = float(np.clip(math.hypot(vx_des, vy_des), 0.35, 0.55)) if math.hypot(vx_des, vy_des) >= 0.05 else 0.45
-            if near_goal:
-                v_arr = v_nom * np.clip((1.0 - u) / 0.5, 0.0, 1.0)
-                v_arr[-1] = 0.0
-                s_arr = None
-            else:
-                # Extend virtual path slightly past 2.25 m when dist_g > 2.25, or keep non-terminal cruise speed
-                if dist_g < 1e-3:
-                    s_arr = u * max(abs(dp_yaw) * DEFAULT_YAW_PROGRESS_SCALE, 0.05)
-                    v_arr = np.zeros(n_k, dtype=np.float64)
-                else:
-                    s_arr = None
-                    v_arr = np.full(n_k, v_nom, dtype=np.float64)
-                    if dist_g <= float(self.cfg.lookahead_m) + 0.10:
-                        v_arr[-1] = 0.0
-            vpath = SE2Path(xy=xy, psi=psi_arr, v_ref=v_arr, s=s_arr)
-            p_l, psi_l, p_r, psi_r = expand_pose_to_foot_pair_np(
-                np.array([gx_w, gy_w], dtype=np.float64), gyaw_w, z=ground_z
-            )
-            return vpath, False, False, near_goal, (p_l, float(psi_l), p_r, float(psi_r))
-
-        # VEL_HEADING continuous cruise / in-place turn (strictly non-terminal: L_virt > lookahead_m = 2.25 m)
-        v_xy_mag = math.hypot(vx_des, vy_des)
-        n_k = 13
-        u = np.linspace(0.0, 1.0, n_k, dtype=np.float64)
-        l_virt = max(float(self.cfg.lookahead_m) + 0.45, 2.70)
-
-        if v_xy_mag >= 0.05:
-            su = u * l_virt
-            ux_l = vx_des / v_xy_mag
-            uy_l = vy_des / v_xy_mag
-            ux_w = c_st * ux_l - s_st * uy_l
-            uy_w = s_st * ux_l + c_st * uy_l
-            nx_w = -uy_w
-            ny_w = ux_w
-
-            if abs(wz_des) > 0.05:
-                kappa = float(np.clip(wz_des / max(v_xy_mag, 0.25), -0.95, 0.95))
-                # Cap integrated heading turn at 1.0 s horizon clip(wz_des * 1.0, -pi/3, +pi/3) (§3.1)
-                # and continue C^1-tangentially so 2.70 m virtual paths never curl into backward U-turns!
-                th_cap = min(abs(wz_des) * 1.0, math.pi / 3.0)
-                s_arc = th_cap / max(abs(kappa), 1e-6)
-                su_arc = np.minimum(su, s_arc)
-                ds_tan = np.maximum(0.0, su - s_arc)
-                th = kappa * su_arc
-                th_end = math.copysign(th_cap, kappa)
-                d_par = np.sin(th) / kappa + ds_tan * math.cos(th_end)
-                d_prp = (1.0 - np.cos(th)) / kappa + ds_tan * math.sin(th_end)
-                xw = float(mid_xy[0]) + d_par * ux_w + d_prp * nx_w
-                yw = float(mid_xy[1]) + d_par * uy_w + d_prp * ny_w
-                psi_arr = np.asarray(wrap_to_pi_np(float(psis) + th), dtype=np.float64)
-            else:
-                xw = float(mid_xy[0]) + su * ux_w
-                yw = float(mid_xy[1]) + su * uy_w
-                psi_arr = np.full(n_k, float(psis), dtype=np.float64)
-            v_arr = np.full(n_k, v_xy_mag, dtype=np.float64)
-            vpath = SE2Path(xy=np.stack([xw, yw], axis=1), psi=psi_arr, v_ref=v_arr)
-        else:
-            # Pure in-place turn (||v_xy|| < 0.05, |w_z| >= 0.05)
-            sgn_w = 1.0 if wz_des >= 0.0 else -1.0
-            dpsi_tot = sgn_w * max(abs(wz_des) * 3.5, l_virt / max(DEFAULT_YAW_PROGRESS_SCALE, 0.2))
-            xw = np.full(n_k, float(mid_xy[0]), dtype=np.float64)
-            yw = np.full(n_k, float(mid_xy[1]), dtype=np.float64)
-            psi_arr = np.asarray(wrap_to_pi_np(float(psis) + u * dpsi_tot), dtype=np.float64)
-            v_arr = np.zeros(n_k, dtype=np.float64)
-            s_prog = u * (abs(dpsi_tot) * DEFAULT_YAW_PROGRESS_SCALE)
-            vpath = SE2Path(xy=np.stack([xw, yw], axis=1), psi=psi_arr, v_ref=v_arr, s=s_prog)
-
-        p_l, psi_l, p_r, psi_r = expand_pose_to_foot_pair_np(
-            vpath.xy[-1], float(vpath.psi[-1]), z=ground_z
+        path_s: float,
+        is_stop_req: bool,
+        mid_xy: np.ndarray,
+        mid_yaw: float,
+    ) -> np.ndarray:
+        """Resample ``self._path`` into ``local_ref_path (12, 5)`` float32 in ``F_stance_td``."""
+        return resample_ref_path_5d_np(
+            self._path,
+            ps[:2],
+            psis,
+            s_cursor=path_s,
+            num_waypoints=EGO_PATH_NUM_WAYPOINTS,
+            lookahead_m=EGO_PATH_LOOKAHEAD_M,
+            stop_req=is_stop_req,
+            p_mid_xy=mid_xy,
+            mid_yaw=mid_yaw,
+            is_terminal=self._path_is_terminal,
         )
-        return vpath, True, False, False, (p_l, float(psi_l), p_r, float(psi_r))
+
+    def _is_stationary_turn(self, local_ref_path: np.ndarray) -> bool:
+        """True when active path or near-field ``local_ref_path`` represents an in-place turn."""
+        if self._path is not None and self._path.is_stationary and self._path.total_length > 1e-4:
+            return True
+        n_chk = min(6, int(local_ref_path.shape[0]))
+        if n_chk < 2:
+            return False
+        dxy = local_ref_path[:n_chk, :2].astype(np.float64) - local_ref_path[0, :2].astype(np.float64)
+        if float(np.max(np.hypot(dxy[:, 0], dxy[:, 1]))) >= 0.15:
+            return False
+        c0 = float(local_ref_path[0, 2])
+        s0 = float(local_ref_path[0, 3])
+        cs = local_ref_path[:n_chk, 2].astype(np.float64)
+        ss = local_ref_path[:n_chk, 3].astype(np.float64)
+        max_dyaw = float(np.max(np.abs(np.arctan2(ss * c0 - cs * s0, cs * c0 + ss * s0))))
+        return max_dyaw > 0.15
 
     def _eval_xi_exp_local(self, phi: float) -> np.ndarray | None:
         """Evaluate forward 3D-LIPM expected DCM in ``F_stance_td`` around ``r_cop0_commit`` (§4.2.2)."""
@@ -1700,33 +1671,24 @@ class HybridFootstepPlanner:
             dtype=np.float64,
         )
 
-    def _check_intent_jump_trigger(self) -> bool:
-        """Check Trigger #3 external intent jump vs committed intent (§4.2.3)."""
-        if self._ego_intent is None or self._committed_ego_intent is None:
+    def _check_path_jump_trigger(self, local_ref_path: np.ndarray, is_stop_req: bool) -> bool:
+        """Check Trigger #3 external local-path or stop-request jump vs committed plan (§4.2 #5)."""
+        if self._committed_local_ref_path is None:
             return False
-        cur = self._ego_intent
-        prev = self._committed_ego_intent
-        if (float(cur[1]) > float(cur[0])) != (float(prev[1]) > float(prev[0])):
+        if bool(is_stop_req) != bool(self._committed_stop_req):
             return True
-        if self._is_intent_stop_or_idle(cur) != self._is_intent_stop_or_idle(prev):
+        cur = np.asarray(local_ref_path, dtype=np.float64)
+        prev = np.asarray(self._committed_local_ref_path, dtype=np.float64)
+        n_chk = min(6, cur.shape[0], prev.shape[0])
+        if n_chk <= 0:
+            return False
+        if bool(np.any(cur[:n_chk, 4] > 0.5)) != bool(np.any(prev[:n_chk, 4] > 0.5)):
             return True
-        if abs(float(cur[4]) - float(prev[4])) > 0.35:
+        if float(np.mean(np.linalg.norm(cur[:n_chk, :2] - prev[:n_chk, :2], axis=-1))) > 0.35:
             return True
-        dv = math.hypot(float(cur[2] - prev[2]), float(cur[3] - prev[3]))
-        if dv > 0.25:
-            return True
-        v_cur = math.hypot(float(cur[2]), float(cur[3]))
-        v_prv = math.hypot(float(prev[2]), float(prev[3]))
-        if v_cur >= 0.08 and v_prv >= 0.08:
-            ang_c = math.atan2(float(cur[3]), float(cur[2]))
-            ang_p = math.atan2(float(prev[3]), float(prev[2]))
-            if abs(float(wrap_to_pi_np(ang_c - ang_p))) > math.radians(25.0):
-                return True
-        if float(cur[1]) > float(cur[0]):
-            dg = math.hypot(float(cur[5] - prev[5]), float(cur[6] - prev[6]))
-            if dg > 0.35:
-                return True
-        return False
+        dot = cur[:n_chk, 2] * prev[:n_chk, 2] + cur[:n_chk, 3] * prev[:n_chk, 3]
+        cross = cur[:n_chk, 3] * prev[:n_chk, 2] - cur[:n_chk, 2] * prev[:n_chk, 3]
+        return float(np.mean(np.abs(np.arctan2(cross, dot)))) > math.radians(25.0)
 
     def _build_prev_shifted_steps(
         self,
@@ -1975,25 +1937,26 @@ class HybridFootstepPlanner:
         goal_L: tuple[np.ndarray, float],
         goal_R: tuple[np.ndarray, float],
         *,
-        path_override: SE2Path | None = None,
         force_non_terminal: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Build ``path_waypoints (N, 6)`` and ``obs_tubes (M, 7)`` fp32 in ``F_stance``."""
         n_wp = self.sampler.num_waypoints if self.sampler is not None else int(self.cfg.num_waypoints)
         n_obs = self.sampler.num_obs_slots if self.sampler is not None else int(self.cfg.num_obs_slots)
-        active_path = self._path if path_override is None else path_override
-        eff_cursor = s_cursor if path_override is None else 0.0
-        if active_path is not None:
+        if self._path is not None:
+            v_ref_wp = self._path.v_ref
+            if float(np.max(np.abs(v_ref_wp))) <= 1e-6 and not self._path.is_stationary:
+                # Zero-v_ref v2-Path trajectories still need nominal speed for legacy K=4 sampler / Stage-4 A* seeds.
+                v_ref_wp = np.full_like(v_ref_wp, 0.45)
             path_wp = resample_path_local_np(
-                active_path.xy,
-                active_path.psi,
-                active_path.v_ref,
+                self._path.xy,
+                self._path.psi,
+                v_ref_wp,
                 ps[:2],
                 psis,
-                s_cursor=eff_cursor,
+                s_cursor=s_cursor,
                 num_waypoints=n_wp,
                 lookahead_m=float(self.cfg.lookahead_m),
-                path_s=active_path.s,
+                path_s=self._path.s,
                 dtype=np.float32,
             )
             if force_non_terminal:
@@ -2217,11 +2180,16 @@ class HybridFootstepPlanner:
         return np.concatenate((obs, xi_contact))
 
     def _teacher_decode(
-        self, obs: np.ndarray, delta: np.ndarray, previous: np.ndarray, **decode_kwargs: Any
+        self,
+        obs: np.ndarray,
+        local_ref_path: np.ndarray,
+        delta: np.ndarray,
+        previous: np.ndarray,
+        **decode_kwargs: Any,
     ) -> DecodedSamplerOutput:
-        assert self.teacher is not None and self._ego_intent is not None
+        assert self.teacher is not None
         raw, self._teacher_hidden = self.teacher.forward_raw(
-            self._teacher_grid, obs, self._ego_intent, delta, previous, self._teacher_hidden
+            self._teacher_grid, obs, local_ref_path, delta, previous, self._teacher_hidden
         )
         return decode_ego_output(
             raw, obs, quantize_duration=self.cfg.quantize_duration,
@@ -2229,9 +2197,13 @@ class HybridFootstepPlanner:
         )
 
     def _teacher_startup(
-        self, obs34: np.ndarray, xi_contact: np.ndarray, left_to_right: np.ndarray,
+        self,
+        obs34: np.ndarray,
+        local_ref_path_l: np.ndarray,
+        xi_contact: np.ndarray,
+        left_to_right: np.ndarray,
     ) -> tuple[DecodedSamplerOutput, np.ndarray, float]:
-        assert self.teacher is not None and self._ego_intent is not None
+        assert self.teacher is not None
         t_start = time.perf_counter()
         obs = self._teacher_observation(obs34, xi_contact)
         # Score the canonical left-stance row for foot choice. The other row sees the
@@ -2239,7 +2211,7 @@ class HybridFootstepPlanner:
         raw, hidden = self.teacher.forward_raw(
             np.stack((self._teacher_grid, shift_ego_grid(self._teacher_grid, left_to_right))),
             np.stack((obs, obs)),
-            np.stack((self._ego_intent, shift_ego_intent(self._ego_intent, left_to_right))),
+            np.stack((local_ref_path_l, shift_ref_path_np(local_ref_path_l, left_to_right))),
             np.stack((np.zeros(3, dtype=np.float32), left_to_right)),
             np.zeros((2, 28), dtype=np.float32),
             np.broadcast_to(self._teacher_hidden, (2, EGO_HIDDEN_DIM)),
@@ -2311,15 +2283,20 @@ class HybridFootstepPlanner:
         proj_grav_b: np.ndarray | None = None,
         ang_vel_b: np.ndarray | None = None,
         xi_contact_hat: np.ndarray | None = None,
-        ego_intent: Sequence[float] | np.ndarray | None = None,
     ) -> int:
         """Choose first swing mode (``MODE_LEFT_SWING`` or ``MODE_RIGHT_SWING``) when exiting ``MODE_DS_STOP``.
 
         Uses live Right-foot pose in ``F_L`` (``obs_state[6:11]``) and sampler ``first_swing_logit``
         when ``use_sampler=True``, falling back cleanly to :func:`choose_ds_first_swing_is_left_np`.
         """
-        if ego_intent is not None:
-            self.set_ego_intent(ego_intent)
+        watchdog_expired = self._path_expire_t is not None and float(t_now) > float(self._path_expire_t)
+        is_stop_req = bool(self._stop_req or watchdog_expired)
+        if watchdog_expired and not self._stop_req:
+            self._stop_req = True
+            self._stop_req_flipped = True
+        if is_stop_req:
+            return MODE_DS_STOP
+
         pL3 = _as_pos3(p_left)
         pR3 = _as_pos3(p_right)
         psiL = float(wrap_to_pi_np(psi_left))
@@ -2335,20 +2312,21 @@ class HybridFootstepPlanner:
 
         mid_xy = 0.5 * (pL3[:2] + pR3[:2])
         mid_yaw = float(wrap_to_pi_np(psiL + 0.5 * wrap_to_pi_np(psiR - psiL)))
-        virt_path, is_vel_cruise, is_stop_req, goal_near, ego_gp = self._synthesize_ego_virtual_path(mid_xy, pL3, psiL)
-        if is_stop_req:
-            return MODE_DS_STOP
-        if self.teacher is not None and goal_near and ego_gp is not None:
-            velocity = None if com_vel_xy is None else float(np.linalg.norm(com_vel_xy[:2]))
-            if self._is_at_terminal_goal(
-                pL3, psiL, pR3, psiR, xi, (ego_gp[0], ego_gp[1]), (ego_gp[2], ego_gp[3]),
-                v_com_mag=velocity,
-            ):
-                return MODE_DS_STOP
         s_cur, _, _, _ = self._update_path_cursor(mid_xy, mid_yaw, commit=False)
-        goal_pair = ego_gp if ego_gp is not None else self.terminal_goal_pair
+        goal_pair = self.terminal_goal_pair
         goal_L = (goal_pair[0], goal_pair[1]) if goal_pair is not None else (pL3, psiL)
         goal_R = (goal_pair[2], goal_pair[3]) if goal_pair is not None else (pR3, psiR)
+        if self.teacher is not None and self._path is not None and self._path_is_terminal:
+            velocity = None if com_vel_xy is None else float(np.linalg.norm(com_vel_xy[:2]))
+            prev_cursor = self._path_s_cursor
+            self._path_s_cursor = s_cur
+            try:
+                if self._is_at_terminal_goal(
+                    pL3, psiL, pR3, psiR, xi, goal_L, goal_R, v_com_mag=velocity
+                ):
+                    return MODE_DS_STOP
+            finally:
+                self._path_s_cursor = prev_cursor
 
         path_wp, obs_tubes = self._build_local_path_and_obs(
             pL3,
@@ -2358,11 +2336,11 @@ class HybridFootstepPlanner:
             obs_list,
             goal_L,
             goal_R,
-            path_override=virt_path,
-            force_non_terminal=is_vel_cruise,
+            force_non_terminal=(self._path is not None and not self._path_is_terminal),
         )
 
-        if (self.teacher is not None and self._ego_intent is not None) or (self.use_sampler and self.sampler is not None):
+        teacher_active = self.teacher is not None and self._path is not None
+        if teacher_active or (self.use_sampler and self.sampler is not None):
             obs34 = self._build_obs_state_34(
                 MODE_DS_STOP,
                 1.0,
@@ -2381,10 +2359,13 @@ class HybridFootstepPlanner:
                 proj_grav_b=proj_grav_b,
                 ang_vel_b=ang_vel_b,
             )
-            if self.teacher is not None and self._ego_intent is not None:
+            if teacher_active:
                 p_rl, yaw_rl = world_to_local_pose_np(pR3, psiR, pL3, psiL)
+                local_ref_l = self._build_local_ref_path(pL3, psiL, s_cur, is_stop_req, mid_xy, mid_yaw)
                 self._teacher_start = self._teacher_startup(
-                    obs34, self._sanitize_xi_contact(xi_contact_hat),
+                    obs34,
+                    local_ref_l,
+                    self._sanitize_xi_contact(xi_contact_hat),
                     np.array((*p_rl[:2], yaw_rl), dtype=np.float32),
                 )
                 return MODE_LEFT_SWING if bool(self._teacher_start[0].first_swing_is_left) else MODE_RIGHT_SWING
@@ -2404,7 +2385,7 @@ class HybridFootstepPlanner:
 
         # Path / geometric fallback when sampler is disabled
         p_r_in_l, _ = world_to_local_pose_np(pR3, psiR, pL3, psiL)
-        if self._path is not None or virt_path is not None or goal_pair is not None:
+        if self._path is not None or goal_pair is not None:
             go_left = choose_ds_first_swing_is_left_np(path_wp.astype(np.float64), p_right_in_left=p_r_in_l) >= 0.5
             return MODE_LEFT_SWING if go_left else MODE_RIGHT_SWING
         return MODE_RIGHT_SWING
@@ -2425,6 +2406,8 @@ class HybridFootstepPlanner:
     ) -> bool:
         """Check whether the robot has safely arrived at its terminal pose with capturable DCM."""
         if self._path is not None and self._direct_goal_pair is None and self._obj_goal_lio is None:
+            if not self._path_is_terminal:
+                return False
             rem_s = float(self._path.s_end - self._path_s_cursor)
             if rem_s > max(0.14, 1.8 * self.cfg.pos_stop_tol):
                 return False
@@ -3157,7 +3140,7 @@ class HybridFootstepPlanner:
         t0 = time.perf_counter()
         obs_active = self._obstacles if obstacles_override is None else obstacles_override
         extend_reference = self.teacher is not None or self.cfg.astar_horizon_steps == 6
-        esdf = self._teacher_esdf if self._ego_intent is not None else None
+        esdf = self._teacher_esdf if self.teacher is not None else None
         qp_obstacles = obs_active if esdf is None else [
             obs for obs in obs_active if np.linalg.norm(obs.vel_xy) > 0.08
         ]
@@ -3568,7 +3551,6 @@ class HybridFootstepPlanner:
         active_u1_yaw: float | None = None,
         active_stop_1: float | bool | None = None,
         active_t1_dur: float | None = None,
-        ego_intent: Sequence[float] | np.ndarray | None = None,
         exit_ds: bool = False,
         force_replan: bool = False,
         teacher_step_delta: np.ndarray | None = None,
@@ -3582,8 +3564,6 @@ class HybridFootstepPlanner:
         psiR = float(wrap_to_pi_np(psi_right))
         phi_c = float(np.clip(phi, 0.0, 1.0))
 
-        if ego_intent is not None:
-            self.set_ego_intent(ego_intent)
         if obstacles is not None:
             self.set_obstacles(obstacles)
 
@@ -3607,25 +3587,19 @@ class HybridFootstepPlanner:
             cv = np.asarray(com_vel_xy, dtype=np.float64).reshape(-1)
             v_com_mag = float(math.hypot(float(cv[0]), float(cv[1])))
 
-        # Update monotonic SE2Path cursor & path tracking metrics
+        # Update monotonic SE2Path cursor, path tracking metrics, and upstream watchdog
         mid_xy = 0.5 * (pL3[:2] + pR3[:2])
         mid_yaw = float(wrap_to_pi_np(psiL + 0.5 * wrap_to_pi_np(psiR - psiL)))
         path_s, path_progress, path_lat_err, path_yaw_err = self._update_path_cursor(mid_xy, mid_yaw, commit=True)
 
-        # Synthesize rolling 2.25 m virtual SE2Path when operating in ego_intent mode (§3.1(2))
-        ps_ref = pR3 if req_mode == MODE_LEFT_SWING else pL3
-        psis_ref = psiR if req_mode == MODE_LEFT_SWING else psiL
-        (
-            virt_path,
-            is_ego_vel_cruise,
-            is_ego_stop_req,
-            local_goal_near,
-            ego_goal_pair,
-        ) = self._synthesize_ego_virtual_path(mid_xy, ps_ref, psis_ref)
-        has_ego_mode = self._ego_intent is not None and self._path is None
+        watchdog_expired = self._path_expire_t is not None and float(t_now) > float(self._path_expire_t)
+        is_stop_req = bool(self._stop_req or watchdog_expired)
+        if watchdog_expired and not self._stop_req:
+            self._stop_req = True
+            self._stop_req_flipped = True
 
         # Update optional HybridGoalAnchor (when set_manipulation_goal was used)
-        anchor_source = "se2_path" if self._path is not None else ("ego_intent" if has_ego_mode else "direct")
+        anchor_source = "se2_path" if self._path is not None else "direct"
         if self._obj_goal_lio is not None:
             st_f_tmp = FOOT_RIGHT if req_mode == MODE_LEFT_SWING else FOOT_LEFT
             ps_tmp = pR3 if st_f_tmp == FOOT_RIGHT else pL3
@@ -3656,63 +3630,45 @@ class HybridFootstepPlanner:
         elif self._path_terminal_pair is not None:
             goal_L = (self._path_terminal_pair[0], self._path_terminal_pair[1])
             goal_R = (self._path_terminal_pair[2], self._path_terminal_pair[3])
-        elif has_ego_mode and ego_goal_pair is not None:
-            goal_L = (ego_goal_pair[0], ego_goal_pair[1])
-            goal_R = (ego_goal_pair[2], ego_goal_pair[3])
         else:
             goal_L = (pL3.copy(), psiL)
             goal_R = (pR3.copy(), psiR)
 
         # ------------------------------------------------------------------ ① Terminal / DS-Stop Handling (L3 & §4.2.3)
-        if has_ego_mode:
-            if is_ego_stop_req:
-                if req_mode == MODE_DS_STOP:
-                    at_terminal = True
-                elif phi_c <= 0.02:
-                    # Only enter MODE_DS_STOP at step boundary (phi == 0 after touchdown) when stance is compact & ZMP-captured;
-                    # NEVER cut to DS-stop mid-air or during late-touchdown wait (phi = 0.98).
-                    dp_rl_s, _ = world_to_local_pose_np(pR3, psiR, pL3, psiL)
-                    compact_ds = (
-                        abs(float(dp_rl_s[0])) <= G1_DS_MAX_STAGGER_X + 0.06
-                        and (G1_MIN_LATERAL_Y - 0.02) <= -float(dp_rl_s[1]) <= (G1_MAX_LATERAL_Y + 0.02)
-                    )
-                    zmp_ds = dual_foot_zmp_margin(pL3[:2], psiL, pR3[:2], psiR, xi)
-                    dcm_ds = math.hypot(float(xi[0] - mid_xy[0]), float(xi[1] - mid_xy[1]))
-                    v_ok_ds = True
-                    if v_com_mag is not None:
-                        v_lim_ds = max(self.cfg.vel_stop_tol, 0.36) if zmp_ds >= 0.0 else self.cfg.vel_stop_tol
-                        v_ok_ds = v_com_mag <= v_lim_ds
-                    at_terminal = bool(compact_ds and v_ok_ds and (zmp_ds >= -0.02 or dcm_ds <= self.cfg.dcm_stop_tol))
-                else:
-                    at_terminal = False
-            elif is_ego_vel_cruise or not local_goal_near:
-                at_terminal = False
+        if is_stop_req:
+            if req_mode == MODE_DS_STOP:
+                at_terminal = True
+            elif phi_c <= 0.02:
+                # Only enter MODE_DS_STOP at step boundary (phi == 0 after touchdown) when stance is compact & ZMP-captured;
+                # NEVER cut to DS-stop mid-air or during late-touchdown wait (phi = 0.98).
+                dp_rl_s, _ = world_to_local_pose_np(pR3, psiR, pL3, psiL)
+                compact_ds = (
+                    abs(float(dp_rl_s[0])) <= G1_DS_MAX_STAGGER_X + 0.06
+                    and (G1_MIN_LATERAL_Y - 0.02) <= -float(dp_rl_s[1]) <= (G1_MAX_LATERAL_Y + 0.02)
+                )
+                zmp_ds = dual_foot_zmp_margin(pL3[:2], psiL, pR3[:2], psiR, xi)
+                dcm_ds = math.hypot(float(xi[0] - mid_xy[0]), float(xi[1] - mid_xy[1]))
+                v_ok_ds = True
+                if v_com_mag is not None:
+                    v_lim_ds = max(self.cfg.vel_stop_tol, 0.36) if zmp_ds >= 0.0 else self.cfg.vel_stop_tol
+                    v_ok_ds = v_com_mag <= v_lim_ds
+                at_terminal = bool(compact_ds and v_ok_ds and (zmp_ds >= -0.02 or dcm_ds <= self.cfg.dcm_stop_tol))
             else:
-                at_terminal = self._is_at_terminal_goal(pL3, psiL, pR3, psiR, xi, goal_L, goal_R, v_com_mag=v_com_mag)
+                at_terminal = False
         else:
             at_terminal = self._is_at_terminal_goal(pL3, psiL, pR3, psiR, xi, goal_L, goal_R, v_com_mag=v_com_mag)
 
-        if req_mode == MODE_DS_STOP and (not exit_ds or at_terminal):
-            self._committed_ego_intent = None if self._ego_intent is None else self._ego_intent.copy()
-            self._intent_stop_flipped = False
-            return self._emit_ds_stop_plan(
-                pL3,
-                psiL,
-                pR3,
-                psiR,
-                xi,
-                anchor_source=anchor_source,
-                ds_canonical_u2=ds_canonical_u2,
-                path_s=path_s,
-                path_progress=path_progress,
-                path_lat_err=path_lat_err,
-                path_yaw_err=path_yaw_err,
-                t0_wall=t0_wall,
-            )
         terminal_boundary = phi_c <= 0.08 or (self.teacher is None and phi_c >= 0.95)
-        if req_mode != MODE_DS_STOP and at_terminal and terminal_boundary:
-            self._committed_ego_intent = None if self._ego_intent is None else self._ego_intent.copy()
-            self._intent_stop_flipped = False
+        if (req_mode == MODE_DS_STOP and (not exit_ds or at_terminal)) or (
+            req_mode != MODE_DS_STOP and at_terminal and terminal_boundary
+        ):
+            ps_ds = pL3 if req_mode == MODE_DS_STOP else (pR3 if req_mode == MODE_LEFT_SWING else pL3)
+            psis_ds = psiL if req_mode == MODE_DS_STOP else (psiR if req_mode == MODE_LEFT_SWING else psiL)
+            self._committed_local_ref_path = self._build_local_ref_path(
+                ps_ds, psis_ds, path_s, is_stop_req, mid_xy, mid_yaw
+            )
+            self._committed_stop_req = bool(is_stop_req)
+            self._stop_req_flipped = False
             return self._emit_ds_stop_plan(
                 pL3,
                 psiL,
@@ -3752,10 +3708,10 @@ class HybridFootstepPlanner:
                 self._obstacles,
                 goal_L,
                 goal_R,
-                path_override=virt_path,
-                force_non_terminal=is_ego_vel_cruise,
+                force_non_terminal=(self._path is not None and not self._path_is_terminal),
             )
-            if ((self.teacher is not None and self._ego_intent is not None) or self.sampler is not None) and self.use_sampler and not force_astar:
+            ds_teacher_active = self.teacher is not None and self._path is not None
+            if (ds_teacher_active or (self.use_sampler and self.sampler is not None)) and not force_astar:
                 obs34_ds = self._build_obs_state_34(
                     MODE_DS_STOP,
                     1.0,
@@ -3774,10 +3730,11 @@ class HybridFootstepPlanner:
                     proj_grav_b=proj_grav_b,
                     ang_vel_b=ang_vel_b,
                 )
-                if self.teacher is not None and self._ego_intent is not None:
+                if ds_teacher_active:
                     p_rl, yaw_rl = world_to_local_pose_np(pR3, psiR, pL3, psiL)
+                    local_ref_ds_l = self._build_local_ref_path(pL3, psiL, path_s, is_stop_req, mid_xy, mid_yaw)
                     ds_decoded, ds_obs_core, sampler_ms = self._teacher_startup(
-                        obs34_ds, xi_c_f32, np.array((*p_rl[:2], yaw_rl), dtype=np.float32)
+                        obs34_ds, local_ref_ds_l, xi_c_f32, np.array((*p_rl[:2], yaw_rl), dtype=np.float32)
                     )
                 else:
                     assert self.sampler is not None
@@ -3912,6 +3869,7 @@ class HybridFootstepPlanner:
 
         # ------------------------------------------------------------------ ③ Event Triggers & ④ HYBRID_TIER_HOLD_STEP (§4.2.3)
         replan_reason: str = "new_step" if is_new_step else "cadence"
+        local_ref_path: np.ndarray | None = None
         if (
             self.cfg.step_triggered_hold
             and not is_new_step
@@ -3928,9 +3886,9 @@ class HybridFootstepPlanner:
             if force_replan or force_astar:
                 event_replan = True
                 replan_reason = "force"
-            elif self._intent_stop_flipped or (is_ego_stop_req and not committed_has_stop):
+            elif self._stop_req_flipped or (is_stop_req and not committed_has_stop):
                 event_replan = True
-                replan_reason = "intent_jump"
+                replan_reason = "path_jump"
             else:
                 raw_clr = 10.0
                 if self._obstacles:
@@ -3950,7 +3908,7 @@ class HybridFootstepPlanner:
                     event_replan = True
                     replan_reason = "obs_intrusion"
                 elif time_due:
-                    # 0.08 s-throttled intra-step event triggers (#1 DCM deadband, #2 hysteresis clearance, #3 intent jump)
+                    # 0.08 s-throttled intra-step event triggers (#1 DCM deadband, #2 hysteresis clearance, #3 path jump)
                     # Trigger #2: narrow-gate hysteresis clearance < min(0.04, committed_clr - 0.02)
                     clr_thresh = min(
                         float(self.cfg.obs_intrusion_min_clr_m),
@@ -3959,26 +3917,31 @@ class HybridFootstepPlanner:
                     if self._obstacles and raw_clr < clr_thresh:
                         event_replan = True
                         replan_reason = "obs_intrusion"
-                    elif self._check_intent_jump_trigger():
-                        event_replan = True
-                        replan_reason = "intent_jump"
-                    elif phi_eff < 0.95 and self._xi_commit_local is not None:
-                        # Trigger #1: forward 3D-LIPM DCM deadband in F_stance_td (suppressed for phi >= 0.95)
-                        xi_exp_loc = self._eval_xi_exp_local(phi_eff)
-                        if xi_exp_loc is not None:
-                            c_td = math.cos(psis)
-                            s_td = math.sin(psis)
-                            dxi_x = float(xi[0]) - float(ps[0])
-                            dxi_y = float(xi[1]) - float(ps[1])
-                            xi_cur_lx = c_td * dxi_x + s_td * dxi_y
-                            xi_cur_ly = -s_td * dxi_x + c_td * dxi_y
-                            dcm_err = math.hypot(
-                                xi_cur_lx - float(xi_exp_loc[0]),
-                                xi_cur_ly - float(xi_exp_loc[1]),
+                    else:
+                        if self._committed_local_ref_path is not None:
+                            local_ref_path = self._build_local_ref_path(
+                                ps, psis, path_s, is_stop_req, mid_xy, mid_yaw
                             )
-                            if dcm_err > float(self.cfg.dcm_replan_deadband_m):
-                                event_replan = True
-                                replan_reason = "dcm_deadband"
+                        if local_ref_path is not None and self._check_path_jump_trigger(local_ref_path, is_stop_req):
+                            event_replan = True
+                            replan_reason = "path_jump"
+                        elif phi_eff < 0.95 and self._xi_commit_local is not None:
+                            # Trigger #1: forward 3D-LIPM DCM deadband in F_stance_td (suppressed for phi >= 0.95)
+                            xi_exp_loc = self._eval_xi_exp_local(phi_eff)
+                            if xi_exp_loc is not None:
+                                c_td = math.cos(psis)
+                                s_td = math.sin(psis)
+                                dxi_x = float(xi[0]) - float(ps[0])
+                                dxi_y = float(xi[1]) - float(ps[1])
+                                xi_cur_lx = c_td * dxi_x + s_td * dxi_y
+                                xi_cur_ly = -s_td * dxi_x + c_td * dxi_y
+                                dcm_err = math.hypot(
+                                    xi_cur_lx - float(xi_exp_loc[0]),
+                                    xi_cur_ly - float(xi_exp_loc[1]),
+                                )
+                                if dcm_err > float(self.cfg.dcm_replan_deadband_m):
+                                    event_replan = True
+                                    replan_reason = "dcm_deadband"
 
             if not event_replan:
                 # ④ HYBRID_TIER_HOLD_STEP: bypass Sampler, Landability, cached_qp, _try_closing_snap,
@@ -4036,12 +3999,14 @@ class HybridFootstepPlanner:
                 )
 
         # ------------------------------------------------------------------ ⑤ Replan / Legacy Cadence Pipeline
+        if local_ref_path is None:
+            local_ref_path = self._build_local_ref_path(ps, psis, path_s, is_stop_req, mid_xy, mid_yaw)
         prev_shifted_steps = self._build_prev_shifted_steps(
             expected_swing, stance_foot, is_new_step=is_new_step
         )
-        disable_prev_smoothing = replan_reason in ("obs_intrusion", "intent_jump")
+        disable_prev_smoothing = replan_reason in ("obs_intrusion", "path_jump")
 
-        teacher_active = self.teacher is not None and self._ego_intent is not None and not force_astar
+        teacher_active = self.teacher is not None and self._path is not None and not force_astar
         teacher_decoded: DecodedSamplerOutput | None = None
         teacher_obs_core: np.ndarray | None = None
         startup = self._teacher_start
@@ -4075,7 +4040,10 @@ class HybridFootstepPlanner:
                 history = PlanKStep(tuple(shifted[:6])).encode_history(ps, psis, expected_swing)
                 t_teacher = time.perf_counter()
                 teacher_decoded = self._teacher_decode(
-                    self._teacher_observation(obs34_teacher, xi_c_f32), delta, history,
+                    self._teacher_observation(obs34_teacher, xi_c_f32),
+                    local_ref_path,
+                    delta,
+                    history,
                     phi=phi_eff, active_t1=self._locked_t1 if is_u1_locked else t_cur_step,
                     active_stop1=float(self._locked_stop1) if is_u1_locked else float(bool(active_stop_1)),
                 )
@@ -4089,7 +4057,7 @@ class HybridFootstepPlanner:
         # Safe mid-swing / active-step stop_req capture-stop (§3.1(1) & §4.2.3 Trigger #3):
         # Never cut to MODE_DS_STOP mid-air; allow 1-step stop on u_1 when phi <= 0.65 & ZMP-capturable,
         # otherwise lock u_1 (when phi > 0.65) or decelerate on u_1 and stop cleanly on u_2.
-        if has_ego_mode and is_ego_stop_req:
+        if is_stop_req:
             obs_plan_stop = self._build_padded_obstacles(mid_xy, t_now) if self._obstacles else self._obstacles
             lat_sw = G1_NOMINAL_STANCE_WIDTH if expected_swing == FOOT_LEFT else -G1_NOMINAL_STANCE_WIDTH
             dt_rem_s = max(0.0, (1.0 - phi_eff) * t_cur_step)
@@ -4159,6 +4127,8 @@ class HybridFootstepPlanner:
                         t0_wall=t0_wall,
                         r_cop0_local=r_cop0_s,
                         commit_plan=True,
+                        local_ref_path=local_ref_path,
+                        is_stop_req=is_stop_req,
                     )
 
             # 2-step capture-stop (locks u_1 when phi > 0.65 and stops on u_2; tries QP first, fallback second)
@@ -4242,6 +4212,8 @@ class HybridFootstepPlanner:
                     t0_wall=t0_wall,
                     r_cop0_local=self._last_qp_r_cop0_local,
                     commit_plan=True,
+                    local_ref_path=local_ref_path,
+                    is_stop_req=is_stop_req,
                 )
 
             self._cached_ref_steps = []
@@ -4284,10 +4256,12 @@ class HybridFootstepPlanner:
                 t0_wall=t0_wall,
                 r_cop0_local=(0.0, 0.0),
                 commit_plan=True,
+                local_ref_path=local_ref_path,
+                is_stop_req=is_stop_req,
             )
 
-        # Terminal Closing Snap Check (disabled during VEL_HEADING cruise or far LOCAL_GOAL >= 0.45 m)
-        allow_closing_snap = not (has_ego_mode and (is_ego_vel_cruise or not local_goal_near))
+        # Terminal Closing Snap Check (disabled for non-terminal local trajectories)
+        allow_closing_snap = bool(self._path is None or self._path_is_terminal)
         if allow_closing_snap:
             closing_res = self._try_closing_snap(
                 stance_foot,
@@ -4343,6 +4317,8 @@ class HybridFootstepPlanner:
                     t0_wall=t0_wall,
                     r_cop0_local=r_cop0_c,
                     commit_plan=True,
+                    local_ref_path=local_ref_path,
+                    is_stop_req=is_stop_req,
                 )
 
         # Harvest async A* only on active replan / legacy 12.5 Hz cadence ticks (never during HOLD_STEP)
@@ -4451,24 +4427,31 @@ class HybridFootstepPlanner:
             obs_plan,
             goal_L,
             goal_R,
-            path_override=virt_path,
-            force_non_terminal=is_ego_vel_cruise,
+            force_non_terminal=(self._path is not None and not self._path_is_terminal),
         )
 
-        # Determine whether near a stop region (terminal knot, mid-stop plateau, or blocking obstacle)
+        # Determine whether near a stop region (terminal knot, mid-stop plateau, stationary turn, or blocking obstacle)
         end_goal_xy_2d = 0.5 * (goal_L[0][:2] + goal_R[0][:2])
         dist_to_end_2d = math.hypot(
             float(mid_xy[0] - end_goal_xy_2d[0]),
             float(mid_xy[1] - end_goal_xy_2d[1]),
         )
-        if has_ego_mode and (is_ego_vel_cruise or not local_goal_near):
-            has_near_terminal = False
+        if self._path is None:
+            has_near_terminal = True
         else:
-            has_near_terminal = (
-                (bool(np.any(path_wp[:5, 5] > 0.5)) and dist_to_end_2d <= 0.68)
-                or (self._path is None and virt_path is None)
+            n_term_chk = min(6, int(local_ref_path.shape[0]))
+            has_near_terminal = bool(
+                self._path_is_terminal
+                and n_term_chk > 0
+                and np.any(local_ref_path[:n_term_chk, 4] > 0.5)
+                and dist_to_end_2d <= 0.68
             )
-        has_near_low_v = bool(np.any(path_wp[:4, 4] <= 0.05))
+        has_near_low_v = bool(
+            self._path is not None
+            and float(np.max(np.abs(self._path.v_ref))) > 1e-6
+            and np.any(path_wp[:4, 4] <= 0.05)
+        )
+        is_stationary_turn = self._is_stationary_turn(local_ref_path)
         if self._obstacles:
             has_blocking, has_static_blocking, primary_obs_local_xy = _fast_detect_near_blocking_local(
                 path_wp, obs_tubes
@@ -4479,7 +4462,8 @@ class HybridFootstepPlanner:
             (has_static_blocking or not has_blocking)
             and not has_near_terminal
             and not has_near_low_v
-            and not is_ego_stop_req
+            and not is_stationary_turn
+            and not is_stop_req
         )
         allow_step0_stop_dwell = bool(has_near_terminal or has_near_low_v or (has_blocking and not has_static_blocking))
 
@@ -4731,11 +4715,17 @@ class HybridFootstepPlanner:
                 if qp_ok:
                     if teacher_active and not is_u1_locked:
                         pair_midpoint = 0.5 * (qp_res.steps[0].xy + qp_res.steps[1].xy)
-                        if not local_goal_near and float(np.dot(u_fwd, pair_midpoint - mid_xy)) < -0.025:
+                        if (
+                            not (is_stationary_turn or has_near_terminal or is_stop_req)
+                            and float(np.dot(u_fwd, pair_midpoint - mid_xy)) < -0.025
+                        ):
                             self._teacher_record["nonprogress_modes"].append(m)
                             continue
                         if (
-                            not is_ego_vel_cruise and 0.45 <= dist_to_end_2d <= 0.95
+                            self._path_is_terminal
+                            and not is_stationary_turn
+                            and not is_stop_req
+                            and 0.45 <= dist_to_end_2d <= 0.95
                             and np.linalg.norm(pair_midpoint - end_goal_xy_2d) > dist_to_end_2d - 0.025
                         ):
                             # Resume geometric approach if short-range proposals only circle the target.
@@ -4779,15 +4769,10 @@ class HybridFootstepPlanner:
                     self._cached_ref_steps = [s.copy() for s in planned_steps]
                     break
 
-            if has_ego_mode and (is_ego_vel_cruise or not local_goal_near):
-                in_terminal_zone = False
-            elif has_ego_mode and local_goal_near:
-                in_terminal_zone = True
-            else:
-                in_terminal_zone = (
-                    self._path is None
-                    or float(self._path.s_end - path_s) <= max(self.cfg.closing_snap_dist_m, 0.45)
-                )
+            in_terminal_zone = self._path is None or (
+                self._path_is_terminal
+                and float(self._path.s_end - path_s) <= max(self.cfg.closing_snap_dist_m, 0.45)
+            )
 
             # Post-obstacle / severe-OOD-drift rejoin safeguard (mid-path only): once all obstacles
             # (if any) are strictly behind the torso envelope (ox_local < -(r + G1_UPPER_BODY_RADIUS))
@@ -4948,7 +4933,6 @@ class HybridFootstepPlanner:
                 goal_L,
                 goal_R,
                 path_lat_err=path_lat_err,
-                active_path=virt_path,
                 trend_sign=trend_sign,
             )
             use_async_cached = (
@@ -5031,7 +5015,6 @@ class HybridFootstepPlanner:
                             goal_L,
                             goal_R,
                             path_lat_err=path_lat_err,
-                            active_path=virt_path,
                             trend_sign=trend_sign,
                         )
                     bypass_seeds = [s for s in seeds_cur if s.homotopy in (HOMOTOPY_LEFT, HOMOTOPY_RIGHT)]
@@ -5277,6 +5260,8 @@ class HybridFootstepPlanner:
             n_perp=n_perp,
             mid_xy=mid_xy,
             primary_obs_world_xy=primary_obs_world_xy,
+            local_ref_path=local_ref_path,
+            is_stop_req=is_stop_req,
         )
 
     @staticmethod
@@ -5355,6 +5340,8 @@ class HybridFootstepPlanner:
         n_perp: tuple[float, float] = (0.0, 1.0),
         mid_xy: np.ndarray | None = None,
         primary_obs_world_xy: tuple[float, float] | None = None,
+        local_ref_path: np.ndarray | None = None,
+        is_stop_req: bool = False,
     ) -> FootstepPlan:
         """Apply ``MidSwingTargetLock``, enforce zero-drift ``phi > 0.65`` / ``HOLD_STEP`` lock, and encode ``17-D g_step``."""
         _ = ds_canonical_u2  # only applies to MODE_DS_STOP
@@ -5487,8 +5474,9 @@ class HybridFootstepPlanner:
             else:
                 self._committed_clr = 10.0
 
-            self._committed_ego_intent = None if self._ego_intent is None else self._ego_intent.copy()
-            self._intent_stop_flipped = False
+            self._committed_local_ref_path = None if local_ref_path is None else local_ref_path.copy()
+            self._committed_stop_req = bool(is_stop_req)
+            self._stop_req_flipped = False
             self._obstacles_dirty = False
 
             if has_blocking_obs and planned_steps:

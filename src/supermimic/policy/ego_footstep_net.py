@@ -14,11 +14,42 @@ from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
     EGO_INPUT_NAMES,
     EGO_OUTPUT_NAMES,
+    EGO_PATH_HEATMAP_SIGMA_M,
+    EGO_PATH_NUM_WAYPOINTS,
+    EGO_PATH_WAYPOINT_DIM,
     EGO_RAW_DIM,
+    EGO_WEIGHT_SCHEMA,
     NumpyEgoFootstepSampler,
     ego_input_shapes,
+    grid_cell_centers,
     grid_coordinates,
 )
+
+
+class PathHeatmapSplat(nn.Module):
+    """Parameter-free 11-segment Gaussian path heatmap renderer (``(B, 12, 5) -> (B, 1, 64, 64)``)."""
+
+    def __init__(self, sigma_m: float = EGO_PATH_HEATMAP_SIGMA_M) -> None:
+        super().__init__()
+        sigma = float(sigma_m)
+        if sigma <= 0.0 or not np.isfinite(sigma):
+            raise ValueError(f"sigma_m must be finite and > 0, got {sigma_m}")
+        self.inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma)
+        self.register_buffer("cell_xy", torch.from_numpy(grid_cell_centers()), persistent=False)
+
+    def forward(self, local_ref_path: torch.Tensor) -> torch.Tensor:
+        # Never pre-clip out-of-grid waypoints so segment slopes inside the grid remain exact.
+        pts = local_ref_path[..., :2]
+        a = pts[:, :-1, :]
+        v = pts[:, 1:, :] - a
+        l2 = (v * v).sum(dim=-1) + 1e-8
+
+        diff = self.cell_xy.unsqueeze(3) - a[:, None, None, :, :]
+        dot = (diff * v[:, None, None, :, :]).sum(dim=-1)
+        alpha = torch.clamp(dot / l2[:, None, None, :], 0.0, 1.0)
+        err = diff - alpha.unsqueeze(-1) * v[:, None, None, :, :]
+        d2_min = (err * err).sum(dim=-1).min(dim=-1).values
+        return torch.exp(-d2_min * self.inv_two_sigma2).unsqueeze(1)
 
 
 class EgoFootstepSamplerNet(nn.Module):
@@ -26,39 +57,56 @@ class EgoFootstepSamplerNet(nn.Module):
         super().__init__()
         self.input_shapes = ego_input_shapes(obs_dim)
         self.obs_dim = obs_dim
+        self.path_splat = PathHeatmapSplat()
         self.convs = nn.ModuleList(
             nn.Conv2d(a, b, 3, stride=2, padding=1)
-            for a, b in zip((4, 16, 32, 48), (16, 32, 48, 64), strict=True)
+            for a, b in zip((5, 16, 32, 48), (16, 32, 48, 64), strict=True)
         )
         self.register_buffer(
             "grid_coordinates", torch.from_numpy(grid_coordinates()), persistent=False
         )
         self.bottleneck = nn.Conv2d(66, 24, 1)
         self.grid_proj = nn.Linear(384, 128)
-        self.state_fc1 = nn.Linear(obs_dim + 41, 64)
+        self.path_fc = nn.Linear(EGO_PATH_NUM_WAYPOINTS * EGO_PATH_WAYPOINT_DIM, 64)
+        self.state_fc1 = nn.Linear(obs_dim + 31, 64)
         self.state_fc2 = nn.Linear(64, 64)
-        self.gru = nn.GRUCell(192, EGO_HIDDEN_DIM)
+        self.gru = nn.GRUCell(256, EGO_HIDDEN_DIM)
         self.head_fc = nn.Linear(EGO_HIDDEN_DIM, 128)
         self.head_out = nn.Linear(128, EGO_RAW_DIM)
         self.blind_occ = nn.Linear(EGO_HIDDEN_DIM, 2 * 16 * 16)
+
+    def encode_features(
+        self,
+        local_grid: torch.Tensor,
+        obs_state: torch.Tensor,
+        local_ref_path: torch.Tensor,
+        step_delta: torch.Tensor,
+        prev_plan_shifted: torch.Tensor,
+    ) -> torch.Tensor:
+        heat = self.path_splat(local_ref_path)
+        grid = torch.cat((local_grid, heat), dim=1)
+        for conv in self.convs:
+            grid = F.silu(conv(grid))
+        grid = torch.cat((grid, self.grid_coordinates.expand(grid.shape[0], -1, -1, -1)), dim=1)
+        grid_features = self.grid_proj(F.silu(self.bottleneck(grid)).flatten(1))
+        path_features = F.silu(self.path_fc(local_ref_path.flatten(1)))
+        state = torch.cat((obs_state, step_delta, prev_plan_shifted), dim=-1)
+        state = F.silu(self.state_fc2(F.silu(self.state_fc1(state))))
+        return torch.cat((grid_features, path_features, state), dim=-1)
 
     def forward(
         self,
         local_grid: torch.Tensor,
         obs_state: torch.Tensor,
-        ego_intent: torch.Tensor,
+        local_ref_path: torch.Tensor,
         step_delta: torch.Tensor,
         prev_plan_shifted: torch.Tensor,
         h_prev: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        grid = local_grid
-        for conv in self.convs:
-            grid = F.silu(conv(grid))
-        grid = torch.cat((grid, self.grid_coordinates.expand(grid.shape[0], -1, -1, -1)), dim=1)
-        grid_features = self.grid_proj(F.silu(self.bottleneck(grid)).flatten(1))
-        state = torch.cat((obs_state, ego_intent, step_delta, prev_plan_shifted), dim=-1)
-        state = F.silu(self.state_fc2(F.silu(self.state_fc1(state))))
-        h_next = self.gru(torch.cat((grid_features, state), dim=-1), h_prev)
+        features = self.encode_features(
+            local_grid, obs_state, local_ref_path, step_delta, prev_plan_shifted
+        )
+        h_next = self.gru(features, h_prev)
         return self.head_out(F.silu(self.head_fc(h_next))), h_next
 
     def blind_occupancy_logits(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -101,7 +149,15 @@ def export_ego_teacher(
         )
     graph = onnx.load(onnx_path)
     graph.ir_version = min(graph.ir_version, 9)
-    onnx.helper.set_model_props(graph, {"obs_dim": str(model.obs_dim), "horizon": "6"})
+    onnx.helper.set_model_props(
+        graph,
+        {
+            "obs_dim": str(model.obs_dim),
+            "horizon": "6",
+            "contract": "local_ref_path_12x5",
+            "schema": str(EGO_WEIGHT_SCHEMA),
+        },
+    )
     onnx.checker.check_model(graph)
     onnx.save(graph, onnx_path)
     errors = {"numpy_max_abs_error": 0.0, "onnx_max_abs_error": 0.0}
@@ -112,9 +168,25 @@ def export_ego_teacher(
         for batch in (1, 3):
             h_np = h_onnx = h_ref = np.zeros((batch, EGO_HIDDEN_DIM), dtype=np.float32)
             for _ in range(3):
-                inputs = tuple(
-                    rng.normal(0.0, 0.5, (batch, *s)).astype(np.float32)
-                    for s in model.input_shapes[:-1]
+                ref_path = np.zeros(
+                    (batch, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM), dtype=np.float32
+                )
+                ref_path[..., :2] = rng.normal(
+                    0.0, 1.2, (batch, EGO_PATH_NUM_WAYPOINTS, 2)
+                ).astype(np.float32)
+                psi = rng.uniform(-np.pi, np.pi, (batch, EGO_PATH_NUM_WAYPOINTS)).astype(np.float32)
+                ref_path[..., 2] = np.cos(psi)
+                ref_path[..., 3] = np.sin(psi)
+                term_idx = rng.integers(4, EGO_PATH_NUM_WAYPOINTS + 1, size=batch)
+                for b in range(batch):
+                    if term_idx[b] < EGO_PATH_NUM_WAYPOINTS:
+                        ref_path[b, term_idx[b] :, 4] = 1.0
+                inputs = (
+                    rng.normal(0.0, 0.5, (batch, *model.input_shapes[0])).astype(np.float32),
+                    rng.normal(0.0, 0.5, (batch, *model.input_shapes[1])).astype(np.float32),
+                    ref_path,
+                    rng.normal(0.0, 0.5, (batch, *model.input_shapes[3])).astype(np.float32),
+                    rng.normal(0.0, 0.5, (batch, *model.input_shapes[4])).astype(np.float32),
                 )
                 with torch.inference_mode():
                     ref, h_ref = (

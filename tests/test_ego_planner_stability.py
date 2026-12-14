@@ -20,7 +20,8 @@ Covers ``docs/EGO_VISION_FOOTSTEP_PLANNER_V2_DESIGN.md`` (v2.4) §§3, 4, 6, 7.2
      ``vis_conf < 0.15`` stale eviction, recursive PCA wall splitting (``<= 0.20 m`` + inward offset),
      ``height in {0.18, 1.70}``, and ``10 Hz`` 1-to-1 velocity tracking (``v = 0`` on split wall segments).
   8. ``set_local_obstacles`` ``F_stance_td -> odom`` zero double-transform, forward corridor threat ranking,
-     ``ego_intent`` ``FootstepGoalSource`` Standby bypass, and safe mid-swing ``stop_req`` capture-stop.
+     ``set_local_trajectory`` / ``set_local_subgoal`` ``FootstepGoalSource`` Standby wakeup, watchdog timeout,
+     and safe mid-swing ``stop_req`` capture-stop.
   9. ``sim_sensors.py`` + ``g1_common.py`` + ``sim2sim.py`` physical ``ego_obs_*`` ``group=4`` raycast,
      inverted Mid-360 low-obstacle visibility, ``mj_contactForce`` collision counter, BEV PiP, and 1 kHz smoke test.
 """
@@ -51,6 +52,7 @@ from supermimic.planner import (
     G1_OMEGA_0,
     HYBRID_FALLBACK_TIERS,
     HYBRID_TIER_HOLD_STEP,
+    MODE_DS_STOP,
     MODE_LEFT_SWING,
     MODE_RIGHT_SWING,
     DCMFootstepQP,
@@ -67,9 +69,10 @@ from supermimic.planner import (
     edt_2d_np,
     encode_obstacles_local_np,
     extract_bounded_obstacle_tubes,
-    make_ego_intent_np,
     wrap_to_pi_np,
 )
+from supermimic.planner.ego_esdf import DualESDF
+from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
 from supermimic.planner.hybrid_planner import _predict_xi_td1_for_qp
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -760,16 +763,21 @@ def test_bounded_pca_wall_clustering_inward_offset_heights_and_10hz_velocity() -
 
 
 # ---------------------------------------------------------------------------
-# 5. Unit 2/3 Bridge: set_local_obstacles, Threat Ranking, ego_intent & Safe stop_req
+# 5. Unit 2/3 Bridge: set_local_obstacles, Threat Ranking, Local Trajectory & Watchdog
 # ---------------------------------------------------------------------------
 
 
 def test_set_local_obstacles_no_double_transform_and_forward_threat_ranking() -> None:
     planner = HybridFootstepPlanner.from_npz(SAMPLER_M3_NPZ, LANDABILITY_NPZ)
-    planner.set_ego_intent(make_ego_intent_np(v_x=0.55, v_y=0.0, w_z=0.0))
 
     p_td = np.array([1.35, -0.42, 0.0], dtype=np.float64)
     psi_td = 0.63
+    planner.set_local_trajectory(
+        np.array([[0.0, 0.0], [1.2, 0.0], [2.4, 0.0]], dtype=np.float64),
+        t_obs=1.0,
+        base_pos_odom=p_td[:2],
+        base_yaw_odom=psi_td,
+    )
 
     # 10 closer obstacles behind the robot (x in [-0.90, -0.45]) + 6 forward corridor threats (x in [0.75, 2.20])
     behind_tubes = [
@@ -811,7 +819,7 @@ def test_set_local_obstacles_no_double_transform_and_forward_threat_ranking() ->
         np.testing.assert_allclose(enc_row[2:4], orig_ob.vel_xy, atol=1e-5)
 
 
-def test_ego_intent_ds_startup_and_safe_mid_swing_stop_req() -> None:
+def test_local_trajectory_ds_startup_safe_stop_and_watchdog() -> None:
     dcfg = DeployConfig.load(WALK_V3_BUNDLE)
     planner = HybridFootstepPlanner.from_npz(
         SAMPLER_M3_NPZ,
@@ -826,34 +834,45 @@ def test_ego_intent_ds_startup_and_safe_mid_swing_stop_req() -> None:
     dq0 = np.zeros(29, dtype=np.float64)
     gyro0 = np.zeros(3, dtype=np.float64)
     quat0 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    traj_go = np.array([[0.0, 0.0], [1.5, 0.0], [3.0, 0.0]], dtype=np.float64)
 
-    # 1. Pure ego_intent (no SE2Path, no finite goal) wakes FootstepGoalSource out of Standby DS-stop!
-    intent_go = make_ego_intent_np(v_x=0.55, v_y=0.0, w_z=0.0)
-    sr0 = core.step(q0, dq0, gyro0, quat0, advance=True, ego_intent=intent_go, t_now=0.02)
+    # Populate estimator pose ring at t=0.0 in Standby
+    core.step(q0, dq0, gyro0, quat0, advance=False, t_now=0.0)
+    assert src.active_mode == MODE_DS_STOP
+
+    # 1. Non-terminal set_local_trajectory wakes FootstepGoalSource out of Standby DS-stop!
+    se2_go = src.set_local_trajectory(traj_go, t_obs=0.0, is_terminal=False, stop_req=False, timeout_s=2.0)
+    assert se2_go is not None
+    sr0 = core.step(q0, dq0, gyro0, quat0, advance=True, t_now=0.02)
     assert sr0.abort is None
     assert src.active_mode in (MODE_LEFT_SWING, MODE_RIGHT_SWING)
     assert sr0.done is False
 
     # Advance into mid-swing (phi ~ 0.30 <= 0.65)
     for k in range(2, 8):
-        core.step(q0, dq0, gyro0, quat0, advance=True, ego_intent=intent_go, t_now=0.02 * k)
+        core.step(q0, dq0, gyro0, quat0, advance=True, t_now=0.02 * k)
     assert 0.20 <= src.phi <= 0.50
     swing_mode_mid = src.active_mode
 
-    # 2. Send stop_req = 1.0 mid-swing (phi <= 0.65): MUST NOT cut to MODE_DS_STOP mid-air!
-    intent_stop = make_ego_intent_np(v_x=0.55, v_y=0.0, w_z=0.0, stop_req=1.0)
-    sr_stop_early = core.step(q0, dq0, gyro0, quat0, advance=True, ego_intent=intent_stop, t_now=0.18)
+    # 2. Send stop_req=True mid-swing (phi <= 0.65): MUST NOT cut to MODE_DS_STOP mid-air!
+    se2_stop = src.set_local_trajectory(traj_go, t_obs=0.14, is_terminal=False, stop_req=True, timeout_s=2.0)
+    assert se2_stop is not None
+    sr_stop_early = core.step(q0, dq0, gyro0, quat0, advance=True, t_now=0.16)
     assert src.active_mode == swing_mode_mid, "Illegally cut to MODE_DS_STOP mid-air!"
     assert src.last_plan is not None and src.last_plan.mode == swing_mode_mid
     assert float(sr_stop_early.g_step[16]) == 1.0  # stop_flag_2 == 1.0
 
-    # 3. Also verify late-swing stop_req (phi > 0.65): u_1 stays strictly locked while u_2 becomes the stop step!
+    # 3. Late-swing stop_req (phi > 0.65): u_1 stays strictly locked while u_2 becomes the stop step!
     p_L = np.array([0.0, 0.12, 0.0], dtype=np.float64)
     p_R = np.array([0.0, -0.12, 0.0], dtype=np.float64)
     planner2 = HybridFootstepPlanner.from_npz(
         SAMPLER_M3_NPZ,
         LANDABILITY_NPZ,
         cfg=HybridPlannerCfg(step_triggered_hold=True),
+    )
+    planner2.set_local_trajectory(
+        traj_go, t_obs=0.0, base_pos_odom=np.zeros(2), base_yaw_odom=0.0,
+        is_terminal=False, stop_req=False, timeout_s=2.0,
     )
     p_start = planner2.plan_step(
         MODE_LEFT_SWING,
@@ -863,11 +882,14 @@ def test_ego_intent_ds_startup_and_safe_mid_swing_stop_req() -> None:
         0.0,
         phi=0.0,
         xi_dcm=np.array([0.08, -0.04]),
-        ego_intent=intent_go,
         t_now=0.0,
         step_id=1,
     )
     u1_committed = p_start.steps[0].pos.copy()
+    planner2.set_local_trajectory(
+        traj_go, t_obs=0.32, base_pos_odom=np.array([0.05, 0.0]), base_yaw_odom=0.0,
+        is_terminal=False, stop_req=True, timeout_s=2.0,
+    )
     p_late_stop = planner2.plan_step(
         MODE_LEFT_SWING,
         p_L,
@@ -876,7 +898,6 @@ def test_ego_intent_ds_startup_and_safe_mid_swing_stop_req() -> None:
         0.0,
         phi=0.78,
         xi_dcm=np.array([0.18, -0.01]),
-        ego_intent=intent_stop,
         t_now=0.32,
         step_id=1,
     )
@@ -884,6 +905,33 @@ def test_ego_intent_ds_startup_and_safe_mid_swing_stop_req() -> None:
     np.testing.assert_allclose(p_late_stop.steps[0].pos, u1_committed, atol=1e-7)
     assert len(p_late_stop.steps) >= 2 and p_late_stop.steps[1].is_stop is True
     assert float(p_late_stop.g_step[16]) == 1.0
+
+    # 4. Watchdog: t_now > t_obs + 2.0 s without refresh auto-stops safely into MODE_DS_STOP (never mid-air cut)
+    pl_wd = HybridFootstepPlanner.from_npz(
+        SAMPLER_M3_NPZ,
+        LANDABILITY_NPZ,
+        cfg=HybridPlannerCfg(step_triggered_hold=True),
+    )
+    src_wd = FootstepGoalSource(dcfg, planner=pl_wd)
+    src_wd.require_contact_for_switch = False
+    core_wd = DeployCore(dcfg, dummy_pol, src_wd)
+    core_wd.step(q0, dq0, gyro0, quat0, advance=False, t_now=0.0)
+    assert src_wd.set_local_trajectory(traj_go, t_obs=0.0, is_terminal=False, stop_req=False, timeout_s=2.0) is not None
+    for k in range(1, 51):
+        sr_k = core_wd.step(q0, dq0, gyro0, quat0, advance=True, t_now=0.02 * k)
+        assert sr_k.abort is None
+    assert src_wd.active_mode in (MODE_LEFT_SWING, MODE_RIGHT_SWING)
+    assert not pl_wd._stop_req
+    reached_ds_wd = False
+    for k in range(51, 200):
+        sr_wd = core_wd.step(q0, dq0, gyro0, quat0, advance=True, t_now=0.02 * k)
+        assert sr_wd.abort is None
+        if k > 102:
+            assert pl_wd._stop_req is True
+        if src_wd.active_mode == MODE_DS_STOP and src_wd.stop_done:
+            reached_ds_wd = True
+            break
+    assert reached_ds_wd, "Watchdog > 2.0 s timeout failed to safely stop into MODE_DS_STOP!"
 
 
 # ---------------------------------------------------------------------------
@@ -998,9 +1046,11 @@ def test_sim2sim_ego_suite_1khz_closed_loop_smoke() -> None:
         trials=1,
         workers=1,
     )
+    assert res["mock_mapless"] is False
     assert res["survived_all"] is True
     row = res["trial_rows"][0]
     assert row["kind"] == "ego"
+    assert row["mock_mapless"] is False
     assert row["fall"] is False
     assert row["n_aborts"] == 0
     assert row["ego_actual_s_m"] > 0.60
@@ -1009,26 +1059,221 @@ def test_sim2sim_ego_suite_1khz_closed_loop_smoke() -> None:
     assert row["forward_efficiency"] > 0.25
 
 
+def test_sim2sim_m_path_4_astar_se2_path_and_cli_contract() -> None:
+    """Validate M-Path-4 A* collision-free SE2Path, rigid odom alignment, ego_omni_suite preset, and CLI/zero-ego_intent invariants."""
+    import sim2sim
+
+    repo_root = Path(__file__).resolve().parents[1]
+    src_text = (repo_root / "scripts" / "deploy" / "sim2sim.py").read_text(encoding="utf-8")
+    for legacy_sym in ("make_ego_intent_np", "set_ego_velocity_intent", "ego_intent_step"):
+        assert legacy_sym not in src_text
+
+    # 1. All 5 ego_suite scenes (short + ego_long) yield v_ref=0 collision-free SE2Paths cleared >= 0.43 m
+    for ego_long in (False, True):
+        profs = sim2sim._fs_build_ego_profiles(ego_long=ego_long)
+        for pname, p in profs.items():
+            corr = np.asarray(p["corridor_xy"], dtype=np.float64)
+            ds = np.hypot(np.diff(corr[:, 0]), np.diff(corr[:, 1]))
+            cs = np.concatenate(([0.0], np.cumsum(ds)))
+            gs = min(float(cs[-1]), float(p["target_s_m"]) + 0.30)
+            goal_xy, _ = sim2sim._fs_eval_polyline_at_s(corr, cs, gs)
+            se2 = sim2sim._fs_build_collision_free_se2_path(
+                p["ego_obstacles"], np.zeros(2), goal_xy, corr, resolution=0.20, margin=0.44
+            )
+            assert se2.v_ref.shape == (len(se2),) and np.allclose(se2.v_ref, 0.0)
+            cyls = tuple(
+                (float(ob.pos_xy[0]), float(ob.pos_xy[1]), float(ob.radius))
+                for ob in p["ego_obstacles"]
+                if not ob.is_dynamic and ob.shape == "cylinder"
+            )
+            boxes = tuple(
+                (
+                    float(ob.pos_xy[0]),
+                    float(ob.pos_xy[1]),
+                    float(ob.half_extents_xy[0]),
+                    float(ob.half_extents_xy[1]),
+                    float(ob.yaw),
+                )
+                for ob in p["ego_obstacles"]
+                if not ob.is_dynamic and ob.shape != "cylinder"
+            )
+            min_sd = float(np.min(sim2sim._fs_static_obs_sdf(se2.xy, cyls, boxes)))
+            assert min_sd >= 0.43, f"{pname} (long={ego_long}) min_sd={min_sd:.3f}m"
+            if pname == "ego_wall_box_gen":
+                max_lat = float(np.max(sim2sim._fs_dist_to_polyline(se2.xy, corr)))
+                assert max_lat < 0.90, f"ego_wall_box_gen escaped 1.8m walls: max_lat={max_lat:.3f}m"
+
+    # 2. Rigid map-to-odom alignment maps touchdown stance into odom and strips dpsi_slip
+    se2_src = sim2sim.SE2Path(
+        xy=np.array([[1.0, 2.0], [2.0, 2.0]], dtype=np.float64),
+        psi=np.array([0.0, 0.0], dtype=np.float64),
+        v_ref=np.zeros(2, dtype=np.float64),
+    )
+    aligned = sim2sim._fs_align_map_path_to_odom(
+        se2_src,
+        p_odom_td=np.array([0.5, -0.5]),
+        psi_odom_td=0.3,
+        p_st_map=np.array([1.0, 2.0]),
+        psi_st_map=0.1,
+        dpsi_slip=0.1,  # psi_map_td = 0.0 -> dpsi = 0.3
+    )
+    np.testing.assert_allclose(aligned.xy[0], [0.5, -0.5], atol=1e-9)
+    np.testing.assert_allclose(aligned.psi[0], 0.3, atol=1e-9)
+
+    # 3. Suite C preset & CLI flags
+    omni_profs, omni_rec = sim2sim.build_footstep_profiles(profiles_filter=["ego_omni_suite"])
+    assert tuple(omni_profs.keys()) == sim2sim.FOOTSTEP_EGO_OMNI_PROFILES
+    assert tuple(omni_rec) == sim2sim.FOOTSTEP_EGO_OMNI_PROFILES
+    assert omni_profs["ego_inplace_turn"]["target_s_m"] == 0.0
+
+    help_proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "deploy" / "sim2sim.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "--mock-mapless" in help_proc.stdout
+    assert "--footstep-ego-omni-suite" in help_proc.stdout
+
+
+def test_sim2sim_ego_suite_b_mock_mapless_1khz_smoke() -> None:
+    """Suite B closed-loop 1 kHz smoke: mock_mapless=True on ego_slalom_pillars using local odom ring alignment."""
+    import sim2sim
+
+    res = sim2sim.footstep_gate(
+        "footstep_walk_v3_60k",
+        profiles_filter=["ego_slalom_pillars"],
+        path_duration_s=3.5,
+        ego_sensor="both",
+        event_hold=True,
+        planner="hybrid",
+        dorsal_imu=True,
+        mock_mapless=True,
+        trials=1,
+        workers=1,
+    )
+    assert res["mock_mapless"] is True
+    assert res["survived_all"] is True
+    row = res["trial_rows"][0]
+    assert row["kind"] == "ego"
+    assert row["mock_mapless"] is True
+    assert row["fall"] is False
+    assert row["n_aborts"] == 0
+    assert row["physical_collision_events"] == 0
+    assert row["ego_actual_s_m"] > 0.40
+
+
+def test_sim2sim_ego_suite_c_omni_1khz_smoke() -> None:
+    """Suite C closed-loop 1 kHz smokes on ego_inplace_turn and ego_backward_escape."""
+    import sim2sim
+
+    res = sim2sim.footstep_gate(
+        "footstep_walk_v3_60k",
+        profiles_filter=["ego_inplace_turn", "ego_backward_escape"],
+        path_duration_s=4.0,
+        ego_sensor="both",
+        event_hold=True,
+        planner="astar",
+        dorsal_imu=True,
+        trials=1,
+        workers=1,
+    )
+    assert res["survived_all"] is True
+    by_prof = {r["profile"]: r for r in res["trial_rows"]}
+
+    r_turn = by_prof["ego_inplace_turn"]
+    assert r_turn["fall"] is False
+    assert r_turn["n_aborts"] == 0
+    assert r_turn["physical_collision_events"] == 0
+    assert r_turn["omni_suite"] is True
+    assert r_turn["ego_progress_frac"] > 0.40
+    assert r_turn["forward_efficiency"] is None
+
+    r_bwd = by_prof["ego_backward_escape"]
+    assert r_bwd["fall"] is False
+    assert r_bwd["n_aborts"] == 0
+    assert r_bwd["physical_collision_events"] == 0
+    assert r_bwd["omni_suite"] is True
+    assert r_bwd["ego_actual_s_m"] > 0.25
+    assert r_bwd["final_xy"][0] < -0.20
+
+
 def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown() -> None:
-    """Regression suite for turning virtual-path U-turn prevention, real raycast dynamic tracking, crossing tracks, LOCAL_GOAL convergence, and 50 Hz intrusion cooldown."""
+    """Regression suite for stationary-turn exemption, DualESDF QP gate, path_jump trigger, raycast tracking, subgoal convergence, and cooldown."""
     import sim2sim as s2s
 
-    from supermimic.planner import MODE_DS_STOP, world_to_local_pose_np
+    from supermimic.planner import world_to_local_pose_np
     from supermimic.planner.ego_grid import ClusterSegment
 
-    # 1. VEL_HEADING virtual path with large w_z = +0.60 rad/s MUST cap turn <= pi/3 (zero backward U-turn!)
-    planner = HybridFootstepPlanner.from_npz(
-        SAMPLER_M3_NPZ,
-        LANDABILITY_NPZ,
-        cfg=HybridPlannerCfg(step_triggered_hold=True),
-    )
-    planner.set_ego_intent(make_ego_intent_np(v_x=0.55, v_y=0.0, w_z=0.60))
+    # 1. Stationary in-place turn nonprogress exemption, QP DualESDF active gate, and _check_path_jump_trigger
+    class _PivotTeacher:
+        obs_dim = 40
+        preferred_mode = 0
+
+        def forward_raw(self, *inputs):
+            grid = inputs[0]
+            raw = np.zeros((*grid.shape[:-3], 166), dtype=np.float32)
+            # Negative dx (-0.05) pivot step so translational dot(u_fwd, pair_midpoint - mid_xy) < -0.025
+            raw[..., 3:75] = np.tile(physical_to_pretanh_np(np.array([-0.05, 0.24, 0.22, 0.42])), 18)
+            raw[..., 147:165] = -10.0
+            raw[..., 0] = 5.0
+            raw[..., -1] = 1.0
+            return raw, inputs[-1]
+
     p_L = np.array([0.0, 0.12, 0.0], dtype=np.float64)
     p_R = np.array([0.0, -0.12, 0.0], dtype=np.float64)
-    vpath, is_cruise, is_stop, _, _ = planner._synthesize_ego_virtual_path(np.zeros(2), p_R, 0.0)
-    assert vpath is not None and is_cruise and not is_stop
-    assert float(vpath.xy[-1, 0]) > 1.20, f"Virtual path curled backward into U-turn: end_xy={vpath.xy[-1]}"
-    assert abs(float(vpath.psi[-1])) <= math.pi / 3.0 + 1e-6
+    pl_turn = HybridFootstepPlanner(teacher=_PivotTeacher(), cfg=HybridPlannerCfg(step_triggered_hold=True))
+    se2_clip = pl_turn.set_local_subgoal(
+        np.array([6.0, 0.0]), t_obs=0.0, base_pos_odom=np.zeros(2), base_yaw_odom=0.0
+    )
+    assert se2_clip is not None and float(np.linalg.norm(se2_clip.xy[-1])) <= 4.0 + 1e-6
+
+    se2_turn = pl_turn.set_local_subgoal(
+        np.array([0.0, 0.0]), yaw=1.4, t_obs=0.0, base_pos_odom=np.zeros(2), base_yaw_odom=0.0
+    )
+    assert se2_turn is not None and se2_turn.is_stationary and se2_turn.total_length > 1e-4
+    out_turn = pl_turn.plan_step(
+        MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=np.array([0.0, -0.06]), t_now=0.0, step_id=1
+    )
+    assert pl_turn.teacher_trace[-1]["nonprogress_modes"] == []
+    assert out_turn.mode == MODE_LEFT_SWING
+
+    # Verify QP DualESDF is active when teacher is set alongside SE2Path (zero ego_intent dependency)
+    pl_esdf = HybridFootstepPlanner(teacher=_PivotTeacher(), cfg=HybridPlannerCfg(step_triggered_hold=True))
+    pl_esdf.set_path(_make_straight_path(length_m=3.0))
+    occ_esdf = DualESDF(np.full((64, 64), -0.5), np.full((64, 64), -0.5))
+    pl_esdf.set_teacher_perception(np.zeros((4, 64, 64), dtype=np.float32), occ_esdf)
+    ref_fwd = [
+        FootstepTarget(FOOT_LEFT, np.array([0.22, 0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
+        FootstepTarget(FOOT_RIGHT, np.array([0.44, -0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
+        FootstepTarget(FOOT_LEFT, np.array([0.66, 0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
+        FootstepTarget(FOOT_RIGHT, np.array([0.88, -0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
+    ]
+    _, qp_esdf_ok, _ = pl_esdf._solve_qp_with_cop_retry(
+        FOOT_RIGHT, p_R, 0.0, np.array([0.04, -0.04]), ref_fwd,
+        t_now=0.0, phi_c=0.0, locked_step1=None, p_sw_cur=p_L, t_cur_step=0.42, is_u1_locked=False,
+    )
+    assert not qp_esdf_ok, "QP must enforce DualESDF when teacher is active on SE2Path!"
+
+    # Verify Trigger #3 _check_path_jump_trigger fires on lateral shift > 0.35 m or yaw jump > 25 deg
+    pl_jmp = HybridFootstepPlanner.from_npz(
+        SAMPLER_M3_NPZ, LANDABILITY_NPZ, cfg=HybridPlannerCfg(step_triggered_hold=True, replan_period_s=0.08)
+    )
+    pl_jmp.set_local_trajectory(
+        np.array([[0.0, 0.0], [1.5, 0.0], [3.0, 0.0]]), t_obs=0.0, base_pos_odom=np.zeros(2), base_yaw_odom=0.0
+    )
+    j0 = pl_jmp.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=np.array([0.06, -0.02]), t_now=0.0, step_id=1)
+    assert j0.diagnostics.replanned is True
+    pl_jmp.set_local_trajectory(
+        np.array([[0.0, 0.50], [1.5, 0.50], [3.0, 0.50]]), t_obs=0.08, base_pos_odom=np.zeros(2), base_yaw_odom=0.0
+    )
+    ref_jmp = pl_jmp._build_local_ref_path(p_R, 0.0, 0.0, False, np.zeros(2), 0.0)
+    assert pl_jmp._check_path_jump_trigger(ref_jmp, False) is True
+    xi_j1 = pl_jmp.evaluate_expected_dcm_world(p_R, 0.0, phi=0.20)
+    assert xi_j1 is not None
+    j1 = pl_jmp.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.20, xi_dcm=xi_j1, t_now=0.08, step_id=1)
+    assert j1.diagnostics.replanned is True
 
     # 2. Real MuJoCo dual-sensor raycast on moving cylinder (NO private _l_body.fill(0) hack!)
     obs_dyn = s2s._fs_build_ego_profiles()["ego_dynamic_crowd"]["ego_obstacles"]
@@ -1103,11 +1348,13 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     xi_g = np.array([0.04, -0.04], dtype=np.float64)
     reached_ds = False
     for step_i in range(1, 14):
-        ps_g = cur_R if mode_g == MODE_LEFT_SWING else cur_L
-        g_loc, g_yaw = world_to_local_pose_np(np.array([1.20, 0.0, 0.0]), 0.0, ps_g, 0.0)
-        intent_lg = make_ego_intent_np(mode="local_goal", local_goal_xy=g_loc[:2], local_goal_yaw=g_yaw)
+        mid_g = 0.5 * (cur_L[:2] + cur_R[:2])
+        g_loc, g_yaw = world_to_local_pose_np(np.array([1.20, 0.0, 0.0]), 0.0, np.array([mid_g[0], mid_g[1], 0.0]), 0.0)
+        pl_goal.set_local_subgoal(
+            g_loc[:2], yaw=g_yaw, t_obs=0.4 * step_i, base_pos_odom=mid_g, base_yaw_odom=0.0, stop_on_arrival=True
+        )
         out_g = pl_goal.plan_step(
-            mode_g, cur_L, 0.0, cur_R, 0.0, phi=0.0, xi_dcm=xi_g, ego_intent=intent_lg, t_now=0.4 * step_i, step_id=step_i
+            mode_g, cur_L, 0.0, cur_R, 0.0, phi=0.0, xi_dcm=xi_g, t_now=0.4 * step_i, step_id=step_i
         )
         if out_g.mode == MODE_DS_STOP:
             reached_ds = True
@@ -1119,7 +1366,7 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
         else:
             cur_R = out_g.steps[0].pos.copy()
             mode_g = MODE_LEFT_SWING
-    assert reached_ds, "LOCAL_GOAL mode failed to converge to MODE_DS_STOP!"
+    assert reached_ds, "set_local_subgoal failed to converge to MODE_DS_STOP!"
 
     # 5. Non-worsening negative committed_clr MUST hold within < 0.08 s cooldown (no 50 Hz thrash)
     pl_cd = HybridFootstepPlanner.from_npz(

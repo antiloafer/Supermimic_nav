@@ -585,14 +585,13 @@ def _aggregate_rollout_report_ddp(
 
     import torch.distributed as dist
 
-    from supermimic.envs.ego_clutter_generator import LAYOUTS
+    from supermimic.envs.ego_clutter_generator import ALL_LAYOUTS
     from supermimic.training.distributed import reduce_tensor
 
     local_decisions = float(report.get("total_decisions", 0))
     local_within = float(report.get("within_step_decision_frac", 0.0)) * local_decisions
 
     mean_keys = (
-        "speed_target_mean",
         "density_target_mean",
         "mean_touchdowns",
         "mean_decisions",
@@ -606,7 +605,7 @@ def _aggregate_rollout_report_ddp(
     reward_comp = report.get("reward_components", {})
     comp_keys = sorted(reward_comp.keys())
     layout_counts_in = report.get("layout_counts", {})
-    layout_keys = tuple(LAYOUTS)
+    layout_keys = tuple(ALL_LAYOUTS)
 
     sum_vals: list[float] = [
         float(report.get("total_touchdowns", 0)),
@@ -674,7 +673,6 @@ def _aggregate_rollout_report_ddp(
         "local_batch": int(local_batch),
         "steps_target": int(report.get("steps_target", 0)),
         "curriculum_progress": float(report.get("curriculum_progress", 0.0)),
-        "speed_target_mean": reduced_means["speed_target_mean"],
         "density_target_mean": reduced_means["density_target_mean"],
         "layout_counts": reduced_layouts,
         "total_touchdowns": global_td,
@@ -763,13 +761,9 @@ def run_rl(args: argparse.Namespace) -> None:
         layout_workers = min(16, max(4, (os.cpu_count() or 8) // (2 * world)))
         layout_workers = max(1, min(layout_workers, local_batch))
 
-        speed_range_start = (float(args.speed_start_min), float(args.speed_start_max))
-        speed_range_end = (float(args.speed_end_min), float(args.speed_end_max))
         density_range_start = (float(args.density_start_min), float(args.density_start_max))
         density_range_end = (float(args.density_end_min), float(args.density_end_max))
         curriculum_cfg: dict[str, Any] = {
-            "speed_range_start": [speed_range_start[0], speed_range_start[1]],
-            "speed_range_end": [speed_range_end[0], speed_range_end[1]],
             "density_range_start": [density_range_start[0], density_range_start[1]],
             "density_range_end": [density_range_end[0], density_range_end[1]],
             "warmup_frac": float(args.curriculum_warmup_frac),
@@ -782,7 +776,7 @@ def run_rl(args: argparse.Namespace) -> None:
                 float(args.curriculum_warmup_frac) > 0.0
                 or float(args.curriculum_ramp_frac) > 0.0
             )
-            and (speed_range_start != speed_range_end or density_range_start != density_range_end)
+            and density_range_start != density_range_end
         )
 
         if is_main:
@@ -791,8 +785,6 @@ def run_rl(args: argparse.Namespace) -> None:
                 f"[rl] world_size={world} global_batch={global_batch} "
                 f"local_batch={local_batch} device={device} "
                 f"layout_workers={layout_workers}/rank "
-                f"speed=({speed_range_start[0]:.2f}..{speed_range_start[1]:.2f}->"
-                f"{speed_range_end[0]:.2f}..{speed_range_end[1]:.2f}) "
                 f"density=({density_range_start[0]:.2f}..{density_range_start[1]:.2f}->"
                 f"{density_range_end[0]:.2f}..{density_range_end[1]:.2f}) "
                 f"warmup={args.curriculum_warmup_frac:.2f} ramp={args.curriculum_ramp_frac:.2f} "
@@ -912,10 +904,8 @@ def run_rl(args: argparse.Namespace) -> None:
                 float(args.curriculum_warmup_frac),
                 float(args.curriculum_ramp_frac),
             )
-            _, _, d_range = interpolate_curriculum_ranges(
+            _, d_range = interpolate_curriculum_ranges(
                 prog,
-                speed_range_start=speed_range_start,
-                speed_range_end=speed_range_end,
                 density_range_start=density_range_start,
                 density_range_end=density_range_end,
             )
@@ -1025,10 +1015,8 @@ def run_rl(args: argparse.Namespace) -> None:
                 float(args.curriculum_warmup_frac),
                 float(args.curriculum_ramp_frac),
             )
-            _, cur_speed_range, cur_density_range = interpolate_curriculum_ranges(
+            _, cur_density_range = interpolate_curriculum_ranges(
                 cur_prog,
-                speed_range_start=speed_range_start,
-                speed_range_end=speed_range_end,
                 density_range_start=density_range_start,
                 density_range_end=density_range_end,
             )
@@ -1057,8 +1045,6 @@ def run_rl(args: argparse.Namespace) -> None:
                 sync_debug=bool(args.sync_debug),
                 checkpoint_config=args.deploy_config,
                 curriculum_progress=cur_prog,
-                speed_range_start=speed_range_start,
-                speed_range_end=speed_range_end,
                 density_range_start=density_range_start,
                 density_range_end=density_range_end,
                 layout_prefetch=prefetcher,
@@ -1246,7 +1232,6 @@ def run_rl(args: argparse.Namespace) -> None:
                 "curriculum": {
                     **curriculum_cfg,
                     "progress": float(cur_prog),
-                    "speed_range": [float(cur_speed_range[0]), float(cur_speed_range[1])],
                     "density_range": [float(cur_density_range[0]), float(cur_density_range[1])],
                 },
                 **report,
@@ -1269,7 +1254,6 @@ def run_rl(args: argparse.Namespace) -> None:
                         "env_steps_per_s",
                         "global_env_steps_per_s",
                         "curriculum_progress",
-                        "speed_target_mean",
                         "density_target_mean",
                     ):
                         if key in report:
@@ -1293,8 +1277,7 @@ def run_rl(args: argparse.Namespace) -> None:
                     f"w_kl={cur_w_kl_bc:.3f} "
                     f"akl={update_report.get('approx_kl', 0.0):.4f} "
                     f"vloss={update_report.get('value_loss', 0.0):.3f} "
-                    f"cur={cur_prog:.2f}(v={report.get('speed_target_mean', 0.0):.2f} "
-                    f"d={report.get('density_target_mean', 0.0):.2f}) "
+                    f"cur={cur_prog:.2f}(d={report.get('density_target_mean', 0.0):.2f}) "
                     f"lr={lr_actor_cur:.2e} "
                     f"dt={update_s:.2f}s (roll={rollout_s:.2f}s ppo={ppo_s:.2f}s "
                     f"sps={report.get('global_env_steps_per_s', 0.0):.0f})"
@@ -1490,8 +1473,6 @@ def build_parser() -> argparse.ArgumentParser:
     demos.add_argument("--obs-dim", type=int, choices=(34, 40), default=40)
     demos.add_argument("--min-steps", type=int, choices=range(8, 17), default=8)
     demos.add_argument("--max-steps", type=int, choices=range(8, 17), default=16)
-    demos.add_argument("--speed-min", type=float, default=0.38)
-    demos.add_argument("--speed-max", type=float, default=0.68)
     demos.add_argument("--workers", type=int, default=min(32, os.cpu_count() or 1))
 
     bc = commands.add_parser("bc", parents=[common])
@@ -1530,10 +1511,6 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--w-clearance", type=float, default=1.5)
     rl.add_argument("--save-every", type=int, default=25)
     rl.add_argument("--ema-alpha", type=float, default=0.2)
-    rl.add_argument("--speed-start-min", type=float, default=0.40)
-    rl.add_argument("--speed-start-max", type=float, default=0.56)
-    rl.add_argument("--speed-end-min", type=float, default=0.52)
-    rl.add_argument("--speed-end-max", type=float, default=0.68)
     rl.add_argument("--density-start-min", type=float, default=0.08)
     rl.add_argument("--density-start-max", type=float, default=0.30)
     rl.add_argument("--density-end-min", type=float, default=0.15)
@@ -1595,19 +1572,6 @@ def main(argv: list[str] | None = None) -> None:
     ):
         parser.error("--xi-dropout-prob must be in [0, 1]")
     for lo_name, hi_name in (
-        ("speed_min", "speed_max"),
-        ("speed_start_min", "speed_start_max"),
-        ("speed_end_min", "speed_end_max"),
-    ):
-        if hasattr(args, lo_name) and hasattr(args, hi_name):
-            lo = getattr(args, lo_name)
-            hi = getattr(args, hi_name)
-            if not math.isfinite(lo) or not math.isfinite(hi) or lo <= 0.0 or lo > hi:
-                parser.error(
-                    f"--{lo_name.replace('_', '-')} and --{hi_name.replace('_', '-')} "
-                    "must be finite, positive, and satisfy min <= max"
-                )
-    for lo_name, hi_name in (
         ("density_start_min", "density_start_max"),
         ("density_end_min", "density_end_max"),
     ):
@@ -1634,9 +1598,10 @@ def main(argv: list[str] | None = None) -> None:
     if args.stage == "collect":
         from supermimic.training.ego_imitation import collect_demonstrations
 
+        if args.sequences < 4:
+            parser.error("--sequences must be >= 4")
         if args.min_steps > args.max_steps:
             parser.error("--min-steps must be no greater than --max-steps")
-        speed_range = (float(args.speed_min), float(args.speed_max))
         t_start = time.perf_counter()
         data = collect_demonstrations(
             args.seed,
@@ -1646,7 +1611,6 @@ def main(argv: list[str] | None = None) -> None:
             min_steps=args.min_steps,
             max_steps=args.max_steps,
             workers=args.workers,
-            speed_range=speed_range,
         )
         elapsed_s = float(time.perf_counter() - t_start)
         np.savez_compressed(args.out / "demonstrations.npz", **data)
@@ -1654,7 +1618,6 @@ def main(argv: list[str] | None = None) -> None:
             "args": vars(args),
             "sequences": int(args.sequences),
             "workers": int(args.workers),
-            "speed_range": [speed_range[0], speed_range[1]],
             "elapsed_s": elapsed_s,
             "decisions": int(data["mask"].sum()),
             "events": int(data["event"].sum()),
@@ -1667,7 +1630,6 @@ def main(argv: list[str] | None = None) -> None:
                     "stage": "collect",
                     "sequences": int(args.sequences),
                     "workers": int(args.workers),
-                    "speed_range": summary["speed_range"],
                     "decisions": summary["decisions"],
                     "events": summary["events"],
                     "elapsed_s": elapsed_s,
