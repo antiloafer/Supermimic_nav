@@ -24,6 +24,7 @@ Key contracts:
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -48,6 +49,21 @@ EGO_GRID_Y_MIN: float = -2.24
 EGO_GRID_Y_MAX: float = EGO_GRID_Y_MIN + EGO_GRID_NY * EGO_GRID_RES_M  # +2.24 m
 
 _LOG_ODDS_OCC_THRESH: float = float(math.log(3.0))  # tanh(L/2) > 0.5 <=> L > ln(3) ~ 1.0986123
+_AZ_MID360_N: int = 72
+_AZ_MID360_INV_SECTOR = np.float32(_AZ_MID360_N / (2.0 * math.pi))
+_AZ_D435_N: int = 144
+_AZ_D435_INV_SECTOR = np.float32(_AZ_D435_N / (2.0 * math.pi))
+_AZ_MAX_N: int = max(_AZ_MID360_N, _AZ_D435_N)
+_F32_PI = np.float32(math.pi)
+_F32_INF = np.float32(np.inf)
+_F32_ZERO = np.float32(0.0)
+_F32_ONE = np.float32(1.0)
+_F32_D_MIN_STEP = np.float32(0.065)
+_F32_D_MIN_STEP_SQ = np.float32(0.065 * 0.065)
+_F32_RAY_MIN_XY = np.float32(0.10)
+_F32_HIT_MARGIN = np.float32(0.06)
+_F32_MAX_CLEAR_D = np.float32(3.75)
+_F32_EPS = np.float32(1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +71,22 @@ _LOG_ODDS_OCC_THRESH: float = float(math.log(3.0))  # tanh(L/2) > 0.5 <=> L > ln
 # ---------------------------------------------------------------------------
 
 _EDT_D2_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_EDT_I16_CACHE: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+_EDT_RES_SQRT_LUT: dict[float, np.ndarray] = {}
+_EDT_I16_MAX_DIM: int = 90
+_EDT_SQRT_LUT: np.ndarray = np.sqrt(
+    np.arange(_EDT_I16_MAX_DIM * _EDT_I16_MAX_DIM * 2 + 1, dtype=np.float32),
+    dtype=np.float32,
+)
+_EDT_TLS = threading.local()
+
+
+def _get_res_sqrt_lut(res_use: float) -> np.ndarray:
+    lut = _EDT_RES_SQRT_LUT.get(res_use)
+    if lut is None:
+        lut = (_EDT_SQRT_LUT * np.float32(res_use)).astype(np.float32, copy=False)
+        _EDT_RES_SQRT_LUT[res_use] = lut
+    return lut
 
 
 def _get_edt_tables(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -65,6 +97,32 @@ def _get_edt_tables(n: int) -> tuple[np.ndarray, np.ndarray]:
     d2 = ((idx[:, None] - idx[None, :]) ** 2).astype(np.float32)
     _EDT_D2_CACHE[n] = (idx, d2)
     return idx, d2
+
+
+def _get_edt_tables_i16(n: int) -> tuple[np.ndarray, np.ndarray]:
+    cached = _EDT_I16_CACHE.get(n)
+    if cached is not None:
+        return cached
+    idx = np.arange(n, dtype=np.int16)
+    d2 = ((idx[:, None].astype(np.int32) - idx[None, :].astype(np.int32)) ** 2).astype(np.int16)
+    _EDT_I16_CACHE[n] = (idx, d2)
+    return idx, d2
+
+
+def _get_edt_i16_bufs(n0: int, n1: int) -> tuple[np.ndarray, np.ndarray]:
+    cache = getattr(_EDT_TLS, "i16_bufs", None)
+    if cache is None:
+        cache = {}
+        _EDT_TLS.i16_bufs = cache
+    key = (n0, n1)
+    pair = cache.get(key)
+    if pair is None:
+        pair = (
+            np.empty((32, n0, n1), dtype=np.int16),
+            np.empty((n0, n1), dtype=np.int16),
+        )
+        cache[key] = pair
+    return pair
 
 
 def _pass1_1d_binary_sq(target_mask: np.ndarray, idx_x: np.ndarray) -> np.ndarray:
@@ -80,6 +138,20 @@ def _pass1_1d_binary_sq(target_mask: np.ndarray, idx_x: np.ndarray) -> np.ndarra
     return d * d
 
 
+def _pass1_1d_binary_sq_i16(target_mask: np.ndarray, idx_a: np.ndarray) -> np.ndarray:
+    """Exact 1D squared distance along axis 0 returning ``(K, N)`` int16 (for ``N <= 90``)."""
+    n = int(idx_a.shape[0])
+    neg_inf = np.int16(-2 * n - 4)
+    pos_inf = np.int16(3 * n + 4)
+    pos = np.where(target_mask, idx_a[:, None], neg_inf)
+    left = np.maximum.accumulate(pos, axis=0)
+    pos_r = np.where(target_mask[::-1, :], idx_a[::-1, None], pos_inf)
+    right = np.minimum.accumulate(pos_r, axis=0)[::-1, :]
+    d = np.minimum(idx_a[:, None] - left, right - idx_a[:, None])
+    d *= d
+    return np.ascontiguousarray(d.T)
+
+
 def _pass2_parabolic_min(g_pass1: np.ndarray, d2_y: np.ndarray, act_cols: np.ndarray) -> np.ndarray:
     """Exact 2nd-pass 1D parabolic lower-envelope minimization ``min_{y'} (g[x, y'] + (y - y')^2)``."""
     k_cols = int(act_cols.size)
@@ -93,6 +165,29 @@ def _pass2_parabolic_min(g_pass1: np.ndarray, d2_y: np.ndarray, act_cols: np.nda
     return d2
 
 
+def _pass2_parabolic_min_i16(
+    g_kn: np.ndarray,
+    d2_tbl: np.ndarray,
+    act_k: np.ndarray,
+) -> np.ndarray:
+    """Exact int16 SIMD 2nd-pass parabolic lower-envelope min returning ``(N0, N1)`` int16."""
+    k = int(act_k.size)
+    n0 = int(g_kn.shape[1])
+    n1 = int(d2_tbl.shape[1])
+    buf, out = _get_edt_i16_bufs(n0, n1)
+    dy_k = d2_tbl[act_k, :]
+    chunk = 32
+    c0 = min(chunk, k)
+    np.add(g_kn[:c0, :, None], dy_k[:c0, None, :], out=buf[:c0])
+    buf[:c0].min(axis=0, out=out)
+    for s in range(c0, k, chunk):
+        e = min(s + chunk, k)
+        m = e - s
+        np.add(g_kn[s:e, :, None], dy_k[s:e, None, :], out=buf[:m])
+        np.minimum(out, buf[:m].min(axis=0), out=out)
+    return out
+
+
 def edt_2d_np(free_mask: np.ndarray, sampling: float = 1.0) -> np.ndarray:
     """Exact pure-NumPy 2-pass 1D parabolic Euclidean Distance Transform (Felzenszwalb-Huttenlocher).
 
@@ -104,35 +199,151 @@ def edt_2d_np(free_mask: np.ndarray, sampling: float = 1.0) -> np.ndarray:
         raise ValueError(f"Expected 2D boolean mask, got shape {free.shape}.")
     nx, ny = free.shape
     target = ~free
-    if not bool(np.any(target)):
+    if not bool(target.any()):
         return np.full((nx, ny), np.inf, dtype=np.float32)
-    if bool(np.all(target)):
+    if bool(target.all()):
         return np.zeros((nx, ny), dtype=np.float32)
-
-    idx_x, _ = _get_edt_tables(nx)
-    _, d2_y = _get_edt_tables(ny)
 
     # Exact 4-boundary theorem: any target cell whose in-bounds 4-neighbors are all target
     # can never be the unique closest target cell to any free cell.
-    up_t = np.ones_like(target)
-    up_t[1:, :] = target[:-1, :]
-    dn_t = np.ones_like(target)
-    dn_t[:-1, :] = target[1:, :]
-    lf_t = np.ones_like(target)
-    lf_t[:, 1:] = target[:, :-1]
-    rt_t = np.ones_like(target)
-    rt_t[:, :-1] = target[:, 1:]
-    bnd_target = target & ~(up_t & dn_t & lf_t & rt_t)
+    deep_t = target.copy()
+    deep_t[1:, :] &= target[:-1, :]
+    deep_t[:-1, :] &= target[1:, :]
+    deep_t[:, 1:] &= target[:, :-1]
+    deep_t[:, :-1] &= target[:, 1:]
+    bnd_target = target & (~deep_t)
 
-    act_cols = np.flatnonzero(np.any(bnd_target, axis=0))
+    if nx <= _EDT_I16_MAX_DIM and ny <= _EDT_I16_MAX_DIM:
+        idx_x16, d2_x16 = _get_edt_tables_i16(nx)
+        idx_y16, d2_y16 = _get_edt_tables_i16(ny)
+        act_cols = np.flatnonzero(bnd_target.any(axis=0))
+        act_rows = np.flatnonzero(bnd_target.any(axis=1))
+        if act_rows.size < act_cols.size:
+            g_kn = _pass1_1d_binary_sq_i16(bnd_target[act_rows, :].T, idx_y16)
+            d2 = _pass2_parabolic_min_i16(g_kn, d2_x16, act_rows).T
+        else:
+            g_kn = _pass1_1d_binary_sq_i16(bnd_target[:, act_cols], idx_x16)
+            d2 = _pass2_parabolic_min_i16(g_kn, d2_y16, act_cols)
+        out = _EDT_SQRT_LUT[d2]
+        if sampling != 1.0:
+            out = out * np.float32(sampling)
+        else:
+            out = out.copy()
+        out[target] = _F32_ZERO
+        return out
+
+    idx_x, _ = _get_edt_tables(nx)
+    _, d2_y = _get_edt_tables(ny)
+    act_cols = np.flatnonzero(bnd_target.any(axis=0))
     g_pass1 = _pass1_1d_binary_sq(bnd_target[:, act_cols], idx_x)  # (nx, K_cols)
     d2 = _pass2_parabolic_min(g_pass1, d2_y, act_cols)
 
     out = np.sqrt(d2, dtype=np.float32)
     if sampling != 1.0:
         out *= np.float32(sampling)
-    out[target] = np.float32(0.0)
+    out[target] = _F32_ZERO
     return out
+
+
+def _edt_ext_sq_i16(
+    occ: np.ndarray,
+    *,
+    compute_interior: bool = True,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Compute exact int16 exterior squared EDT for non-empty, non-full ``occ`` (``nx, ny <= 90``).
+
+    Note: returned ``d2_ext`` may alias the thread-local output buffer; copy before another call.
+    """
+    nx, ny = occ.shape
+    idx_x16, d2_x16 = _get_edt_tables_i16(nx)
+    idx_y16, d2_y16 = _get_edt_tables_i16(ny)
+    if compute_interior:
+        deep_occ = occ.copy()
+        deep_occ[1:, :] &= occ[:-1, :]
+        deep_occ[:-1, :] &= occ[1:, :]
+        deep_occ[:, 1:] &= occ[:, :-1]
+        deep_occ[:, :-1] &= occ[:, 1:]
+        bnd_occ = occ & (~deep_occ)
+        src = bnd_occ
+    else:
+        deep_occ = None
+        bnd_occ = None
+        src = occ
+
+    act_cols = np.flatnonzero(src.any(axis=0))
+    act_rows = np.flatnonzero(src.any(axis=1))
+    if act_rows.size < act_cols.size:
+        g_kn = _pass1_1d_binary_sq_i16(src[act_rows, :].T, idx_y16)
+        d2_ext = _pass2_parabolic_min_i16(g_kn, d2_x16, act_rows).T
+    else:
+        g_kn = _pass1_1d_binary_sq_i16(src[:, act_cols], idx_x16)
+        d2_ext = _pass2_parabolic_min_i16(g_kn, d2_y16, act_cols)
+    return d2_ext, bnd_occ, deep_occ
+
+
+def _finish_esdf_i16(
+    d2_ext: np.ndarray,
+    occ: np.ndarray,
+    res_use: float,
+    *,
+    bnd_occ: np.ndarray | None = None,
+    deep_occ: np.ndarray | None = None,
+) -> np.ndarray:
+    """Assemble exact metric float32 ESDF from exterior int16 ``d2_ext`` and occupancy mask."""
+    nx, ny = occ.shape
+    res_lut = _get_res_sqrt_lut(res_use)
+    esdf = res_lut[d2_ext]
+    if bnd_occ is None or deep_occ is None:
+        deep_occ = occ.copy()
+        deep_occ[1:, :] &= occ[:-1, :]
+        deep_occ[:-1, :] &= occ[1:, :]
+        deep_occ[:, 1:] &= occ[:, :-1]
+        deep_occ[:, :-1] &= occ[:, 1:]
+        bnd_occ = occ & (~deep_occ)
+    esdf[bnd_occ] = -res_lut[1]
+    if bool(deep_occ.any()):
+        # Exact d^2 = 2 shortcut: all 4-neighbors occupied, >= 1 diagonal 8-neighbor free.
+        deep2 = deep_occ.copy()
+        deep2[1:, 1:] &= occ[:-1, :-1]
+        deep2[1:, :-1] &= occ[:-1, 1:]
+        deep2[:-1, 1:] &= occ[1:, :-1]
+        deep2[:-1, :-1] &= occ[1:, 1:]
+        d2_is_2 = deep_occ & (~deep2)
+        if bool(d2_is_2.any()):
+            esdf[d2_is_2] = -res_lut[2]
+        if bool(deep2.any()):
+            # Exact d^2 = 4 shortcut: all 8-neighbors occupied (d^2 >= 4 since 3 != a^2 + b^2),
+            # >= 1 axial distance-2 neighbor free.
+            deep3 = deep2.copy()
+            if nx > 2:
+                deep3[2:, :] &= occ[:-2, :]
+                deep3[:-2, :] &= occ[2:, :]
+            if ny > 2:
+                deep3[:, 2:] &= occ[:, :-2]
+                deep3[:, :-2] &= occ[:, 2:]
+            d2_is_4 = deep2 & (~deep3)
+            if bool(d2_is_4.any()):
+                esdf[d2_is_4] = -res_lut[4]
+            if bool(deep3.any()):
+                idx_x16, d2_x16 = _get_edt_tables_i16(nx)
+                idx_y16, d2_y16 = _get_edt_tables_i16(ny)
+                dx, dy = np.nonzero(deep3)
+                adj_occ = np.zeros_like(occ)
+                adj_occ[1:, :] |= occ[:-1, :]
+                adj_occ[:-1, :] |= occ[1:, :]
+                adj_occ[:, 1:] |= occ[:, :-1]
+                adj_occ[:, :-1] |= occ[:, 1:]
+                bnd_free = (~occ) & adj_occ
+                fc = np.flatnonzero(bnd_free.any(axis=0))
+                fr = np.flatnonzero(bnd_free.any(axis=1))
+                if fr.size < fc.size:
+                    g_in = _pass1_1d_binary_sq_i16(bnd_free[fr, :].T, idx_y16)
+                    d2_deep = (g_in[:, dy] + d2_x16[fr][:, dx]).min(axis=0)
+                else:
+                    g_in = _pass1_1d_binary_sq_i16(bnd_free[:, fc], idx_x16)
+                    d2_deep = (g_in[:, dx] + d2_y16[fc][:, dy]).min(axis=0)
+                esdf[dx, dy] = -res_lut[d2_deep]
+    return esdf
 
 
 def compute_esdf_2d_np(
@@ -152,43 +363,38 @@ def compute_esdf_2d_np(
     """
     occ = np.asarray(occ_mask, dtype=bool)
     if vis_conf is not None:
-        occ = occ & (np.asarray(vis_conf, dtype=np.float32) > np.float32(0.0))
+        occ = occ & (np.asarray(vis_conf, dtype=np.float32) > _F32_ZERO)
     res_use = float(resolution) if res_m is None else float(res_m)
     nx, ny = occ.shape
-    if not bool(np.any(occ)):
+    if not bool(occ.any()):
         return np.full((nx, ny), float(empty_val), dtype=np.float32)
-    if bool(np.all(occ)):
+    if bool(occ.all()):
         return np.full((nx, ny), float(full_val), dtype=np.float32)
+
+    if nx <= _EDT_I16_MAX_DIM and ny <= _EDT_I16_MAX_DIM:
+        d2_ext, bnd_occ, deep_occ = _edt_ext_sq_i16(occ, compute_interior=True)
+        return _finish_esdf_i16(d2_ext, occ, res_use, bnd_occ=bnd_occ, deep_occ=deep_occ)
+
+    res_f = np.float32(res_use)
+    deep_occ = occ.copy()
+    deep_occ[1:, :] &= occ[:-1, :]
+    deep_occ[:-1, :] &= occ[1:, :]
+    deep_occ[:, 1:] &= occ[:, :-1]
+    deep_occ[:, :-1] &= occ[:, 1:]
+    bnd_occ = occ & (~deep_occ)
 
     idx_x, _ = _get_edt_tables(nx)
     _, d2_y = _get_edt_tables(ny)
-    res_f = np.float32(res_use)
-
-    up_o = np.ones_like(occ)
-    up_o[1:, :] = occ[:-1, :]
-    dn_o = np.ones_like(occ)
-    dn_o[:-1, :] = occ[1:, :]
-    lf_o = np.ones_like(occ)
-    lf_o[:, 1:] = occ[:, :-1]
-    rt_o = np.ones_like(occ)
-    rt_o[:, :-1] = occ[:, 1:]
-    deep_occ = occ & up_o & dn_o & lf_o & rt_o
-    bnd_occ = occ & (~deep_occ)
-
-    act_cols = np.flatnonzero(np.any(bnd_occ, axis=0))
+    act_cols = np.flatnonzero(bnd_occ.any(axis=0))
     g_ext = _pass1_1d_binary_sq(bnd_occ[:, act_cols], idx_x)
     d2_ext = _pass2_parabolic_min(g_ext, d2_y, act_cols)
 
     esdf = np.sqrt(d2_ext, dtype=np.float32) * res_f
-    # Any occupied cell adjacent to >= 1 free 4-neighbor has exact interior distance = 1 cell.
-    # Note: an occupied cell touching ONLY the outer grid boundary while its in-bounds 4-neighbors
-    # are occupied is still in deep_occ (up_o/dn_o/lf_o/rt_o default True at outer border), so
-    # bnd_occ strictly contains ONLY occupied cells with an actual in-bounds free 4-neighbor!
     esdf[bnd_occ] = -res_f
-    if bool(np.any(deep_occ)):
+    if bool(deep_occ.any()):
         dx, dy = np.nonzero(deep_occ)
         free_mask = ~occ
-        free_cols = np.flatnonzero(np.any(free_mask, axis=0))
+        free_cols = np.flatnonzero(free_mask.any(axis=0))
         g_int = _pass1_1d_binary_sq(free_mask[:, free_cols], idx_x)
         d2_deep = (g_int[dx, :] + d2_y[dy, :][:, free_cols]).min(axis=1)
         esdf[dx, dy] = -np.sqrt(d2_deep, dtype=np.float32) * res_f
@@ -230,6 +436,7 @@ class LocalEgoGridCfg:
     # Short-horizon blind-spot memory decay & explicit stale eviction (§3.4.3)
     tau_mem: float = 1.50
     stale_vis_thresh: float = 0.15
+    azimuth_fold_clearing: bool = False
 
     # Bounded-radius BEV clustering & height assignment (§4.3.2)
     occ_binary_thresh: float = 0.50
@@ -316,9 +523,20 @@ class LocalEgoGridBuilder:
             np.float32(self.cfg.z_ground_clear_base) + np.float32(self.cfg.z_ground_clear_slope) * self._cell_r
         ).reshape(-1)
         self._near_d435_mask: np.ndarray = self._cell_r <= np.float32(self.cfg.d435_near_range_m)
+        self._near_d435_flat: np.ndarray = self._near_d435_mask.reshape(-1)
 
         # Ray-clearing distance samples ds = 0.065 m (< 0.07 m cell size) out to 3.77 m
         self._ray_steps_m: np.ndarray = (np.arange(1, 59, dtype=np.float32) * np.float32(0.065))[None, :]
+        # Reusable scratch buffers for ingest_sensor_scan (stay hot in L1 cache)
+        self._az_body_lo: np.ndarray = np.empty(_AZ_MAX_N, dtype=np.float32)
+        self._az_body_hi: np.ndarray = np.empty(_AZ_MAX_N, dtype=np.float32)
+        self._az_body_stop: np.ndarray = np.empty(_AZ_MAX_N, dtype=np.float32)
+        self._az_low_lo: np.ndarray = np.empty(_AZ_MAX_N, dtype=np.float32)
+        self._az_low_hi: np.ndarray = np.empty(_AZ_MAX_N, dtype=np.float32)
+        self._az_low_stop: np.ndarray = np.empty(_AZ_MAX_N, dtype=np.float32)
+        self._buf_free_low: np.ndarray = np.zeros((nx, ny), dtype=bool)
+        self._buf_free_body: np.ndarray = np.zeros((nx, ny), dtype=bool)
+        self._buf_obs_vis: np.ndarray = np.zeros((nx, ny), dtype=bool)
 
         self._l_low: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
         self._l_body: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
@@ -332,12 +550,19 @@ class LocalEgoGridBuilder:
 
         self._occ_dirty: bool = False
         self._esdf_dirty: bool = False
+        self._esdf_body_dirty: bool = False
+        self._grid_epoch: int = 0
+        self._moving_epoch: int = 0
+        self._static_esdf_cache: tuple[int, int, float, np.ndarray, np.ndarray] | None = None
 
         # 10 Hz velocity tracker state (in F_stance_td)
         self._moving_cells = np.zeros_like(self._vis_conf, dtype=bool)
         self._tracks: list[_CentroidTrack] = []
         self._next_track_id: int = 1
         self._last_track_time: float | None = None
+        self._cached_dyn_tubes: list[DynamicObstacleTube] = []
+        self._last_dyn_track_time: float | None = None
+        self._last_dyn_query_time: float | None = None
         self._last_ground_plane: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def reset(self) -> None:
@@ -353,10 +578,17 @@ class LocalEgoGridBuilder:
         self._local_grid[2].fill(1.0)
         self._occ_dirty = False
         self._esdf_dirty = False
+        self._esdf_body_dirty = False
+        self._grid_epoch += 1
+        self._moving_epoch += 1
+        self._static_esdf_cache = None
         self._moving_cells.fill(False)
         self._tracks.clear()
         self._next_track_id = 1
         self._last_track_time = None
+        self._cached_dyn_tubes.clear()
+        self._last_dyn_track_time = None
+        self._last_dyn_query_time = None
         self._last_ground_plane = (0.0, 0.0, 0.0)
 
     # ------------------------------------------------------------------ Properties
@@ -366,31 +598,142 @@ class LocalEgoGridBuilder:
             np.tanh(0.5 * self._l_low, out=self._occ_low)
             np.tanh(0.5 * self._l_body, out=self._occ_body)
             self._occ_dirty = False
+            self._esdf_dirty = True
+            self._esdf_body_dirty = True
+            self._grid_epoch += 1
+            self._static_esdf_cache = None
 
-    def _sync_esdf_and_grid(self) -> None:
+    def _build_moving_mask(self) -> tuple[np.ndarray | None, float]:
+        """Build active moving-cell exclusion mask and cache timestamp key."""
+        has_mov_cells = bool(self._moving_cells.any())
+        has_dyn_pred = bool(
+            self._cached_dyn_tubes
+            and self._last_dyn_query_time is not None
+            and self._last_dyn_track_time is not None
+            and (self._last_dyn_query_time - self._last_dyn_track_time) > 1e-6
+        )
+        t_key = float(self._last_dyn_query_time) if has_dyn_pred else -1.0  # type: ignore[arg-type]
+        if not has_mov_cells and not has_dyn_pred:
+            return None, t_key
+        if not has_dyn_pred:
+            return self._moving_cells, t_key
+        mov_mask = self._moving_cells.copy()
+        half_cell = 0.5 * float(self.cfg.resolution)
+        t_q = float(self._last_dyn_query_time)  # type: ignore[arg-type]
+        max_dt = float(self.cfg.vel_track_period_s)
+        for tb in self._cached_dyn_tubes:
+            dt_p = min(max(0.0, t_q - float(tb.t0)), max_dt)
+            px_p = np.float32(float(tb.pos_xy[0]) + float(tb.vel_xy[0]) * dt_p)
+            py_p = np.float32(float(tb.pos_xy[1]) + float(tb.vel_xy[1]) * dt_p)
+            r_pad = np.float32(float(tb.radius) + half_cell)
+            dx_m = self._cell_x_1d - px_p
+            dy_m = self._cell_y_1d - py_p
+            mov_mask |= ((dx_m * dx_m)[:, None] + (dy_m * dy_m)[None, :]) <= (r_pad * r_pad)
+        return mov_mask, t_key
+
+    def _sync_grid_esdf(self) -> None:
+        """Sync union ESDF, ``local_grid``, and pre-cache static dual ESDF via exact union-min EDT."""
         self._sync_occ()
-        if self._esdf_dirty:
-            thr = np.float32(self.cfg.occ_binary_thresh)
-            vis_ok = self._vis_conf > np.float32(0.0)
-            mask_body = (self._occ_body > thr) & vis_ok
-            mask_low_only = (self._occ_low > thr) & vis_ok
-            mask_union = mask_body | mask_low_only
+        if not self._esdf_dirty:
+            return
+        nx, ny = int(self.cfg.nx), int(self.cfg.ny)
+        res = float(self.cfg.resolution)
+        thr = np.float32(self.cfg.occ_binary_thresh)
+        vis_ok = self._vis_conf > _F32_ZERO
+        occ_body_v = (self._occ_body > thr) & vis_ok
+        occ_low_v = (self._occ_low > thr) & vis_ok
+        occ_union_v = occ_body_v | occ_low_v
 
+        if not bool(occ_union_v.any()):
+            ones = np.full((nx, ny), 1.0, dtype=np.float32)
+            self._esdf_low_union_m = ones
+            self._esdf_body_m = ones.copy()
+            self._esdf_body_dirty = False
+            _, t_key = self._build_moving_mask()
+            self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, ones, self._esdf_body_m)
+        elif bool(occ_union_v.all()) or nx > _EDT_I16_MAX_DIM or ny > _EDT_I16_MAX_DIM:
             self._esdf_low_union_m = compute_esdf_2d_np(
-                mask_union, resolution=self.cfg.resolution, empty_val=1.0, full_val=-0.5
+                occ_union_v, resolution=res, empty_val=1.0, full_val=-0.5
             )
-            if not bool(np.any(mask_low_only & (~mask_body))):
+            if not bool((occ_low_v & (~occ_body_v)).any()):
+                self._esdf_body_m = self._esdf_low_union_m.copy()
+                self._esdf_body_dirty = False
+            else:
+                self._esdf_body_dirty = True
+        else:
+            # Exact Union-Min decomposition: occ_union = static_body U static_low_only U mov_occ.
+            # Computes 1 full EDT (static_body) + 0-2 tiny mini-EDTs (low_only / mov_occ) and
+            # pre-populates _static_esdf_cache so get_static_dual_esdf_m() hits O(1) cache!
+            mov_mask, t_key = self._build_moving_mask()
+            mov_occ = (occ_union_v & mov_mask) if mov_mask is not None else None
+            has_mv = mov_occ is not None and bool(mov_occ.any())
+            if has_mv:
+                not_mov = ~mov_mask  # type: ignore[operator]
+                static_body = occ_body_v & not_mov
+                static_low_only = occ_low_v & not_mov & (~static_body)
+            else:
+                static_body = occ_body_v
+                static_low_only = occ_low_v & (~static_body)
+
+            has_sb = bool(static_body.any())
+            has_lo = bool(static_low_only.any())
+
+            if has_sb:
+                d2_sb_v, bnd_sb, deep_sb = _edt_ext_sq_i16(static_body, compute_interior=True)
+                d2_sb = d2_sb_v.copy() if (has_lo or has_mv) else d2_sb_v
+                esdf_sb = _finish_esdf_i16(d2_sb, static_body, res, bnd_occ=bnd_sb, deep_occ=deep_sb)
+            else:
+                d2_sb = None
+                esdf_sb = np.full((nx, ny), 1.0, dtype=np.float32)
+
+            if has_lo:
+                d2_lo, _, _ = _edt_ext_sq_i16(static_low_only, compute_interior=False)
+                d2_su = np.minimum(d2_sb, d2_lo) if d2_sb is not None else (d2_lo.copy() if has_mv else d2_lo)
+                static_union = (static_body | static_low_only) if has_sb else static_low_only
+                esdf_su = _finish_esdf_i16(d2_su, static_union, res)
+            else:
+                d2_su = d2_sb
+                esdf_su = esdf_sb.copy()
+
+            if has_mv:
+                d2_mv, _, _ = _edt_ext_sq_i16(mov_occ, compute_interior=False)  # type: ignore[arg-type]
+                d2_u = np.minimum(d2_su, d2_mv) if d2_su is not None else d2_mv
+                esdf_u = _finish_esdf_i16(d2_u, occ_union_v, res)
+                self._esdf_low_union_m = esdf_u
+                self._esdf_body_dirty = True
+            else:
+                self._esdf_low_union_m = esdf_su
+                self._esdf_body_m = esdf_sb
+                self._esdf_body_dirty = False
+
+            self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, esdf_su, esdf_sb)
+
+        self._local_grid[0] = self._occ_low
+        self._local_grid[1] = self._occ_body
+        np.maximum(self._esdf_low_union_m, np.float32(-0.5), out=self._local_grid[2])
+        np.minimum(self._local_grid[2], _F32_ONE, out=self._local_grid[2])
+        self._local_grid[3] = self._vis_conf
+        self._esdf_dirty = False
+
+    def _sync_body_esdf(self) -> None:
+        """Ensure both ``_esdf_low_union_m`` and ``_esdf_body_m`` are up to date."""
+        self._sync_grid_esdf()
+        if self._esdf_body_dirty:
+            thr = np.float32(self.cfg.occ_binary_thresh)
+            vis_ok = self._vis_conf > _F32_ZERO
+            mask_body = (self._occ_body > thr) & vis_ok
+            mask_low = (self._occ_low > thr) & vis_ok
+            if not bool((mask_low & (~mask_body)).any()):
                 self._esdf_body_m = self._esdf_low_union_m.copy()
             else:
                 self._esdf_body_m = compute_esdf_2d_np(
                     mask_body, resolution=self.cfg.resolution, empty_val=1.0, full_val=-0.5
                 )
+            self._esdf_body_dirty = False
 
-            self._local_grid[0] = self._occ_low
-            self._local_grid[1] = self._occ_body
-            np.clip(self._esdf_low_union_m, -0.5, 1.0, out=self._local_grid[2])
-            self._local_grid[3] = self._vis_conf
-            self._esdf_dirty = False
+    def _sync_esdf_and_grid(self) -> None:
+        """Backward-compatible helper syncing full dual ESDFs and ``local_grid``."""
+        self._sync_body_esdf()
 
     @property
     def l_low(self) -> np.ndarray:
@@ -416,23 +759,23 @@ class LocalEgoGridBuilder:
 
     @property
     def esdf_low_union_m(self) -> np.ndarray:
-        self._sync_esdf_and_grid()
+        self._sync_grid_esdf()
         return self._esdf_low_union_m
 
     @property
     def esdf_body_m(self) -> np.ndarray:
-        self._sync_esdf_and_grid()
+        self._sync_body_esdf()
         return self._esdf_body_m
 
     @property
     def esdf_norm(self) -> np.ndarray:
-        self._sync_esdf_and_grid()
+        self._sync_grid_esdf()
         return self._local_grid[2]
 
     @property
     def local_grid(self) -> np.ndarray:
         """Return ``(4, 64, 64) float32`` ``[occ_low, occ_body, esdf_norm, vis_conf]``."""
-        self._sync_esdf_and_grid()
+        self._sync_grid_esdf()
         return self._local_grid
 
     def replace_evidence(self, low: np.ndarray, body: np.ndarray, confidence: np.ndarray) -> None:
@@ -442,6 +785,9 @@ class LocalEgoGridBuilder:
         self._vis_conf[:] = confidence
         self._occ_dirty = True
         self._esdf_dirty = True
+        self._esdf_body_dirty = True
+        self._grid_epoch += 1
+        self._static_esdf_cache = None
 
     def get_local_grid(self) -> np.ndarray:
         """Return ``(4, 64, 64) float32`` ``[occ_low, occ_body, esdf_norm, vis_conf]``."""
@@ -449,7 +795,7 @@ class LocalEgoGridBuilder:
 
     def get_dual_esdf_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Return metric dual ESDFs ``(esdf_low_union_m, esdf_body_m)`` in meters."""
-        self._sync_esdf_and_grid()
+        self._sync_body_esdf()
         return self._esdf_low_union_m, self._esdf_body_m
 
     def xy_to_indices(
@@ -490,9 +836,16 @@ class LocalEgoGridBuilder:
             return
         factor = np.float32(math.exp(-dt_f / max(float(self.cfg.tau_mem), 1e-3)))
         self._vis_conf *= factor
-        self._evict_stale_cells()
+        stale = (self._vis_conf > _F32_ZERO) & (self._vis_conf < np.float32(self.cfg.stale_vis_thresh))
+        if stale.any():
+            self._l_low[stale] = _F32_ZERO
+            self._l_body[stale] = _F32_ZERO
+            self._vis_conf[stale] = _F32_ZERO
         self._occ_dirty = True
         self._esdf_dirty = True
+        self._esdf_body_dirty = True
+        self._grid_epoch += 1
+        self._static_esdf_cache = None
 
     def decay_step(self, dt: float) -> None:
         """Alias for :meth:`decay`."""
@@ -531,19 +884,28 @@ class LocalEgoGridBuilder:
         new_l_low = np.zeros_like(self._l_low)
         new_l_body = np.zeros_like(self._l_body)
         new_vis = np.zeros_like(self._vis_conf)
+        new_moving = np.zeros_like(self._moving_cells)
 
         vx_idx = ix_old[valid]
         vy_idx = iy_old[valid]
         new_l_low[valid] = self._l_low[vx_idx, vy_idx]
         new_l_body[valid] = self._l_body[vx_idx, vy_idx]
         new_vis[valid] = self._vis_conf[vx_idx, vy_idx]
+        if bool(np.any(self._moving_cells)):
+            new_moving[valid] = self._moving_cells[vx_idx, vy_idx]
 
         self._l_low = new_l_low
         self._l_body = new_l_body
         self._vis_conf = new_vis
         self._evict_stale_cells()
+        new_moving &= self._vis_conf > np.float32(0.0)
+        self._moving_cells = new_moving
         self._occ_dirty = True
         self._esdf_dirty = True
+        self._esdf_body_dirty = True
+        self._grid_epoch += 1
+        self._moving_epoch += 1
+        self._static_esdf_cache = None
 
         # Transform active 10 Hz velocity-tracker tracks into NEW F_stance_td:
         # p_new = R_z(-dpsi) @ (p_old - dxy), v_new = R_z(-dpsi) @ v_old
@@ -554,6 +916,26 @@ class LocalEgoGridBuilder:
             vx_o, vy_o = float(tr.vel_xy[0]), float(tr.vel_xy[1])
             tr.vel_xy = np.array([c * vx_o + s * vy_o, -s * vx_o + c * vy_o], dtype=np.float64)
 
+        # Transform cached 10 Hz dynamic obstacle tubes into NEW F_stance_td as well
+        if self._cached_dyn_tubes:
+            transformed_dyn: list[DynamicObstacleTube] = []
+            for tb in self._cached_dyn_tubes:
+                px_r = float(tb.pos_xy[0]) - dx
+                py_r = float(tb.pos_xy[1]) - dy
+                vx_o, vy_o = float(tb.vel_xy[0]), float(tb.vel_xy[1])
+                transformed_dyn.append(
+                    DynamicObstacleTube(
+                        pos_xy=np.array([c * px_r + s * py_r, -s * px_r + c * py_r], dtype=np.float64),
+                        vel_xy=np.array([c * vx_o + s * vy_o, -s * vx_o + c * vy_o], dtype=np.float64),
+                        radius=tb.radius,
+                        sigma_v=tb.sigma_v,
+                        t0=tb.t0,
+                        height=tb.height,
+                        obs_id=tb.obs_id,
+                    )
+                )
+            self._cached_dyn_tubes = transformed_dyn
+
     # ------------------------------------------------------------------ Ground Compensation & Ray Ingestion (§3.3, §3.4)
 
     def z_ground_clear(self, r: float | np.ndarray) -> float | np.ndarray:
@@ -562,54 +944,292 @@ class LocalEgoGridBuilder:
             return np.float32(self.cfg.z_ground_clear_base) + np.float32(self.cfg.z_ground_clear_slope) * r
         return float(self.cfg.z_ground_clear_base + self.cfg.z_ground_clear_slope * float(r))
 
+    @staticmethod
+    def _solve_plane_3(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> tuple[float, float, float]:
+        """Exact regularized 3x3 symmetric SPD plane fit via closed-form cofactors."""
+        n = float(x.size)
+        a00 = float(np.dot(x, x)) + 0.25
+        a01 = float(np.dot(x, y))
+        a11 = float(np.dot(y, y)) + 0.25
+        a02 = float(x.sum())
+        a12 = float(y.sum())
+        a22 = n + 1.0
+        b0 = float(np.dot(x, z))
+        b1 = float(np.dot(y, z))
+        b2 = float(z.sum())
+
+        c00 = a11 * a22 - a12 * a12
+        c01 = a12 * a02 - a01 * a22
+        c02 = a01 * a12 - a11 * a02
+        c11 = a00 * a22 - a02 * a02
+        c12 = a01 * a02 - a00 * a12
+        c22 = a00 * a11 - a01 * a01
+
+        det = a00 * c00 + a01 * c01 + a02 * c02
+        if abs(det) <= 1e-12:
+            return (0.0, 0.0, 0.0)
+        inv_det = 1.0 / det
+        a_c = (c00 * b0 + c01 * b1 + c02 * b2) * inv_det
+        b_c = (c01 * b0 + c11 * b1 + c12 * b2) * inv_det
+        c_c = (c02 * b0 + c12 * b1 + c22 * b2) * inv_det
+        # Clamp within realistic +-4.5 deg DR/posture slope & +-3.5 cm Z offset
+        if a_c < -0.08:
+            a_c = -0.08
+        elif a_c > 0.08:
+            a_c = 0.08
+        if b_c < -0.08:
+            b_c = -0.08
+        elif b_c > 0.08:
+            b_c = 0.08
+        if c_c < -0.035:
+            c_c = -0.035
+        elif c_c > 0.035:
+            c_c = 0.035
+        return (float(a_c), float(b_c), float(c_c))
+
+    def _fit_near_ground_plane_xyz(
+        self, hx: np.ndarray, hy: np.ndarray, hz: np.ndarray
+    ) -> tuple[float, float, float]:
+        """Lightweight 2-pass trimmed-LS ground tilt estimator on near-field ``r <= 2.5 m`` low hits."""
+        min_pts = self.cfg.ground_fit_min_points
+        n_in = int(hx.shape[0])
+        if n_in < min_pts:
+            return (0.0, 0.0, 0.0)
+        # Fast pre-stride when raw hit count is huge (e.g. > 512) before computing r_sq, keeping >= 256 candidates
+        max_r_sq = np.float32(self.cfg.ground_fit_max_range_m * self.cfg.ground_fit_max_range_m)
+        cand_mask = (np.abs(hz) <= np.float32(0.16)) & ((hx * hx + hy * hy) <= max_r_sq)
+        cand_idx = np.flatnonzero(cand_mask)
+        n_cand = int(cand_idx.size)
+        if n_cand < min_pts:
+            return (0.0, 0.0, 0.0)
+
+        if n_cand > 256:
+            stride = (n_cand + 255) >> 8
+            cand_idx = cand_idx[::stride]
+        cx = hx[cand_idx]
+        cy = hy[cand_idx]
+        cz = hz[cand_idx]
+
+        # Pass 1: exact 70th-percentile trim via fast sort (protects 0.12-0.18 m low boxes/steps)
+        z_sorted = np.sort(cz)
+        pos = 0.70 * float(z_sorted.size - 1)
+        lo = int(pos)
+        hi = lo + 1 if lo + 1 < z_sorted.size else lo
+        z_cut = float(z_sorted[lo]) + (pos - lo) * (float(z_sorted[hi]) - float(z_sorted[lo])) + 0.025
+        sub1_mask = cz <= np.float32(z_cut)
+        n_sub1 = int(np.count_nonzero(sub1_mask))
+        sub1_is_all = n_sub1 == cz.size or n_sub1 < min_pts
+        if sub1_is_all:
+            a1, b1, c1 = self._solve_plane_3(cx, cy, cz)
+        else:
+            a1, b1, c1 = self._solve_plane_3(cx[sub1_mask], cy[sub1_mask], cz[sub1_mask])
+
+        res1 = np.abs(cz - (np.float32(a1) * cx + np.float32(b1) * cy + np.float32(c1)))
+        inl_mask = res1 <= np.float32(0.025)
+        n_inl = int(np.count_nonzero(inl_mask))
+        if n_inl < min_pts:
+            return (0.0, 0.0, 0.0)
+        if n_inl == cz.size:
+            return (a1, b1, c1) if sub1_is_all else self._solve_plane_3(cx, cy, cz)
+        return self._solve_plane_3(cx[inl_mask], cy[inl_mask], cz[inl_mask])
+
     def _fit_near_ground_plane(self, hit_pts_td: np.ndarray) -> tuple[float, float, float]:
         """Lightweight 2-pass trimmed-LS ground tilt estimator on near-field ``r <= 2.5 m`` low hits."""
         if hit_pts_td.shape[0] < self.cfg.ground_fit_min_points:
             return (0.0, 0.0, 0.0)
-        r_xy = np.hypot(hit_pts_td[:, 0], hit_pts_td[:, 1])
-        cand_mask = (r_xy <= self.cfg.ground_fit_max_range_m) & (np.abs(hit_pts_td[:, 2]) <= 0.16)
-        n_cand = int(np.count_nonzero(cand_mask))
-        if n_cand < self.cfg.ground_fit_min_points:
-            return (0.0, 0.0, 0.0)
+        return self._fit_near_ground_plane_xyz(hit_pts_td[:, 0], hit_pts_td[:, 1], hit_pts_td[:, 2])
 
-        cand = hit_pts_td[cand_mask]
-        # Pass 1: trim top 30% high points (protects 0.12-0.18 m low boxes/steps from biasing ground plane)
-        z_cut = float(np.percentile(cand[:, 2], 70.0)) + 0.025
-        sub1 = cand[cand[:, 2] <= z_cut]
-        if sub1.shape[0] < self.cfg.ground_fit_min_points:
-            sub1 = cand
+    def _azimuth_fold_ray_clear(
+        self,
+        ox: np.float32,
+        oy: np.float32,
+        oz: np.float32,
+        px: np.ndarray,
+        py: np.ndarray,
+        pz: np.ndarray,
+        hits: np.ndarray,
+        low_ray_idx: np.ndarray | None,
+        body_ray_idx: np.ndarray | None,
+        free_low_mask: np.ndarray,
+        free_body_mask: np.ndarray,
+        *,
+        is_mid360: bool = False,
+    ) -> None:
+        """Azimuth-folded 2.5D polar ray clearing (72 sectors Mid-360 / 144 sectors D435i, zero blind stripes)."""
+        dx_r = px - ox
+        dy_r = py - oy
+        dz_r = pz - oz
+        r_sq = dx_r * dx_r + dy_r * dy_r
+        if float(r_sq.max()) <= 0.01:
+            return
+        r_len = np.sqrt(r_sq)
 
-        def _solve_plane_3(pts: np.ndarray) -> tuple[float, float, float]:
-            x = pts[:, 0].astype(np.float64)
-            y = pts[:, 1].astype(np.float64)
-            z = pts[:, 2].astype(np.float64)
-            n = float(x.size)
-            sx = float(np.sum(x))
-            sy = float(np.sum(y))
-            sz = float(np.sum(z))
-            sxx = float(np.dot(x, x)) + 0.25
-            sxy = float(np.dot(x, y))
-            syy = float(np.dot(y, y)) + 0.25
-            sxz = float(np.dot(x, z))
-            syz = float(np.dot(y, z))
-            a_mat = np.array([[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n + 1.0]], dtype=np.float64)
-            b_vec = np.array([sxz, syz, sz], dtype=np.float64)
-            try:
-                sol = np.linalg.solve(a_mat, b_vec)
-            except np.linalg.LinAlgError:
-                return (0.0, 0.0, 0.0)
-            # Clamp within realistic +-4.5 deg DR/posture slope & +-3.5 cm Z offset
-            a_c = float(np.clip(sol[0], -0.08, 0.08))
-            b_c = float(np.clip(sol[1], -0.08, 0.08))
-            c_c = float(np.clip(sol[2], -0.035, 0.035))
-            return (a_c, b_c, c_c)
+        n_az = _AZ_MID360_N if is_mid360 else _AZ_D435_N
+        inv_sector = _AZ_MID360_INV_SECTOR if is_mid360 else _AZ_D435_INV_SECTOR
+        max_bin = np.int32(n_az - 1)
 
-        a1, b1, c1 = _solve_plane_3(sub1)
-        res1 = np.abs(cand[:, 2] - (a1 * cand[:, 0] + b1 * cand[:, 1] + c1))
-        inliers = cand[res1 <= 0.025]
-        if inliers.shape[0] < self.cfg.ground_fit_min_points:
-            return (0.0, 0.0, 0.0)
-        return _solve_plane_3(inliers)
+        # Avoid copying 8 arrays when a few rays are <= 0.10 m; zero their d_end instead.
+        has_short = float(r_sq.min()) <= 0.01
+        rl_safe = np.maximum(r_len, _F32_RAY_MIN_XY) if has_short else r_len
+        az = np.arctan2(dy_r, dx_r)
+        az += _F32_PI
+        az *= inv_sector
+        bins = az.astype(np.int32)
+        np.minimum(bins, max_bin, out=bins)
+
+        d_end = np.where(
+            hits,
+            np.maximum(_F32_ZERO, r_len - _F32_HIT_MARGIN),
+            np.minimum(r_len, _F32_MAX_CLEAR_D),
+        )
+        if has_short:
+            d_end = np.where(r_sq > np.float32(0.01), d_end, _F32_ZERO)
+        slope = dz_r / rl_safe
+
+        z_base = np.float32(self.cfg.z_ground_clear_base)
+        z_slope = np.float32(self.cfg.z_ground_clear_slope)
+        z_low_max = np.float32(self.cfg.z_low_max)
+        z_body_max = np.float32(self.cfg.z_body_max)
+
+        body_lo = self._az_body_lo[:n_az]
+        body_hi = self._az_body_hi[:n_az]
+        body_stop = self._az_body_stop[:n_az]
+        low_lo = self._az_low_lo[:n_az]
+        low_hi = self._az_low_hi[:n_az]
+        low_stop = self._az_low_stop[:n_az]
+        body_hi.fill(_F32_ZERO)
+        body_stop.fill(_F32_INF)
+        low_lo.fill(_F32_INF)
+        low_hi.fill(_F32_ZERO)
+        low_stop.fill(_F32_INF)
+
+        oz_f = float(oz)
+        fast_body_lo = float(z_low_max) < oz_f <= float(z_body_max)
+        if fast_body_lo:
+            # Head/torso-mounted sensor fast path (0.22 < oz <= 1.55 m):
+            # Every ray begins inside the body band at d_min_step and exits at z_low_max (down) or z_body_max (up).
+            if float(slope.max()) < -1e-5:
+                z_low_d = (z_low_max - oz) / slope
+                b_hi = np.minimum(d_end, z_low_d)
+                np.maximum.at(body_hi, bins, b_hi)
+                l_lo_c = np.maximum(_F32_D_MIN_STEP, z_low_d)
+                l_hi_c = np.minimum(d_end, (z_base - oz) / (slope - z_slope))
+                ok_l = l_hi_c > l_lo_c
+                if ok_l.any():
+                    np.minimum.at(low_lo, bins, np.where(ok_l, l_lo_c, _F32_INF))
+                    np.maximum.at(low_hi, bins, np.where(ok_l, l_hi_c, _F32_ZERO))
+            else:
+                b_hi = d_end.copy()
+                down = slope < -_F32_EPS
+                if down.any():
+                    b_hi[down] = np.minimum(b_hi[down], (z_low_max - oz) / slope[down])
+                up = slope > _F32_EPS
+                if up.any():
+                    b_hi[up] = np.minimum(b_hi[up], (z_body_max - oz) / slope[up])
+                np.maximum.at(body_hi, bins, b_hi)
+                low_idx = np.flatnonzero(down & (pz <= z_low_max))
+                if low_idx.size > 0:
+                    s_lc = slope[low_idx]
+                    l_lo_c = np.maximum(_F32_D_MIN_STEP, (z_low_max - oz) / s_lc)
+                    l_hi_c = np.minimum(d_end[low_idx], (z_base - oz) / (s_lc - z_slope))
+                    ok_l = l_hi_c > l_lo_c
+                    if ok_l.any():
+                        lb = bins[low_idx]
+                        np.minimum.at(low_lo, lb, np.where(ok_l, l_lo_c, _F32_INF))
+                        np.maximum.at(low_hi, lb, np.where(ok_l, l_hi_c, _F32_ZERO))
+        else:
+            # General fallback for arbitrary sensor elevation oz <= z_low_max or oz > z_body_max.
+            body_lo.fill(_F32_INF)
+            down = slope < -_F32_EPS
+            up = slope > _F32_EPS
+            inv_sd = np.where(down, _F32_ONE / np.where(down, slope, np.float32(-1.0)), _F32_ZERO)
+            inv_su = np.where(up, _F32_ONE / np.where(up, slope, _F32_ONE), _F32_ZERO)
+            b_lo = np.where(
+                down,
+                np.maximum(_F32_D_MIN_STEP, (z_body_max - oz) * inv_sd),
+                np.where(
+                    up,
+                    np.maximum(_F32_D_MIN_STEP, (z_low_max - oz) * inv_su),
+                    np.where((oz > z_low_max) & (oz <= z_body_max), _F32_D_MIN_STEP, _F32_INF),
+                ),
+            )
+            b_hi = np.where(
+                down,
+                np.minimum(d_end, (z_low_max - oz) * inv_sd),
+                np.where(
+                    up,
+                    np.minimum(d_end, (z_body_max - oz) * inv_su),
+                    np.where((oz > z_low_max) & (oz <= z_body_max), d_end, _F32_ZERO),
+                ),
+            )
+            has_b = b_hi > b_lo
+            if has_b.any():
+                bb = bins[has_b]
+                np.minimum.at(body_lo, bb, b_lo[has_b])
+                np.maximum.at(body_hi, bb, b_hi[has_b])
+
+            s_rel = slope - z_slope
+            rel_d = s_rel < -_F32_EPS
+            rel_u = s_rel > _F32_EPS
+            inv_rd = np.where(rel_d, _F32_ONE / np.where(rel_d, s_rel, np.float32(-1.0)), _F32_ZERO)
+            inv_ru = np.where(rel_u, _F32_ONE / np.where(rel_u, s_rel, _F32_ONE), _F32_ZERO)
+            l_hi_clr = np.where(
+                rel_d,
+                (z_base - oz) * inv_rd,
+                np.where(rel_u, _F32_INF, np.where(oz >= z_base, _F32_INF, _F32_ZERO)),
+            )
+            l_lo_clr = np.where(rel_u, np.maximum(_F32_D_MIN_STEP, (z_base - oz) * inv_ru), _F32_D_MIN_STEP)
+            l_lo_top = np.where(
+                down,
+                np.maximum(_F32_D_MIN_STEP, (z_low_max - oz) * inv_sd),
+                np.where(oz <= z_low_max, _F32_D_MIN_STEP, _F32_INF),
+            )
+            l_hi_top = np.where(up, (z_low_max - oz) * inv_su, _F32_INF)
+            l_lo = np.maximum(l_lo_clr, l_lo_top)
+            l_hi = np.minimum(d_end, np.minimum(l_hi_clr, l_hi_top))
+            has_l = l_hi > l_lo
+            if has_l.any():
+                lb = bins[has_l]
+                np.minimum.at(low_lo, lb, l_lo[has_l])
+                np.maximum.at(low_hi, lb, l_hi[has_l])
+
+        # Surface obstacle hits strictly cap clearing range within their respective height band
+        # using already-computed per-ray bins & d_end (zero redundant arctan2/sqrt!).
+        if body_ray_idx is not None:
+            bi = body_ray_idx[r_sq[body_ray_idx] > np.float32(0.01)] if has_short else body_ray_idx
+            if bi.size > 0:
+                np.minimum.at(body_stop, bins[bi], d_end[bi])
+                np.minimum(body_hi, body_stop, out=body_hi)
+        if low_ray_idx is not None:
+            li = low_ray_idx[r_sq[low_ray_idx] > np.float32(0.01)] if has_short else low_ray_idx
+            if li.size > 0:
+                np.minimum.at(low_stop, bins[li], d_end[li])
+                np.minimum(low_hi, low_stop, out=low_hi)
+
+        has_any_low = bool((low_hi > low_lo).any())
+        has_any_body = bool((body_hi > (_F32_D_MIN_STEP if fast_body_lo else body_lo)).any())
+        if not has_any_low and not has_any_body:
+            return
+
+        # Cell-centric 2.5D polar lookup using squared range (no per-cell sqrt, zero blind stripes!).
+        cdx_1d = self._cell_x_1d - ox
+        cdy_1d = self._cell_y_1d - oy
+        cr_sq = (cdx_1d * cdx_1d)[:, None] + (cdy_1d * cdy_1d)[None, :]
+        caz = np.arctan2(cdy_1d[None, :], cdx_1d[:, None])
+        caz += _F32_PI
+        caz *= inv_sector
+        cbins = caz.astype(np.int32)
+        np.minimum(cbins, max_bin, out=cbins)
+
+        if has_any_low:
+            free_low_mask |= (cr_sq >= (low_lo * low_lo)[cbins]) & (cr_sq < (low_hi * low_hi)[cbins])
+        if has_any_body:
+            if fast_body_lo:
+                np.less(cr_sq, (body_hi * body_hi)[cbins], out=free_body_mask)
+                free_body_mask &= cr_sq >= _F32_D_MIN_STEP_SQ
+            else:
+                np.less(cr_sq, (body_hi * body_hi)[cbins], out=free_body_mask)
+                free_body_mask &= cr_sq >= (body_lo * body_lo)[cbins]
 
     def ingest_sensor_scan(
         self,
@@ -623,6 +1243,7 @@ class LocalEgoGridBuilder:
         dt: float = 0.0,
         enable_ground_tilt_comp: bool = True,
         enable_ray_clearing: bool = True,
+        azimuth_fold_clearing: bool | None = None,
     ) -> None:
         """Fuse one D435i or Mid-360 3D ray scan into ``F_stance_td`` (§3.3, §3.4).
 
@@ -643,6 +1264,9 @@ class LocalEgoGridBuilder:
             Live stance yaw slip [rad]; rotates incoming points by ``+dpsi_slip`` into pinned ``F_stance_td``.
         dt:
             Optional elapsed time [s] to apply ``decay(dt)`` prior to scan fusion.
+        azimuth_fold_clearing:
+            Optional override for ``self.cfg.azimuth_fold_clearing``; when True on dense scans
+            (``n_valid > 144``), uses 72-sector azimuth-folded 2.5D polar ray clearing.
         """
         if dt > 0.0:
             self.decay(dt)
@@ -658,17 +1282,35 @@ class LocalEgoGridBuilder:
         is_mid360 = stype in ("mid360", "lidar")
 
         n_in = pts.shape[0]
-        finite_ok = np.all(np.isfinite(pts), axis=1)
-        if valid_mask is not None:
-            finite_ok &= np.asarray(valid_mask, dtype=bool).reshape(n_in)
-        if not bool(np.any(finite_ok)):
-            return
-
-        if hit_mask is None:
-            hits = np.ones(int(np.count_nonzero(finite_ok)), dtype=bool)
+        if valid_mask is None and bool(np.isfinite(pts).all()):
+            n_valid = n_in
+            pts_v = pts
+            hits = (
+                np.ones(n_valid, dtype=bool)
+                if hit_mask is None
+                else np.asarray(hit_mask, dtype=bool).reshape(n_in)
+            )
         else:
-            hits = np.asarray(hit_mask, dtype=bool).reshape(n_in)[finite_ok]
-        pts_v = pts[finite_ok]
+            finite_ok = np.all(np.isfinite(pts), axis=1)
+            if valid_mask is not None:
+                finite_ok &= np.asarray(valid_mask, dtype=bool).reshape(n_in)
+            n_valid = int(np.count_nonzero(finite_ok))
+            if n_valid == 0:
+                return
+            if n_valid == n_in:
+                pts_v = pts
+                hits = (
+                    np.ones(n_valid, dtype=bool)
+                    if hit_mask is None
+                    else np.asarray(hit_mask, dtype=bool).reshape(n_in)
+                )
+            else:
+                pts_v = pts[finite_ok]
+                hits = (
+                    np.ones(n_valid, dtype=bool)
+                    if hit_mask is None
+                    else np.asarray(hit_mask, dtype=bool).reshape(n_in)[finite_ok]
+                )
 
         # 1. Rotate from live F_stance by +dpsi_slip into pinned F_stance_td (§3.4.1)
         if abs(float(dpsi_slip)) > 1e-8:
@@ -679,26 +1321,38 @@ class LocalEgoGridBuilder:
             oz = orig[2]
             px = cs * pts_v[:, 0] - ss * pts_v[:, 1]
             py = ss * pts_v[:, 0] + cs * pts_v[:, 1]
-            pz = pts_v[:, 2].copy()
+            pz = pts_v[:, 2]
         else:
             ox, oy, oz = orig[0], orig[1], orig[2]
             px = pts_v[:, 0]
             py = pts_v[:, 1]
-            pz = pts_v[:, 2].copy()
+            pz = pts_v[:, 2]
+
+        n_hits = int(np.count_nonzero(hits))
+        hit_idx: np.ndarray | None = None
+        hx: np.ndarray | None = None
+        hy: np.ndarray | None = None
+        hz: np.ndarray | None = None
 
         # 2. Near-field ground-plane tilt compensation (§3.3)
-        if enable_ground_tilt_comp and bool(np.any(hits)):
-            hit_xyz = np.stack([px[hits], py[hits], pz[hits]], axis=1)
-            ga, gb, gc = self._fit_near_ground_plane(hit_xyz)
+        if enable_ground_tilt_comp and n_hits > 0:
+            if n_hits == n_valid:
+                hx, hy, hz = px, py, pz
+            else:
+                hit_idx = np.flatnonzero(hits)
+                hx = px[hit_idx]
+                hy = py[hit_idx]
+                hz = pz[hit_idx]
+            ga, gb, gc = self._fit_near_ground_plane_xyz(hx, hy, hz)
             self._last_ground_plane = (ga, gb, gc)
             if abs(ga) > 1e-6 or abs(gb) > 1e-6 or abs(gc) > 1e-6:
                 pz = pz - (np.float32(ga) * px + np.float32(gb) * py + np.float32(gc))
                 oz = np.float32(float(oz) - (ga * float(ox) + gb * float(oy) + gc))
+                hz = pz if hit_idx is None else pz[hit_idx]
         else:
             self._last_ground_plane = (0.0, 0.0, 0.0)
 
         nx, ny = int(self.cfg.nx), int(self.cfg.ny)
-        n_cells = nx * ny
         x_min_f = np.float32(self.cfg.x_min)
         y_min_f = np.float32(self.cfg.y_min)
         inv_res = np.float32(1.0 / self.cfg.resolution)
@@ -706,47 +1360,92 @@ class LocalEgoGridBuilder:
         z_body_max = np.float32(self.cfg.z_body_max)
 
         # 3. Classify hit endpoints into ground, low band [z_ground_clear(r), 0.22], body band (0.22, 1.55]
-        count_low = np.zeros((nx, ny), dtype=np.int32)
-        count_body = np.zeros((nx, ny), dtype=np.int32)
-        ground_hit_mask = np.zeros((nx, ny), dtype=bool)
-        obs_vis_mask = np.zeros((nx, ny), dtype=bool)
+        low_u: np.ndarray | None = None
+        low_c: np.ndarray | None = None
+        body_u: np.ndarray | None = None
+        body_c: np.ndarray | None = None
+        low_ray_idx: np.ndarray | None = None
+        body_ray_idx: np.ndarray | None = None
+        free_low_mask = self._buf_free_low
+        free_body_mask = self._buf_free_body
+        obs_vis_mask = self._buf_obs_vis
+        free_low_mask.fill(False)
+        free_body_mask.fill(False)
+        free_low_flat = free_low_mask.reshape(-1)
+        free_body_flat = free_body_mask.reshape(-1)
+        obs_vis_flat = obs_vis_mask.reshape(-1)
 
-        if bool(np.any(hits)):
-            hx = px[hits]
-            hy = py[hits]
-            hz = pz[hits]
+        if n_hits > 0:
+            if hx is None or hy is None or hz is None:
+                if n_hits == n_valid:
+                    hx, hy, hz = px, py, pz
+                else:
+                    hit_idx = np.flatnonzero(hits)
+                    hx = px[hit_idx]
+                    hy = py[hit_idx]
+                    hz = pz[hit_idx]
             h_ix = np.floor((hx - x_min_f) * inv_res).astype(np.int32)
             h_iy = np.floor((hy - y_min_f) * inv_res).astype(np.int32)
             in_b = (h_ix >= 0) & (h_ix < nx) & (h_iy >= 0) & (h_iy < ny)
-            if bool(np.any(in_b)):
-                b_hx = hx[in_b]
-                b_hy = hy[in_b]
-                b_hz = hz[in_b]
-                b_ix = h_ix[in_b]
-                b_iy = h_iy[in_b]
+            n_in_b = int(np.count_nonzero(in_b))
+            if n_in_b > 0:
+                if n_in_b == n_hits:
+                    b_hx, b_hy, b_hz, b_ix, b_iy = hx, hy, hz, h_ix, h_iy
+                    b_ray_idx = hit_idx  # None means identity 0..n_valid-1
+                else:
+                    in_b_sub = np.flatnonzero(in_b)
+                    b_hx = hx[in_b_sub]
+                    b_hy = hy[in_b_sub]
+                    b_hz = hz[in_b_sub]
+                    b_ix = h_ix[in_b_sub]
+                    b_iy = h_iy[in_b_sub]
+                    b_ray_idx = in_b_sub if hit_idx is None else hit_idx[in_b_sub]
                 b_flat = b_ix * ny + b_iy
 
-                r_hit = np.hypot(b_hx, b_hy)
+                r_hit = np.sqrt(b_hx * b_hx + b_hy * b_hy)
                 z_clr_hit = self.z_ground_clear(r_hit)
 
                 is_gnd = (b_hz >= np.float32(-0.20)) & (b_hz < z_clr_hit)
                 is_low = (b_hz >= z_clr_hit) & (b_hz <= z_low_max)
                 is_body = (b_hz > z_low_max) & (b_hz <= z_body_max)
 
-                if bool(np.any(is_gnd)):
-                    ground_hit_mask.reshape(-1)[b_flat[is_gnd]] = True
-                    obs_vis_mask.reshape(-1)[b_flat[is_gnd]] = True
-                if bool(np.any(is_low)):
-                    count_low = np.bincount(b_flat[is_low], minlength=n_cells).reshape(nx, ny)
-                    obs_vis_mask |= count_low > 0
-                if bool(np.any(is_body)):
-                    count_body = np.bincount(b_flat[is_body], minlength=n_cells).reshape(nx, ny)
-                    obs_vis_mask |= count_body > 0
+                if is_gnd.any():
+                    free_low_flat[b_flat[is_gnd]] = True
+                if is_low.any():
+                    lf = b_flat[is_low]
+                    cnt_l = np.bincount(lf)
+                    low_u = np.flatnonzero(cnt_l)
+                    low_c = cnt_l[low_u]
+                    low_ray_idx = np.flatnonzero(is_low) if b_ray_idx is None else b_ray_idx[is_low]
+                if is_body.any():
+                    bf = b_flat[is_body]
+                    cnt_b = np.bincount(bf)
+                    body_u = np.flatnonzero(cnt_b)
+                    body_c = cnt_b[body_u]
+                    body_ray_idx = np.flatnonzero(is_body) if b_ray_idx is None else b_ray_idx[is_body]
 
         # 4. Height-band-gated 3D Ray-Clearing (§3.4.2)
-        free_low_mask = ground_hit_mask.copy()
-        free_body_mask = np.zeros((nx, ny), dtype=bool)
-        if enable_ray_clearing:
+        use_az_fold = (
+            self.cfg.azimuth_fold_clearing
+            if azimuth_fold_clearing is None
+            else bool(azimuth_fold_clearing)
+        )
+        if enable_ray_clearing and use_az_fold and n_valid > 144:
+            self._azimuth_fold_ray_clear(
+                ox,
+                oy,
+                oz,
+                px,
+                py,
+                pz,
+                hits,
+                low_ray_idx,
+                body_ray_idx,
+                free_low_mask,
+                free_body_mask,
+                is_mid360=is_mid360,
+            )
+        elif enable_ray_clearing:
             # Never apply flat ::2 stride on even-width images (e.g. 48x36 D435i), which skips 100% of odd
             # azimuth columns and leaves blind stripes / moving-obstacle wakes!
             dx_r = px - ox
@@ -811,52 +1510,68 @@ class LocalEgoGridBuilder:
                         pass_body = (c_sz > z_low_max) & (c_sz <= z_body_max)
                         if bool(np.any(pass_low)):
                             fl_low = c_flat[pass_low]
-                            free_low_mask.reshape(-1)[fl_low] = True
-                            obs_vis_mask.reshape(-1)[fl_low] = True
+                            free_low_flat[fl_low] = True
                         if bool(np.any(pass_body)):
                             fl_body = c_flat[pass_body]
-                            free_body_mask.reshape(-1)[fl_body] = True
-                            obs_vis_mask.reshape(-1)[fl_body] = True
+                            free_body_flat[fl_body] = True
+
+        # Combine cleared free-space + obstacle hit cells into visibility confidence in one pass
+        np.logical_or(free_low_mask, free_body_mask, out=obs_vis_mask)
 
         # Never subtract L_free on a cell that received an obstacle hit in the same band this scan
-        free_low_mask &= count_low == 0
-        free_body_mask &= count_body == 0
+        if low_u is not None:
+            obs_vis_flat[low_u] = True
+            free_low_flat[low_u] = False
+        if body_u is not None:
+            obs_vis_flat[body_u] = True
+            free_body_flat[body_u] = False
 
         l_free = np.float32(self.cfg.l_free)
-        if bool(np.any(free_low_mask)):
-            self._l_low[free_low_mask] = np.maximum(np.float32(self.cfg.l_min), self._l_low[free_low_mask] - l_free)
-        if bool(np.any(free_body_mask)):
-            self._l_body[free_body_mask] = np.maximum(np.float32(self.cfg.l_min), self._l_body[free_body_mask] - l_free)
+        l_min_f = np.float32(self.cfg.l_min)
+        nz_low = (self._l_low > l_min_f) & free_low_mask
+        if nz_low.any():
+            v_l = self._l_low[nz_low]
+            v_l -= l_free
+            np.maximum(v_l, l_min_f, out=v_l)
+            self._l_low[nz_low] = v_l
+        nz_body = (self._l_body > l_min_f) & free_body_mask
+        if nz_body.any():
+            v_b = self._l_body[nz_body]
+            v_b -= l_free
+            np.maximum(v_b, l_min_f, out=v_b)
+            self._l_body[nz_body] = v_b
 
         # 5. Sensor & distance-adaptive positive log-odds hit accumulation (§3.3)
-        for count_band, l_band in ((count_low, self._l_low), (count_body, self._l_body)):
-            if not bool(np.any(count_band > 0)):
-                continue
-            if is_mid360:
-                hit_cells = count_band >= 1
-                l_band[hit_cells] = np.minimum(
-                    np.float32(self.cfg.l_max),
-                    l_band[hit_cells] + np.float32(self.cfg.l_hit_mid360),
-                )
-            else:
-                near_multi = self._near_d435_mask & (count_band >= 2)
-                single_or_far = ((self._near_d435_mask & (count_band == 1)) | ((~self._near_d435_mask) & (count_band >= 1)))
-                if bool(np.any(near_multi)):
-                    l_band[near_multi] = np.minimum(
-                        np.float32(self.cfg.l_max),
-                        l_band[near_multi] + np.float32(self.cfg.l_hit_d435_near_multi),
-                    )
-                if bool(np.any(single_or_far)):
-                    l_band[single_or_far] = np.minimum(
-                        np.float32(self.cfg.l_max),
-                        l_band[single_or_far] + np.float32(self.cfg.l_hit_d435_single),
-                    )
+        l_max_f = np.float32(self.cfg.l_max)
+        if is_mid360:
+            l_hit_m = np.float32(self.cfg.l_hit_mid360)
+            if low_u is not None:
+                lf_band = self._l_low.reshape(-1)
+                lf_band[low_u] = np.minimum(l_max_f, lf_band[low_u] + l_hit_m)
+            if body_u is not None:
+                bf_band = self._l_body.reshape(-1)
+                bf_band[body_u] = np.minimum(l_max_f, bf_band[body_u] + l_hit_m)
+        else:
+            l_hit_nm = np.float32(self.cfg.l_hit_d435_near_multi)
+            l_hit_sf = np.float32(self.cfg.l_hit_d435_single)
+            near_flat = self._near_d435_flat
+            if low_u is not None and low_c is not None:
+                lf_band = self._l_low.reshape(-1)
+                delta_l = np.where(near_flat[low_u] & (low_c >= 2), l_hit_nm, l_hit_sf)
+                lf_band[low_u] = np.minimum(l_max_f, lf_band[low_u] + delta_l)
+            if body_u is not None and body_c is not None:
+                bf_band = self._l_body.reshape(-1)
+                delta_b = np.where(near_flat[body_u] & (body_c >= 2), l_hit_nm, l_hit_sf)
+                bf_band[body_u] = np.minimum(l_max_f, bf_band[body_u] + delta_b)
 
-        if bool(np.any(obs_vis_mask)):
-            self._vis_conf[obs_vis_mask] = np.float32(1.0)
+        if obs_vis_mask.any():
+            self._vis_conf[obs_vis_mask] = _F32_ONE
 
         self._occ_dirty = True
         self._esdf_dirty = True
+        self._esdf_body_dirty = True
+        self._grid_epoch += 1
+        self._static_esdf_cache = None
 
     def integrate_scan(
         self,
@@ -870,6 +1585,7 @@ class LocalEgoGridBuilder:
         dt: float = 0.0,
         enable_ground_tilt_comp: bool = True,
         enable_ray_clearing: bool = True,
+        azimuth_fold_clearing: bool | None = None,
     ) -> None:
         """Ergonomic positional-``hit_mask`` wrapper around :meth:`ingest_sensor_scan`."""
         self.ingest_sensor_scan(
@@ -882,6 +1598,7 @@ class LocalEgoGridBuilder:
             dt=dt,
             enable_ground_tilt_comp=enable_ground_tilt_comp,
             enable_ray_clearing=enable_ray_clearing,
+            azimuth_fold_clearing=azimuth_fold_clearing,
         )
 
     # ------------------------------------------------------------------ Bounded BEV Clustering & 10 Hz Velocity (§4.3.2)
@@ -893,19 +1610,18 @@ class LocalEgoGridBuilder:
         if k_tot == 0:
             return []
 
-        nx, ny = occ_union.shape
-        id_map = np.full((nx, ny), -1, dtype=np.int32)
-        id_map[occ_coords[:, 0], occ_coords[:, 1]] = np.arange(k_tot, dtype=np.int32)
+        cx_arr = occ_coords[:, 0].tolist()
+        cy_arr = occ_coords[:, 1].tolist()
+        pos_to_id = {(cx_arr[i], cy_arr[i]): i for i in range(k_tot)}
 
-        visited = np.zeros(k_tot, dtype=bool)
+        visited = [False] * k_tot
         components: list[np.ndarray] = []
         nbr_offsets = (
             (-1, -1), (-1, 0), (-1, 1),
             (0, -1),           (0, 1),
             (1, -1),  (1, 0),  (1, 1),
         )
-        cx_arr = occ_coords[:, 0].tolist()
-        cy_arr = occ_coords[:, 1].tolist()
+        pos_get = pos_to_id.get
 
         for start in range(k_tot):
             if visited[start]:
@@ -919,13 +1635,10 @@ class LocalEgoGridBuilder:
                 ix0 = cx_arr[cur]
                 iy0 = cy_arr[cur]
                 for dx, dy in nbr_offsets:
-                    jx = ix0 + dx
-                    jy = iy0 + dy
-                    if 0 <= jx < nx and 0 <= jy < ny:
-                        nid = int(id_map[jx, jy])
-                        if nid >= 0 and not visited[nid]:
-                            visited[nid] = True
-                            queue.append(nid)
+                    nid = pos_get((ix0 + dx, iy0 + dy))
+                    if nid is not None and not visited[nid]:
+                        visited[nid] = True
+                        queue.append(nid)
             components.append(occ_coords[queue])
         return components
 
@@ -1265,7 +1978,12 @@ class LocalEgoGridBuilder:
 
     def extract_bounded_obstacle_tubes(self, *, t_now: float = 0.0) -> list[DynamicObstacleTube]:
         """Extract bounded-radius :class:`DynamicObstacleTube` list in ``F_stance_td`` (§4.3.2)."""
+        self._cached_dyn_tubes.clear()
+        self._last_dyn_track_time = None
+        self._last_dyn_query_time = None
         self._moving_cells.fill(False)
+        self._moving_epoch += 1
+        self._static_esdf_cache = None
         all_segments = self.extract_cluster_segments()
         if not all_segments:
             self._update_velocity_tracks_10hz([], float(t_now))
@@ -1304,19 +2022,207 @@ class LocalEgoGridBuilder:
             )
         return tubes
 
+    def extract_dynamic_obstacle_tubes(self, *, t_now: float = 0.0) -> list[DynamicObstacleTube]:
+        """10 Hz lightweight dynamic foreground tracker returning ONLY moving obstacle tubes.
+
+        On intermediate frames (``0 <= t_now - _last_dyn_track_time < vel_track_period_s``),
+        returns cached tubes in O(1) (``< 0.01 ms``). On 10 Hz ticks, extracts compact
+        8-connected foreground clusters (immediately skipping walls/boxes without recursive
+        PCA bisection), updates ``_update_velocity_tracks_10hz`` and ``_moving_cells``, and
+        emits only confirmed moving tubes (``|v| > cfg.vel_min_dynamic_mps``).
+        """
+        t_f = float(t_now)
+        cfg = self.cfg
+        if (
+            self._last_dyn_track_time is not None
+            and 0.0 <= (t_f - self._last_dyn_track_time) < (cfg.vel_track_period_s - 1e-6)
+        ):
+            self._last_dyn_query_time = t_f
+            return list(self._cached_dyn_tubes)
+
+        self._last_dyn_track_time = t_f
+        self._last_dyn_query_time = t_f
+        self._moving_cells.fill(False)
+        self._moving_epoch += 1
+        self._static_esdf_cache = None
+        self._sync_occ()
+
+        thr = np.float32(cfg.occ_binary_thresh)
+        vis_ok = self._vis_conf > np.float32(0.0)
+        occ_low_bin = (self._occ_low > thr) & vis_ok
+        occ_body_bin = (self._occ_body > thr) & vis_ok
+        occ_union = occ_low_bin | occ_body_bin
+        if not bool(np.any(occ_union)):
+            self._update_velocity_tracks_10hz([], t_f)
+            self._cached_dyn_tubes = []
+            return []
+
+        comps = self._connected_components_8(occ_union)
+        res = float(cfg.resolution)
+        half_cell = 0.5 * res
+        max_span_m = 2.0 * float(cfg.r_compact_max_m) + res
+        max_span_cells = max_span_m / max(res, 1e-6)
+        max_compact_cells = math.ceil((2.0 * float(cfg.r_compact_max_m) / max(res, 1e-6) + 2.0) ** 2)
+        reg = (0.75 * res) ** 2
+
+        compact_segs: list[ClusterSegment] = []
+        for comp_ij in comps:
+            n_comp = int(comp_ij.shape[0])
+            if n_comp == 1:
+                i0 = int(comp_ij[0, 0])
+                j0 = int(comp_ij[0, 1])
+                h_1 = cfg.body_obs_cluster_height if bool(occ_body_bin[i0, j0]) else cfg.low_obs_cluster_height
+                compact_segs.append(
+                    ClusterSegment(
+                        pos_xy=np.array(
+                            [float(self._cell_x_1d[i0]), float(self._cell_y_1d[j0])],
+                            dtype=np.float64,
+                        ),
+                        radius=float(cfg.r_cluster_min_m),
+                        height=float(h_1),
+                        is_split_segment=False,
+                        num_cells=1,
+                        cells=comp_ij.copy(),
+                    )
+                )
+                continue
+
+            # Immediate O(1) static wall/box rejection by cell count & bbox span (zero PCA bisection!).
+            if n_comp > max_compact_cells:
+                continue
+            ix_col = comp_ij[:, 0]
+            iy_col = comp_ij[:, 1]
+            if (
+                int(ix_col.max()) - int(ix_col.min()) > max_span_cells
+                or int(iy_col.max()) - int(iy_col.min()) > max_span_cells
+            ):
+                continue
+
+            xs = self._cell_x_1d[ix_col].astype(np.float64)
+            ys = self._cell_y_1d[iy_col].astype(np.float64)
+            cx = float(np.mean(xs))
+            cy = float(np.mean(ys))
+            dx_c = xs - cx
+            dy_c = ys - cy
+            r_max = float(np.max(np.hypot(dx_c, dy_c)))
+            r_circum = r_max + half_cell
+            if r_circum > cfg.r_compact_max_m:
+                continue
+
+            if r_circum > cfg.r_split_max_m:
+                inv_n = 1.0 / float(n_comp)
+                cov00 = float(np.dot(dx_c, dx_c)) * inv_n
+                cov01 = float(np.dot(dx_c, dy_c)) * inv_n
+                cov11 = float(np.dot(dy_c, dy_c)) * inv_n
+                tr = cov00 + cov11
+                disc = math.sqrt(max(0.0, 0.25 * (cov00 - cov11) ** 2 + cov01 * cov01))
+                lam_max = max(0.0, 0.5 * tr + disc)
+                lam_min = max(0.0, 0.5 * tr - disc)
+                aspect = math.sqrt((lam_max + reg) / (lam_min + reg))
+                if aspect >= cfg.aspect_wall_min:
+                    continue
+
+            h_val = (
+                cfg.body_obs_cluster_height
+                if bool(np.any(occ_body_bin[ix_col, iy_col]))
+                else cfg.low_obs_cluster_height
+            )
+            rad = float(np.clip(r_circum, cfg.r_cluster_min_m, cfg.r_compact_max_m))
+            compact_segs.append(
+                ClusterSegment(
+                    pos_xy=np.array([cx, cy], dtype=np.float64),
+                    radius=rad,
+                    height=float(h_val),
+                    is_split_segment=False,
+                    num_cells=n_comp,
+                    cells=comp_ij.copy(),
+                )
+            )
+
+        vel_map = self._update_velocity_tracks_10hz(compact_segs, t_f)
+        dyn_tubes: list[DynamicObstacleTube] = []
+        v_min_dyn = float(cfg.vel_min_dynamic_mps)
+        for s_idx, seg in enumerate(compact_segs):
+            v_entry = vel_map.get(s_idx)
+            if v_entry is None:
+                continue
+            vel_xy, sigma_v, obs_id = v_entry
+            if math.hypot(float(vel_xy[0]), float(vel_xy[1])) <= v_min_dyn:
+                continue
+            if seg.cells is not None:
+                self._moving_cells[seg.cells[:, 0], seg.cells[:, 1]] = True
+            dyn_tubes.append(
+                DynamicObstacleTube(
+                    pos_xy=seg.pos_xy.copy(),
+                    vel_xy=vel_xy.copy(),
+                    radius=float(seg.radius),
+                    sigma_v=float(sigma_v),
+                    t0=t_f,
+                    height=float(seg.height),
+                    obs_id=int(obs_id),
+                )
+            )
+        self._cached_dyn_tubes = dyn_tubes
+        return list(self._cached_dyn_tubes)
+
 
     def get_static_dual_esdf_m(self) -> tuple[np.ndarray, np.ndarray]:
-        """Exclude only cells owned by confirmed moving segments."""
-        if not self._moving_cells.any():
-            return self.get_dual_esdf_m()
+        """Exclude only cells owned by confirmed moving segments (epoch-cached, union-min EDT)."""
         self._sync_occ()
-        static = (self._vis_conf > 0) & ~self._moving_cells
-        body = (self._occ_body > self.cfg.occ_binary_thresh) & static
-        union = body | ((self._occ_low > self.cfg.occ_binary_thresh) & static)
-        return (
-            compute_esdf_2d_np(union, resolution=self.cfg.resolution),
-            compute_esdf_2d_np(body, resolution=self.cfg.resolution),
-        )
+        mov_mask, t_key = self._build_moving_mask()
+        cached = self._static_esdf_cache
+        if cached is not None and cached[0] == self._grid_epoch and cached[1] == self._moving_epoch and cached[2] == t_key:
+            return cached[3], cached[4]
+
+        if mov_mask is None:
+            esdf_u, esdf_b = self.get_dual_esdf_m()
+            self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, esdf_u, esdf_b)
+            return esdf_u, esdf_b
+
+        thr = np.float32(self.cfg.occ_binary_thresh)
+        vis_ok = self._vis_conf > _F32_ZERO
+        occ_body_v = (self._occ_body > thr) & vis_ok
+        occ_low_v = (self._occ_low > thr) & vis_ok
+        occ_union_v = occ_body_v | occ_low_v
+
+        if not bool((occ_union_v & mov_mask).any()):
+            esdf_u, esdf_b = self.get_dual_esdf_m()
+            self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, esdf_u, esdf_b)
+            return esdf_u, esdf_b
+
+        not_mov = ~mov_mask
+        static_body = occ_body_v & not_mov
+        static_low_only = occ_low_v & not_mov & (~static_body)
+        nx, ny = int(self.cfg.nx), int(self.cfg.ny)
+        res = float(self.cfg.resolution)
+        has_sb = bool(static_body.any())
+        has_lo = bool(static_low_only.any())
+
+        if not has_sb and not has_lo:
+            ones = np.full((nx, ny), 1.0, dtype=np.float32)
+            esdf_u, esdf_b = ones, ones.copy()
+        elif nx <= _EDT_I16_MAX_DIM and ny <= _EDT_I16_MAX_DIM and not bool((static_body | static_low_only).all()):
+            if has_sb:
+                d2_sb_v, bnd_sb, deep_sb = _edt_ext_sq_i16(static_body, compute_interior=True)
+                d2_sb = d2_sb_v.copy() if has_lo else d2_sb_v
+                esdf_b = _finish_esdf_i16(d2_sb, static_body, res, bnd_occ=bnd_sb, deep_occ=deep_sb)
+            else:
+                d2_sb = None
+                esdf_b = np.full((nx, ny), 1.0, dtype=np.float32)
+            if has_lo:
+                d2_lo, _, _ = _edt_ext_sq_i16(static_low_only, compute_interior=False)
+                d2_su = np.minimum(d2_sb, d2_lo) if d2_sb is not None else d2_lo
+                static_union = (static_body | static_low_only) if has_sb else static_low_only
+                esdf_u = _finish_esdf_i16(d2_su, static_union, res)
+            else:
+                esdf_u = esdf_b.copy()
+        else:
+            union = static_body | static_low_only
+            esdf_u = compute_esdf_2d_np(union, resolution=res)
+            esdf_b = esdf_u.copy() if not has_lo else compute_esdf_2d_np(static_body, resolution=res)
+
+        self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, esdf_u, esdf_b)
+        return esdf_u, esdf_b
 
 
 def extract_bounded_obstacle_tubes(

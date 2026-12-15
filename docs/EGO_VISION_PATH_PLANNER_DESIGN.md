@@ -16,7 +16,7 @@
 | **D4** | **极简空间+线性网络（`~296.7k`）** | 外部保持 `local_grid (4, 64, 64)` + `local_ref_path (12, 5)`；内部用无参数 `PathHeatmapSplat`（11 段线段高斯核 `sigma=0.12 m`）渲染第 5 通道拼入 `GridEncoder (5×64×64 -> 128-D)`，配合单层 `PathEncoder: Flatten(60) -> Linear(60, 64) + SiLU` + `StateEncoder -> GRUCell(256, 128)`（`EGO_WEIGHT_SCHEMA = 2`） | CNN 直接像素级看见路径穿障，单层线性保住转向/停驻精度且零手写 NumPy `Conv1d`，仅比原网络多 `+28.0k`（`+10.4%`） |
 | **D5** | **75/25 场景 + 50/50 解耦参考线** | `75%` 前向多障（6 布局 + 曲/S/急弯）+ `25%` 实用全向 SE(2)（原地转 `~10%`、侧移 `~8%`、倒退 `~7%`）；扩展 `ego_clutter_generator` 场地支持后向与侧后障碍，并抽稀 `path_safe <= 32` 节点。训练期采用固定 **`50%` 精准 `path_safe`（前向叠连续平移/偏航/截断扰动，等价 `100–400 ms` 延迟；全向保精度）+ `50%` 粗直连穿障线** | 取消 3 档离散采样、取消 `RL_REF_*` 第二套课程、取消 GPU 8 帧延迟缓冲，防止“只跟线不看图”的同时大幅简化代码 |
 | **D6** | **极简无速度 RL 奖励 + 保持 `32-D` Critic** | 删除 `speed_t`、`r_vel_track`、`r_corridor_lat` 与世界 `+X` 偏航奖；仅重写 `r_progress`（沿 `path_safe` 广义 SE(2) 推进，软饱和 `v_sat = 0.75 m/s`）与 `r_track`（连续全向净空门控 $g_{\text{clr}}$ 乘 $e_{\text{lat}}^2, e_\psi^2$）；其余安全/触地偏航/停驻/KL 全部复用现有实现；`EGO_PRIV_STATE_DIM` 维持 **`32`** | 保留已验证的物理塑形与平衡常数，彻底解除世界 `+X` 与速度绑定，消除低矮柱漏门控漏洞 |
-| **D7** | **复用式三栖 `sim2sim` 验收** | 复用现有 5 场景 `ego_suite`：套件 A 喂入无碰撞全局 `SE2Path`（全局定位系），套件 B 以 `--mock-mapless` 注入异步/延迟/漂移/穿障/VLM 单点/断联（局部里程计系），套件 C 补 3 个全向 SE(2) 场景 | 零重复评测脚手架，严格区分有图定位系与无图里程计系 |
+| **D7** | **单一随机森林 `sim2sim` 验收** | 废除旧三栖套件，仅保留单一 `30 × 30 m` 长程随机障碍森林 `ego_random_forest`（`180 s` 超时、仅喂起点到终点直线 `SE2Path`，默认加载 RealG1 + 模拟干扰，脚背 IMU 默认关闭） | 贴合纯视觉长程绕障实测，零多余评测分支 |
 
 ---
 
@@ -191,24 +191,22 @@
 | **`M-Path-1`**<br>*网络、接线与清遗留* | ① `ego_footstep_net.py` & `ego_sampler_np.py` 实现 `PathHeatmapSplat` + `Linear(60,64)` + `GRUCell(256,128)` 与 schema v2 ONNX/NPZ 导出；<br>② `hybrid_planner.py` 与 `deploy/core.py` 删净 `ego_intent` 旁路，接入统一 `SE2Path` 三入口、QP `DualESDF`、原地转向免误杀、`_check_path_jump_trigger` 与 Watchdog | `src/supermimic/policy/ego_footstep_net.py`<br>`src/supermimic/planner/ego_sampler_np.py`<br>`src/supermimic/planner/hybrid_planner.py`<br>`src/supermimic/deploy/core.py`<br>`tests/test_ego_teacher_phase2.py`<br>`tests/test_ego_planner_stability.py` | ① PyTorch / ONNX (`ir<=9`) / NumPy 3 步循环误差 `< 1e-5`；<br>② 原地转向不触发 `nonprogress`、Watchdog `>2 s` 安全进 `DS-stop`；<br>③ v1.1 `path_suite` 零回归 |
 | **`M-Path-2`**<br>*全向场景与 Stage 1* | ① `ego_clutter_generator.py` 扩展 `FIELD_MIN=(-3.0,-4.5)`、75/25 场景与 `<=32` 节点 `path_safe`；<br>② `ego_imitation.py` 删除 `vel_heading_cmd`，实现 `50/50` 参考线构造与 `collect+bc` | `src/supermimic/envs/ego_clutter_generator.py`<br>`src/supermimic/training/ego_imitation.py`<br>`tests/test_ego_teacher_phase2.py` | ① 倒退/侧移/原地转合法无越界；<br>② CPU 1-step `collect+bc` 烟测无 NaN、梯度流经 `PathHeatmapSplat` 与 `PathEncoder` |
 | **`M-Path-3`**<br>*无速度全 GPU PPO* | ① `ego_grid_torch.py` 实现 `shift_ref_path_torch` 与 GPU 路径切片器；<br>② `ego_ppo.py` 更新 `_encode_ego_features` 等快慢路径，删 legacy API，`priv_dim` 保持 `32`；<br>③ `ego_physical_rollout.py` & `train_ego_footstep_teacher.{py,sh}` 落地无速度 2 项任务奖励并清理全部 `--speed-*` 参数 | `src/supermimic/envs/ego_grid_torch.py`<br>`src/supermimic/training/ego_ppo.py`<br>`src/supermimic/training/ego_physical_rollout.py`<br>`scripts/train/train_ego_footstep_teacher.{py,sh}`<br>`tests/test_ego_teacher_gpu.py` | ① CUDA `set_sync_debug_mode("error")` 严格零同步；<br>② `D_KL(actor||ref)==0`；<br>③ CPU/GPU `collect+bc+rl+export` 端到端烟测全过 |
-| **`M-Path-4`**<br>*三栖 `sim2sim` 与正式训练* | ① `sim2sim.py` 为 `ego_suite` 生成无碰撞 `SE2Path`，加 `--mock-mapless` 与 3 个全向 SE(2) profile；<br>② 双卡 RTX 4090 正式训练（`2000` 序列 → `4000` upd BC → `450` upd RL）与 1 kHz 门禁验收 | `scripts/deploy/sim2sim.py`<br>`tests/test_ego_planner_stability.py` | 通过 **§7 量化退出门禁**，全仓库测试 100% PASSED，`ruff check` 0 错误 |
+| **`M-Path-4`**<br>*长程随机森林 `sim2sim` 与正式训练* | ① `sim2sim.py` 清理旧三栖套件，落地单一 `30 × 30 m` `ego_random_forest`（`180 s`、RealG1 + 模拟干扰默认开启、脚背 IMU 默认关闭），`train_ego_footstep_teacher.sh` 恢复为 3 阶段并新增 `scripts/deploy/eval_ego_footstep.sh`；<br>② 双卡 RTX 4090 正式训练（`2000` 序列 → `4000` upd BC → `450` upd RL）与 1 kHz 门禁验收 | `scripts/deploy/sim2sim.py`<br>`scripts/deploy/eval_ego_footstep.sh`<br>`scripts/train/train_ego_footstep_teacher.sh`<br>`tests/test_ego_planner_stability.py` | 通过 **§7 量化退出门禁**，全仓库测试 100% PASSED，`ruff check` 0 错误 |
 
 ---
 
-## 7. 复用式三栖 `sim2sim.py` 验证基准与量化退出门禁（`D7`）
+## 7. 单一长程随机森林 `sim2sim.py` 验证基准（`D7`）
 
-在 `scripts/deploy/sim2sim.py`（1 kHz + `mj_multiRay` 倒装 Mid-360 + D435i，均测 **Flat** 与 **RealG1 [`uniform_8mm + split_025_120 + waist-coupling + dorsal-imu + sensor-dr`]** 各 4 trials/场景）运行：
-- **套件 A（有图全局 `SE2Path`）**：在现有 5 场景 `ego_suite` 上提供**真正无碰撞的全局 `SE2Path`**，以全球定位位姿驱动（检验有图高精度跟线+零样本真墙箱体泛化）。
-- **套件 B（模拟无图异步上游，`--mock-mapless`）**：复用同 5 场景，注入 `2–5 Hz` 异步刷新 + `150–300 ms` 延迟 + `±0.20 m` 漂移 + **刻意忽略低矮柱与动态柱的穿障轨迹** + `0.8–1.5 s` VLM 单点子目标 + 中段断联 `> 2.0 s` 故障，全程仅用局部腿式里程计 + 位姿环缓冲对齐。
-- **套件 C（实用全向 SE(2)）**：新增 `ego_inplace_turn`（带近身柱原地转 `±90°–135°`）、`ego_lateral_strafe`（横向侧移 `1.2 m` 避矮障）、`ego_backward_escape`（倒退脱困 `1.2 m` 验后向避障）。
+训练脚本 `scripts/train/train_ego_footstep_teacher.sh` 仅保留 3 个训练阶段（`collect` → `bc` → `rl` + 导出），`sim2sim` 评测解耦为独立一键入口 `scripts/deploy/eval_ego_footstep.sh`（默认 `8` 回合 / `8` workers，调用 `scripts/deploy/sim2sim.py --cmd footstep --footstep-planner hybrid --footstep-ego-suite`）：
 
-| 评测维度 | 核心考核指标 | 量化门禁要求（RealG1 + DR） |
-|---|---|---|
-| **套件 A：有图全局 `SE2Path`** | 5 场景平均无碰撞完赛率 / `ego_wall_box_gen` | **`>= 90%`** / **`>= 85%`** |
-| | 真实碰撞 / 交叉腿 / `tilt > 20°` / `HOLD_STEP` 跳变 | **`0` 碰撞**（完赛）/ **`0` 交叉** / `< 0.5%` / `< 1.5%`（纯 HOLD 帧 **`0.0%`**） |
-| **套件 B：`--mock-mapless`** | 异步延迟+漂移+穿障完赛率 / 断联 `> 2.0 s` 安全停驻率 | **`>= 85%`**（低矮&动柱 `0` 碰撞）/ **`100%`**（`0` 跌倒 `0` 碰撞） |
-| **套件 C：实用全向 SE(2)** | 原地转 / 短侧移 / 短倒退达标率 | **`>= 90%`**（终态位置 `< 0.12 m`、航向 `< 10°`、`0` 碰撞） |
-| **机载推理与回归** | 主规划全链单核延迟 / 全量迁移后测试 + v1.1 `path_suite` + `ruff` | **`< 2.8 ms`**（`HOLD_STEP < 0.05 ms`）/ **`100% PASSED`** & `0` lint 错误 |
+- **单一长程随机森林场景 `ego_random_forest`（`180 s` 超时上限）**：
+  - **场地、两阶段直线行进与随机终点朝向**：`30 × 30 m` 森林（`x ∈ [-2, 28] m, y ∈ [-15, 15] m`），起点 `(0, 0)`、终点 `(26, 0)`，并按 `(seed, trial)` 随机采样终点目标朝向 `goal_yaw ∈ [-π, π)`。行进阶段规划器仅接收起点指向终点的直线 `SE2Path`（`v_ref = 0`、`yaw = 0`、`is_terminal = True`），不提供离线 A* 绕障参考线；换脚时以全局定位位姿刚体对齐到里程计系 `odom`。抵达终点 `<= 0.50 m` 后切换至原地转向 `SE2Path`（`stationary_yaw_scale = 0.5`）对准 `goal_yaw` 并稳定收步停驻。
+  - **高密度随机静态+动态圆柱**：每个 `(seed, trial)` 生成独立可通行场景，包含 `180` 根静态柱（最小净距 `>= 0.85 m`，起终点留安全区）与 `30` 根动态柱（`linear_patrol` / `stop_and_go`，速度 `[0.20, 0.55] m/s`）；圆柱半径 `r ∈ [0.08, 0.30] m`，高度分层随机（`30%` 低矮柱 `[0.12, 0.20] m` + `70%` 中高柱 `[0.30, 1.80] m`），经静态柱栅格 BFS 连通性校验。
+- **RealG1 + 模拟干扰（`--footstep-ego-suite` 自动默认开启）**：
+  - Unitree G1 29-DoF MJCF + `waist-coupling` + `uniform_8mm` 粗糙地面（`condim=6`、`rough_bounds=((13.0, 0.0), 16.0, 16.0)`）+ 头部双传感器退化 `ego-sensor-dr`；
+  - 关闭空间摩擦块（`friction_patches = "none"`），全回合（含 `trial 0`）启用随机化：地面摩擦 `μ ∈ [0.50, 1.20]`、控制延迟 `{0, 5, 10, 15, 20} ms`、`kp_scale ∈ [0.85, 1.15]`、躯干附加质量 `[0.0, 1.8] kg`、初始姿态/关节扰动；
+  - **脚背 IMU 开关**：提供 `--footstep-dorsal-imu` / `--no-footstep-dorsal-imu`（及脚本环境变量 `DORSAL_IMU=0|1`），**默认关闭**。
+- **完赛与安全性判据**：`180 s` 内到达终点 `(26, 0)` 附近 `<= 0.50 m`、朝向误差 `<= 15°` 且稳态停驻（中途遇动态柱停步避让及终点朝向未对准均不提前结束回合），全程无出界、`0` 跌倒、`0` 安全中止、`0` 交叉腿、`0` 物理接触碰撞；主规划全链单核延迟 `< 2.8 ms`（`HOLD_STEP < 0.05 ms`），全量单测 `100% PASSED` & `ruff check` `0` 错误。
 
 ---
 

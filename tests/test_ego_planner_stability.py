@@ -1037,30 +1037,51 @@ def test_sim2sim_ego_suite_1khz_closed_loop_smoke() -> None:
 
     res = sim2sim.footstep_gate(
         "footstep_walk_v3_60k",
-        profiles_filter=["ego_slalom_pillars"],
-        path_duration_s=3.5,
-        ego_sensor="both",
-        event_hold=True,
+        ego_suite=True,
+        path_duration_s=3.0,
+        planner="hybrid",
+        trials=1,
+        workers=1,
+    )
+    assert res["ego_suite"] is True
+    assert res["profiles"] == ["ego_random_forest"]
+    assert res["duration_s"] == 3.0
+    assert res["dorsal_imu"] is False
+    assert res["sensor_dr"] is True
+    assert res["roughness"] == "uniform_8mm"
+    assert res["friction_patches"] == "none"
+    assert res["waist_coupling"] is not None
+    assert res["survived_all"] is True
+    row = res["trial_rows"][0]
+    assert row["kind"] == "ego"
+    assert row["fall"] is False
+    assert row["n_aborts"] == 0
+    assert row["dorsal_imu"] is False
+    assert row["dorsal_imu_active_frac"] == 0.0
+    assert row["dr"]["nominal"] is False
+    assert 0.50 <= float(row["dr"]["friction"]) <= 1.20
+    assert row["n_static_obstacles"] == 180
+    assert row["n_dynamic_obstacles"] == 30
+    assert row["goal_yaw_rad"] is not None
+    assert -math.pi <= float(row["goal_yaw_rad"]) <= math.pi
+    assert row["physical_collision_events"] == 0
+    assert row["tier_counts"]["hold_step"] > 0
+
+    res_imu = sim2sim.footstep_gate(
+        "footstep_walk_v3_60k",
+        ego_suite=True,
+        path_duration_s=1.0,
         planner="hybrid",
         dorsal_imu=True,
         trials=1,
         workers=1,
     )
-    assert res["mock_mapless"] is False
-    assert res["survived_all"] is True
-    row = res["trial_rows"][0]
-    assert row["kind"] == "ego"
-    assert row["mock_mapless"] is False
-    assert row["fall"] is False
-    assert row["n_aborts"] == 0
-    assert row["ego_actual_s_m"] > 0.60
-    assert row["physical_collision_events"] == 0
-    assert row["tier_counts"]["hold_step"] > 0
-    assert row["forward_efficiency"] > 0.25
+    assert res_imu["dorsal_imu"] is True
+    assert res_imu["trial_rows"][0]["dorsal_imu_active_frac"] > 0.5
 
 
-def test_sim2sim_m_path_4_astar_se2_path_and_cli_contract() -> None:
-    """Validate M-Path-4 A* collision-free SE2Path, rigid odom alignment, ego_omni_suite preset, and CLI/zero-ego_intent invariants."""
+def test_sim2sim_ego_forest_generator_and_cli_contract() -> None:
+    """Validate 30x30 m ego_random_forest (dense cylinders + goal_yaw), SE2 paths, CLI & scripts."""
     import sim2sim
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -1068,42 +1089,84 @@ def test_sim2sim_m_path_4_astar_se2_path_and_cli_contract() -> None:
     for legacy_sym in ("make_ego_intent_np", "set_ego_velocity_intent", "ego_intent_step"):
         assert legacy_sym not in src_text
 
-    # 1. All 5 ego_suite scenes (short + ego_long) yield v_ref=0 collision-free SE2Paths cleared >= 0.43 m
-    for ego_long in (False, True):
-        profs = sim2sim._fs_build_ego_profiles(ego_long=ego_long)
-        for pname, p in profs.items():
-            corr = np.asarray(p["corridor_xy"], dtype=np.float64)
-            ds = np.hypot(np.diff(corr[:, 0]), np.diff(corr[:, 1]))
-            cs = np.concatenate(([0.0], np.cumsum(ds)))
-            gs = min(float(cs[-1]), float(p["target_s_m"]) + 0.30)
-            goal_xy, _ = sim2sim._fs_eval_polyline_at_s(corr, cs, gs)
-            se2 = sim2sim._fs_build_collision_free_se2_path(
-                p["ego_obstacles"], np.zeros(2), goal_xy, corr, resolution=0.20, margin=0.44
-            )
-            assert se2.v_ref.shape == (len(se2),) and np.allclose(se2.v_ref, 0.0)
-            cyls = tuple(
-                (float(ob.pos_xy[0]), float(ob.pos_xy[1]), float(ob.radius))
-                for ob in p["ego_obstacles"]
-                if not ob.is_dynamic and ob.shape == "cylinder"
-            )
-            boxes = tuple(
-                (
-                    float(ob.pos_xy[0]),
-                    float(ob.pos_xy[1]),
-                    float(ob.half_extents_xy[0]),
-                    float(ob.half_extents_xy[1]),
-                    float(ob.yaw),
-                )
-                for ob in p["ego_obstacles"]
-                if not ob.is_dynamic and ob.shape != "cylinder"
-            )
-            min_sd = float(np.min(sim2sim._fs_static_obs_sdf(se2.xy, cyls, boxes)))
-            assert min_sd >= 0.43, f"{pname} (long={ego_long}) min_sd={min_sd:.3f}m"
-            if pname == "ego_wall_box_gen":
-                max_lat = float(np.max(sim2sim._fs_dist_to_polyline(se2.xy, corr)))
-                assert max_lat < 0.90, f"ego_wall_box_gen escaped 1.8m walls: max_lat={max_lat:.3f}m"
+    # 1. Single long-range profile contract & 180 s timeout & randomized goal_yaw config
+    assert sim2sim.FOOTSTEP_EGO_PROFILES == ("ego_random_forest",)
+    profs, rec = sim2sim.build_footstep_profiles(ego_suite=True)
+    assert list(profs.keys()) == ["ego_random_forest"]
+    assert rec == ["ego_random_forest"]
+    rf = profs["ego_random_forest"]
+    assert rf["duration_s"] == 180.0
+    assert rf["goal_xy"] == [26.0, 0.0]
+    assert rf["n_static"] == 180 and rf["n_dynamic"] == 30
+    assert rf["randomize_goal_yaw"] is True
+    assert abs(float(rf["goal_yaw_tol_deg"]) - 15.0) < 1e-9
 
-    # 2. Rigid map-to-odom alignment maps touchdown stance into odom and strips dpsi_slip
+    # 2. Deterministic per-seed random forest obstacles + goal_yaw across multiple seeds
+    seeds = (101, 202, 303, 404, 505)
+    yaws = [sim2sim._fs_sample_random_forest_goal_yaw(sd, rf) for sd in seeds]
+    assert yaws[0] == sim2sim._fs_sample_random_forest_goal_yaw(seeds[0], rf)
+    assert len({round(y, 6) for y in yaws}) == len(seeds)
+    assert all(-math.pi <= y <= math.pi for y in yaws)
+    assert abs(sim2sim._fs_sample_random_forest_goal_yaw(101, {**rf, "goal_yaw_rad": 2.1}) - 2.1) < 1e-9
+    assert sim2sim._fs_sample_random_forest_goal_yaw(101, {**rf, "randomize_goal_yaw": False}) == 0.0
+
+    obs_by_seed = [sim2sim._fs_generate_random_forest_obstacles(sd, rf) for sd in seeds]
+    obs_repeat = sim2sim._fs_generate_random_forest_obstacles(seeds[0], rf)
+    assert [ob.to_cache_dict() for ob in obs_by_seed[0]] == [ob.to_cache_dict() for ob in obs_repeat]
+    assert [ob.to_cache_dict() for ob in obs_by_seed[0]] != [ob.to_cache_dict() for ob in obs_by_seed[1]]
+
+    for obs_list in obs_by_seed:
+        assert len(obs_list) == 210
+        assert all(ob.shape == "cylinder" for ob in obs_list)
+        stat_a = [ob for ob in obs_list if not ob.is_dynamic]
+        dyn_a = [ob for ob in obs_list if ob.is_dynamic]
+        assert len(stat_a) == 180 and len(dyn_a) == 30
+
+        for ob in obs_list:
+            assert -2.0 <= ob.pos_xy[0] <= 28.0 and -15.0 <= ob.pos_xy[1] <= 15.0
+            assert 0.08 <= ob.radius <= 0.30
+            assert (0.12 <= ob.height <= 0.20) or (0.30 <= ob.height <= 1.80)
+        assert any(ob.height <= G1_LOW_OBS_HEIGHT_MAX for ob in stat_a)
+        assert any(ob.height > G1_LOW_OBS_HEIGHT_MAX for ob in stat_a)
+        assert any(ob.height <= G1_LOW_OBS_HEIGHT_MAX for ob in dyn_a)
+        assert any(ob.height > G1_LOW_OBS_HEIGHT_MAX for ob in dyn_a)
+
+        for i in range(len(stat_a)):
+            ox, oy = stat_a[i].pos_xy
+            assert math.hypot(ox, oy) - stat_a[i].radius >= 1.80 - 1e-6
+            assert math.hypot(ox - 26.0, oy) - stat_a[i].radius >= 1.30 - 1e-6
+            for j in range(i + 1, len(stat_a)):
+                qx, qy = stat_a[j].pos_xy
+                gap = math.hypot(ox - qx, oy - qy) - stat_a[i].radius - stat_a[j].radius
+                assert gap >= 0.85 - 1e-6
+
+        stat_xy_r = np.array([[ob.pos_xy[0], ob.pos_xy[1], ob.radius] for ob in stat_a], dtype=np.float64)
+        assert sim2sim._fs_check_forest_passable(
+            stat_xy_r, (0.0, 0.0), (26.0, 0.0), (-2.0, 28.0), (-15.0, 15.0)
+        )
+
+        for ob in dyn_a:
+            spd = math.hypot(ob.vel_xy[0], ob.vel_xy[1])
+            assert 0.20 <= spd <= 0.55
+            p1x = ob.pos_xy[0] + 0.5 * ob.patrol_period_s * ob.vel_xy[0]
+            p1y = ob.pos_xy[1] + 0.5 * ob.patrol_period_s * ob.vel_xy[1]
+            assert -2.0 <= p1x <= 28.0 and -15.0 <= p1y <= 15.0
+            assert sim2sim._fs_point_to_seg_dist(0.0, 0.0, ob.pos_xy[0], ob.pos_xy[1], p1x, p1y) >= 2.20 + ob.radius - 1e-6
+            assert sim2sim._fs_point_to_seg_dist(26.0, 0.0, ob.pos_xy[0], ob.pos_xy[1], p1x, p1y) >= 1.60 + ob.radius - 1e-6
+
+    # 3. Straight-line SE2Path, stationary turn SE2Path & rigid map-to-odom alignment
+    se2_line = sim2sim._fs_make_straight_se2_path((0.0, 0.0), (26.0, 0.0), step_m=0.25)
+    assert abs(se2_line.total_length - 26.0) < 1e-9
+    assert np.allclose(se2_line.v_ref, 0.0) and np.allclose(se2_line.psi, 0.0)
+
+    turn_se2 = sim2sim._fs_make_stationary_turn_se2_path(
+        (26.0, 0.0), math.radians(175.0), math.radians(-175.0), n_pts=16, stationary_yaw_scale=0.5
+    )
+    assert turn_se2.is_stationary is True
+    assert len(turn_se2) == 16
+    assert abs(turn_se2.total_length - 0.5 * math.radians(10.0)) < 1e-6
+    assert abs(float(wrap_to_pi_np(turn_se2.psi[-1] - math.radians(-175.0)))) < 1e-9
+
     se2_src = sim2sim.SE2Path(
         xy=np.array([[1.0, 2.0], [2.0, 2.0]], dtype=np.float64),
         psi=np.array([0.0, 0.0], dtype=np.float64),
@@ -1115,17 +1178,28 @@ def test_sim2sim_m_path_4_astar_se2_path_and_cli_contract() -> None:
         psi_odom_td=0.3,
         p_st_map=np.array([1.0, 2.0]),
         psi_st_map=0.1,
-        dpsi_slip=0.1,  # psi_map_td = 0.0 -> dpsi = 0.3
+        dpsi_slip=0.1,
     )
     np.testing.assert_allclose(aligned.xy[0], [0.5, -0.5], atol=1e-9)
     np.testing.assert_allclose(aligned.psi[0], 0.3, atol=1e-9)
 
-    # 3. Suite C preset & CLI flags
-    omni_profs, omni_rec = sim2sim.build_footstep_profiles(profiles_filter=["ego_omni_suite"])
-    assert tuple(omni_profs.keys()) == sim2sim.FOOTSTEP_EGO_OMNI_PROFILES
-    assert tuple(omni_rec) == sim2sim.FOOTSTEP_EGO_OMNI_PROFILES
-    assert omni_profs["ego_inplace_turn"]["target_s_m"] == 0.0
+    # Visualization odom -> world transform cancels arbitrary odom drift and preserves local stance geometry
+    p_odom_td = np.array([15.5, -0.6], dtype=np.float64)
+    psi_odom_td = 0.30
+    p_world_td = np.array([14.0, 0.2], dtype=np.float64)
+    psi_world_td = 0.05
+    step_odom = np.array([15.5 + 0.30 * math.cos(0.30), -0.6 + 0.30 * math.sin(0.30), 0.02], dtype=np.float64)
+    step_world, yaw_world = sim2sim._fs_odom_pose_to_world(
+        step_odom, 0.40, p_odom_td, psi_odom_td, p_world_td, psi_world_td
+    )
+    np.testing.assert_allclose(
+        step_world,
+        [14.0 + 0.30 * math.cos(0.05), 0.2 + 0.30 * math.sin(0.05), 0.02],
+        atol=1e-9,
+    )
+    assert math.isclose(yaw_world, 0.15, abs_tol=1e-9)
 
+    # 4. CLI flags & scripts
     help_proc = subprocess.run(
         [sys.executable, str(repo_root / "scripts" / "deploy" / "sim2sim.py"), "--help"],
         capture_output=True,
@@ -1133,70 +1207,100 @@ def test_sim2sim_m_path_4_astar_se2_path_and_cli_contract() -> None:
         check=False,
     )
     assert help_proc.returncode == 0, help_proc.stderr
-    assert "--mock-mapless" in help_proc.stdout
-    assert "--footstep-ego-omni-suite" in help_proc.stdout
+    assert "--footstep-ego-suite" in help_proc.stdout
+    assert "--footstep-dorsal-imu" in help_proc.stdout
+    assert "--no-footstep-dorsal-imu" in help_proc.stdout
+    for removed_flag in ("--mock-mapless", "--footstep-ego-omni-suite", "--ego-long"):
+        assert removed_flag not in help_proc.stdout
+
+    train_sh = repo_root / "scripts" / "train" / "train_ego_footstep_teacher.sh"
+    train_txt = train_sh.read_text(encoding="utf-8")
+    for removed_tok in ("Stage 4/4", "RUN_EVAL", "--footstep-ego-suite"):
+        assert removed_tok not in train_txt
+    assert subprocess.run(["bash", "-n", str(train_sh)], check=False).returncode == 0
+
+    eval_sh = repo_root / "scripts" / "deploy" / "eval_ego_footstep.sh"
+    assert eval_sh.exists()
+    eval_txt = eval_sh.read_text(encoding="utf-8")
+    assert "DORSAL_IMU=${DORSAL_IMU:-0}" in eval_txt
+    assert "TRIALS=${TRIALS:-8}" in eval_txt
+    assert subprocess.run(["bash", "-n", str(eval_sh)], check=False).returncode == 0
 
 
-def test_sim2sim_ego_suite_b_mock_mapless_1khz_smoke() -> None:
-    """Suite B closed-loop 1 kHz smoke: mock_mapless=True on ego_slalom_pillars using local odom ring alignment."""
+def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
+    """Verify two-phase transit + stationary turn converges to non-zero goal_yaw within <= 15 deg."""
     import sim2sim
 
-    res = sim2sim.footstep_gate(
-        "footstep_walk_v3_60k",
-        profiles_filter=["ego_slalom_pillars"],
-        path_duration_s=3.5,
-        ego_sensor="both",
-        event_hold=True,
-        planner="hybrid",
-        dorsal_imu=True,
-        mock_mapless=True,
-        trials=1,
-        workers=1,
-    )
-    assert res["mock_mapless"] is True
-    assert res["survived_all"] is True
-    row = res["trial_rows"][0]
-    assert row["kind"] == "ego"
-    assert row["mock_mapless"] is True
-    assert row["fall"] is False
-    assert row["n_aborts"] == 0
-    assert row["physical_collision_events"] == 0
-    assert row["ego_actual_s_m"] > 0.40
+    base_prof = sim2sim._fs_build_ego_profiles(duration_override_s=20.0)["ego_random_forest"]
+    prof_turn = {
+        **base_prof,
+        "goal_xy": [1.2, 0.0],
+        "target_s_m": 1.2,
+        "corridor_xy": [[0.0, 0.0], [1.2, 0.0]],
+        "arena_x_bounds": [-2.0, 4.0],
+        "arena_y_bounds": [-3.0, 3.0],
+        "n_static": 0,
+        "n_dynamic": 0,
+        "always_dr": False,
+        "rough_bounds": ((1.0, 0.0), 3.0, 3.0),
+        "goal_yaw_rad": math.radians(125.0),
+    }
 
+    job_m3 = {
+        "ckpt": "footstep_walk_v3_60k",
+        "profile": "ego_random_forest",
+        "prof_spec": prof_turn,
+        "trial": 0,
+        "seed": 7,
+        "lock": False,
+        "feedback": "estimator",
+        "dorsal_imu": False,
+        "planner": "hybrid",
+        "sampler_npz": str(SAMPLER_M3_NPZ),
+        "teacher_npz": None,
+        "sensor_dr": False,
+        "roughness": "flat",
+        "friction_patches": "none",
+        "waist_coupling": None,
+        "waist_coupling_disabled": True,
+        "landability_npz": str(LANDABILITY_NPZ),
+        "async_astar": False,
+        "event_hold": True,
+        "ego_sensor": "both",
+        "mid360_upright": False,
+        "vis_raycast": False,
+        "push": None,
+        "record": None,
+    }
+    row_m3 = sim2sim._footstep_run_trial(job_m3)
+    assert row_m3["fall"] is False
+    assert row_m3["n_aborts"] == 0
+    assert row_m3["turn_phase_entered"] is True
+    assert float(row_m3["final_dist_to_goal_m"]) <= 0.50
+    assert float(row_m3["final_goal_yaw_err_deg"]) <= 15.0
+    assert row_m3["ds_converged"] is True
+    assert row_m3["ego_completed"] is True
 
-def test_sim2sim_ego_suite_c_omni_1khz_smoke() -> None:
-    """Suite C closed-loop 1 kHz smokes on ego_inplace_turn and ego_backward_escape."""
-    import sim2sim
-
-    res = sim2sim.footstep_gate(
-        "footstep_walk_v3_60k",
-        profiles_filter=["ego_inplace_turn", "ego_backward_escape"],
-        path_duration_s=4.0,
-        ego_sensor="both",
-        event_hold=True,
-        planner="astar",
-        dorsal_imu=True,
-        trials=1,
-        workers=1,
-    )
-    assert res["survived_all"] is True
-    by_prof = {r["profile"]: r for r in res["trial_rows"]}
-
-    r_turn = by_prof["ego_inplace_turn"]
-    assert r_turn["fall"] is False
-    assert r_turn["n_aborts"] == 0
-    assert r_turn["physical_collision_events"] == 0
-    assert r_turn["omni_suite"] is True
-    assert r_turn["ego_progress_frac"] > 0.40
-    assert r_turn["forward_efficiency"] is None
-
-    r_bwd = by_prof["ego_backward_escape"]
-    assert r_bwd["fall"] is False
-    assert r_bwd["n_aborts"] == 0
-    assert r_bwd["physical_collision_events"] == 0
-    assert r_bwd["omni_suite"] is True
-    assert r_bwd["ego_actual_s_m"] > 0.25
-    assert r_bwd["final_xy"][0] < -0.20
+    teacher_best = REPO_ROOT / "logs" / "ego_teacher_v2_path_v1" / "teacher_best.npz"
+    gen2_ckpt = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "policy.onnx"
+    land_gen2 = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_np.npz"
+    if teacher_best.exists() and gen2_ckpt.exists() and land_gen2.exists():
+        job_teacher = {
+            **job_m3,
+            "ckpt": "footstep_walk_gen2_stable_60k",
+            "sampler_npz": None,
+            "teacher_npz": str(teacher_best),
+            "landability_npz": str(land_gen2),
+            "prof_spec": {**prof_turn, "goal_yaw_rad": math.radians(-145.0)},
+        }
+        row_t = sim2sim._footstep_run_trial(job_teacher)
+        assert row_t["fall"] is False
+        assert row_t["n_aborts"] == 0
+        assert row_t["turn_phase_entered"] is True
+        assert float(row_t["final_dist_to_goal_m"]) <= 0.50
+        assert float(row_t["final_goal_yaw_err_deg"]) <= 15.0
+        assert row_t["ds_converged"] is True
+        assert row_t["ego_completed"] is True
 
 
 def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown() -> None:
@@ -1276,7 +1380,19 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     assert j1.diagnostics.replanned is True
 
     # 2. Real MuJoCo dual-sensor raycast on moving cylinder (NO private _l_body.fill(0) hack!)
-    obs_dyn = s2s._fs_build_ego_profiles()["ego_dynamic_crowd"]["ego_obstacles"]
+    obs_dyn = [
+        ss.EgoSceneObstacle(
+            "dyn_diag_0",
+            "cylinder",
+            (5.40, -1.30),
+            height=1.70,
+            radius=0.18,
+            is_dynamic=True,
+            motion_kind="linear_patrol",
+            vel_xy=(-0.06, 0.34),
+            patrol_period_s=15.0,
+        ),
+    ]
     m_dyn = s2s.unitree_model(0.0, None, False, ego_obstacles=obs_dyn)
     d_dyn = mujoco.MjData(m_dyn)
     d_dyn.qpos[0:3] = [3.80, 0.0, 0.78]

@@ -804,9 +804,11 @@ class FootstepGoalSource:
         dorsal-foot 6-axis MEMS IMU ZUPT, ground-tilt horizon leveling ``R_tilt_foot``, and real-time
         stance yaw-slip integration ``dpsi_slip``);
       * ``HierarchicalFootstepPlanner`` (hybrid ``FAST-LIO2`` / ``<=1.5 m`` D435i visual anchor +
-        Anytime Spatiotemporal A* + 4-step DCM-DCBF Convex QP + 2-step Capture-Stop fallback) OR
+        Anytime Spatiotemporal A* + 4-step DCM-DCBF Convex QP + 2-step Capture-Stop fallback),
         opt-in ``HybridFootstepPlanner`` (SE(2) path resampler + multimodal ``NumpyFootstepSampler``
-        + ``NumpyLandabilityHead`` mode ranking + ``DCMFootstepQP`` -> A* -> Capture-Stop chain);
+        + ``NumpyLandabilityHead`` mode ranking + ``DCMFootstepQP`` -> A* -> Capture-Stop chain), OR
+        ``EgoPathFootstepPlanner`` (thin ego-vision teacher + lazy DualESDF + analytic guardrail when
+        ``hybrid_teacher_npz`` is set and ``ego_planner_mode='thin'``);
       * Deterministic Sim2Sim gate-test support via direct external 17-D ``g_step`` injection or
         scripted ``FootstepTarget`` queues;
       * Mid-swing shrinking reachability box (``phi <= 0.65``), zero-drift ``phi > 0.65`` lock of
@@ -843,6 +845,7 @@ class FootstepGoalSource:
         hybrid_teacher_npz: str | Path | None = None,
         hybrid_landability_npz: str | Path | None = None,
         hybrid_planner_cfg: Any | None = None,
+        ego_planner_mode: str = "thin",
         xi_contact_prior: np.ndarray | None = None,
     ):
         self.cfg = cfg
@@ -872,6 +875,9 @@ class FootstepGoalSource:
         self.async_astar = bool(async_astar)
         self.ds_dwell_min_s = float(max(0.0, ds_dwell_min_s))
 
+        if ego_planner_mode not in ("thin", "legacy"):
+            raise ValueError(f"ego_planner_mode must be 'thin' or 'legacy', got {ego_planner_mode!r}")
+        self.ego_planner_mode: str = str(ego_planner_mode)
         self.hybrid_sampler_npz = hybrid_sampler_npz
         self.hybrid_teacher_npz = hybrid_teacher_npz
         self.hybrid_landability_npz = hybrid_landability_npz
@@ -916,10 +922,25 @@ class FootstepGoalSource:
         return cls(cfg=cfg, stand_joint_pos=stand_joint_pos, stand_height=height, **kwargs)
 
     def _build_hybrid_planner(self, *, force_no_sampler: bool = False) -> Any:
+        land_arg = None if force_no_sampler else self.hybrid_landability_npz
+        if not force_no_sampler and _is_valid_npz_arg(self.hybrid_teacher_npz) and self.ego_planner_mode == "thin":
+            from supermimic.planner.ego_path_planner import EgoPathFootstepPlanner
+
+            thin_kwargs: dict[str, Any] = {}
+            if self.hybrid_planner_cfg is None:
+                thin_kwargs["v_swing_max"] = self.v_swing_max
+                thin_kwargs["phi_retarget_max"] = self.phi_retarget_max
+                thin_kwargs["phi_freeze_hard"] = self.phi_freeze_hard
+            return EgoPathFootstepPlanner.from_npz(
+                teacher_npz=self.hybrid_teacher_npz,
+                landability_npz=land_arg if _is_valid_npz_arg(land_arg) else None,
+                cfg=self.hybrid_planner_cfg,
+                **thin_kwargs,
+            )
+
         from supermimic.planner.hybrid_planner import HybridFootstepPlanner
 
         sampler_arg = None if force_no_sampler else self.hybrid_sampler_npz
-        land_arg = None if force_no_sampler else self.hybrid_landability_npz
         kwargs: dict[str, Any] = {}
         if self.hybrid_planner_cfg is None:
             kwargs["async_astar"] = self.async_astar
@@ -1796,6 +1817,28 @@ class FootstepGoalSource:
     def _plan_emergency_stop_goal(self, est: StanceEstimate) -> None:
         planner = self._ensure_planner()
         self._has_path = False
+        if not hasattr(planner, "set_terminal_stance"):
+            if hasattr(planner, "set_local_trajectory"):
+                mid_xy = 0.5 * (est.left_sole_pos_odom[:2] + est.right_sole_pos_odom[:2])
+                mid_yaw = math.atan2(
+                    math.sin(est.left_yaw_odom) + math.sin(est.right_yaw_odom),
+                    math.cos(est.left_yaw_odom) + math.cos(est.right_yaw_odom),
+                )
+                planner.set_local_trajectory(
+                    np.array([[0.0, 0.0, 0.0]], dtype=np.float64),
+                    t_obs=float(self.t_now),
+                    base_pos_odom=mid_xy,
+                    base_yaw_odom=float(mid_yaw),
+                    t_now=float(self.t_now),
+                    is_terminal=True,
+                    stop_req=True,
+                    timeout_s=2.0,
+                )
+            elif hasattr(planner, "_stop_req"):
+                planner._stop_req = True
+                if hasattr(planner, "_path_dirty"):
+                    planner._path_dirty = True
+            return
         if self.active_mode == MODE_DS_STOP:
             planner.set_terminal_stance(
                 est.left_sole_pos_odom,

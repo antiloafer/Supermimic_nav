@@ -30,6 +30,11 @@ from supermimic.planner.ego_grid import (
     edt_2d_np,
     extract_bounded_obstacle_tubes,
 )
+from supermimic.planner.ego_path_planner import (
+    EgoPathFootstepPlanner,
+    EgoPathPlanDiagnostics,
+    EgoPathPlannerCfg,
+)
 from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
     EGO_HORIZON,
@@ -471,6 +476,9 @@ __all__ = [
     "DecodedSamplerOutput",
     "DualESDF",
     "DynamicObstacleTube",
+    "EgoPathFootstepPlanner",
+    "EgoPathPlanDiagnostics",
+    "EgoPathPlannerCfg",
     "EgoSampler",
     "FootstepPlan",
     "FootstepTarget",

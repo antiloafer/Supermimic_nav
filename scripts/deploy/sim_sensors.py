@@ -350,7 +350,6 @@ class G1DualSensorSimulator:
     ) -> RaycastScanPacket:
         t_start = time.perf_counter()
         packet = self._cast_single_sensor(data, sensor, now)
-        self.last_ray_ms += (time.perf_counter() - t_start) * 1e3
         if torso_odom is not None:
             pos, rotation = torso_odom
             if sensor == "d435":
@@ -360,6 +359,7 @@ class G1DualSensorSimulator:
             packet.origin_odom = pos + rotation @ mount
             dirs = rays @ (rotation @ orient).T
             packet.endpoints_odom = packet.origin_odom + packet.ranges[:, None] * dirs
+        self.last_ray_ms += (time.perf_counter() - t_start) * 1e3
         return packet
 
     def step_scans(
@@ -453,13 +453,16 @@ class G1DualSensorSimulator:
         step_delta_xy: np.ndarray | Sequence[float] | None = None,
         step_delta_yaw: float = 0.0,
         torso_odom: tuple[np.ndarray, np.ndarray] | None = None,
+        dynamic_only: bool = False,
+        azimuth_fold_clearing: bool | None = None,
     ) -> list[DynamicObstacleTube]:
-        """Roll BEV grid on stance switch, decay confidence, fuse scans in ``F_stance_td``, and extract bounded tubes."""
+        """Roll BEV grid on stance switch, decay confidence, fuse scans in ``F_stance_td``, and extract tubes."""
         if stance_switched and step_delta_xy is not None:
             grid_builder.roll_on_stance_switch(step_delta_xy, float(step_delta_yaw))
         if dt > 0.0:
             grid_builder.decay_step(dt)
 
+        use_az_fold = bool(dynamic_only) if azimuth_fold_clearing is None else bool(azimuth_fold_clearing)
         packets = self.step_scans(data, t_now, torso_odom)
         for pkt in packets:
             orig_st, ep_st, hits = self.packet_to_live_stance_frame(
@@ -471,9 +474,13 @@ class G1DualSensorSimulator:
                 hits,
                 sensor=pkt.sensor,
                 dpsi_slip=float(dpsi_slip),
+                azimuth_fold_clearing=use_az_fold,
             )
         t_cluster = time.perf_counter()
-        tubes = grid_builder.extract_bounded_obstacle_tubes(t_now=float(t_now))
+        if dynamic_only:
+            tubes = grid_builder.extract_dynamic_obstacle_tubes(t_now=float(t_now))
+        else:
+            tubes = grid_builder.extract_bounded_obstacle_tubes(t_now=float(t_now))
         self.last_cluster_ms = (time.perf_counter() - t_cluster) * 1e3
         return tubes
 

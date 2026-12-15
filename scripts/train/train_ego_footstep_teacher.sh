@@ -2,20 +2,18 @@
 # Phase 2 Ego-Vision Footstep Teacher (`EgoFootstepSamplerNet`, K=6 + CNN + GRU) Formal Training Launcher.
 #
 # Hardware-tuned defaults for 128-core CPU + Dual RTX 4090 (2 x 24 GB, torchrun DDP).
-# Runs the full 4-stage pipeline in order:
+# Runs the full 3-stage pipeline in order:
 #   1. `collect` : Multiprocess 75/25 forward+omni A* path curriculum (9 layouts) + ~15% intra-step events -> demonstrations.npz
 #   2. `bc`      : Teacher-Forced BPTT + Cosine LR + periodic val best checkpoint                                  -> stage1.pt, stage1_best.pt, stage1_last.pt
 #   3. `rl`      : Dual-GPU DDP (`torchrun`) Full-GPU vectorized mjlab rollout + Density Curriculum +
 #                  Async Layout Prefetch + Batched Recurrent PPO + Asymmetric Critic + KL-to-BC +
 #                  GPU Landability + ONNX/NumPy export                                                             -> stage2.pt, stage2_best.pt, teacher{,_best}.{onnx,npz}
-#   4. `eval`    : 1 kHz sim2sim.py 5-scene ego_suite (Flat + RealG1 sensor DR)                                    -> ego_{flat,realg1_dr}.json
 #
 # Usage (from repository root):
 #   bash scripts/train/train_ego_footstep_teacher.sh
 #   RL_BATCH=1024 bash scripts/train/train_ego_footstep_teacher.sh
 #   NUM_GPUS=1 RL_BATCH=512 bash scripts/train/train_ego_footstep_teacher.sh
 #   SKIP_COLLECT=1 SKIP_BC=1 OUT_DIR=logs/ego_teacher_phase2_formal_v2 RESUME_CKPT=logs/ego_teacher_phase2_formal_v2/stage2_latest.pt bash scripts/train/train_ego_footstep_teacher.sh
-#   RUN_EVAL=0 bash scripts/train/train_ego_footstep_teacher.sh
 
 set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
@@ -49,7 +47,6 @@ SKIP_BC=${SKIP_BC:-0}
 # Stage 3 (rl + export): dual-GPU DDP full-GPU vectorized rollout, density curriculum, & recurrent PPO.
 POLICY_CKPT=${POLICY_CKPT:-logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt}
 LANDABILITY_CKPT=${LANDABILITY_CKPT:-logs/landability_gen2_stable_nopw/landability_ckpt.pt}
-LANDABILITY_NPZ=${LANDABILITY_NPZ:-logs/landability_gen2_stable_nopw/landability_np.npz}
 DEPLOY_CONFIG=${DEPLOY_CONFIG:-deploy_artifacts/footstep_walk_gen2_stable_60k/deploy_config.json}
 RL_STEPS=${RL_STEPS:-14}
 RL_BATCH=${RL_BATCH:-512}
@@ -82,14 +79,6 @@ RL_SYNC_DEBUG=${RL_SYNC_DEBUG:-0}
 RESUME_CKPT=${RESUME_CKPT:-}
 SKIP_RL=${SKIP_RL:-0}
 
-# Stage 4 (1 kHz sim2sim 5-scene ego_suite validation)
-RUN_EVAL=${RUN_EVAL:-1}
-EVAL_POLICY_NAME=${EVAL_POLICY_NAME:-footstep_walk_gen2_stable_60k}
-EVAL_TRIALS=${EVAL_TRIALS:-4}
-EVAL_WORKERS=${EVAL_WORKERS:-20}
-EVAL_SEED=${EVAL_SEED:-0}
-TEACHER_NPZ=${TEACHER_NPZ:-}
-
 OVERWRITE=${OVERWRITE:-0}
 
 # Detect available CUDA GPUs and clamp NUM_GPUS safely if fewer physical GPUs are visible.
@@ -120,10 +109,6 @@ detect_available_gpus() {
 [ -f "$POLICY_CKPT" ] || { echo "[train_ego_teacher] missing POLICY_CKPT: $POLICY_CKPT" >&2; exit 1; }
 [ -f "$LANDABILITY_CKPT" ] || { echo "[train_ego_teacher] missing LANDABILITY_CKPT: $LANDABILITY_CKPT" >&2; exit 1; }
 [ -f "$DEPLOY_CONFIG" ] || { echo "[train_ego_teacher] missing DEPLOY_CONFIG: $DEPLOY_CONFIG" >&2; exit 1; }
-if [ "$RUN_EVAL" = "1" ]; then
-  [ -f "$LANDABILITY_NPZ" ] || { echo "[train_ego_teacher] missing LANDABILITY_NPZ: $LANDABILITY_NPZ" >&2; exit 1; }
-  [ -f "deploy_artifacts/$EVAL_POLICY_NAME/policy.onnx" ] || { echo "[train_ego_teacher] missing deploy_artifacts/$EVAL_POLICY_NAME/policy.onnx" >&2; exit 1; }
-fi
 if [ -n "$RESUME_CKPT" ]; then
   [ -f "$RESUME_CKPT" ] || { echo "[train_ego_teacher] missing RESUME_CKPT: $RESUME_CKPT" >&2; exit 1; }
 fi
@@ -216,7 +201,7 @@ log "OUT_DIR=$OUT_DIR DEVICE=$DEVICE NUM_GPUS=$NUM_GPUS SEED=$SEED OBS_DIM=$OBS_
 log "POLICY_CKPT=$POLICY_CKPT LANDABILITY_CKPT=$LANDABILITY_CKPT"
 
 if [ "$SKIP_COLLECT" != "1" ]; then
-  log "[Stage 1/4] Collecting demonstrations (sequences=$SEQUENCES, workers=$COLLECT_WORKERS, steps=${MIN_STEPS}..${MAX_STEPS})..."
+  log "[Stage 1/3] Collecting demonstrations (sequences=$SEQUENCES, workers=$COLLECT_WORKERS, steps=${MIN_STEPS}..${MAX_STEPS})..."
   run_py scripts/train/train_ego_footstep_teacher.py collect \
     --out "$OUT_DIR" \
     --device "$DEVICE" \
@@ -228,11 +213,11 @@ if [ "$SKIP_COLLECT" != "1" ]; then
     --workers "$COLLECT_WORKERS"
 else
   [ -f "$DATASET" ] || { echo "[train_ego_teacher] SKIP_COLLECT=1 but missing DATASET: $DATASET" >&2; exit 1; }
-  log "[Stage 1/4] Skipping collect; reusing DATASET=$DATASET"
+  log "[Stage 1/3] Skipping collect; reusing DATASET=$DATASET"
 fi
 
 if [ "$SKIP_BC" != "1" ]; then
-  log "[Stage 2/4] Training Stage 1 BC (updates=$BC_UPDATES, batch=$BC_BATCH, lr=$BC_LR, min_lr_ratio=$BC_MIN_LR_RATIO, eval_every=$BC_EVAL_EVERY)..."
+  log "[Stage 2/3] Training Stage 1 BC (updates=$BC_UPDATES, batch=$BC_BATCH, lr=$BC_LR, min_lr_ratio=$BC_MIN_LR_RATIO, eval_every=$BC_EVAL_EVERY)..."
   run_py scripts/train/train_ego_footstep_teacher.py bc \
     --out "$OUT_DIR" \
     --device "$DEVICE" \
@@ -250,7 +235,7 @@ else
   if [ -z "$RESUME_CKPT" ]; then
     [ -f "$STAGE1_CKPT" ] || { echo "[train_ego_teacher] SKIP_BC=1 but missing STAGE1_CKPT: $STAGE1_CKPT" >&2; exit 1; }
   fi
-  log "[Stage 2/4] Skipping bc; reusing STAGE1_CKPT=$STAGE1_CKPT"
+  log "[Stage 2/3] Skipping bc; reusing STAGE1_CKPT=$STAGE1_CKPT"
 fi
 
 if [ "$SKIP_RL" != "1" ]; then
@@ -318,63 +303,14 @@ if [ "$SKIP_RL" != "1" ]; then
   fi
 
   local_batch=$((RL_BATCH / NUM_GPUS))
-  log "[Stage 3/4] Training Stage 2 Full-GPU Recurrent PPO (gpus=$NUM_GPUS, global_batch=$RL_BATCH [${NUM_GPUS}x${local_batch}], updates=$RL_UPDATES, steps=$RL_STEPS, epochs=$RL_EPOCHS, mb=$RL_NUM_MINIBATCHES, lr=$RL_LR/$RL_LR_CRITIC, w_kl_bc=$RL_W_KL_BC, kl_target=$RL_KL_BC_TARGET, density=${RL_DENSITY_START_MIN}..${RL_DENSITY_START_MAX}->${RL_DENSITY_END_MIN}..${RL_DENSITY_END_MAX}, ramp=$RL_CURRICULUM_RAMP_FRAC, $dr_flag, $phys_dr_flag, resume=${RESUME_CKPT:-none})..."
+  log "[Stage 3/3] Training Stage 2 Full-GPU Recurrent PPO (gpus=$NUM_GPUS, global_batch=$RL_BATCH [${NUM_GPUS}x${local_batch}], updates=$RL_UPDATES, steps=$RL_STEPS, epochs=$RL_EPOCHS, mb=$RL_NUM_MINIBATCHES, lr=$RL_LR/$RL_LR_CRITIC, w_kl_bc=$RL_W_KL_BC, kl_target=$RL_KL_BC_TARGET, density=${RL_DENSITY_START_MIN}..${RL_DENSITY_START_MAX}->${RL_DENSITY_END_MIN}..${RL_DENSITY_END_MAX}, ramp=$RL_CURRICULUM_RAMP_FRAC, $dr_flag, $phys_dr_flag, resume=${RESUME_CKPT:-none})..."
   if [ "$NUM_GPUS" -gt 1 ] && [[ "$DEVICE" == cuda* ]]; then
     run_torchrun scripts/train/train_ego_footstep_teacher.py rl "${rl_args[@]}"
   else
     run_py scripts/train/train_ego_footstep_teacher.py rl "${rl_args[@]}"
   fi
 else
-  if [ -z "$TEACHER_NPZ" ] && [ ! -f "$OUT_DIR/teacher_best.npz" ] && [ ! -f "$OUT_DIR/teacher.npz" ]; then
-    echo "[train_ego_teacher] SKIP_RL=1 but missing $OUT_DIR/teacher_best.npz and $OUT_DIR/teacher.npz" >&2
-    exit 1
-  fi
-  log "[Stage 3/4] Skipping rl; reusing exported teacher weights under $OUT_DIR"
-fi
-
-if [ "$RUN_EVAL" = "1" ]; then
-  if [ -z "$TEACHER_NPZ" ]; then
-    if [ -f "$OUT_DIR/teacher_best.npz" ]; then
-      TEACHER_NPZ="$OUT_DIR/teacher_best.npz"
-    else
-      TEACHER_NPZ="$OUT_DIR/teacher.npz"
-    fi
-  fi
-  [ -f "$TEACHER_NPZ" ] || { echo "[train_ego_teacher] missing exported TEACHER_NPZ: $TEACHER_NPZ" >&2; exit 1; }
-  log "[Stage 4/4] Selected teacher for sim2sim evaluation: $TEACHER_NPZ"
-
-  log "[Stage 4/4-a] Evaluating Flat 5-scene ego_suite (trials=$EVAL_TRIALS, workers=$EVAL_WORKERS)..."
-  run_py scripts/deploy/sim2sim.py \
-    --cmd footstep \
-    --ckpt "$EVAL_POLICY_NAME" \
-    --footstep-planner hybrid \
-    --ego-teacher-npz "$TEACHER_NPZ" \
-    --footstep-landability-npz "$LANDABILITY_NPZ" \
-    --footstep-ego-suite \
-    --footstep-trials "$EVAL_TRIALS" \
-    --footstep-seed "$EVAL_SEED" \
-    --workers "$EVAL_WORKERS" \
-    --footstep-out-json "$OUT_DIR/ego_flat.json"
-
-  log "[Stage 4/4-b] Evaluating RealG1 + sensor DR 5-scene ego_suite (trials=$EVAL_TRIALS, workers=$EVAL_WORKERS)..."
-  run_py scripts/deploy/sim2sim.py \
-    --cmd footstep \
-    --ckpt "$EVAL_POLICY_NAME" \
-    --footstep-planner hybrid \
-    --ego-teacher-npz "$TEACHER_NPZ" \
-    --footstep-landability-npz "$LANDABILITY_NPZ" \
-    --footstep-ego-suite \
-    --ego-sensor-dr \
-    --roughness uniform_8mm \
-    --friction-patches split_025_120 \
-    --waist-coupling \
-    --footstep-dorsal-imu \
-    --footstep-trials "$EVAL_TRIALS" \
-    --footstep-seed "$EVAL_SEED" \
-    --workers "$EVAL_WORKERS" \
-    --footstep-out-json "$OUT_DIR/ego_realg1_dr.json"
-else
-  log "[Stage 4/4] Skipping sim2sim ego_suite evaluation (RUN_EVAL=0)"
+  log "[Stage 3/3] Skipping rl; reusing artifacts under $OUT_DIR"
 fi
 
 log "=== Done. Artifacts saved under $OUT_DIR ==="
