@@ -429,19 +429,20 @@ def imagine(
 ) -> ImagRollout:
     device = start.state.device
     n = start.state.shape[0]
-    is_footstep = bool(footstep_walk or getattr(policy.cfg, "footstep_walk", False))
-    is_free = bool(free_walk or getattr(policy.cfg, "free_walk", False))
+    policy_cfg = getattr(policy, "cfg", None)
+    is_footstep = bool(footstep_walk or getattr(policy_cfg, "footstep_walk", False))
+    is_free = bool(free_walk or getattr(policy_cfg, "free_walk", False))
     if int(is_footstep) + int(is_free) + int(omni_walk is True) > 1:
         raise ValueError("imagine() allows at most one of omni_walk, free_walk, footstep_walk")
     if is_footstep or is_free:
-        is_omni = False
+        use_omni_walk = False
     else:
-        is_omni = wm.cfg.omni_walk if omni_walk is None else bool(omni_walk)
+        use_omni_walk = wm.cfg.omni_walk if omni_walk is None else bool(omni_walk)
     q0 = default_joint_pos if default_joint_pos is not None else (lib.default_joint_pos if lib is not None else wm.heads.default_joint_pos)
     step_fn = step_fn or ImagStep(
         wm,
         q0,
-        omni_walk=is_omni,
+        omni_walk=use_omni_walk,
         ema_alpha=ema_alpha,
         free_walk=is_free,
         footstep_walk=is_footstep,
@@ -922,7 +923,7 @@ def imagine(
             xi_norms=torch.stack(xi_norms),
         )
 
-    if not is_omni:
+    if not use_omni_walk:
         assert lib is not None, "MotionLibrary required when omni_walk=False"
 
         def make_goal(frame_t, ref_t, anchor_pose):

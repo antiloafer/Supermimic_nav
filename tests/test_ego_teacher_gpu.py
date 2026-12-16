@@ -1,24 +1,6 @@
 """Comprehensive GPU Ego-Vision Teacher Unit, Parity, Zero-Sync & Integration Tests.
 
-Covers:
-  1. Wall/box obstacle layout invariants (``walled_box_corridor`` & updated
-     ``pillar_wall_corridor``), multiprocess ``collect_demonstrations`` determinism across
-     75/25 forward + omni scenarios, and ``imitation_loss`` augmentations.
-  2. ``batched_esdf_2d_torch``, ``shift_ego_grid_torch``, ``shift_ref_path_torch``,
-     ``slice_ref_path_5d_torch``, ``BatchedTorchEgoGrid``, ``project_se2_cursor_torch``,
-     and ``build_decoupled_ref_path_torch`` parity & zero-sync checks.
-  3. ``BatchedGpuCylinderSensors`` zero GPU->CPU syncs under
-     ``torch.cuda.set_sync_debug_mode("error")`` with ``degradation=True``.
-  4. Batched ``(T_max, B)`` recurrent PPO (``ppo_update_batched``) & ``_encode_ego_features``
-     fast/slow parity: active gradients, exact zero gradient on ``u_1`` when
-     ``u1_locked_mask=True``, exact zero gradient on post-stop steps, exact zero / positive
-     ``kl_bc`` and frozen ``ref_actor`` immutability, masked GAE.
-  5. Export parity: ONNX (``ir_version <= 9``) & NumPy ``.npz`` max abs error ``< 1e-5`` for both
-     ``obs_dim=34`` and ``obs_dim=40``.
-  6. Strict import isolation for ``supermimic.planner`` and ``supermimic.deploy`` (zero ``torch``,
-     ``mjlab``, ``mujoco``).
-  7. Density curriculum interpolation, async ``LayoutPrefetcher`` packing ``path_safe``, zero-sync
-     GPU physical rollout, single-GPU & 2-GPU ``torchrun`` DDP CLI + ``--resume`` end-to-end.
+Includes generator determinism, reference parity, sensor, rollout, PPO and export checks.
 """
 
 from __future__ import annotations
@@ -36,21 +18,14 @@ import pytest
 import torch
 
 from supermimic.envs.ego_clutter_generator import (
-    ALL_LAYOUTS,
-    GOAL_XY,
-    LAYOUTS,
+    INTENT_NODES,
     N_CYLINDERS,
-    OMNI_LAYOUTS,
-    PATH_SAFE_MAX_NODES,
-    START_XY,
-    corridor_path,
-    cylinder_layout,
     cylinder_rays,
+    sample_unified_se2_scenario,
 )
 from supermimic.envs.ego_grid_torch import (
     BatchedTorchEgoGrid,
     batched_esdf_2d_torch,
-    build_decoupled_ref_path_torch,
     project_se2_cursor_torch,
     sample_path_point_at_s_torch,
     shift_ego_grid_torch,
@@ -91,8 +66,9 @@ from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet, export_ego
 from supermimic.training.ego_imitation import collect_demonstrations, imitation_loss
 from supermimic.training.ego_physical_rollout import (
     LayoutPrefetcher,
+    _physical_clearances,
     interpolate_curriculum_ranges,
-    resolve_layout_weights,
+    query_geodesic_torch,
 )
 from supermimic.training.ego_ppo import (
     EGO_PRIV_STATE_DIM,
@@ -147,7 +123,6 @@ def test_collect_demonstrations_workers_bit_identical() -> None:
         "local_grid",
         "obs_state",
         "local_ref_path",
-        "is_omni",
         "step_delta",
         "prev_plan_shifted",
         "steps",
@@ -162,7 +137,6 @@ def test_collect_demonstrations_workers_bit_identical() -> None:
     assert expected_keys.issubset(set(ref.keys()))
     assert ref["local_ref_path"].shape[2:] == (EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
     assert ref["local_ref_path"].dtype == np.float32
-    assert ref["is_omni"].shape == ref["mask"].shape
     for key in sorted(ref.keys()):
         assert ref[key].dtype == par[key].dtype, f"dtype mismatch on {key}"
         assert ref[key].shape == par[key].shape, f"shape mismatch on {key}"
@@ -174,7 +148,8 @@ def test_imitation_loss_augmentations_non_mutating() -> None:
     torch.manual_seed(11)
     dev = _device()
     model = EgoFootstepSamplerNet(obs_dim=40).to(dev)
-    t_len, bsz = 4, 3
+    # 32 steps plus six mid-swing decisions, alongside a padded short sequence.
+    t_len, bsz = 38, 3
     obs = torch.zeros((t_len, bsz, 40), device=dev, dtype=torch.float32)
     obs[..., 0] = 1.0  # one-hot mode
     obs[..., 3] = 1.0  # cos(phi)
@@ -198,7 +173,6 @@ def test_imitation_loss_augmentations_non_mutating() -> None:
         "local_grid": torch.rand((t_len, bsz, 4, 64, 64), device=dev),
         "obs_state": obs,
         "local_ref_path": local_ref,
-        "is_omni": torch.zeros((t_len, bsz), device=dev, dtype=torch.bool),
         "step_delta": torch.zeros((t_len, bsz, 3), device=dev),
         "prev_plan_shifted": torch.zeros((t_len, bsz, 28), device=dev),
         "steps": steps,
@@ -208,22 +182,23 @@ def test_imitation_loss_augmentations_non_mutating() -> None:
         "mask": torch.ones((t_len, bsz), device=dev, dtype=torch.bool),
     }
 
+    data["mask"][12:, 1] = False
+    data["obs_state"].requires_grad_()
     with torch.no_grad():
         loss_eval_a = imitation_loss(
             model, data, augment=False, obs_noise_std=0.2, xi_noise_std=0.2, xi_dropout_prob=0.5
         )
         loss_eval_b = imitation_loss(model, data, augment=False)
-        loss_cal_a = imitation_loss(model, data, augment=False, calibrated_loss=True, obs_noise_std=0.2)
-        loss_cal_b = imitation_loss(model, data, augment=False, calibrated_loss=True)
     torch.testing.assert_close(loss_eval_a, loss_eval_b, atol=0.0, rtol=0.0)
-    torch.testing.assert_close(loss_cal_a, loss_cal_b, atol=0.0, rtol=0.0)
-    assert torch.isfinite(loss_cal_a)
+    assert torch.isfinite(loss_eval_a)
 
     loss_train = imitation_loss(
         model, data, augment=True, obs_noise_std=0.05, xi_noise_std=0.05, xi_dropout_prob=0.5
     )
     assert torch.isfinite(loss_train)
     loss_train.backward()
+    assert obs.grad[-1, 0].abs().sum() > 0
+    assert obs.grad[12:, 1].count_nonzero() == 0
     assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model.parameters())
     torch.testing.assert_close(data["obs_state"], obs_orig, atol=0.0, rtol=0.0)
     torch.testing.assert_close(data["local_ref_path"], ref_orig, atol=0.0, rtol=0.0)
@@ -318,8 +293,8 @@ def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
     np.testing.assert_allclose(got_grids.cpu().numpy(), ref_grids, atol=1e-5, rtol=0.0)
     np.testing.assert_allclose(got_paths.cpu().numpy(), ref_paths, atol=1e-6, rtol=0.0)
 
-    # Parity for slice_ref_path_5d_torch vs resample_ref_path_5d_np across padded paths (K <= 32)
-    k_max = PATH_SAFE_MAX_NODES
+    # Parity for slice_ref_path_5d_torch vs resample_ref_path_5d_np across padded paths (K <= 64)
+    k_max = INTENT_NODES
     path_xy_b = np.zeros((bsz, k_max, 2), dtype=np.float32)
     path_psi_b = np.zeros((bsz, k_max), dtype=np.float32)
     path_s_b = np.zeros((bsz, k_max), dtype=np.float32)
@@ -390,9 +365,7 @@ def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
     )
     np.testing.assert_allclose(got_slices.cpu().numpy(), np.stack(ref_slices, axis=0), atol=1e-5, rtol=0.0)
 
-    # Zero-sync cursor projection & decoupled ref construction check (CUDA strict sync mode if available)
-    is_stat_t = torch.tensor([False, False, False, False, False, True], device=dev)
-    is_omni_t = torch.tensor([False, False, True, False, True, True], device=dev)
+    # Zero-sync cursor projection & sliced ref construction check (CUDA strict sync mode if available)
     path_xy_t = torch.as_tensor(path_xy_b, device=dev)
     path_psi_t = torch.as_tensor(path_psi_b, device=dev)
     path_s_t = torch.as_tensor(path_s_b, device=dev)
@@ -404,21 +377,16 @@ def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
     stop_req_t = torch.as_tensor(stop_req_b, device=dev)
     p_mid_t = torch.as_tensor(p_mid_b, device=dev)
     mid_yaw_t = torch.as_tensor(mid_yaw_b, device=dev)
-    use_coarse_t = torch.tensor([False, True, False, True, False, True], device=dev)
-    noise_xy_t = torch.zeros((bsz, 2), device=dev)
-    noise_yaw_t = torch.zeros((bsz,), device=dev)
-    trunc_lh_t = torch.full((bsz,), 2.4, device=dev)
-
     if dev.type == "cuda":
         torch.cuda.set_sync_debug_mode("error")
     try:
         s_new, e_lat, e_psi, tgt_psi = project_se2_cursor_torch(
-            p_td_t, psi_td_t, path_xy_t, path_psi_t, path_s_t, path_len_t, s_cur_t, is_stat_t
+            p_td_t, psi_td_t, path_xy_t, path_psi_t, path_s_t, path_len_t, s_cur_t
         )
         sampled_xy, sampled_psi = sample_path_point_at_s_torch(
             path_xy_t, path_psi_t, path_s_t, path_len_t, s_new
         )
-        decoupled = build_decoupled_ref_path_torch(
+        sliced = slice_ref_path_5d_torch(
             path_xy_t,
             path_psi_t,
             path_s_t,
@@ -426,24 +394,18 @@ def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
             p_td_t,
             psi_td_t,
             s_new,
-            is_omni=is_omni_t,
-            is_stationary=is_stat_t,
             is_terminal=is_term_t,
             stop_req=stop_req_t,
             p_mid_xy=p_mid_t,
             mid_yaw=mid_yaw_t,
-            use_coarse=use_coarse_t,
-            noise_xy=noise_xy_t,
-            noise_yaw=noise_yaw_t,
-            trunc_lh=trunc_lh_t,
         )
     finally:
         if dev.type == "cuda":
             torch.cuda.set_sync_debug_mode("default")
     assert sampled_xy.shape == (bsz, 2) and sampled_psi.shape == (bsz,)
     assert torch.isfinite(e_lat).all() and torch.isfinite(e_psi).all() and torch.isfinite(tgt_psi).all()
-    assert decoupled.shape == (bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
-    assert torch.isfinite(decoupled).all()
+    assert sliced.shape == (bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
+    assert torch.isfinite(sliced).all()
 
 
 def test_batched_torch_ego_grid_matches_local_builder() -> None:
@@ -1464,86 +1426,149 @@ def test_rl_cli_resume_roundtrip_gpu(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Wall/Box Layouts, 75/25 Path Collect, Density Curriculum & 2-GPU DDP
+# 9. Geodesic guidance, unified collection, density curriculum and DDP
 # ---------------------------------------------------------------------------
 
 
-def test_walled_box_and_pillar_wall_corridor_layouts() -> None:
-    """Verify ``walled_box_corridor`` & updated ``pillar_wall_corridor`` invariants across seeds."""
-    assert N_CYLINDERS == 40
-    assert len(LAYOUTS) == 6
-    assert "walled_box_corridor" in LAYOUTS
-    assert "pillar_wall_corridor" in LAYOUTS
-
-    densities = (0.05, 0.18, 0.35, 0.45)
-
-    # 1. walled_box_corridor: zero failures, N_CYLINDERS=40, valid corridor_path, tall + low boxes
-    for seed in range(25):
-        for density in densities:
-            cols, path = cylinder_layout(seed, "walled_box_corridor", density)
-            assert cols.shape == (N_CYLINDERS, 6)
-            assert np.isfinite(cols).all()
-            assert path is not None and path.ndim == 2 and path.shape[0] >= 2
-            rechecked = corridor_path(cols, START_XY, GOAL_XY)
-            assert rechecked is not None and rechecked.shape[0] >= 2
-
-            active = cols[cols[:, 2] > 0.0]
-            heights = active[:, 3]
-            n_tall = int(np.sum(heights > 0.20))
-            n_low = int(np.sum((heights > 0.0) & (heights <= 0.20)))
-            assert n_tall >= 26, (
-                f"Expected two-sided tall wall/box obstacles (>=26) for seed={seed}, "
-                f"density={density}, got {n_tall}"
-            )
-            assert n_low >= 1, (
-                f"Expected >=1 low step-box obstacle (0 < h <= 0.20) for seed={seed}, "
-                f"density={density}, got {n_low}"
-            )
-
-    # 2. Updated pillar_wall_corridor: zero failures, valid corridor_path, tall + low boxes present
-    pillar_low_scenes = 0
-    pillar_interior_tall_scenes = 0
-    for seed in range(25):
-        for density in densities:
-            cols, path = cylinder_layout(seed, "pillar_wall_corridor", density)
-            assert cols.shape == (N_CYLINDERS, 6)
-            assert np.isfinite(cols).all()
-            assert path is not None and path.ndim == 2 and path.shape[0] >= 2
-            assert corridor_path(cols, START_XY, GOAL_XY) is not None
-
-            active = cols[cols[:, 2] > 0.0]
-            heights = active[:, 3]
-            # 3 pillar walls x min 3 pillars each = 9 minimum tall wall pillars
-            assert int(np.sum(heights > 0.20)) >= 9
-            if int(np.sum((heights > 0.0) & (heights <= 0.20))) >= 1:
-                pillar_low_scenes += 1
-            if int(np.sum((heights >= 1.0) & (heights <= 1.40))) >= 1:
-                pillar_interior_tall_scenes += 1
-    assert pillar_low_scenes > 0, (
-        "Expected updated pillar_wall_corridor to include low step-box obstacles across seeds"
+def test_geodesic_invalid_queries_and_boundary_neighbors():
+    dev = _device()
+    xy = torch.tensor(
+        [
+            [0.5, 1.5],
+            [math.nan, 1],
+            [1, math.nan],
+            [-math.inf, math.inf],
+            [1e9, -1e9],
+            [0, 0],
+            [1, 2],
+            [1, 1],
+        ],
+        device=dev,
     )
-    assert pillar_interior_tall_scenes > 0, (
-        "Expected updated pillar_wall_corridor to include tall interior box obstacles across seeds"
+    field = (
+        torch.arange(6, device=dev, dtype=torch.float32).reshape(1, 2, 3).expand(len(xy), -1, -1)
     )
-
-    # 3. All 6 families succeed cleanly at edge densities with N_CYLINDERS=40
-    for family in LAYOUTS:
-        for seed in range(5):
-            for density in (0.05, 0.45):
-                cols, path = cylinder_layout(seed, family, density)
-                assert cols.shape == (N_CYLINDERS, 6)
-                assert path is not None and corridor_path(cols, START_XY, GOAL_XY) is not None
-
-    # Regression: narrow_gates fallback must never fail at high density (seeds 102, 20033)
-    for seed in (102, 20033):
-        for density in (0.42, 0.45):
-            cols, path = cylinder_layout(seed, "narrow_gates", density)
-            assert cols.shape == (N_CYLINDERS, 6)
-            assert path is not None and corridor_path(cols, START_XY, GOAL_XY) is not None
+    res = torch.ones(len(xy), device=dev)
+    res[-1] = 0
+    value, grad = query_geodesic_torch(field, torch.zeros_like(xy), res, xy)
+    torch.testing.assert_close(value, xy.new_tensor([3, 0, 0, 0, 3, 0, 5, 0]))
+    assert torch.isfinite(grad).all()
+    assert not grad[1:5].any() and not grad[-1].any()
+    torch.testing.assert_close(grad[0], xy.new_tensor([-1.5, -0.75]))
 
 
-def test_collect_demonstrations_75_25_all_layouts_determinism() -> None:
-    """``collect_demonstrations(..., workers=4)`` matches ``workers=1`` across 75/25 forward+omni paths."""
+def test_rollout_isolates_nonfinite_and_finished_worlds(monkeypatch):
+    """Inject independent failures before/after a terminal transition in a real Warp batch."""
+    from supermimic.training import ego_physical_rollout as rollout
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts" / "train"))
+    from train_footstep_sampler_rl import build_live_footstep_env
+
+    dev = _device()
+    n = 7
+    teacher = EgoFootstepSamplerNet().to(dev)
+    with torch.no_grad():
+        for param in teacher.parameters():
+            param.zero_()
+        teacher.head_out.bias[147:165] = -100.0
+    critic = EgoAsymmetricCritic().to(dev)
+    env = build_live_footstep_env({}, num_envs=n, device=str(dev), seed=19, ego_clutter=True)
+    step = rollout._step_physics_nosync
+    penalty = rollout._plan_dual_envelope_penalty_torch
+    inputs, commands, positions = [], [], []
+
+    def policy(obs, goal):
+        inputs.append(obs.clone())
+        actions = goal.new_zeros((n, 29))
+        if len(inputs) == 8:
+            actions[4, 0].fill_(math.nan)
+        return actions
+
+    def inject_step(env, actions, inactive, env_ids):
+        tick = len(commands)
+        commands.append(actions.clone())
+        data = env.sim.data
+        positions.append(data.qpos[:].clone())
+        obs = step(env, actions, inactive, env_ids)
+        if tick == 6:
+            data.qpos[:][1, 2].fill_(-100.0)  # ordinary fall
+        if tick == 7:
+            data.qpos[:][1, 1].fill_(math.nan)  # already done
+            data.qvel[:][2, 0].fill_(math.inf)
+            obs[3].fill_(math.nan)
+            data.qpos[:][5, 1].fill_(math.nan)
+        return obs
+
+    def inject_penalty(*args):
+        result = penalty(*args)
+        result[6].fill_(math.nan)  # reject the first decision, no valid slot to terminate
+        return result
+
+    monkeypatch.setattr(rollout, "_step_physics_nosync", inject_step)
+    monkeypatch.setattr(rollout, "_plan_dual_envelope_penalty_torch", inject_penalty)
+    try:
+        batch, report = rollout.collect_physics_gpu(
+            env,
+            policy,
+            None,
+            None,
+            teacher,
+            critic,
+            seed=110096,
+            steps=32,
+            max_time_s=10 * env.step_dt,
+            layout_workers=1,
+            sync_debug=True,
+        )
+        for buf in (env.sim.data.qvel, env.sim.data.qacc_warmstart, env.sim.data.ctrl):
+            assert not buf[:][1:].any()
+        torch.testing.assert_close(env.sim.data.qpos[:][1:], positions[0][1:])
+    finally:
+        env.close()
+
+    assert torch.isfinite(torch.stack(inputs)).all()
+    assert torch.isfinite(torch.stack(commands)).all()
+    torch.testing.assert_close(positions[8][1:], positions[0][1:])
+    assert not torch.equal(positions[8][0], positions[0][0])
+    assert report["nonfinite_envs"] == 5
+    assert report["reward_components"]["fall"] == pytest.approx(-2 * 6 / n)
+    assert all(math.isfinite(x) for x in report["reward_components"].values())
+    assert all(torch.isfinite(t).all() for t in vars(batch).values())
+    assert batch.valid_mask[0, :6].all() and not batch.valid_mask[:, 6].any()
+    assert batch.done_mask[:, 1:6].sum(0).tolist() == [1] * 5
+    assert not batch.done_mask[:, [0, 6]].any()
+    assert not batch.bootstrap_value[1:].any()
+
+
+def test_geodesic_gradient_and_swing_clearance():
+    from supermimic.planner.types import MODE_LEFT_SWING
+
+    dev = _device()
+    x, y = torch.meshgrid(torch.arange(6, device=dev), torch.arange(8, device=dev), indexing="ij")
+    field = ((2 * x + 3 * y) * 0.2)[None]
+    origin = torch.tensor([[1.0, -1.0]], device=dev)
+    res = torch.tensor([0.2], device=dev)
+    xy = torch.tensor([[1.45, -0.35]], device=dev)
+    columns = torch.tensor([[[0.3, 0.0, 0.05, 0.18, 0.0, 0.0]]], device=dev)
+    left = torch.zeros(1, 3, device=dev)
+    right = torch.tensor([[0.0, -0.25, 0.0]], device=dev)
+    target = torch.tensor([[0.4, 0.0, 0.0]], device=dev)
+    mode = torch.tensor([MODE_LEFT_SWING], device=dev)
+    if dev.type == "cuda":
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        val, grad = query_geodesic_torch(field, origin, res, xy)
+        body, foot, arc = _physical_clearances(columns, left, left, right, mode, target)
+    finally:
+        if dev.type == "cuda":
+            torch.cuda.set_sync_debug_mode("default")
+    torch.testing.assert_close(val, torch.tensor([2.85], device=dev))
+    torch.testing.assert_close(grad, torch.tensor([[-2.0, -3.0]], device=dev))
+    assert body.item() > 1 and foot.item() > 0 and arc.item() < -0.12
+
+
+def test_collect_demonstrations_intent_determinism() -> None:
+    """``collect_demonstrations(..., workers=4)`` matches ``workers=1`` across unified paths."""
     ref = collect_demonstrations(
         seed=23,
         sequences=12,
@@ -1574,16 +1599,14 @@ def test_collect_demonstrations_75_25_all_layouts_determinism() -> None:
 
     valid = ref["mask"]
     assert valid.any()
-    is_omni_seq = ref["is_omni"].any(axis=0)
-    assert int(np.sum(is_omni_seq)) == 3 and int(np.sum(~is_omni_seq)) == 9
     term_flags = ref["local_ref_path"][..., 4][valid]
     assert np.all(np.isfinite(ref["local_ref_path"][valid]))
     assert bool(np.any(term_flags > 0.5))
     assert bool(np.any(term_flags < 0.5))
 
 
-def test_curriculum_interpolation_weights_and_layout_prefetcher() -> None:
-    """Verify density-only curriculum, 75/25 ``ALL_LAYOUTS`` weights, and ``LayoutPrefetcher``."""
+def test_curriculum_interpolation_and_layout_prefetcher() -> None:
+    """Verify density-only curriculum, distance maps, and ``LayoutPrefetcher``."""
     p_lo, d_lo = interpolate_curriculum_ranges(
         -0.5,
         density_range_start=(0.08, 0.30),
@@ -1608,63 +1631,38 @@ def test_curriculum_interpolation_weights_and_layout_prefetcher() -> None:
     assert p_hi == 1.0
     assert d_hi == pytest.approx((0.15, 0.42))
 
-    weights = dict(resolve_layout_weights(walled_box_weight=0.25))
-    assert set(weights.keys()) == set(ALL_LAYOUTS)
-    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-9)
-    assert sum(weights[f] for f in OMNI_LAYOUTS) == pytest.approx(0.25, abs=1e-9)
-    assert weights["omni_inplace_turn"] == pytest.approx(0.10, abs=1e-9)
-    assert weights["omni_lateral_strafe"] == pytest.approx(0.08, abs=1e-9)
-    assert weights["omni_backward_escape"] == pytest.approx(0.07, abs=1e-9)
-    assert weights["walled_box_corridor"] == pytest.approx(0.75 * 0.25, abs=1e-9)
-    assert all(w > 0.0 for w in weights.values())
-
-    fwd_only = dict(resolve_layout_weights(walled_box_weight=0.25, layouts=LAYOUTS))
-    assert set(fwd_only.keys()) == set(LAYOUTS)
-    assert fwd_only["walled_box_corridor"] == pytest.approx(0.25, abs=1e-9)
-    assert sum(fwd_only.values()) == pytest.approx(1.0, abs=1e-9)
-
     # Dict-keyed prefetcher must overlap two submitted batches without clobbering
     with LayoutPrefetcher(layout_workers=2) as prefetcher:
         prefetcher.submit(101, 20, density_range=(0.08, 0.30))
         prefetcher.submit(202, 20, density_range=(0.15, 0.42))
-        cols_a, scen_a, fams_a, seeds_a = prefetcher.get(101, 20, density_range=(0.08, 0.30))
-        cols_b, scen_b, fams_b, seeds_b = prefetcher.get(202, 20, density_range=(0.15, 0.42))
+        cols_a, scen_a = prefetcher.get(101, 20, density_range=(0.08, 0.30))
+        cols_b, scen_b = prefetcher.get(202, 20, density_range=(0.15, 0.42))
         assert prefetcher.hits == 2
         assert prefetcher.misses == 0
         assert cols_a.shape == (20, N_CYLINDERS, 6)
         assert cols_b.shape == (20, N_CYLINDERS, 6)
-        assert "walled_box_corridor" in fams_a
-        assert "walled_box_corridor" in fams_b
-        assert len(seeds_a) == 20 and len(seeds_b) == 20
+        assert not np.array_equal(cols_a, cols_b)
         for scen in (scen_a, scen_b):
-            assert scen["path_xy"].shape == (20, PATH_SAFE_MAX_NODES, 2)
-            assert scen["path_psi"].shape == (20, PATH_SAFE_MAX_NODES)
-            assert scen["path_s"].shape == (20, PATH_SAFE_MAX_NODES)
+            assert scen["path_xy"].shape == (20, INTENT_NODES, 2)
+            assert scen["path_psi"].shape == (20, INTENT_NODES)
+            assert scen["path_s"].shape == (20, INTENT_NODES)
             assert scen["path_len"].shape == (20,)
-            assert np.all((1 <= scen["path_len"]) & (scen["path_len"] <= PATH_SAFE_MAX_NODES))
-            assert bool(scen["is_omni"].any()) and bool((~scen["is_omni"]).any())
-            assert bool(scen["is_stationary"].any()) and bool(scen["is_terminal"].any())
-            for row, k in enumerate(scen["path_len"]):
-                if k < PATH_SAFE_MAX_NODES:
-                    np.testing.assert_allclose(
-                        scen["path_xy"][row, k:],
-                        np.broadcast_to(scen["path_xy"][row, k - 1], scen["path_xy"][row, k:].shape),
-                    )
-                    np.testing.assert_allclose(
-                        scen["path_s"][row, k:],
-                        np.broadcast_to(scen["path_s"][row, k - 1], scen["path_s"][row, k:].shape),
-                    )
+            assert np.all((1 <= scen["path_len"]) & (scen["path_len"] <= INTENT_NODES))
+            assert scen["geo_dist_map"].shape == (20,96,46)
+            assert np.isfinite(scen["geo_dist_map"]).all()
+            assert np.all(scen["geo_res"] == np.float32(0.2))
+            assert "guide_path_xy" not in scen
+        expected = sample_unified_se2_scenario(101000, 0.18)
+        np.testing.assert_allclose(expected["intent_path"].xy,scen_a["path_xy"][0], atol=1e-6)
 
         # Unsubmitted key counts as a miss and still returns exact deterministic layout
-        cols_miss, scen_miss, fams_miss, seeds_miss = prefetcher.get(
+        cols_miss, scen_miss = prefetcher.get(
             101, 20, density_range=(0.08, 0.30)
         )
         assert prefetcher.misses == 1
         assert np.array_equal(cols_miss, cols_a)
         for sk in scen_a:
             assert np.array_equal(scen_miss[sk], scen_a[sk])
-        assert fams_miss == fams_a
-        assert seeds_miss == seeds_a
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU curriculum rollout")
@@ -1782,9 +1780,7 @@ def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
     assert "speed_target_mean" not in rep_0
     assert density_start[0] <= rep_0["density_target_mean"] <= density_start[1]
     assert density_end[0] <= rep_1["density_target_mean"] <= density_end[1]
-    assert "walled_box_corridor" in rep_0["layout_counts"]
-    assert "walled_box_corridor" in rep_1["layout_counts"]
-    assert any(k in rep_0["layout_counts"] for k in OMNI_LAYOUTS)
+    assert "clearance_phys" in rep_0["reward_components"]
     assert batch_0.local_ref_path.shape[-2:] == (EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
     assert torch.isfinite(batch_0.local_ref_path).all()
     assert "progress" in rep_0["reward_components"]
@@ -2103,3 +2099,128 @@ def test_rl_cli_ddp_2gpu_and_resume(tmp_path: Path) -> None:
         assert float(np.max(np.abs(h_np - h_ref))) < 1e-5
         assert float(np.max(np.abs(out_onnx - out_ref))) < 1e-5
         assert float(np.max(np.abs(h_onnx - h_ref))) < 1e-5
+
+
+def test_teacher_step_budgets(monkeypatch, tmp_path):
+    from inspect import signature
+
+    from supermimic.training.ego_imitation import collect_demonstrations
+    from supermimic.training.ego_physical_rollout import collect_physics_gpu
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts/train"))
+    from train_ego_footstep_teacher import build_parser
+
+    parser = build_parser()
+    args = ["rl", "--out", str(tmp_path)]
+    assert parser.parse_args(args).steps == 32
+    assert signature(collect_physics_gpu).parameters["steps"].default == 32
+    for steps in (4, 14, 24, 32):
+        assert parser.parse_args([*args, "--steps", str(steps)]).steps == steps
+    for steps in (3, 33):
+        with pytest.raises(SystemExit):
+            parser.parse_args([*args, "--steps", str(steps)])
+    collect = ["collect", "--out", str(tmp_path)]
+    demos = parser.parse_args(collect)
+    assert (demos.min_steps, demos.max_steps) == (12, 32)
+    assert signature(collect_demonstrations).parameters["max_steps"].default == 32
+    for option in ("--min-steps", "--max-steps"):
+        parser.parse_args([*collect, option, "32"])
+        with pytest.raises(SystemExit):
+            parser.parse_args([*collect, option, "33"])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_unified_teacher_end_to_end(tmp_path, device):
+    """Exercise the real data handoff between all four CLI stages."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("onnx")
+    assets = (
+        "logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt",
+        "logs/landability_gen2_stable_nopw/landability_ckpt.pt",
+        "deploy_artifacts/footstep_walk_gen2_stable_60k/deploy_config.json",
+    )
+    if not all((REPO_ROOT / name).exists() for name in assets):
+        pytest.skip("Frozen gen2_stable checkpoint or deploy config missing")
+    cli = REPO_ROOT / "scripts/train/train_ego_footstep_teacher.py"
+    env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+
+    def stage(name, *args):
+        cmd = [sys.executable, cli, name, "--out", tmp_path, "--device", device, *args]
+        subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True)
+        report = "collection" if name == "collect" else name
+        return json.loads((tmp_path / f"{report}.json").read_text())
+
+    # The first two scenes have long paths. Short terminal scenes remain valid.
+    result = stage(
+        "collect", "--seed", "42", "--sequences", "4", "--workers", "4", "--min-steps", "32"
+    )
+    assert result["max_demo_steps"] == 32 and result["max_demo_decisions"] > 32
+    bc = stage(
+        "bc",
+        "--dataset",
+        tmp_path / "demonstrations.npz",
+        "--updates",
+        "1",
+        "--batch",
+        "2",
+        "--eval-every",
+        "1",
+    )
+    assert bc["max_demo_steps"] == 32
+    assert bc["max_demo_decisions"] == result["max_demo_decisions"]
+    assert math.isfinite(bc["validation_loss"]) and math.isfinite(bc["bc_losses"][0])
+    report = stage(
+        "rl",
+        "--checkpoint",
+        tmp_path / "stage1.pt",
+        "--updates",
+        "1",
+        "--epochs",
+        "1",
+        "--batch",
+        "2",
+        "--num-minibatches",
+        "1",
+        "--sync-debug",
+        "--no-export",
+        *(("--steps", "4") if device == "cpu" else ()),
+    )
+    target = 4 if device == "cpu" else 32
+    assert report["args"]["steps"] == report["final_metrics"]["steps_target"] == target
+    assert report["final_metrics"]["max_touchdowns"] <= target
+    assert report["final_metrics"]["decision_capacity"] >= 2 * target + 1
+    assert report["args"]["w_kl_bc"] == pytest.approx(0.015)
+    assert report["updates_completed"] == 1 and report["frozen_verified"]
+    exported = stage("export", "--checkpoint", tmp_path / "stage2_best.pt")
+    assert max(exported["numpy_max_abs_error"], exported["onnx_max_abs_error"]) < 1e-5
+    assert (tmp_path / "teacher.onnx").is_file()
+    NumpyEgoFootstepSampler.load_npz(tmp_path / "teacher.npz")
+
+
+def test_critic_geodesic_in_locked_frame_and_angular_potential():
+    from supermimic.training.ego_physical_rollout import (
+        _build_priv_state_torch,
+        _geo_features,
+        _potential,
+    )
+
+    dev = _device()
+    field = torch.arange(8, device=dev).float()[None, :, None].expand(2, 8, 8)
+    origin = torch.zeros(2, 2, device=dev)
+    resolution = torch.ones(2, device=dev)
+    pos = torch.full_like(origin, 2.5)
+    yaw = torch.zeros(2, device=dev)
+    goal_yaw = torch.full_like(yaw, math.pi / 2)
+    weight = torch.tensor([1.0, 0.0], device=dev)
+    remaining, downhill = _geo_features(field, origin, resolution, pos, yaw, goal_yaw, weight)
+    state = torch.zeros(2, 42, device=dev)
+    state[:, 3] = 1.0
+    columns = torch.zeros(2, 40, 6, device=dev)
+    priv = _build_priv_state_torch(state, pos, goal_yaw, columns, remaining / 5, downhill)
+    assert priv.shape == (2, 32)
+    torch.testing.assert_close(
+        priv[:, 5:8], torch.tensor([[0.5, 0.0, 1.0], [math.pi / 20, 1.0, 0.0]], device=dev)
+    )
+    psi = _potential(remaining, yaw, goal_yaw / 2, weight)
+    torch.testing.assert_close(psi, torch.tensor([2.5 + math.pi / 4, math.pi / 4], device=dev))

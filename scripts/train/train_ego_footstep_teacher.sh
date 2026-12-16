@@ -3,7 +3,7 @@
 #
 # Hardware-tuned defaults for 128-core CPU + Dual RTX 4090 (2 x 24 GB, torchrun DDP).
 # Runs the full 3-stage pipeline in order:
-#   1. `collect` : Multiprocess 75/25 forward+omni A* path curriculum (9 layouts) + ~15% intra-step events -> demonstrations.npz
+#   1. `collect` : Multiprocess A* demonstrations on unified SE(2) scenes + ~15% intra-step events -> demonstrations.npz
 #   2. `bc`      : Teacher-Forced BPTT + Cosine LR + periodic val best checkpoint                                  -> stage1.pt, stage1_best.pt, stage1_last.pt
 #   3. `rl`      : Dual-GPU DDP (`torchrun`) Full-GPU vectorized mjlab rollout + Density Curriculum +
 #                  Async Layout Prefetch + Batched Recurrent PPO + Asymmetric Critic + KL-to-BC +
@@ -13,22 +13,22 @@
 #   bash scripts/train/train_ego_footstep_teacher.sh
 #   RL_BATCH=1024 bash scripts/train/train_ego_footstep_teacher.sh
 #   NUM_GPUS=1 RL_BATCH=512 bash scripts/train/train_ego_footstep_teacher.sh
-#   SKIP_COLLECT=1 SKIP_BC=1 OUT_DIR=logs/ego_teacher_phase2_formal_v2 RESUME_CKPT=logs/ego_teacher_phase2_formal_v2/stage2_latest.pt bash scripts/train/train_ego_footstep_teacher.sh
+#   SKIP_COLLECT=1 SKIP_BC=1 OUT_DIR=logs/ego_teacher_v3_unified RESUME_CKPT=logs/ego_teacher_v3_unified/stage2_latest.pt bash scripts/train/train_ego_footstep_teacher.sh
 
 set -euo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 
-OUT_DIR=${OUT_DIR:-logs/ego_teacher_phase2_gen2_v3}
+OUT_DIR=${OUT_DIR:-logs/ego_teacher_v3_unified}
 DEVICE=${DEVICE:-cuda}
 NUM_GPUS=${NUM_GPUS:-2}
 SEED=${SEED:-19}
 OBS_DIM=${OBS_DIM:-40}
 
-# Stage 1 (collect): multiprocess CPU A* across 9 layouts (75% forward + 25% omni, incl. walled_box_corridor).
+# Stage 1 (collect): multiprocess CPU A* with geodesic guides and intent-only references.
 COLLECT_WORKERS=${COLLECT_WORKERS:-64}
 SEQUENCES=${SEQUENCES:-2000}
-MIN_STEPS=${MIN_STEPS:-8}
-MAX_STEPS=${MAX_STEPS:-16}
+MIN_STEPS=${MIN_STEPS:-12}
+MAX_STEPS=${MAX_STEPS:-32}
 DATASET=${DATASET:-$OUT_DIR/demonstrations.npz}
 SKIP_COLLECT=${SKIP_COLLECT:-0}
 
@@ -48,7 +48,7 @@ SKIP_BC=${SKIP_BC:-0}
 POLICY_CKPT=${POLICY_CKPT:-logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt}
 LANDABILITY_CKPT=${LANDABILITY_CKPT:-logs/landability_gen2_stable_nopw/landability_ckpt.pt}
 DEPLOY_CONFIG=${DEPLOY_CONFIG:-deploy_artifacts/footstep_walk_gen2_stable_60k/deploy_config.json}
-RL_STEPS=${RL_STEPS:-14}
+RL_STEPS=${RL_STEPS:-32}
 RL_BATCH=${RL_BATCH:-512}
 RL_UPDATES=${RL_UPDATES:-450}
 RL_EPOCHS=${RL_EPOCHS:-4}
@@ -57,7 +57,7 @@ RL_LR=${RL_LR:-3e-5}
 RL_LR_CRITIC=${RL_LR_CRITIC:-1e-4}
 RL_LR_SCHEDULE=${RL_LR_SCHEDULE:-cosine}
 RL_MIN_LR_RATIO=${RL_MIN_LR_RATIO:-0.20}
-RL_W_KL_BC=${RL_W_KL_BC:-0.06}
+RL_W_KL_BC=${RL_W_KL_BC:-0.015}
 RL_KL_BC_TARGET=${RL_KL_BC_TARGET:-0.30}
 RL_ENT_COEF_DISCRETE=${RL_ENT_COEF_DISCRETE:-0.005}
 RL_ENT_COEF_CONTINUOUS=${RL_ENT_COEF_CONTINUOUS:-0.001}
@@ -136,12 +136,12 @@ if [ "$COLLECT_WORKERS" -lt 1 ]; then
   echo "[train_ego_teacher] COLLECT_WORKERS must be >= 1, got $COLLECT_WORKERS" >&2
   exit 1
 fi
-if [ "$MIN_STEPS" -lt 8 ] || [ "$MAX_STEPS" -gt 16 ] || [ "$MIN_STEPS" -gt "$MAX_STEPS" ]; then
-  echo "[train_ego_teacher] MIN_STEPS/MAX_STEPS must satisfy 8 <= MIN_STEPS <= MAX_STEPS <= 16" >&2
+if [ "$MIN_STEPS" -lt 8 ] || [ "$MAX_STEPS" -gt 32 ] || [ "$MIN_STEPS" -gt "$MAX_STEPS" ]; then
+  echo "[train_ego_teacher] MIN_STEPS/MAX_STEPS must satisfy 8 <= MIN_STEPS <= MAX_STEPS <= 32" >&2
   exit 1
 fi
-if [ "$RL_STEPS" -lt 4 ] || [ "$RL_STEPS" -gt 16 ]; then
-  echo "[train_ego_teacher] RL_STEPS must be in [4, 16], got $RL_STEPS" >&2
+if [ "$RL_STEPS" -lt 4 ] || [ "$RL_STEPS" -gt 32 ]; then
+  echo "[train_ego_teacher] RL_STEPS must be in [4, 32], got $RL_STEPS" >&2
   exit 1
 fi
 if [ $((RL_BATCH % NUM_GPUS)) -ne 0 ]; then

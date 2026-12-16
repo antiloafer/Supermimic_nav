@@ -624,6 +624,14 @@ def test_pure_numpy_parabolic_edt_and_esdf_exactness() -> None:
         assert bool(np.all(esdf_m[~occ] > 0.0))
         assert bool(np.all(esdf_m[occ] < 0.0))
 
+    # Sparse cylinders at the grid edge and deeper-than-four-cell interiors.
+    for width in (1, 4, 9, 13):
+        occ = np.zeros((64, 64), dtype=bool)
+        occ[:width, :width] = True
+        occ[27:31, 23:26] = True
+        expected = edt_2d_np(~occ, EGO_GRID_RES_M) - edt_2d_np(occ, EGO_GRID_RES_M)
+        np.testing.assert_allclose(compute_esdf_2d_np(occ), expected, atol=1e-6)
+
     # Degenerate boundary rules (§3.3): empty -> +1.0 m, full -> -0.5 m, unobserved shadow (vis==0) -> free space
     empty_occ = np.zeros((64, 64), dtype=bool)
     full_occ = np.ones((64, 64), dtype=bool)
@@ -1154,18 +1162,13 @@ def test_sim2sim_ego_forest_generator_and_cli_contract() -> None:
             assert sim2sim._fs_point_to_seg_dist(0.0, 0.0, ob.pos_xy[0], ob.pos_xy[1], p1x, p1y) >= 2.20 + ob.radius - 1e-6
             assert sim2sim._fs_point_to_seg_dist(26.0, 0.0, ob.pos_xy[0], ob.pos_xy[1], p1x, p1y) >= 1.60 + ob.radius - 1e-6
 
-    # 3. Straight-line SE2Path, stationary turn SE2Path & rigid map-to-odom alignment
-    se2_line = sim2sim._fs_make_straight_se2_path((0.0, 0.0), (26.0, 0.0), step_m=0.25)
-    assert abs(se2_line.total_length - 26.0) < 1e-9
-    assert np.allclose(se2_line.v_ref, 0.0) and np.allclose(se2_line.psi, 0.0)
-
-    turn_se2 = sim2sim._fs_make_stationary_turn_se2_path(
-        (26.0, 0.0), math.radians(175.0), math.radians(-175.0), n_pts=16, stationary_yaw_scale=0.5
-    )
-    assert turn_se2.is_stationary is True
-    assert len(turn_se2) == 16
-    assert abs(turn_se2.total_length - 0.5 * math.radians(10.0)) < 1e-6
-    assert abs(float(wrap_to_pi_np(turn_se2.psi[-1] - math.radians(-175.0)))) < 1e-9
+    # A single path carries the entire final yaw transition.
+    for goal_yaw in (-2.8, 0., 1.4):
+        se2_line = sim2sim._fs_make_straight_se2_path((0.,0.),(26.,0.),end_yaw=goal_yaw)
+        assert abs(se2_line.total_length-26.) < 1e-9
+        assert np.allclose(se2_line.v_ref,0.)
+        t = np.clip((se2_line.s-24.8)/1.2,0,1)
+        np.testing.assert_allclose(se2_line.psi, goal_yaw*t*t*(3-2*t),atol=1e-9)
 
     se2_src = sim2sim.SE2Path(
         xy=np.array([[1.0, 2.0], [2.0, 2.0]], dtype=np.float64),
@@ -1228,7 +1231,7 @@ def test_sim2sim_ego_forest_generator_and_cli_contract() -> None:
 
 
 def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
-    """Verify two-phase transit + stationary turn converges to non-zero goal_yaw within <= 15 deg."""
+    """Verify a single SE(2) intent converges to non-zero goal_yaw within <= 15 deg."""
     import sim2sim
 
     base_prof = sim2sim._fs_build_ego_profiles(duration_override_s=20.0)["ego_random_forest"]
@@ -1275,7 +1278,7 @@ def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
     row_m3 = sim2sim._footstep_run_trial(job_m3)
     assert row_m3["fall"] is False
     assert row_m3["n_aborts"] == 0
-    assert row_m3["turn_phase_entered"] is True
+    assert row_m3["goal_yaw_deg"] == 125.
     assert float(row_m3["final_dist_to_goal_m"]) <= 0.50
     assert float(row_m3["final_goal_yaw_err_deg"]) <= 15.0
     assert row_m3["ds_converged"] is True
@@ -1296,7 +1299,7 @@ def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
         row_t = sim2sim._footstep_run_trial(job_teacher)
         assert row_t["fall"] is False
         assert row_t["n_aborts"] == 0
-        assert row_t["turn_phase_entered"] is True
+        assert row_t["goal_yaw_deg"] == -145.
         assert float(row_t["final_dist_to_goal_m"]) <= 0.50
         assert float(row_t["final_goal_yaw_err_deg"]) <= 15.0
         assert row_t["ds_converged"] is True

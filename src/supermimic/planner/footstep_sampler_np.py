@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -150,7 +150,7 @@ _TUBE_MAX_SENTINEL: float = -1.0e9
 # Small inward safety margin so fp32-cast outputs strictly satisfy F_land >= 0.15 and ell <= 1.35.
 _PROJ_SAFETY_EPS: float = 1.5e-6
 _INV_SQRT2: float = 1.0 / math.sqrt(2.0)
-_ERF_FN: Callable[[np.ndarray], np.ndarray] | None = None
+_ERF_FN = np.vectorize(math.erf, otypes=[np.float64])
 
 # Compile-time contract parity assertions.
 assert (SAMPLER_SW_VEL_SLICE.stop - SAMPLER_EMODE_SLICE.start) + (
@@ -193,19 +193,6 @@ def compute_sampler_raw_output_dim(
 # ---------------------------------------------------------------------------
 
 
-def _get_erf_fn() -> Callable[[np.ndarray], np.ndarray]:
-    """Lazily resolve exact vectorized ``erf`` (SciPy if installed, else ``math.erf``)."""
-    global _ERF_FN
-    if _ERF_FN is None:
-        try:
-            from scipy.special import erf as _scipy_erf  # type: ignore[import-untyped]
-
-            _ERF_FN = _scipy_erf
-        except ImportError:
-            _ERF_FN = np.vectorize(math.erf, otypes=[np.float64])
-    return _ERF_FN
-
-
 def _sigmoid_np(x: np.ndarray) -> np.ndarray:
     """Overflow-safe float32 logistic sigmoid without RuntimeWarnings."""
     x32 = np.asarray(x, dtype=np.float32)
@@ -231,9 +218,8 @@ def _activate_np(x: np.ndarray, activation: str) -> np.ndarray:
     if activation == "tanh":
         return np.tanh(x).astype(np.float32, copy=False)
     if activation == "gelu":
-        erf_fn = _get_erf_fn()
         x64 = np.asarray(x, dtype=np.float64)
-        return (0.5 * x64 * (1.0 + erf_fn(x64 * _INV_SQRT2))).astype(np.float32)
+        return (0.5 * x64 * (1.0 + _ERF_FN(x64 * _INV_SQRT2))).astype(np.float32)
     raise ValueError(
         f"Unsupported activation {activation!r}; expected one of {SAMPLER_SUPPORTED_ACTIVATIONS}."
     )

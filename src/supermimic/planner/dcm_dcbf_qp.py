@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from typing import Self
 
 import numpy as np
-from scipy.optimize import minimize
 
 from supermimic.planner.ego_esdf import DualESDF
 from supermimic.planner.spatiotemporal_astar import (
@@ -273,6 +272,8 @@ def solve_convex_qp_np(
         return 0.5 * float(np.dot(x_vec, hx)) + float(np.dot(g_r, x_vec)), hx + g_r
 
     cons = [{"type": "ineq", "fun": lambda x_vec: b_r - A_r @ x_vec, "jac": lambda _: -A_r}]
+    from scipy.optimize import minimize
+
     res = minimize(_obj, np.zeros(r_dim, dtype=np.float64), method="SLSQP", jac=True, constraints=cons, options={"maxiter": 60, "ftol": 1e-8})
     w_cand = np.asarray(res.x, dtype=np.float64)
     if np.all(np.isfinite(w_cand)) and np.all(A_r @ w_cand <= b_r + 1e-4):

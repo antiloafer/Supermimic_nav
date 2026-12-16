@@ -42,7 +42,6 @@ from supermimic.planner.types import (
     MODE_LEFT_SWING,
     MODE_RIGHT_SWING,
     FootstepTarget,
-    world_to_local_pose_np,
 )
 
 EGO_PATH_NUM_WAYPOINTS = 12
@@ -467,11 +466,15 @@ class PlanKStep:
         for k, step in enumerate(self.steps[:4]):
             if step.foot != (swing_foot if k % 2 == 0 else 1 - swing_foot):
                 break
-            p, angle = world_to_local_pose_np(step.pos, step.yaw, stance, yaw)
+            dx = float(step.pos[0]) - float(stance[0])
+            dy = float(step.pos[1]) - float(stance[1])
+            c, s = math.cos(yaw), math.sin(yaw)
+            angle = step.yaw - yaw
             history[6 * k : 6 * k + 6] = (
-                *p[:2],
-                np.cos(angle),
-                np.sin(angle),
+                c * dx + s * dy,
+                c * dy - s * dx,
+                math.cos(angle),
+                math.sin(angle),
                 step.step_duration,
                 step.is_stop,
             )
@@ -916,10 +919,14 @@ class NumpyEgoFootstepSampler:
             np.zeros((c, h + 2, w + 2), dtype=np.float32)
             for h, w, c in ((64, 64, 5), (32, 32, 16), (16, 16, 32), (8, 8, 48))
         )
-        self._col_nchw: tuple[np.ndarray, ...] = tuple(
-            np.empty((c, 9, ho, wo), dtype=np.float32)
-            for ho, wo, c in ((32, 32, 5), (16, 16, 16), (8, 8, 32), (4, 4, 48))
+        # Keep stride-two 3x3 views into the padded inputs. One copy per layer
+        # materializes the C-contiguous im2col matrix for the cached GEMM weights.
+        self._patches = tuple(
+            np.lib.stride_tricks.sliding_window_view(pad, (3, 3), axis=(1, 2))
+            [:, ::2, ::2].transpose(0, 3, 4, 1, 2)
+            for pad in self._pad_nchw
         )
+        self._col_nchw = tuple(np.empty(v.shape, dtype=np.float32) for v in self._patches)
         self._conv_out_bufs: tuple[np.ndarray, ...] = tuple(
             np.empty((co, ho * wo), dtype=np.float32)
             for co, ho, wo in ((16, 32, 32), (32, 16, 16), (48, 8, 8), (64, 4, 4))
@@ -959,19 +966,9 @@ class NumpyEgoFootstepSampler:
         )
 
         for i in range(4):
-            pb = self._pad_nchw[i]
             cb = self._col_nchw[i]
-            ci, _, ho, wo = cb.shape
-            h2, w2 = 2 * ho, 2 * wo
-            cb[:, 0] = pb[:, 0:h2:2, 0:w2:2]
-            cb[:, 1] = pb[:, 0:h2:2, 1 : w2 + 1 : 2]
-            cb[:, 2] = pb[:, 0:h2:2, 2 : w2 + 2 : 2]
-            cb[:, 3] = pb[:, 1 : h2 + 1 : 2, 0:w2:2]
-            cb[:, 4] = pb[:, 1 : h2 + 1 : 2, 1 : w2 + 1 : 2]
-            cb[:, 5] = pb[:, 1 : h2 + 1 : 2, 2 : w2 + 2 : 2]
-            cb[:, 6] = pb[:, 2 : h2 + 2 : 2, 0:w2:2]
-            cb[:, 7] = pb[:, 2 : h2 + 2 : 2, 1 : w2 + 1 : 2]
-            cb[:, 8] = pb[:, 2 : h2 + 2 : 2, 2 : w2 + 2 : 2]
+            ci, _, _, ho, wo = cb.shape
+            cb[...] = self._patches[i]
             out = self._conv_out_bufs[i]
             np.matmul(self._conv_w_nchw[i], cb.reshape(ci * 9, ho * wo), out=out)
             out += self._conv_b_col[i]

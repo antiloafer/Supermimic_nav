@@ -27,6 +27,7 @@ import math
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -245,31 +246,11 @@ def edt_2d_np(free_mask: np.ndarray, sampling: float = 1.0) -> np.ndarray:
     return out
 
 
-def _edt_ext_sq_i16(
-    occ: np.ndarray,
-    *,
-    compute_interior: bool = True,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Compute exact int16 exterior squared EDT for non-empty, non-full ``occ`` (``nx, ny <= 90``).
-
-    Note: returned ``d2_ext`` may alias the thread-local output buffer; copy before another call.
-    """
-    nx, ny = occ.shape
+def _edt_ext_sq_i16(src: np.ndarray) -> np.ndarray:
+    """Exterior squared distances. Copy the shared scratch result before a second EDT."""
+    nx, ny = src.shape
     idx_x16, d2_x16 = _get_edt_tables_i16(nx)
     idx_y16, d2_y16 = _get_edt_tables_i16(ny)
-    if compute_interior:
-        deep_occ = occ.copy()
-        deep_occ[1:, :] &= occ[:-1, :]
-        deep_occ[:-1, :] &= occ[1:, :]
-        deep_occ[:, 1:] &= occ[:, :-1]
-        deep_occ[:, :-1] &= occ[:, 1:]
-        bnd_occ = occ & (~deep_occ)
-        src = bnd_occ
-    else:
-        deep_occ = None
-        bnd_occ = None
-        src = occ
-
     act_cols = np.flatnonzero(src.any(axis=0))
     act_rows = np.flatnonzero(src.any(axis=1))
     if act_rows.size < act_cols.size:
@@ -278,71 +259,36 @@ def _edt_ext_sq_i16(
     else:
         g_kn = _pass1_1d_binary_sq_i16(src[:, act_cols], idx_x16)
         d2_ext = _pass2_parabolic_min_i16(g_kn, d2_y16, act_cols)
-    return d2_ext, bnd_occ, deep_occ
+    return d2_ext
 
 
-def _finish_esdf_i16(
-    d2_ext: np.ndarray,
-    occ: np.ndarray,
-    res_use: float,
-    *,
-    bnd_occ: np.ndarray | None = None,
-    deep_occ: np.ndarray | None = None,
-) -> np.ndarray:
-    """Assemble exact metric float32 ESDF from exterior int16 ``d2_ext`` and occupancy mask."""
-    nx, ny = occ.shape
-    res_lut = _get_res_sqrt_lut(res_use)
-    esdf = res_lut[d2_ext]
-    if bnd_occ is None or deep_occ is None:
-        deep_occ = occ.copy()
-        deep_occ[1:, :] &= occ[:-1, :]
-        deep_occ[:-1, :] &= occ[1:, :]
-        deep_occ[:, 1:] &= occ[:, :-1]
-        deep_occ[:, :-1] &= occ[:, 1:]
-        bnd_occ = occ & (~deep_occ)
-    esdf[bnd_occ] = -res_lut[1]
-    if bool(deep_occ.any()):
-        # Exact d^2 = 2 shortcut: all 4-neighbors occupied, >= 1 diagonal 8-neighbor free.
-        deep2 = deep_occ.copy()
-        deep2[1:, 1:] &= occ[:-1, :-1]
-        deep2[1:, :-1] &= occ[:-1, 1:]
-        deep2[:-1, 1:] &= occ[1:, :-1]
-        deep2[:-1, :-1] &= occ[1:, 1:]
-        d2_is_2 = deep_occ & (~deep2)
-        if bool(d2_is_2.any()):
-            esdf[d2_is_2] = -res_lut[2]
-        if bool(deep2.any()):
-            # Exact d^2 = 4 shortcut: all 8-neighbors occupied (d^2 >= 4 since 3 != a^2 + b^2),
-            # >= 1 axial distance-2 neighbor free.
-            deep3 = deep2.copy()
-            if nx > 2:
-                deep3[2:, :] &= occ[:-2, :]
-                deep3[:-2, :] &= occ[2:, :]
-            if ny > 2:
-                deep3[:, 2:] &= occ[:, :-2]
-                deep3[:, :-2] &= occ[:, 2:]
-            d2_is_4 = deep2 & (~deep3)
-            if bool(d2_is_4.any()):
-                esdf[d2_is_4] = -res_lut[4]
-            if bool(deep3.any()):
-                idx_x16, d2_x16 = _get_edt_tables_i16(nx)
-                idx_y16, d2_y16 = _get_edt_tables_i16(ny)
-                dx, dy = np.nonzero(deep3)
-                adj_occ = np.zeros_like(occ)
-                adj_occ[1:, :] |= occ[:-1, :]
-                adj_occ[:-1, :] |= occ[1:, :]
-                adj_occ[:, 1:] |= occ[:, :-1]
-                adj_occ[:, :-1] |= occ[:, 1:]
-                bnd_free = (~occ) & adj_occ
-                fc = np.flatnonzero(bnd_free.any(axis=0))
-                fr = np.flatnonzero(bnd_free.any(axis=1))
-                if fr.size < fc.size:
-                    g_in = _pass1_1d_binary_sq_i16(bnd_free[fr, :].T, idx_y16)
-                    d2_deep = (g_in[:, dy] + d2_x16[fr][:, dx]).min(axis=0)
-                else:
-                    g_in = _pass1_1d_binary_sq_i16(bnd_free[:, fc], idx_x16)
-                    d2_deep = (g_in[:, dx] + d2_y16[fc][:, dy]).min(axis=0)
-                esdf[dx, dy] = -res_lut[d2_deep]
+@lru_cache(maxsize=4)
+def _neighbor_table(nx: int, ny: int) -> tuple[np.ndarray, np.ndarray]:
+    """Grid indices ordered by squared radius through four cells, including the origin."""
+    dx, dy = np.mgrid[-4:5, -4:5].reshape(2, -1)
+    d2 = dx**2 + dy**2
+    order = d2.argsort()[:np.count_nonzero(d2 <= 16)]
+    cells = np.arange(nx * ny, dtype=np.int16)[:, None]
+    x = cells // ny + dx[order]
+    y = cells % ny + dy[order]
+    valid = (x >= 0) & (x < nx) & (y >= 0) & (y < ny)
+    return np.where(valid, x * ny + y, cells).astype(np.int16), d2[order]
+
+
+def _finish_esdf_i16(d2_ext: np.ndarray, occ: np.ndarray, res_use: float) -> np.ndarray:
+    """Exact signed distances. Sparse cylinders need only a local search inside the mask."""
+    esdf = np.sqrt(d2_ext, dtype=np.float32, order="C")
+    esdf *= np.float32(res_use)
+    ids = np.flatnonzero(occ)
+    if ids.size <= 256:
+        neighbors, d2 = _neighbor_table(*occ.shape)
+        nearest = occ.ravel()[neighbors[ids]].argmin(axis=1)
+        # Index zero is the occupied cell itself. It wins only if no neighbor is free.
+        if nearest.all():
+            esdf.ravel()[ids] = -_get_res_sqrt_lut(res_use)[d2[nearest]]
+            return esdf
+    interior = edt_2d_np(occ, sampling=res_use)
+    esdf[occ] = -interior[occ]
     return esdf
 
 
@@ -372,8 +318,8 @@ def compute_esdf_2d_np(
         return np.full((nx, ny), float(full_val), dtype=np.float32)
 
     if nx <= _EDT_I16_MAX_DIM and ny <= _EDT_I16_MAX_DIM:
-        d2_ext, bnd_occ, deep_occ = _edt_ext_sq_i16(occ, compute_interior=True)
-        return _finish_esdf_i16(d2_ext, occ, res_use, bnd_occ=bnd_occ, deep_occ=deep_occ)
+        d2_ext = _edt_ext_sq_i16(occ)
+        return _finish_esdf_i16(d2_ext, occ, res_use)
 
     res_f = np.float32(res_use)
     deep_occ = occ.copy()
@@ -603,23 +549,24 @@ class LocalEgoGridBuilder:
             self._grid_epoch += 1
             self._static_esdf_cache = None
 
-    def _build_moving_mask(self) -> tuple[np.ndarray | None, float]:
-        """Build active moving-cell exclusion mask and cache timestamp key."""
-        has_mov_cells = bool(self._moving_cells.any())
-        has_dyn_pred = bool(
+    def _moving_prediction_key(self) -> float:
+        """Compute the cache key without constructing the moving mask on a hit."""
+        if (
             self._cached_dyn_tubes
             and self._last_dyn_query_time is not None
             and self._last_dyn_track_time is not None
             and (self._last_dyn_query_time - self._last_dyn_track_time) > 1e-6
-        )
-        t_key = float(self._last_dyn_query_time) if has_dyn_pred else -1.0  # type: ignore[arg-type]
-        if not has_mov_cells and not has_dyn_pred:
-            return None, t_key
-        if not has_dyn_pred:
-            return self._moving_cells, t_key
+        ):
+            return float(self._last_dyn_query_time)
+        return -1.0
+
+    def _build_moving_mask(self, t_key: float) -> np.ndarray | None:
+        """Build the active moving-cell exclusion mask for a cache miss."""
+        if t_key == -1.0:
+            return self._moving_cells if self._moving_cells.any() else None
         mov_mask = self._moving_cells.copy()
         half_cell = 0.5 * float(self.cfg.resolution)
-        t_q = float(self._last_dyn_query_time)  # type: ignore[arg-type]
+        t_q = t_key
         max_dt = float(self.cfg.vel_track_period_s)
         for tb in self._cached_dyn_tubes:
             dt_p = min(max(0.0, t_q - float(tb.t0)), max_dt)
@@ -629,7 +576,7 @@ class LocalEgoGridBuilder:
             dx_m = self._cell_x_1d - px_p
             dy_m = self._cell_y_1d - py_p
             mov_mask |= ((dx_m * dx_m)[:, None] + (dy_m * dy_m)[None, :]) <= (r_pad * r_pad)
-        return mov_mask, t_key
+        return mov_mask
 
     def _sync_grid_esdf(self) -> None:
         """Sync union ESDF, ``local_grid``, and pre-cache static dual ESDF via exact union-min EDT."""
@@ -649,7 +596,7 @@ class LocalEgoGridBuilder:
             self._esdf_low_union_m = ones
             self._esdf_body_m = ones.copy()
             self._esdf_body_dirty = False
-            _, t_key = self._build_moving_mask()
+            t_key = self._moving_prediction_key()
             self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, ones, self._esdf_body_m)
         elif bool(occ_union_v.all()) or nx > _EDT_I16_MAX_DIM or ny > _EDT_I16_MAX_DIM:
             self._esdf_low_union_m = compute_esdf_2d_np(
@@ -664,7 +611,8 @@ class LocalEgoGridBuilder:
             # Exact Union-Min decomposition: occ_union = static_body U static_low_only U mov_occ.
             # Computes 1 full EDT (static_body) + 0-2 tiny mini-EDTs (low_only / mov_occ) and
             # pre-populates _static_esdf_cache so get_static_dual_esdf_m() hits O(1) cache!
-            mov_mask, t_key = self._build_moving_mask()
+            t_key = self._moving_prediction_key()
+            mov_mask = self._build_moving_mask(t_key)
             mov_occ = (occ_union_v & mov_mask) if mov_mask is not None else None
             has_mv = mov_occ is not None and bool(mov_occ.any())
             if has_mv:
@@ -679,15 +627,15 @@ class LocalEgoGridBuilder:
             has_lo = bool(static_low_only.any())
 
             if has_sb:
-                d2_sb_v, bnd_sb, deep_sb = _edt_ext_sq_i16(static_body, compute_interior=True)
+                d2_sb_v = _edt_ext_sq_i16(static_body)
                 d2_sb = d2_sb_v.copy() if (has_lo or has_mv) else d2_sb_v
-                esdf_sb = _finish_esdf_i16(d2_sb, static_body, res, bnd_occ=bnd_sb, deep_occ=deep_sb)
+                esdf_sb = _finish_esdf_i16(d2_sb, static_body, res)
             else:
                 d2_sb = None
                 esdf_sb = np.full((nx, ny), 1.0, dtype=np.float32)
 
             if has_lo:
-                d2_lo, _, _ = _edt_ext_sq_i16(static_low_only, compute_interior=False)
+                d2_lo = _edt_ext_sq_i16(static_low_only)
                 d2_su = np.minimum(d2_sb, d2_lo) if d2_sb is not None else (d2_lo.copy() if has_mv else d2_lo)
                 static_union = (static_body | static_low_only) if has_sb else static_low_only
                 esdf_su = _finish_esdf_i16(d2_su, static_union, res)
@@ -696,7 +644,7 @@ class LocalEgoGridBuilder:
                 esdf_su = esdf_sb.copy()
 
             if has_mv:
-                d2_mv, _, _ = _edt_ext_sq_i16(mov_occ, compute_interior=False)  # type: ignore[arg-type]
+                d2_mv = _edt_ext_sq_i16(mov_occ)  # type: ignore[arg-type]
                 d2_u = np.minimum(d2_su, d2_mv) if d2_su is not None else d2_mv
                 esdf_u = _finish_esdf_i16(d2_u, occ_union_v, res)
                 self._esdf_low_union_m = esdf_u
@@ -2169,11 +2117,12 @@ class LocalEgoGridBuilder:
     def get_static_dual_esdf_m(self) -> tuple[np.ndarray, np.ndarray]:
         """Exclude only cells owned by confirmed moving segments (epoch-cached, union-min EDT)."""
         self._sync_occ()
-        mov_mask, t_key = self._build_moving_mask()
+        t_key = self._moving_prediction_key()
         cached = self._static_esdf_cache
         if cached is not None and cached[0] == self._grid_epoch and cached[1] == self._moving_epoch and cached[2] == t_key:
             return cached[3], cached[4]
 
+        mov_mask = self._build_moving_mask(t_key)
         if mov_mask is None:
             esdf_u, esdf_b = self.get_dual_esdf_m()
             self._static_esdf_cache = (self._grid_epoch, self._moving_epoch, t_key, esdf_u, esdf_b)
@@ -2203,14 +2152,14 @@ class LocalEgoGridBuilder:
             esdf_u, esdf_b = ones, ones.copy()
         elif nx <= _EDT_I16_MAX_DIM and ny <= _EDT_I16_MAX_DIM and not bool((static_body | static_low_only).all()):
             if has_sb:
-                d2_sb_v, bnd_sb, deep_sb = _edt_ext_sq_i16(static_body, compute_interior=True)
+                d2_sb_v = _edt_ext_sq_i16(static_body)
                 d2_sb = d2_sb_v.copy() if has_lo else d2_sb_v
-                esdf_b = _finish_esdf_i16(d2_sb, static_body, res, bnd_occ=bnd_sb, deep_occ=deep_sb)
+                esdf_b = _finish_esdf_i16(d2_sb, static_body, res)
             else:
                 d2_sb = None
                 esdf_b = np.full((nx, ny), 1.0, dtype=np.float32)
             if has_lo:
-                d2_lo, _, _ = _edt_ext_sq_i16(static_low_only, compute_interior=False)
+                d2_lo = _edt_ext_sq_i16(static_low_only)
                 d2_su = np.minimum(d2_sb, d2_lo) if d2_sb is not None else d2_lo
                 static_union = (static_body | static_low_only) if has_sb else static_low_only
                 esdf_u = _finish_esdf_i16(d2_su, static_union, res)

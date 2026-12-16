@@ -86,7 +86,9 @@ def test_teacher_recurrent_lifecycle(local, left):
     )
     np.testing.assert_allclose(ref_rows[0], expected_row0, atol=1e-5)
     left_to_right = np.array([0.0, -0.24, 0.0], dtype=np.float32)
-    np.testing.assert_allclose(ref_rows[1], shift_ref_path_np(ref_rows[0], left_to_right), atol=1e-5)
+    np.testing.assert_allclose(
+        ref_rows[1], shift_ref_path_np(ref_rows[0], left_to_right), atol=1e-5
+    )
     np.testing.assert_allclose(delta, [[0, 0, 0], [0, -0.24, 0]])
     assert not previous.any() and not h.any()
 
@@ -218,7 +220,9 @@ def test_teacher_multitick_export(tmp_path, obs_dim):
 
     torch.manual_seed(7)
     model = EgoFootstepSamplerNet(obs_dim)
-    deploy_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith("blind_occ."))
+    deploy_params = sum(
+        p.numel() for n, p in model.named_parameters() if not n.startswith("blind_occ.")
+    )
     assert deploy_params == (296_670 if obs_dim == 40 else 296_286)
 
     result = export_ego_teacher(model, tmp_path)
@@ -299,158 +303,65 @@ assert not any(name.split('.')[0] in %r for name in sys.modules)
         )
 
 
-def test_path_demo_contract_75_25_stop_and_bc_grad():
-    """Verify M-Path-2 bounds, 75/25 omni scenarios, 50/50 ref path, determinism, and BC grads."""
-    import math
+def test_geodesic_connectivity_and_intent_independence():
+    from supermimic.envs.ego_clutter_generator import sample_unified_se2_scenario
+    from supermimic.planner.path_utils import compute_se2_progress_np
 
+    bends = turns = low = total = moving = 0
+    for seed in range(64):
+        sc = sample_unified_se2_scenario(seed, 0.35)
+        p, guide = sc["intent_path"], sc["guide_path_xy"]
+        np.testing.assert_allclose(p.s, compute_se2_progress_np(p.xy, p.psi))
+        np.testing.assert_array_equal(p.xy, sample_unified_se2_scenario(seed, 0)["intent_path"].xy)
+        assert not p.v_ref.any()
+        assert np.allclose(guide[[0, -1]], p.xy[[0, -1]])
+        turns += p.spatial_length == 0
+        cols = sc["columns"]
+        assert cols.shape == (40, 6)
+        cols = cols[cols[:, 2] > 0]
+        sep = (
+            np.linalg.norm(cols[:, None, :2] - cols[None, :, :2], axis=-1)
+            - cols[:, None, 2]
+            - cols[None, :, 2]
+        )
+        np.fill_diagonal(sep, np.inf)
+        assert sep.min() >= 0.85 - 1e-5
+        speed = np.linalg.norm(cols[:, 4:], axis=1)
+        low += (cols[:, 3] <= 0.2).sum()
+        total += len(cols)
+        moving += (speed > 0).sum()
+        assert np.all((speed == 0) | ((speed >= 0.15) & (speed <= 0.65)))
+        static = cols[speed == 0]
+
+        def gap(xy, static=static):
+            v = np.diff(xy, axis=0)
+            d = static[None, :, :2] - xy[:-1, None, :]
+            a = np.clip(
+                (d * v[:, None]).sum(-1) / np.maximum((v * v).sum(-1, keepdims=True), 1e-12), 0, 1
+            )
+            return (np.linalg.norm(d - a[..., None] * v[:, None], axis=-1) - static[:, 2]).min()
+
+        assert gap(guide) >= 0.44 - 1e-5
+        i, j = np.rint((p.xy[[0, -1]] - sc["geo_origin"]) / sc["geo_res"]).astype(int).T
+        dist = sc["geo_dist_map"]
+        assert dist.shape == (96, 46) and np.isfinite(dist).all()
+        start, goal = dist[i, j]
+        assert goal == 0 and start < 40
+        if gap(p.xy) < 0 and start > np.linalg.norm(p.xy[-1] - p.xy[0]) + 0.5:
+            bends += 1
+    assert bends > 0 and turns > 0 and 0.25 < low / total < 0.35 and moving > 0
+
+
+def test_path_demo_contract_stop_and_bc_grad():
     import torch
 
-    from supermimic.envs.ego_clutter_generator import (
-        ALL_LAYOUTS,
-        FIELD_MAX,
-        FIELD_MIN,
-        LAYOUTS,
-        N_CYLINDERS,
-        OMNI_LAYOUTS,
-        PATH_SAFE_MAX_NODES,
-        START_XY,
-        corridor_path,
-        cylinder_layout,
-        downsample_path_safe,
-        sample_path_scenario,
-    )
-    from supermimic.planner.types import wrap_to_pi_np
     from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet
     from supermimic.training.ego_imitation import (
         _augment_local_ref_path,
-        build_decoupled_ref_path_np,
         collect_demonstrations,
         imitation_loss,
     )
 
-    assert tuple(FIELD_MIN.tolist()) == (-3.0, -4.5)
-    assert tuple(FIELD_MAX.tolist()) == (16.0, 4.5)
-    assert PATH_SAFE_MAX_NODES == 32
-    assert len(LAYOUTS) == 6 and len(OMNI_LAYOUTS) == 3
-    assert ALL_LAYOUTS == LAYOUTS + OMNI_LAYOUTS
-
-    # downsample_path_safe preserves exact endpoints and caps to <= 32 knots
-    dense = np.column_stack([np.linspace(0.0, 8.0, 81), np.sin(np.linspace(0.0, 4.0, 81))])
-    down = downsample_path_safe(dense)
-    assert down.shape == (PATH_SAFE_MAX_NODES, 2)
-    np.testing.assert_allclose(down[0], dense[0], atol=0.0)
-    np.testing.assert_allclose(down[-1], dense[-1], atol=0.0)
-
-    # Validate cylinder_layout and sample_path_scenario across all forward and omni layouts
-    for fam in ALL_LAYOUTS:
-        for s in range(4):
-            cols, cpath = cylinder_layout(s, fam, 0.25)
-            assert cols.shape == (N_CYLINDERS, 6) and cols.dtype == np.float32
-            assert 2 <= len(cpath) <= PATH_SAFE_MAX_NODES
-
-            sc = sample_path_scenario(s, fam, 0.25)
-            pxy, ppsi, ps = sc["path_xy"], sc["path_psi"], sc["path_s"]
-            assert sc["columns"].shape == (N_CYLINDERS, 6)
-            assert 2 <= len(pxy) <= PATH_SAFE_MAX_NODES and pxy.dtype == np.float64
-            assert ppsi.shape == (len(pxy),) and ps.shape == (len(pxy),)
-            assert np.all(np.diff(ps) >= -1e-9)
-
-            if fam in LAYOUTS:
-                assert not sc["is_omni"] and not sc["is_stationary"]
-                assert -0.35 <= sc["init_yaw"] <= 0.35
-            elif fam == "omni_inplace_turn":
-                assert sc["is_omni"] and sc["is_stationary"] and sc["is_terminal"]
-                np.testing.assert_allclose(pxy, np.tile(START_XY, (12, 1)), atol=1e-9)
-                d_yaw = abs(float(wrap_to_pi_np(ppsi[-1] - ppsi[0])))
-                assert math.radians(44.9) <= d_yaw <= math.radians(150.1)
-                assert ps[-1] == pytest.approx(0.5 * d_yaw, abs=1e-5)
-                active = sc["columns"][sc["columns"][:, 2] > 0]
-                if len(active):
-                    clr = np.linalg.norm(active[:, :2] - START_XY, axis=-1) - active[:, 2]
-                    assert float(clr.min()) >= 0.95
-            elif fam == "omni_lateral_strafe":
-                assert sc["is_omni"] and not sc["is_stationary"] and sc["is_terminal"]
-                disp = float(np.linalg.norm(pxy[-1] - START_XY))
-                assert 0.5 <= disp <= 1.5 + 1e-6
-                assert corridor_path(sc["columns"], START_XY, pxy[-1]) is not None
-                assert abs(float(wrap_to_pi_np(ppsi[-1] - sc["init_yaw"]))) <= 0.16
-            elif fam == "omni_backward_escape":
-                assert sc["is_omni"] and not sc["is_stationary"] and sc["is_terminal"]
-                assert -0.6 - 1e-6 <= pxy[-1, 0] <= 0.4 + 1e-6
-                assert corridor_path(sc["columns"], START_XY, pxy[-1]) is not None
-                assert abs(float(wrap_to_pi_np(ppsi[-1] - sc["init_yaw"]))) <= 0.21
-
-    # Verify build_decoupled_ref_path_np 50/50 accurate vs coarse + stop_req
-    fwd_sc = sample_path_scenario(7, "sparse_slalom", 0.18)
-    fwd_se2 = SE2Path(xy=fwd_sc["path_xy"], psi=fwd_sc["path_psi"], v_ref=np.zeros(len(fwd_sc["path_xy"])))
-    stop_ref = build_decoupled_ref_path_np(
-        fwd_se2,
-        START_XY,
-        0.0,
-        s_cursor=0.0,
-        rng=np.random.default_rng(0),
-        is_omni=False,
-        is_stationary=False,
-        is_terminal=False,
-        stop_req=True,
-        p_mid_xy=START_XY,
-        mid_yaw=0.1,
-    )
-    assert stop_ref.shape == (12, 5) and stop_ref.dtype == np.float32
-    np.testing.assert_allclose(stop_ref[:, 4], 1.0, atol=0.0)
-    np.testing.assert_allclose(np.arctan2(stop_ref[:, 3], stop_ref[:, 2]), 0.1, atol=1e-5)
-
-    turn_sc = sample_path_scenario(2, "omni_inplace_turn", 0.18)
-    turn_se2 = SE2Path(
-        xy=turn_sc["path_xy"],
-        psi=turn_sc["path_psi"],
-        v_ref=np.zeros(len(turn_sc["path_xy"])),
-        s=turn_sc["path_s"],
-    )
-    turn_ref = build_decoupled_ref_path_np(
-        turn_se2,
-        START_XY,
-        turn_sc["init_yaw"],
-        s_cursor=0.0,
-        rng=np.random.default_rng(1),
-        is_omni=True,
-        is_stationary=True,
-        is_terminal=True,
-        stop_req=False,
-    )
-    assert turn_ref.shape == (12, 5)
-    np.testing.assert_allclose(turn_ref[:, :2], 0.0, atol=1e-6)
-
-    # Verify 50/50 accurate vs coarse branches on bent omni & forward paths
-    bent_omni = SE2Path(
-        xy=np.array([[1.0, 0.0], [0.5, 0.8], [0.0, 0.0]], dtype=np.float64),
-        psi=np.array([0.0, 0.05, 0.10], dtype=np.float64),
-        v_ref=np.zeros(3, dtype=np.float64),
-    )
-    rng_split = np.random.default_rng(99)
-    n_exact_omni = 0
-    n_coarse_omni = 0
-    for _ in range(40):
-        sample_ref = build_decoupled_ref_path_np(
-            bent_omni,
-            START_XY,
-            0.0,
-            s_cursor=0.0,
-            rng=rng_split,
-            is_omni=True,
-            is_stationary=False,
-            is_terminal=True,
-            stop_req=False,
-        )
-        assert sample_ref.shape == (12, 5) and np.isfinite(sample_ref).all()
-        if float(np.max(np.abs(sample_ref[:, 1]))) > 0.20:
-            n_exact_omni += 1
-        else:
-            n_coarse_omni += 1
-            np.testing.assert_allclose(np.arctan2(sample_ref[:, 3], sample_ref[:, 2]), 0.10, atol=1e-5)
-    assert n_exact_omni >= 10 and n_coarse_omni >= 10
-
-    # Full 75/25 collection check (20 sequences -> 15 forward + 5 omni)
     data = collect_demonstrations(
         seed=19,
         sequences=20,
@@ -461,23 +372,26 @@ def test_path_demo_contract_75_25_stop_and_bc_grad():
         workers=4,
     )
     assert "ego_intent" not in data
-    assert "local_ref_path" in data and "is_omni" in data
     mask = data["mask"]
     ref = data["local_ref_path"]
-    is_omni = data["is_omni"]
     steps = data["steps"]
     step_mask = data["step_mask"]
 
     assert ref.ndim == 4 and ref.shape[1:] == (20, 12, 5) and ref.dtype == np.float32
-    assert is_omni.shape == mask.shape and is_omni.dtype == bool
     assert np.isfinite(ref[mask]).all()
     np.testing.assert_allclose(np.hypot(ref[mask][..., 2], ref[mask][..., 3]), 1.0, atol=1e-5)
 
-    # 75% forward / 25% omni sequence split (both train and validation splits covered)
-    seq_omni = is_omni[0]
-    assert int(seq_omni.sum()) == 5
-    assert int((~seq_omni).sum()) == 15
-    assert seq_omni[data["validation"]].any() and (~seq_omni[data["validation"]]).any()
+    # The left DS frame and its delta cannot depend on the label or the safe guide.
+    from supermimic.envs.ego_clutter_generator import sample_unified_se2_scenario
+
+    for i, seed in enumerate(data["seed"]):
+        scene = sample_unified_se2_scenario(int(seed), density=0.0)
+        intent = scene["intent_path"]
+        yaw = intent.psi[0]
+        left = intent.xy[0] + 0.125 * np.array([-np.sin(yaw), np.cos(yaw)])
+        expected = resample_ref_path_5d_np(intent, left, yaw, is_terminal=scene["is_terminal"])
+        np.testing.assert_allclose(ref[0, i], expected, atol=1e-5)
+        np.testing.assert_allclose(data["step_delta"][0, i], [0, -0.25, 0], atol=1e-6)
 
     # Step-start swing frames must NOT leak target steps[0] into obs_state[14:19]
     obs_state = data["obs_state"]
@@ -495,8 +409,8 @@ def test_path_demo_contract_75_25_stop_and_bc_grad():
     # Stop encoding ([:, 4] == 1.0) and K=6 tail steps during forward cruising
     full_stop_mask = mask & np.all(ref[..., 4] > 0.5, axis=-1)
     assert full_stop_mask.any()
-    assert float(full_stop_mask.sum()) / float(mask.sum()) >= 0.05
-    fwd_cruise = mask & (~is_omni) & (~np.any(ref[..., 4] > 0.5, axis=-1))
+    assert np.allclose(ref[full_stop_mask], ref[full_stop_mask][:, :1])
+    fwd_cruise = mask & (~np.any(ref[..., 4] > 0.5, axis=-1))
     assert fwd_cruise.any()
     for k in (4, 5):
         mk = fwd_cruise & step_mask[..., k]
@@ -504,7 +418,7 @@ def test_path_demo_contract_75_25_stop_and_bc_grad():
         assert float(steps[..., k, 0][mk].mean()) > 0.14
         assert float(steps[..., k, 4][mk].mean()) < 0.10
 
-    # workers=1 vs workers=4 bit-identical determinism (covers forward + omni)
+    # workers=1 vs workers=4 bit-identical determinism across the unified distribution
     det_1 = collect_demonstrations(
         seed=31, sequences=8, obs_dim=40, device="cpu", min_steps=8, max_steps=10, workers=1
     )
@@ -515,14 +429,16 @@ def test_path_demo_contract_75_25_stop_and_bc_grad():
     for key in sorted(det_1.keys()):
         assert np.array_equal(det_1[key], det_4[key]), f"non-identical {key}"
 
-    # Mild BC waypoint augmentation only perturbs non-omni & non-terminal waypoints
+    # Mild BC waypoint augmentation only perturbs non-terminal waypoints
     torch.manual_seed(5)
     batch = {k: torch.as_tensor(v) for k, v in data.items() if v.ndim >= 2}
     ref_orig = batch["local_ref_path"].clone()
     obs_orig = batch["obs_state"].clone()
-    aug_ref = _augment_local_ref_path(batch["local_ref_path"], batch["is_omni"])
-    keep_unchanged = batch["is_omni"][..., None] | (ref_orig[..., 4] >= 0.5)
-    torch.testing.assert_close(aug_ref[keep_unchanged], ref_orig[keep_unchanged], atol=0.0, rtol=0.0)
+    aug_ref = _augment_local_ref_path(batch["local_ref_path"])
+    keep_unchanged = ref_orig[..., 4] >= 0.5
+    torch.testing.assert_close(
+        aug_ref[keep_unchanged], ref_orig[keep_unchanged], atol=0.0, rtol=0.0
+    )
 
     # CPU 1-step imitation_loss backward pass (augment=False and augment=True)
     model = EgoFootstepSamplerNet(obs_dim=40)
@@ -659,3 +575,24 @@ def test_stage2_best_selection_curriculum_gate():
         curriculum_active=True,
     )
     assert is_best_fb and upd_fb == 4 and not full_fb and best_fb == pytest.approx(1.5)
+
+
+def test_symmetric_cylinder_pocket_routes_around_both_flanks():
+    from supermimic.envs.ego_clutter_generator import FIELD_MIN, GEO_RES, _geodesic
+
+    # Symmetric saddle with a 0.86 m surface gap and two wings extending back toward the robot.
+    path = SE2Path(np.array([[0.0, 0.0], [6.0, 0.0]]), 0.0, 0.0)
+    columns = np.zeros((4, 6))
+    columns[:, :2] = [(2.6, 0.63), (2.6, -0.63), (1.8, 1.68), (1.8, -1.68)]
+    columns[:, 2:4] = (0.20, 1.0)
+    field, guide = _geodesic(path, columns)
+    assert np.max(np.abs(guide[:, 1])) > 2.0
+    np.testing.assert_allclose(guide[[0, -1]], path.xy)
+    points = np.linspace(guide[:-1], guide[1:], 101).reshape(-1, 2)
+    radii = np.linalg.norm(points[:, None] - columns[:, :2], axis=-1)
+    assert np.all(radii > 0.64)
+    x, y = np.rint((path.xy[0] - FIELD_MIN) / GEO_RES).astype(int)
+    assert field[x, y] > 6.5
+    # Both branches give progress after escaping the mouth, independent of the chosen guide.
+    x1 = x + 12
+    assert field[x1, y + 12] < field[x, y] and field[x1, y - 12] < field[x, y]

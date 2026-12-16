@@ -12,22 +12,27 @@ import torch
 import torch.nn.functional as F
 
 from supermimic.envs.ego_clutter_generator import (
-    LAYOUTS,
-    OMNI_LAYOUTS,
     advance_cylinders,
-    sample_path_scenario,
+    sample_unified_se2_scenario,
 )
+from supermimic.envs.ego_grid_torch import shift_ego_grid_torch
 from supermimic.envs.ego_training_sensors import CylinderSensors
 from supermimic.kinematics.ego_sensor_geometry import rpy_extrinsic_xyz_to_mat
 from supermimic.planner.ego_sampler_np import (
     EGO_HORIZON,
     EGO_INPUT_NAMES,
     EGO_PATH_LOOKAHEAD_M,
-    EGO_PATH_NUM_WAYPOINTS,
     PlanKStep,
 )
 from supermimic.planner.hybrid_planner import HybridFootstepPlanner
-from supermimic.planner.path_utils import SE2Path, resample_ref_path_5d_np
+from supermimic.planner.path_utils import (
+    SE2Path,
+    cache_se2_knots,
+    compute_arc_length_np,
+    project_se2_cursor_np,
+    resample_ref_path_5d_np,
+    terminal_pose_path,
+)
 from supermimic.planner.types import (
     FOOT_LEFT,
     FOOT_RIGHT,
@@ -45,6 +50,7 @@ from supermimic.policy.footstep_planner_net import (
     pretanh_to_physical_torch,
     split_raw_sampler_output_torch,
 )
+from supermimic.training.ego_ppo import EGO_TRAIN_MAX_STEPS, forward_ego_step_torch
 
 INPUTS = EGO_INPUT_NAMES[:-1]
 _WORKER_THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
@@ -105,138 +111,32 @@ def _eval_se2_at_s(path_se2: SE2Path, s_query: float) -> tuple[np.ndarray, float
     return xy, psi
 
 
-def build_decoupled_ref_path_np(
-    path_se2: SE2Path,
-    p_td_xy: np.ndarray,
-    psi_td: float,
-    *,
-    s_cursor: float,
-    rng: np.random.Generator,
-    is_omni: bool = False,
-    is_stationary: bool = False,
-    is_terminal: bool = True,
-    stop_req: bool = False,
-    p_mid_xy: np.ndarray | None = None,
-    mid_yaw: float | None = None,
-) -> np.ndarray:
-    """Build ``local_ref_path (12, 5)`` using the §5.2 50/50 accurate/coarse decoupled rule."""
-    if stop_req:
-        return resample_ref_path_5d_np(
-            path_se2,
-            p_td_xy,
-            psi_td,
-            s_cursor=s_cursor,
-            num_waypoints=EGO_PATH_NUM_WAYPOINTS,
-            lookahead_m=EGO_PATH_LOOKAHEAD_M,
-            stop_req=True,
-            p_mid_xy=p_mid_xy,
-            mid_yaw=mid_yaw,
-            is_terminal=True,
-        )
-
-    if rng.random() < 0.50:
-        if is_stationary:
-            return resample_ref_path_5d_np(
-                path_se2,
-                p_td_xy,
-                psi_td,
-                s_cursor=s_cursor,
-                num_waypoints=EGO_PATH_NUM_WAYPOINTS,
-                lookahead_m=EGO_PATH_LOOKAHEAD_M,
-                stop_req=False,
-                is_terminal=is_terminal,
-            )
-        p_start = np.asarray(p_td_xy if p_mid_xy is None else p_mid_xy, dtype=np.float64)[:2]
-        s_anchor = min(float(path_se2.s_end), float(s_cursor) + EGO_PATH_LOOKAHEAD_M)
-        p_anchor, psi_anchor = _eval_se2_at_s(path_se2, s_anchor)
-        if is_omni:
-            psi_coarse = np.array([psi_anchor, psi_anchor], dtype=np.float64)
-        else:
-            dxy = p_anchor - p_start
-            tan_yaw = (
-                math.atan2(float(dxy[1]), float(dxy[0]))
-                if math.hypot(float(dxy[0]), float(dxy[1])) > 1e-4
-                else psi_anchor
-            )
-            psi_coarse = np.array([tan_yaw, tan_yaw], dtype=np.float64)
-        coarse_se2 = SE2Path(
-            xy=np.vstack((p_start, p_anchor)),
-            psi=psi_coarse,
-            v_ref=np.zeros(2, dtype=np.float64),
-        )
-        coarse_is_terminal = bool(is_terminal and s_anchor >= float(path_se2.s_end) - 1e-5)
-        return resample_ref_path_5d_np(
-            coarse_se2,
-            p_td_xy,
-            psi_td,
-            s_cursor=0.0,
-            num_waypoints=EGO_PATH_NUM_WAYPOINTS,
-            lookahead_m=EGO_PATH_LOOKAHEAD_M,
-            stop_req=False,
-            is_terminal=coarse_is_terminal,
-        )
-
-    if is_omni:
-        return resample_ref_path_5d_np(
-            path_se2,
-            p_td_xy,
-            psi_td,
-            s_cursor=s_cursor,
-            num_waypoints=EGO_PATH_NUM_WAYPOINTS,
-            lookahead_m=EGO_PATH_LOOKAHEAD_M,
-            stop_req=False,
-            is_terminal=is_terminal,
-        )
-
-    off_x = float(rng.uniform(-0.20, 0.20))
-    off_y = float(rng.uniform(-0.20, 0.20))
-    c_td, s_td = math.cos(float(psi_td)), math.sin(float(psi_td))
-    p_jit = np.asarray(p_td_xy, dtype=np.float64)[:2] + np.array(
-        [c_td * off_x - s_td * off_y, s_td * off_x + c_td * off_y],
-        dtype=np.float64,
-    )
-    psi_jit = float(psi_td) + float(rng.uniform(-math.radians(12.0), math.radians(12.0)))
-    lh = float(rng.uniform(1.8, EGO_PATH_LOOKAHEAD_M))
-    return resample_ref_path_5d_np(
-        path_se2,
-        p_jit,
-        psi_jit,
-        s_cursor=s_cursor,
-        num_waypoints=EGO_PATH_NUM_WAYPOINTS,
-        lookahead_m=lh,
-        stop_req=False,
-        is_terminal=is_terminal,
-    )
+def _demo_guide(intent, guide, terminal):
+    """Preserve guide corners, interpolating intent headings over normalized arc length."""
+    arc = compute_arc_length_np(guide)
+    u = np.unique(np.r_[np.linspace(0, 1, len(intent)), arc / max(arc[-1], 1e-9)].round(12))
+    xy = np.column_stack([np.interp(u * arc[-1], arc, axis) for axis in guide.T])
+    psi = np.interp(u * intent.s_end, intent.s, np.unwrap(intent.psi))
+    tangent = np.gradient(xy, axis=0)
+    unit = tangent / np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-8)
+    alignment = unit[:, 0] * np.cos(psi) + unit[:, 1] * np.sin(psi)
+    speed = (0.30 + 0.20 * alignment.clip(0, 1)) * np.linalg.norm(unit, axis=1)
+    if terminal:
+        speed *= np.clip((1 - u) * arc[-1] / 0.4, 0, 1)
+    return SE2Path(xy, psi, speed)
 
 
-def _demonstrate(
-    seed: int,
-    family: str,
-    steps: int,
-    obs_dim: int,
-    device: str,
-    min_steps: int = 8,
-):
+def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: int = 12):
     rng = np.random.default_rng(seed)
-    scenario = sample_path_scenario(seed, family, density=float(rng.uniform(0.05, 0.45)))
-    columns = scenario["columns"]
-    path = scenario["path_xy"]
-    path_psi = scenario["path_psi"]
-    path_s = scenario["path_s"]
-    is_omni = bool(scenario["is_omni"])
-    is_stationary = bool(scenario["is_stationary"])
-    is_terminal = bool(scenario["is_terminal"])
-    init_yaw = float(scenario["init_yaw"])
-
-    columns_device = torch.tensor(columns[None], device=device)
-    if is_stationary:
-        nom_v = np.zeros(len(path), dtype=np.float64)
-    else:
-        nom_v = np.full(len(path), 0.50, dtype=np.float64)
-        if is_terminal:
-            n_ramp = min(3, len(nom_v))
-            nom_v[-n_ramp:] *= np.linspace(1.0, 0.0, n_ramp)
-    path_se2 = SE2Path(xy=path, psi=path_psi, v_ref=nom_v, s=path_s)
+    scene = sample_unified_se2_scenario(seed, density=float(rng.uniform(0.05, 0.45)))
+    intent = scene["intent_path"]
+    knots = cache_se2_knots(intent)
+    cursor = 0.0
+    is_terminal = scene["is_terminal"]
+    path_se2 = _demo_guide(intent, scene["guide_path_xy"], is_terminal)
+    path = intent.xy
+    init_yaw = float(intent.psi[0])
+    columns_device = torch.tensor(scene["columns"][None], device=device)
 
     # Disable the 0.85 ms real-time wall-clock A* cutoff during offline demo collection
     # so search terminates deterministically on max_expansions regardless of CPU load.
@@ -268,78 +168,31 @@ def _demonstrate(
     now = 0.0
     records = []
     event_ids = set(rng.choice(steps, max(1, round(0.15 * steps / 0.85)), replace=False).tolist())
-    inject_stop = (not is_omni) and bool(rng.random() < 0.95)
-    stop_at_start = False
-    if inject_stop:
-        if is_terminal:
-            hi_k = min(steps - 2, 10) if steps >= min_steps + 1 else (steps - 1)
-            stop_trigger_k = (
-                int(rng.integers(max(min_steps - 1, hi_k - 1), hi_k + 1))
-                if hi_k >= min_steps
-                else hi_k
-            )
-        else:
-            stop_trigger_k = (steps - 2) if steps >= min_steps + 1 else (steps - 1)
-        stop_at_start = bool(stop_trigger_k >= min_steps and rng.random() < 0.30)
-        if not stop_at_start:
-            event_ids.add(stop_trigger_k)
-    else:
-        stop_trigger_k = -1
+    stop_trigger_k = steps - 2 if steps > min_steps and rng.random() < 0.35 else -1
+    stop_at_start = rng.random() < 0.3
+    if stop_trigger_k >= 0 and not stop_at_start:
+        event_ids.add(stop_trigger_k)
     stop_active = False
+    stop_path = None
 
-    def motion_state_at(s_cur: float, st_yaw: float) -> tuple[np.ndarray, np.ndarray]:
-        if is_stationary:
-            return np.zeros(2, dtype=np.float64), np.zeros(2, dtype=np.float64)
-        s_end = float(path_se2.s_end)
-        s_a = max(0.0, min(s_cur, s_end - 0.35))
-        s_b = min(s_end, s_a + 0.35)
-        p_a, _ = _eval_se2_at_s(path_se2, s_a)
-        p_b, _ = _eval_se2_at_s(path_se2, s_b)
-        dxy = p_b - p_a
-        dist = math.hypot(float(dxy[0]), float(dxy[1]))
-        tan_w = dxy / dist if dist > 1e-6 else np.array((math.cos(st_yaw), math.sin(st_yaw)))
-        idx = int(np.clip(np.searchsorted(path_se2.s, s_cur, side="left"), 0, len(nom_v) - 1))
-        spd = float(nom_v[idx])
-        if family == "omni_lateral_strafe":
-            spd = min(spd, 0.30)
-        elif family == "omni_backward_escape":
-            spd = min(spd, 0.35)
-        v_w = spd * tan_w
-        c_y, s_y = math.cos(st_yaw), math.sin(st_yaw)
-        v_loc = np.array((c_y * v_w[0] + s_y * v_w[1], -s_y * v_w[0] + c_y * v_w[1]))
-        return v_w, v_loc
+    def motion_state_at(s_cur, st_yaw):
+        a, heading = _eval_se2_at_s(intent, s_cur)
+        b, _ = _eval_se2_at_s(intent, s_cur + 0.25)
+        tangent = (b - a) / max(0.25, np.linalg.norm(b - a))
+        alignment = np.dot(tangent, (math.cos(heading), math.sin(heading)))
+        v = tangent * (0.30 + 0.20 * max(0.0, alignment))
+        c, sn = math.cos(st_yaw), math.sin(st_yaw)
+        return v, np.array([c * v[0] + sn * v[1], c * v[1] - sn * v[0]])
 
-    def dcm_for_step(phase: float, stop_req: bool, v_loc: np.ndarray) -> np.ndarray:
-        c_y, s_y = math.cos(yaw), math.sin(yaw)
-        if is_stationary:
-            xi_lx = 0.0
-            xi_ly = 0.042 if swing == FOOT_LEFT else -0.042
-        elif stop_req and phase == 0.0:
-            xi_lx = 0.020 if v_loc[0] >= -0.05 else -0.020
-            xi_ly = 0.042 if swing == FOOT_LEFT else -0.042
-        elif k == 0 and phase == 0.0:
-            if v_loc[0] < -0.10:
-                xi_lx = -0.035
-            elif abs(v_loc[1]) > abs(v_loc[0]) + 0.05:
-                xi_lx = 0.0
-            else:
-                xi_lx = 0.025
-            xi_ly = (0.042 if swing == FOOT_LEFT else -0.042) + float(
-                np.clip(0.06 * v_loc[1], -0.025, 0.025)
-            )
-        else:
-            if v_loc[0] < -0.10:
-                xi_lx = float(np.clip(0.14 * v_loc[0], -0.055, -0.030))
-            elif abs(v_loc[1]) > abs(v_loc[0]) + 0.05:
-                xi_lx = float(np.clip(0.10 * v_loc[0], -0.03, 0.03))
-            else:
-                xi_lx = float(np.clip(0.14 * v_loc[0], 0.03, 0.10))
-            xi_ly = (0.042 if swing == FOOT_LEFT else -0.042) + float(
-                np.clip(0.06 * v_loc[1], -0.025, 0.025)
-            )
-        return stance[:2] + np.array((c_y * xi_lx - s_y * xi_ly, s_y * xi_lx + c_y * xi_ly))
+    def dcm_for_step(phase, stop_req, v_loc):
+        c, sn = math.cos(yaw), math.sin(yaw)
+        scale = 0.35 if stop_req or (k == 0 and phase == 0) else 1.0
+        x, y = scale * v_loc * (0.14, 0.06)
+        y += 0.042 if swing == FOOT_LEFT else -0.042
+        return stance[:2] + (c * x - sn * y, sn * x + c * y)
 
     def sense(dt, switched):
+        frame = FOOT_LEFT if k == 0 and now == 0 else stance_foot
         advance_cylinders(columns_device, dt)
         torso = (pelvis[None] + (0, 0, 0.044), rpy_extrinsic_xyz_to_mat(0, 0, yaw)[None])
         sensor.update(
@@ -348,8 +201,8 @@ def _demonstrate(
             dt,
             torso,
             torso,
-            stance[None],
-            np.array([yaw]),
+            feet[frame][None],
+            yaws[frame : frame + 1],
             delta[None],
             np.array([switched]),
         )
@@ -367,21 +220,20 @@ def _demonstrate(
         obs_active_u1_yaw: float | None = None,
         stop_req: bool = False,
     ):
-        local_ref_path = build_decoupled_ref_path_np(
-            path_se2,
-            stance[:2],
-            yaw,
-            s_cursor=planner.path_s_cursor,
-            rng=rng,
-            is_omni=is_omni,
-            is_stationary=is_stationary,
-            is_terminal=is_terminal,
-            stop_req=stop_req,
-            p_mid_xy=p_mid_xy,
-            mid_yaw=mid_yaw,
-        )
+        nonlocal cursor, stop_path
+        cursor, _, _ = project_se2_cursor_np(knots, p_mid_xy, mid_yaw, cursor)
+        if stop_req and stop_path is None:
+            stop_path = terminal_pose_path(p_mid_xy, mid_yaw)
+        # DS observations and first-foot classification always use the left sole.
         is_start = k == 0 and phase == 0
         ref_foot = FOOT_LEFT if is_start else stance_foot
+        local_ref_path = resample_ref_path_5d_np(
+            stop_path if stop_req else intent,
+            feet[ref_foot, :2],
+            yaws[ref_foot],
+            s_cursor=cursor,
+            is_terminal=stop_req or is_terminal,
+        )
         v_obs = 0.35 * v_ref_vec if (stop_req and phase == 0.0) else v_ref_vec
         obs = planner._build_obs_state_34(
             MODE_DS_STOP if is_start else mode,
@@ -412,13 +264,18 @@ def _demonstrate(
             "first_left": swing == FOOT_LEFT,
             "blind": _truth_grid(columns_device[0].cpu().numpy(), stance, yaw),
             "event": phase > 0,
-            "is_omni": is_omni,
         }
 
     def plan_at(phase, swing_position, *, stop_req: bool = False):
-        if stop_req and not planner._stop_req:
-            planner._stop_req = True
-            planner._stop_req_flipped = True
+        if stop_req and stop_path is None:
+            planner.set_local_trajectory(
+                np.zeros((2, 3)),
+                t_obs=now,
+                base_pos_odom=0.5 * (stance + swing_position),
+                base_yaw_odom=yaw,
+                is_terminal=True,
+                stop_req=True,
+            )
         tubes = [
             DynamicObstacleTube(
                 pos_xy=row[:2], vel_xy=row[4:6], radius=row[2], height=row[3], t0=now
@@ -446,15 +303,15 @@ def _demonstrate(
         mode = MODE_LEFT_SWING if swing == FOOT_LEFT else MODE_RIGHT_SWING
         stance, yaw = feet[stance_foot].copy(), yaws[stance_foot]
         pelvis = 0.5 * feet.sum(axis=0) + (0, 0, 0.757)
-        s_est, _, _ = path_se2.project_cursor(
-            0.5 * (feet[0, :2] + feet[1, :2]), s_min=planner.path_s_cursor
+        cursor, _, _ = project_se2_cursor_np(
+            knots, pelvis[:2], yaws[0] + 0.5 * math.remainder(yaws[1] - yaws[0], math.tau), cursor
         )
-        v_ref_vec, v_loc_vec = motion_state_at(s_est, yaw)
-        step_pos, step_yaw = world_to_local_pose_np(stance, yaw, last_stance, last_yaw)
+        v_ref_vec, v_loc_vec = motion_state_at(cursor, yaw)
+        # DS startup always passes left-to-right, independent of the demonstration label.
+        td = FOOT_RIGHT if k == 0 else stance_foot
+        step_pos, step_yaw = world_to_local_pose_np(feet[td], yaws[td], last_stance, last_yaw)
         delta[:] = (*step_pos[:2], step_yaw)
-        stance_changed = k > 0 or stance_foot != FOOT_LEFT
-
-        sense(0.0, stance_changed)
+        sense(0.0, k > 0)
         if (not stop_active) and stop_at_start and k == stop_trigger_k:
             stop_active = True
         plan = plan_at(0.0, feet[swing], stop_req=stop_active)
@@ -478,6 +335,8 @@ def _demonstrate(
                 stop_req=stop_active,
             )
         )
+        if k == 0 and stance_foot == FOOT_RIGHT:
+            sensor.grids[0].roll_on_stance_switch(delta[:2], delta[2])
         t1 = plan.steps[0].step_duration
         count = round(t1 / 0.02)
         if (not stop_active) and (not stop_at_start) and k == stop_trigger_k:
@@ -502,43 +361,24 @@ def _demonstrate(
                     plan.steps[0].pos, plan.steps[0].yaw, stance, yaw
                 )
                 pre_t1_dur = float(plan.steps[0].step_duration)
-                if k == stop_trigger_k:
-                    stop_active = True
-                    update = plan_at(phase, sw, stop_req=True)
-                    if update.mode != MODE_DS_STOP:
-                        records.append(
-                            record(
-                                update,
-                                phase,
-                                plan.steps,
-                                np.zeros(3, dtype=np.float32),
-                                obs_t1_dur=pre_t1_dur,
-                                p_mid_xy=mid_xy_ev,
-                                mid_yaw=mid_yaw_ev,
-                                obs_active_u1_local=pre_u1_local,
-                                obs_active_u1_yaw=float(pre_u1_yaw),
-                                stop_req=True,
-                            )
+                stop_active = k == stop_trigger_k
+                update = plan_at(phase, sw, stop_req=stop_active)
+                if update.mode != MODE_DS_STOP:
+                    records.append(
+                        record(
+                            update,
+                            phase,
+                            plan.steps,
+                            np.zeros(3, dtype=np.float32),
+                            obs_t1_dur=pre_t1_dur,
+                            p_mid_xy=mid_xy_ev,
+                            mid_yaw=mid_yaw_ev,
+                            obs_active_u1_local=pre_u1_local,
+                            obs_active_u1_yaw=float(pre_u1_yaw),
+                            stop_req=stop_active,
                         )
-                        plan = update
-                else:
-                    update = plan_at(phase, sw, stop_req=False)
-                    if update.mode != MODE_DS_STOP:
-                        records.append(
-                            record(
-                                update,
-                                phase,
-                                plan.steps,
-                                np.zeros(3, dtype=np.float32),
-                                obs_t1_dur=pre_t1_dur,
-                                p_mid_xy=mid_xy_ev,
-                                mid_yaw=mid_yaw_ev,
-                                obs_active_u1_local=pre_u1_local,
-                                obs_active_u1_yaw=float(pre_u1_yaw),
-                                stop_req=False,
-                            )
-                        )
-                        plan = update
+                    )
+                    plan = update
         for _ in range(round(plan.steps[0].ds_duration / 0.02)):
             now += 0.02
             sense(0.02, False)
@@ -559,56 +399,18 @@ def _init_collect_worker() -> None:
     torch.set_num_threads(1)
 
 
-def _allocate_curriculum_families(sequences: int) -> list[str]:
-    """Deterministically stratify sequences as 75% forward (6 layouts) + 25% omni (10/8/7%)."""
-    weights = (0.75, 0.10, 0.08, 0.07)
-    raw = [sequences * w for w in weights]
-    counts = [math.floor(x) for x in raw]
-    remainder = sequences - sum(counts)
-    if remainder > 0:
-        order = sorted(range(len(weights)), key=lambda idx: (raw[idx] - counts[idx], -idx), reverse=True)
-        for idx in order[:remainder]:
-            counts[idx] += 1
-
-    # Interleave evenly via cumulative-deficit scheduling so train/val splits stay balanced.
-    buckets = ("forward", *OMNI_LAYOUTS)
-    assigned = [0, 0, 0, 0]
-    fwd_cursor = 0
-    families: list[str] = []
-    for pos in range(sequences):
-        frac = (pos + 1) / float(sequences)
-        best_b = max(
-            (b for b in range(4) if assigned[b] < counts[b]),
-            key=lambda b: (counts[b] * frac - assigned[b], -b),
-        )
-        assigned[best_b] += 1
-        if buckets[best_b] == "forward":
-            families.append(LAYOUTS[fwd_cursor % len(LAYOUTS)])
-            fwd_cursor += 1
-        else:
-            families.append(buckets[best_b])
-    return families
-
-
-def _collect_single_sequence(
-    args: tuple[int, int, str, int, int, int, str],
-) -> tuple[int, int, list[dict[str, np.ndarray | bool]]]:
-    i, seed, family, obs_dim, min_steps, max_steps, device = args
-    min_req = min(2, min_steps) if family in OMNI_LAYOUTS else min_steps
+def _collect_single_sequence(args):
+    i, seed, obs_dim, min_steps, max_steps, device = args
     for attempt in range(8):
         scene_seed = seed + 100 * i + attempt
         steps = int(np.random.default_rng(scene_seed).integers(min_steps, max_steps + 1))
-        records = _demonstrate(
-            scene_seed,
-            family,
-            steps,
-            obs_dim,
-            device,
-            min_steps=min_steps,
-        )
-        if sum(not record["event"] for record in records) >= min_req:
+        records = _demonstrate(scene_seed, steps, obs_dim, device, min_steps)
+        # Keep natural early terminal sequences, including short rotations.
+        if sum(not r["event"] for r in records) >= min_steps or (
+            records and records[-1]["steps"][0, 4] and records[-1]["local_ref_path"][-1, 4]
+        ):
             return i, scene_seed, records
-    raise RuntimeError(f"Failed to collect demo sequence for curriculum index {i} ({family})")
+    raise RuntimeError(f"Failed to collect demo sequence {i}")
 
 
 def collect_demonstrations(
@@ -617,27 +419,23 @@ def collect_demonstrations(
     obs_dim: int,
     device: str = "cpu",
     *,
-    min_steps: int = 8,
-    max_steps: int = 16,
+    min_steps: int = 12,
+    max_steps: int = EGO_TRAIN_MAX_STEPS,
     workers: int | None = None,
 ) -> dict[str, np.ndarray]:
     if sequences < 4:
-        raise ValueError("Use at least 4 sequences to stratify forward/omni and train/val splits")
+        raise ValueError("Use at least 4 sequences for train/validation splits")
     if workers is None:
         workers = min(32, os.cpu_count() or 1)
     if isinstance(workers, bool) or workers < 1:
         raise ValueError("workers must be at least 1")
-    families = _allocate_curriculum_families(sequences)
     if workers == 1:
         results = [
-            _collect_single_sequence((i, seed, families[i], obs_dim, min_steps, max_steps, device))
+            _collect_single_sequence((i, seed, obs_dim, min_steps, max_steps, device))
             for i in range(sequences)
         ]
     else:
-        tasks = [
-            (i, seed, families[i], obs_dim, min_steps, max_steps, "cpu")
-            for i in range(sequences)
-        ]
+        tasks = [(i, seed, obs_dim, min_steps, max_steps, "cpu") for i in range(sequences)]
         max_workers = min(workers, sequences)
         start_method = (
             "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
@@ -713,33 +511,29 @@ def _augment_obs_state(
             result[..., 34:40]
         )
     if apply_xi_dropout:
-        keep = (
-            torch.rand((1, result.shape[1], 1), device=result.device) >= xi_dropout_prob
-        ).to(result.dtype)
+        keep = (torch.rand((1, result.shape[1], 1), device=result.device) >= xi_dropout_prob).to(
+            result.dtype
+        )
         result[..., 34:40] = result[..., 34:40] * keep
     return result
 
 
-def _augment_local_ref_path(
-    local_ref_path: torch.Tensor,
-    is_omni: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Apply mild coordinate/yaw jitter to non-omni, non-terminal waypoints only."""
-    result = local_ref_path.clone()
-    non_term = result[..., 4] < 0.5
-    if is_omni is not None:
-        omni_mask = is_omni.bool()
-        non_omni = (~omni_mask)[None, :, None] if omni_mask.ndim == 1 else (~omni_mask)[..., None]
-        wp_mask = non_omni & non_term
-    else:
-        wp_mask = non_term
-    xy_noise = 0.015 * (2.0 * torch.rand_like(result[..., :2]) - 1.0)
-    result[..., :2] = result[..., :2] + xy_noise * wp_mask.unsqueeze(-1).to(result.dtype)
-    psi = torch.atan2(result[..., 3], result[..., 2])
-    psi = psi + 0.03 * (2.0 * torch.rand_like(psi) - 1.0) * wp_mask.to(result.dtype)
-    result[..., 2] = torch.where(wp_mask, psi.cos(), result[..., 2])
-    result[..., 3] = torch.where(wp_mask, psi.sin(), result[..., 3])
-    return result
+def _augment_local_ref_path(local_ref_path: torch.Tensor) -> torch.Tensor:
+    """Apply one small pose perturbation to the whole slice, preserving terminal anchors."""
+    x, y, c, sn, end = local_ref_path.unbind(-1)
+    dx, dy, da = (2 * torch.rand_like(local_ref_path[..., :1, :3]) - 1).unbind(-1)
+    ca, sa = torch.cos(0.03 * da), torch.sin(0.03 * da)
+    shifted = torch.stack(
+        (
+            x * ca - y * sa + 0.015 * dx,
+            x * sa + y * ca + 0.015 * dy,
+            c * ca - sn * sa,
+            c * sa + sn * ca,
+            end,
+        ),
+        dim=-1,
+    )
+    return torch.where((end >= 0.5)[..., None], local_ref_path, shifted)
 
 
 def imitation_loss(
@@ -755,7 +549,6 @@ def imitation_loss(
     seq_history_dropout_prob: float = 0.40,
     train_log_std_min: float = -1.8,
     beta_nll: float = 0.5,
-    calibrated_loss: bool | None = None,
 ) -> torch.Tensor:
     """Teacher-forced BPTT with WTA mode targets and a masked blind-region head."""
     if obs_noise_std < 0.0 or xi_noise_std < 0.0:
@@ -770,7 +563,6 @@ def imitation_loss(
         raise ValueError("train_log_std_min must be finite and <= 1.0")
     if beta_nll < 0.0:
         raise ValueError("beta_nll must be non-negative")
-    use_calibrated = bool(augment) if calibrated_loss is None else bool(calibrated_loss)
     active = data["mask"]
     obs_state = (
         _augment_obs_state(
@@ -783,9 +575,7 @@ def imitation_loss(
         else data["obs_state"]
     )
     local_ref_path = (
-        _augment_local_ref_path(data["local_ref_path"], data.get("is_omni"))
-        if augment
-        else data["local_ref_path"]
+        _augment_local_ref_path(data["local_ref_path"]) if augment else data["local_ref_path"]
     )
     hidden = obs_state.new_zeros((active.shape[1], 128))
     if augment:
@@ -814,92 +604,82 @@ def imitation_loss(
                 else (local_ref_path[t] if key == "local_ref_path" else data[key][t])
                 for key in INPUTS[:-1]
             ]
-            raw, next_hidden = model(*inputs, history[t], hidden)
+            ds = data["obs_state"][t, :, MODE_DS_STOP]
+            raw, next_hidden, first_logit, _ = forward_ego_step_torch(
+                model,
+                *inputs,
+                history[t],
+                hidden,
+                ds.bool(),
+                data["first_left"][t],
+                check_ds_exit=t == 0,
+            )
             hidden = torch.where(mask[:, None], next_hidden, hidden)
             label = data["steps"][t]
             valid = data["step_mask"][t]
             sign = torch.where(label[..., 1] >= 0, 1.0, -1.0)
             target = physical_to_pretanh_torch(label[..., :4], sign_y=sign)
-            ds = data["obs_state"][t, :, 2]
-
-            if use_calibrated:
-                pi, mean, log_std, stop, first = split_raw_sampler_output_torch(
-                    raw,
-                    horizon_steps=EGO_HORIZON,
-                    log_std_min=float(train_log_std_min),
+            pi, mean, log_std, stop, _ = split_raw_sampler_output_torch(
+                raw,
+                horizon_steps=EGO_HORIZON,
+                log_std_min=float(train_log_std_min),
+            )
+            nll = 0.5 * ((target[:, None] - mean) * (-log_std).exp()).square() + log_std
+            beta_nll_term = ((2.0 * float(beta_nll) * log_std.detach()).exp() * nll).mean(dim=-1)
+            pred_phys_all = pretanh_to_physical_torch(mean, sign_y=sign[:, None])
+            phys_l1 = F.smooth_l1_loss(
+                pred_phys_all,
+                label[:, None, :, :4].expand_as(pred_phys_all),
+                beta=0.05,
+                reduction="none",
+            )
+            dim_w = mean.new_tensor([1.0, 1.0, 4.0, 0.5])
+            phys_w = (phys_l1 * dim_w).mean(dim=-1)
+            stop_loss = F.binary_cross_entropy_with_logits(
+                stop[..., 0],
+                label[:, None, :, 4].expand_as(stop[..., 0]),
+                reduction="none",
+            )
+            vf = valid.float()
+            v_cnt = vf.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            mode_loss = ((0.5 * beta_nll_term + 4.0 * phys_w + 0.5 * stop_loss) * vf[:, None]).sum(
+                dim=-1
+            ) / v_cnt
+            winner = mode_loss.detach().argmin(dim=-1)
+            chosen = mode_loss.gather(1, winner[:, None])[:, 0]
+            win_phys = pred_phys_all.gather(
+                1, winner[:, None, None, None].expand(-1, 1, EGO_HORIZON, 4)
+            )[:, 0]
+            dy_sum_pred = (win_phys[..., 2] * vf).sum(dim=-1)
+            dy_sum_true = (label[..., 2] * vf).sum(dim=-1)
+            dy_sum_err = F.smooth_l1_loss(dy_sum_pred, dy_sum_true, beta=0.10, reduction="none")
+            pi_ce = F.cross_entropy(pi, winner, label_smoothing=0.05, reduction="none")
+            step_loss = chosen + 0.20 * pi_ce + 3.0 * dy_sum_err
+            step_loss = step_loss + 0.5 * ds * F.binary_cross_entropy_with_logits(
+                first_logit,
+                data["first_left"][t].float(),
+                reduction="none",
+            )
+            if augment:
+                grid = data["local_grid"][t]
+                if t == 0:
+                    use_right = ds.bool() & data["first_left"][t].bool()
+                    shifted = shift_ego_grid_torch(grid, data["step_delta"][t])
+                    grid = torch.where(use_right[:, None, None, None], shifted, grid)
+                unseen = F.avg_pool2d(grid[:, 3:4], 4) < 0.15
+                target_occ = F.max_pool2d(data["blind"][t].float(), 4)
+                errors = F.binary_cross_entropy_with_logits(
+                    model.blind_occupancy_logits(hidden), target_occ, reduction="none"
                 )
-                nll = 0.5 * ((target[:, None] - mean) * (-log_std).exp()).square() + log_std
-                beta_nll_term = ((2.0 * float(beta_nll) * log_std.detach()).exp() * nll).mean(
-                    dim=-1
-                )
-                pred_phys_all = pretanh_to_physical_torch(mean, sign_y=sign[:, None])
-                phys_l1 = F.smooth_l1_loss(
-                    pred_phys_all,
-                    label[:, None, :, :4].expand_as(pred_phys_all),
-                    beta=0.05,
-                    reduction="none",
-                )
-                dim_w = mean.new_tensor([1.0, 1.0, 4.0, 0.5])
-                phys_w = (phys_l1 * dim_w).mean(dim=-1)
-                stop_loss = F.binary_cross_entropy_with_logits(
-                    stop[..., 0],
-                    label[:, None, :, 4].expand_as(stop[..., 0]),
-                    reduction="none",
-                )
-                vf = valid.float()
-                v_cnt = vf.sum(dim=-1, keepdim=True).clamp_min(1.0)
-                mode_loss = (
-                    (0.5 * beta_nll_term + 4.0 * phys_w + 0.5 * stop_loss) * vf[:, None]
-                ).sum(dim=-1) / v_cnt
-                winner = mode_loss.detach().argmin(dim=-1)
-                chosen = mode_loss.gather(1, winner[:, None])[:, 0]
-                win_phys = pred_phys_all.gather(
-                    1, winner[:, None, None, None].expand(-1, 1, EGO_HORIZON, 4)
-                )[:, 0]
-                dy_sum_pred = (win_phys[..., 2] * vf).sum(dim=-1)
-                dy_sum_true = (label[..., 2] * vf).sum(dim=-1)
-                dy_sum_err = F.smooth_l1_loss(dy_sum_pred, dy_sum_true, beta=0.10, reduction="none")
-                pi_ce = F.cross_entropy(pi, winner, label_smoothing=0.05, reduction="none")
-                step_loss = chosen + 0.20 * pi_ce + 3.0 * dy_sum_err
-                step_loss = step_loss + 0.5 * ds * F.binary_cross_entropy_with_logits(
-                    first[:, 0],
-                    data["first_left"][t].float(),
-                    reduction="none",
-                )
-                if augment:
-                    unseen = F.avg_pool2d(data["local_grid"][t, :, 3:4], 4) < 0.15
-                    target_occ = F.max_pool2d(data["blind"][t].float(), 4)
-                    errors = F.binary_cross_entropy_with_logits(
-                        model.blind_occupancy_logits(hidden), target_occ, reduction="none"
-                    )
-                    step_loss = step_loss + 0.1 * (errors * unseen).mean(dim=(1, 2, 3))
-                    if hook_handle is not None and gf_box:
-                        gf_out = gf_box[-1]
-                        gf_norm = torch.sqrt(gf_out.square().sum(dim=-1) + 1.0e-8)
-                        gf_excess = (gf_norm - float(grid_feat_norm_cap)).clamp_min(0.0)
-                        step_loss = step_loss + float(grid_feat_reg_weight) * gf_excess.square()
-            else:
-                pi, mean, log_std, stop, first = split_raw_sampler_output_torch(
-                    raw, horizon_steps=EGO_HORIZON
-                )
-                err = 0.5 * ((target[:, None] - mean) * (-log_std).exp()).square() + log_std
-                xy = (err.mean(dim=-1) * valid[:, None]).sum(dim=-1)
-                stop_loss = F.binary_cross_entropy_with_logits(
-                    stop[..., 0],
-                    label[:, None, :, 4].expand_as(stop[..., 0]),
-                    reduction="none",
-                )
-                mode_loss = (xy + (stop_loss * valid[:, None]).sum(dim=-1)) / valid.sum(
-                    dim=-1, keepdim=True
-                ).clamp_min(1)
-                winner = mode_loss.detach().argmin(dim=-1)
-                chosen = mode_loss.gather(1, winner[:, None])[:, 0]
-                step_loss = chosen + F.cross_entropy(pi, winner, reduction="none")
-                step_loss = step_loss + ds * F.binary_cross_entropy_with_logits(
-                    first[:, 0],
-                    data["first_left"][t].float(),
-                    reduction="none",
-                )
+                step_loss = step_loss + 0.1 * (errors * unseen).mean(dim=(1, 2, 3))
+                if hook_handle is not None and gf_box:
+                    gf_out = gf_box[-1]
+                    if t == 0:
+                        left, right = gf_out.chunk(2)
+                        gf_out = torch.where(use_right[:, None], right, left)
+                    gf_norm = torch.sqrt(gf_out.square().sum(dim=-1) + 1.0e-8)
+                    gf_excess = (gf_norm - float(grid_feat_norm_cap)).clamp_min(0.0)
+                    step_loss = step_loss + float(grid_feat_reg_weight) * gf_excess.square()
             loss = loss + (step_loss * mask).sum()
     finally:
         if hook_handle is not None:

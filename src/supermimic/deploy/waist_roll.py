@@ -24,14 +24,13 @@ Fit of the waist-roll tracking (q vs q_target, all POLICY steps of the 3 runs):
   it overshoots the +-0.52 sim stop. Extra joint damping (dof_damping, = kd x (1 + damping / 1.81)) and frictionloss
   are the DR knobs; ranges that cover the fit: damping U[0, 3.6] Nm s/rad (kd x1..x3), friction U[0, 2] Nm.
 
-Only ``mujoco`` is imported here, so the robot-side venv (sim2sim) can use it as well.
+The caller supplies the model or spec. Importing this module needs no simulator.
 """
 
 from __future__ import annotations
 
 import os
-
-import mujoco
+from typing import Any
 
 ROLL = "waist_roll_joint"
 NOMINAL_RANGE = 0.52  # both MJCFs
@@ -45,7 +44,7 @@ def _short(name: str | None) -> str:
     return (name or "").split("/")[-1]
 
 
-def set_waist_roll_range(spec: mujoco.MjSpec, half_range: float) -> mujoco.MjSpec:
+def set_waist_roll_range(spec: Any, half_range: float) -> Any:
     """waist_roll_joint range -> [-half_range, half_range] in ``spec`` (in place; also returned). Names may carry a prefix."""
     if not half_range > 0:
         raise ValueError(f"waist roll range must be > 0, got {half_range}")
@@ -53,18 +52,18 @@ def set_waist_roll_range(spec: mujoco.MjSpec, half_range: float) -> mujoco.MjSpe
     if len(js) != 1:
         raise ValueError(f"expected one {ROLL} in the spec, found {len(js)} (not compatible with --lock-waist)")
     js[0].range = [-half_range, half_range]
-    js[0].limited = mujoco.mjtLimited.mjLIMITED_TRUE
+    js[0].limited = type(js[0].limited).mjLIMITED_TRUE
     return spec
 
 
-def roll_dof(m: mujoco.MjModel) -> int:
+def roll_dof(m: Any) -> int:
     ids = [j for j in range(m.njnt) if _short(m.joint(j).name) == ROLL]
     if len(ids) != 1:
         raise ValueError(f"expected one {ROLL} in the model, found {len(ids)}")
     return int(m.jnt_dofadr[ids[0]])
 
 
-def apply_actuator_model(m: mujoco.MjModel, damping: float = 0.0, friction: float | None = None) -> mujoco.MjModel:
+def apply_actuator_model(m: Any, damping: float = 0.0, friction: float | None = None) -> Any:
     """Compiled model, in place: waist-roll dof_damping += damping [Nm s/rad]; frictionloss = friction [Nm] if given."""
     if damping < 0 or (friction is not None and friction < 0):
         raise ValueError(f"waist roll damping / friction must be >= 0, got {damping} / {friction}")

@@ -1238,7 +1238,6 @@ def project_se2_cursor_torch(
     path_s: torch.Tensor,
     path_len: torch.Tensor,
     s_cursor: torch.Tensor,
-    is_stationary: torch.Tensor,
     *,
     search_ahead_m: float = 1.2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1257,82 +1256,34 @@ def project_se2_cursor_torch(
     s_start = s_t[:, 0]
     s_end = torch.gather(s_t, 1, last_idx.unsqueeze(1)).squeeze(1)
     s_lo = torch.clamp(s_cursor.to(device=dev, dtype=dtype), min=s_start, max=s_end)
-    s_hi = torch.maximum(
-        torch.clamp(s_lo + float(search_ahead_m), min=s_start, max=s_end), s_lo
-    )
+    s_hi = torch.maximum(torch.clamp(s_lo + float(search_ahead_m), min=s_start, max=s_end), s_lo)
 
-    dist_p0 = torch.linalg.norm(xy_q - xy_t[:, 0, :], dim=-1)
-    if k == 1:
-        s_mov = s_lo
-        e_lat_mov = dist_p0
-        total_dpsi = torch.zeros_like(s_lo)
-    else:
-        seg_idx = torch.arange(k - 1, device=dev, dtype=torch.long).unsqueeze(0)
-        valid_seg = seg_idx < last_idx.unsqueeze(1)
-        a = xy_t[:, :-1, :]
-        ab = xy_t[:, 1:, :] - a
-        ab_sq = ab[..., 0] * ab[..., 0] + ab[..., 1] * ab[..., 1]
-
-        s_a = s_t[:, :-1]
-        s_b = s_t[:, 1:]
-        ds = s_b - s_a
-        overlap = valid_seg & (s_b >= s_lo.unsqueeze(1)) & (s_a <= s_hi.unsqueeze(1))
-
-        safe_ds = torch.where(ds > 1e-12, ds, torch.ones_like(ds))
-        t_lo = torch.where(
-            ds > 1e-12, ((s_lo.unsqueeze(1) - s_a) / safe_ds).clamp(0.0, 1.0), torch.zeros_like(ds)
+    s_new = s_lo
+    if k > 1:
+        a, b = s_t[:, :-1], s_t[:, 1:]
+        valid = (
+            (torch.arange(k - 1, device=dev) < last_idx[:, None])
+            & (b >= s_lo[:, None])
+            & (a <= s_hi[:, None])
         )
-        t_hi = torch.where(
-            ds > 1e-12, ((s_hi.unsqueeze(1) - s_a) / safe_ds).clamp(0.0, 1.0), torch.zeros_like(ds)
+        ds = (b - a).clamp_min(1e-12)
+        t0 = ((s_lo[:, None] - a) / ds).clamp(0, 1)
+        t1 = ((s_hi[:, None] - a) / ds).clamp(0, 1)
+        dxy = xy_t[:, 1:] - xy_t[:, :-1]
+        delta = xy_q[:, None] - xy_t[:, :-1]
+        dp = _wrap_to_pi_torch(psi_t[:, 1:] - psi_t[:, :-1])
+        ap = _wrap_to_pi_torch(yaw_q[:, None] - psi_t[:, :-1])
+        chord2 = dxy.square().sum(-1)
+        weight = 0.25 * (chord2 < 1e-12).to(dtype)
+        t = ((delta * dxy).sum(-1) + weight * ap * dp) / (chord2 + weight * dp.square()).clamp_min(
+            1e-12
         )
-
-        qa = xy_q.unsqueeze(1) - a
-        dot = qa[..., 0] * ab[..., 0] + qa[..., 1] * ab[..., 1]
-        safe_ab_sq = torch.where(ab_sq > 1e-12, ab_sq, torch.ones_like(ab_sq))
-        t_raw = torch.where(ab_sq > 1e-12, dot / safe_ab_sq, t_lo)
-        t = torch.clamp(t_raw, min=t_lo, max=t_hi)
-
-        proj = a + t.unsqueeze(-1) * ab
-        diff = xy_q.unsqueeze(1) - proj
-        dist_sq = (diff[..., 0] * diff[..., 0] + diff[..., 1] * diff[..., 1]).masked_fill(
-            ~overlap, float("inf")
-        )
-
-        best = torch.argmin(dist_sq, dim=-1).unsqueeze(1)
-        s_proj_raw = torch.gather(s_a, 1, best) + torch.gather(t, 1, best) * torch.gather(
-            ds, 1, best
-        )
-        s_proj = torch.clamp(s_proj_raw.squeeze(1), min=s_lo, max=s_hi)
-        best_d2 = torch.gather(dist_sq, 1, best).squeeze(1)
-
-        deg = (plen <= 1) | (s_end <= s_start) | (~overlap.any(dim=-1))
-        s_mov = torch.where(deg, s_lo, s_proj)
-        e_lat_mov = torch.where(deg, dist_p0, torch.sqrt(best_d2.clamp_min(0.0)))
-
-        dpsi_seg = torch.where(
-            valid_seg,
-            _wrap_to_pi_torch(psi_t[:, 1:] - psi_t[:, :-1]),
-            torch.zeros_like(psi_t[:, :-1]),
-        )
-        total_dpsi = dpsi_seg.sum(dim=-1)
-
-    _, psi_cur = sample_path_point_at_s_torch(xy_t, psi_t, s_t, plen, s_lo)
-    turn_sign = torch.where(total_dpsi >= 0.0, 1.0, -1.0)
-    dpsi_adv = (_wrap_to_pi_torch(yaw_q - psi_cur) * turn_sign).clamp_min(0.0)
-    abs_dpsi = total_dpsi.abs()
-    yaw_scale = torch.where(
-        abs_dpsi > 1e-6, (s_end - s_start) / abs_dpsi.clamp_min(1e-6), torch.full_like(s_end, 0.5)
-    )
-    s_stat = torch.where(
-        abs_dpsi > 1e-6,
-        torch.clamp(s_lo + yaw_scale * dpsi_adv, min=s_lo, max=s_end),
-        s_lo,
-    )
-
-    stat_b = is_stationary.to(device=dev, dtype=torch.bool)
-    s_new = torch.where(stat_b, s_stat, s_mov)
-    e_lat = torch.where(stat_b, dist_p0, e_lat_mov)
-    _, target_psi = sample_path_point_at_s_torch(xy_t, psi_t, s_t, plen, s_new)
+        t = t.clamp(min=t0, max=t1)
+        err = (delta - t[..., None] * dxy).square().sum(-1) + weight * (ap - t * dp).square()
+        best = err.masked_fill(~valid, torch.inf).argmin(-1, keepdim=True)
+        s_new = (a + t * (b - a)).gather(1, best).squeeze(1).clamp(min=s_lo, max=s_hi)
+    target_xy, target_psi = sample_path_point_at_s_torch(xy_t, psi_t, s_t, plen, s_new)
+    e_lat = (target_xy - xy_q).norm(dim=-1)
     e_psi = _wrap_to_pi_torch(yaw_q - target_psi)
     return s_new, e_lat, e_psi, target_psi
 
@@ -1347,7 +1298,7 @@ def slice_ref_path_5d_torch(
     s_cursor: torch.Tensor,
     *,
     is_terminal: torch.Tensor,
-    stop_req: torch.Tensor,
+    stop_req: torch.Tensor | None = None,
     p_mid_xy: torch.Tensor | None = None,
     mid_yaw: torch.Tensor | None = None,
     lookahead_m: float | torch.Tensor = EGO_PATH_LOOKAHEAD_M,
@@ -1357,6 +1308,17 @@ def slice_ref_path_5d_torch(
     dev = path_xy.device
     dtype = torch.float32
     plen = path_len.to(device=dev, dtype=torch.long)
+    # Normalize compatibility stop requests to padded two-knot terminal paths.
+    if stop_req is not None:
+        mask = stop_req.to(device=dev, dtype=torch.bool)
+        anchor = p_td_xy if p_mid_xy is None else p_mid_xy
+        heading = psi_td if mid_yaw is None else mid_yaw
+        path_xy = torch.where(mask[:, None, None], anchor[:, None, :2], path_xy)
+        path_psi = torch.where(mask[:, None], heading[:, None], path_psi)
+        path_s = torch.where(mask[:, None], 0.0, path_s)
+        plen = torch.where(mask, min(2, k), plen)
+        is_terminal = is_terminal | mask
+
     last_idx = (plen - 1).clamp(0, k - 1)
     s_end = torch.gather(path_s.to(device=dev, dtype=dtype), 1, last_idx.unsqueeze(1))
 
@@ -1391,142 +1353,7 @@ def slice_ref_path_5d_torch(
     is_term_col = (at_end & is_terminal.to(device=dev, dtype=torch.bool).unsqueeze(1)).to(dtype)
     out = torch.stack((x_loc, y_loc, torch.cos(psi_loc), torch.sin(psi_loc), is_term_col), dim=-1)
 
-    p_stop = p_td if p_mid_xy is None else p_mid_xy[:, :2].to(device=dev, dtype=dtype)
-    psi_stop = psi_td_f if mid_yaw is None else mid_yaw.to(device=dev, dtype=dtype)
-    dx_s = p_stop[:, 0] - p_td[:, 0]
-    dy_s = p_stop[:, 1] - p_td[:, 1]
-    c_td_1d = torch.cos(psi_td_f)
-    s_td_1d = torch.sin(psi_td_f)
-    x_s = c_td_1d * dx_s + s_td_1d * dy_s
-    y_s = -s_td_1d * dx_s + c_td_1d * dy_s
-    psi_s = _wrap_to_pi_torch(psi_stop - psi_td_f)
-    stop_row = (
-        torch.stack((x_s, y_s, torch.cos(psi_s), torch.sin(psi_s), torch.ones_like(x_s)), dim=-1)
-        .unsqueeze(1)
-        .expand(b, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM)
-    )
-    stop_mask = stop_req.to(device=dev, dtype=torch.bool).view(b, 1, 1)
-    return torch.where(stop_mask, stop_row, out)
-
-
-def build_decoupled_ref_path_torch(
-    path_xy: torch.Tensor,
-    path_psi: torch.Tensor,
-    path_s: torch.Tensor,
-    path_len: torch.Tensor,
-    p_td_xy: torch.Tensor,
-    psi_td: torch.Tensor,
-    s_cursor: torch.Tensor,
-    *,
-    is_omni: torch.Tensor,
-    is_stationary: torch.Tensor,
-    is_terminal: torch.Tensor,
-    stop_req: torch.Tensor,
-    use_coarse: torch.Tensor,
-    noise_xy: torch.Tensor,
-    noise_yaw: torch.Tensor,
-    trunc_lh: torch.Tensor,
-    p_mid_xy: torch.Tensor | None = None,
-    mid_yaw: torch.Tensor | None = None,
-    lookahead_m: float = EGO_PATH_LOOKAHEAD_M,
-) -> torch.Tensor:
-    """Zero-sync GPU implementation of the §5.2 50/50 accurate/coarse decoupled reference path."""
-    b, k = path_psi.shape
-    dev = path_xy.device
-    dtype = torch.float32
-
-    omni_b = is_omni.to(device=dev, dtype=torch.bool)
-    stat_b = is_stationary.to(device=dev, dtype=torch.bool)
-    term_b = is_terminal.to(device=dev, dtype=torch.bool)
-    stop_b = stop_req.to(device=dev, dtype=torch.bool)
-    coarse_b = use_coarse.to(device=dev, dtype=torch.bool)
-
-    p_td = p_td_xy[:, :2].to(device=dev, dtype=dtype)
-    psi_td_f = psi_td.to(device=dev, dtype=dtype)
-    n_xy = noise_xy.to(device=dev, dtype=dtype)
-    n_yaw = noise_yaw.to(device=dev, dtype=dtype)
-    lh_in = trunc_lh.to(device=dev, dtype=dtype)
-
-    # 1. Accurate branch: exact for omni/stop, perturbed frame + truncated lookahead for forward.
-    c_td = torch.cos(psi_td_f)
-    s_td = torch.sin(psi_td_f)
-    p_jit = p_td + torch.stack(
-        (c_td * n_xy[:, 0] - s_td * n_xy[:, 1], s_td * n_xy[:, 0] + c_td * n_xy[:, 1]), dim=-1
-    )
-    psi_jit = psi_td_f + n_yaw
-    use_exact_acc = omni_b | stop_b
-    p_acc = torch.where(use_exact_acc.unsqueeze(-1), p_td, p_jit)
-    psi_acc = torch.where(use_exact_acc, psi_td_f, psi_jit)
-    lh_acc = torch.where(
-        use_exact_acc, torch.full((b,), float(lookahead_m), device=dev, dtype=dtype), lh_in
-    )
-    ref_acc = slice_ref_path_5d_torch(
-        path_xy,
-        path_psi,
-        path_s,
-        path_len,
-        p_acc,
-        psi_acc,
-        s_cursor,
-        is_terminal=term_b,
-        stop_req=stop_b,
-        p_mid_xy=p_mid_xy,
-        mid_yaw=mid_yaw,
-        lookahead_m=lh_acc,
-    )
-
-    # 2. Coarse obstacle-piercing branch: straight line to anchor at min(s_end, s_cursor + 3.0 m).
-    plen = path_len.to(device=dev, dtype=torch.long)
-    last_idx = (plen - 1).clamp(0, k - 1)
-    s_end = torch.gather(path_s.to(device=dev, dtype=dtype), 1, last_idx.unsqueeze(1)).squeeze(1)
-    s_cur = s_cursor.to(device=dev, dtype=dtype)
-    s_anchor = torch.minimum(s_end, s_cur + float(lookahead_m))
-
-    xy_f = path_xy.to(device=dev, dtype=dtype)
-    psi_f = path_psi.to(device=dev, dtype=dtype)
-    s_f = path_s.to(device=dev, dtype=dtype)
-    p_anchor, psi_anchor = sample_path_point_at_s_torch(xy_f, psi_f, s_f, plen, s_anchor)
-    p_start = p_td if p_mid_xy is None else p_mid_xy[:, :2].to(device=dev, dtype=dtype)
-
-    dxy = p_anchor - p_start
-    chord_len = torch.linalg.norm(dxy, dim=-1)
-    tan_yaw = torch.where(chord_len > 1e-4, torch.atan2(dxy[:, 1], dxy[:, 0]), psi_anchor)
-
-    if mid_yaw is not None:
-        psi_omni_start = mid_yaw.to(device=dev, dtype=dtype)
-    else:
-        _, psi_omni_start = sample_path_point_at_s_torch(xy_f, psi_f, s_f, plen, s_cur)
-
-    psi_c_start = torch.where(omni_b, psi_omni_start, tan_yaw)
-    psi_c_end = torch.where(omni_b, psi_anchor, tan_yaw)
-
-    xy_2pt = torch.stack((p_start, p_anchor), dim=1)
-    psi_2pt = torch.stack((psi_c_start, psi_c_end), dim=1)
-    s_2pt = torch.stack((torch.zeros_like(chord_len), chord_len), dim=1)
-    len_2pt = torch.full((b,), 2, device=dev, dtype=torch.long)
-    coarse_is_term = term_b & (s_anchor >= (s_end - 1e-5))
-
-    ref_coarse_mov = slice_ref_path_5d_torch(
-        xy_2pt,
-        psi_2pt,
-        s_2pt,
-        len_2pt,
-        p_td,
-        psi_td_f,
-        torch.zeros_like(s_cur),
-        is_terminal=coarse_is_term,
-        stop_req=stop_b,
-        p_mid_xy=p_mid_xy,
-        mid_yaw=mid_yaw,
-        lookahead_m=float(lookahead_m),
-    )
-    ref_coarse = torch.where(stat_b.view(b, 1, 1), ref_acc, ref_coarse_mov)
-    return torch.where(coarse_b.view(b, 1, 1), ref_coarse, ref_acc)
-
-
-# ---------------------------------------------------------------------------
-# Full-GPU Zero-Sync Batched 2.5D BEV Grid Builder
-# ---------------------------------------------------------------------------
+    return out
 
 
 def _solve_sym3x3_plane_torch(
@@ -2504,7 +2331,6 @@ def fuse_grid_scans(
 __all__ = [
     "BatchedTorchEgoGrid",
     "batched_esdf_2d_torch",
-    "build_decoupled_ref_path_torch",
     "fuse_grid_scans",
     "project_se2_cursor_torch",
     "sample_path_point_at_s_torch",

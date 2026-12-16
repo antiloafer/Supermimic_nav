@@ -38,6 +38,8 @@ from supermimic.training.distributed import (
 )
 
 EGO_PRIV_STATE_DIM: int = 32
+# Shared by offline demonstrations and physical rollouts. Intra-step events are extra.
+EGO_TRAIN_MAX_STEPS: int = 32
 
 _LOG_2PI: float = math.log(2.0 * math.pi)
 _LOG_2: float = math.log(2.0)
@@ -163,7 +165,7 @@ class EgoPPOConfig:
     huber_beta: float = 1.0
     ent_coef_discrete: float = 0.005
     ent_coef_continuous: float = 0.001
-    w_kl_bc: float = 0.1
+    w_kl_bc: float = 0.015
     kl_bc_target: float | None = 0.08
     w_kl_bc_min: float = 0.01
     w_kl_bc_max: float = 2.0

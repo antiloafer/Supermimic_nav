@@ -132,7 +132,7 @@ from supermimic.deploy.waist_roll import (
     waist_roll_from_env,
 )
 from supermimic.deploy.waist_roll import env_string as waist_roll_env_string
-from supermimic.planner.path_utils import SE2Path, compute_se2_progress_np
+from supermimic.planner.path_utils import SE2Path, cache_se2_knots, project_se2_cursor_np
 from supermimic.planner.types import (
     G1_FOOT_COLLISION_RADIUS,
     G1_LOW_OBS_HEIGHT_MAX,
@@ -3394,22 +3394,6 @@ def _timing_stats_ms(vals: list[float]) -> dict[str, float | int | None]:
     }
 
 
-def _fs_eval_se2_path_heading_at_s(se2_path: SE2Path, s_q: float) -> float:
-    """Interpolate decoupled reference heading ``psi`` along ``se2_path`` at arc-length ``s_q``."""
-    assert se2_path.s is not None
-    s = se2_path.s
-    k = len(se2_path)
-    if k <= 1:
-        return float(se2_path.psi[0])
-    sc = float(np.clip(float(s_q), float(s[0]), float(s[-1])))
-    hi = int(np.clip(np.searchsorted(s, sc, side="right"), 1, k - 1))
-    lo = hi - 1
-    ds = float(s[hi] - s[lo])
-    alpha = float(np.clip((sc - float(s[lo])) / ds, 0.0, 1.0)) if ds > 1e-12 else 0.0
-    dp = float(wrap_to_pi_np(float(se2_path.psi[hi] - se2_path.psi[lo])))
-    return float(wrap_to_pi_np(float(se2_path.psi[lo]) + alpha * dp))
-
-
 def _fs_transform_se2_path(knots: list[list[float]], mid0_xy: np.ndarray, yaw0: float) -> SE2Path:
     """Transform trial-local ``(K, 4)`` ``[x, y, psi, v_ref]`` knots into world ``SE2Path``."""
     arr = np.asarray(knots, dtype=np.float64)
@@ -3775,6 +3759,7 @@ def _fs_make_straight_se2_path(
     goal_xy: Sequence[float] | np.ndarray,
     *,
     step_m: float = 0.25,
+    end_yaw: float | None = None,
 ) -> SE2Path:
     """Build a uniform straight-line ``SE2Path`` (``v_ref = 0``) from ``start_xy`` to ``goal_xy``."""
     p0 = np.asarray(start_xy, dtype=np.float64)[:2]
@@ -3787,28 +3772,11 @@ def _fs_make_straight_se2_path(
     alphas = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)[:, None]
     xy = (1.0 - alphas) * p0[None, :] + alphas * p1[None, :]
     psi = np.full((n_pts,), yaw, dtype=np.float64)
+    if end_yaw is not None:
+        t = np.clip(1.0 - (1.0 - alphas[:, 0]) * dist / 1.2, 0.0, 1.0)
+        psi += float(wrap_to_pi_np(end_yaw - yaw)) * t**2 * (3.0 - 2.0 * t)
     v_zero = np.zeros((n_pts,), dtype=np.float64)
     return SE2Path(xy=xy, psi=psi, v_ref=v_zero)
-
-
-def _fs_make_stationary_turn_se2_path(
-    anchor_xy: Sequence[float] | np.ndarray,
-    start_yaw: float,
-    goal_yaw: float,
-    *,
-    n_pts: int = 16,
-    stationary_yaw_scale: float = 0.5,
-) -> SE2Path:
-    """Build an in-place turning ``SE2Path`` at ``anchor_xy`` from ``start_yaw`` to ``goal_yaw``."""
-    p = np.asarray(anchor_xy, dtype=np.float64)[:2]
-    k = max(2, int(n_pts))
-    s_yaw = float(start_yaw)
-    dpsi = float(wrap_to_pi_np(float(goal_yaw) - s_yaw))
-    xy = np.tile(p, (k, 1))
-    psi = np.asarray(wrap_to_pi_np(s_yaw + np.linspace(0.0, dpsi, k)), dtype=np.float64)
-    v_zero = np.zeros((k,), dtype=np.float64)
-    s = compute_se2_progress_np(xy, psi, stationary_yaw_scale=float(stationary_yaw_scale))
-    return SE2Path(xy=xy, psi=psi, v_ref=v_zero, s=s)
 
 
 def _fs_sample_random_forest_goal_yaw(seed: int, prof: dict) -> float:
@@ -5139,8 +5107,6 @@ def _footstep_run_trial(job: dict) -> dict:
     ego_time_to_goal_pos_s: float | None = None
     ego_time_to_goal_s: float | None = None
     ego_escaped_arena: bool = False
-    rf_turn_phase_active: bool = False
-    transit_se2_path: SE2Path | None = None
     grid_builder = None
     sensor_sim: ss.G1DualSensorSimulator | None = None
     last_local_tubes: list[DynamicObstacleTube] = []
@@ -5248,8 +5214,7 @@ def _footstep_run_trial(job: dict) -> dict:
                 ego_corridor_xy = np.array([[0.0, 0.0], [float(rf_goal_xy[0]), float(rf_goal_xy[1])]], dtype=np.float64)
                 seg_ds = np.hypot(np.diff(ego_corridor_xy[:, 0]), np.diff(ego_corridor_xy[:, 1]))
                 ego_corridor_s = np.concatenate([[0.0], np.cumsum(seg_ds)])
-                transit_se2_path = _fs_make_straight_se2_path((0.0, 0.0), rf_goal_xy, step_m=0.25)
-                se2_path = transit_se2_path
+                se2_path = _fs_make_straight_se2_path((0.0, 0.0), rf_goal_xy, end_yaw=rf_goal_yaw)
                 hw_rf = 0.5 * G1_NOMINAL_STANCE_WIDTH
                 nx_rf, ny_rf = -math.sin(rf_goal_yaw), math.cos(rf_goal_yaw)
                 pl_rf = np.array([rf_goal_xy[0] + hw_rf * nx_rf, rf_goal_xy[1] + hw_rf * ny_rf, 0.0], dtype=np.float64)
@@ -5288,6 +5253,8 @@ def _footstep_run_trial(job: dict) -> dict:
                     degradation_cfg=ss.SensorDegradationCfg(enabled=sensor_dr),
                     seed=int(dr["trial_seed"]),
                 )
+
+        metric_knots = cache_se2_knots(se2_path) if se2_path is not None else None
 
         # Oracle open-loop phase clock state (used only when feedback == "oracle")
         orc_q_idx = 0
@@ -5421,6 +5388,8 @@ def _footstep_run_trial(job: dict) -> dict:
         actual_fps = 25.0
         mp4_path: Path | None = None
         json_path: Path | None = None
+        studio_session = None
+        vis_npz_path: Path | None = None
         traj_t: list[float] = []
         traj_mode: list[int] = []
         traj_phi: list[float] = []
@@ -5436,22 +5405,68 @@ def _footstep_run_trial(job: dict) -> dict:
 
             _ensure_headless_gl()
             rec_w, rec_h, rec_fps = int(rec_cfg["width"]), int(rec_cfg["height"]), int(rec_cfg["fps"])
+            vis_style = str(rec_cfg.get("vis_style", "studio"))
             mp4_path = Path(rec_cfg["mp4_path"])
             json_path = Path(rec_cfg["json_path"])
             mp4_path.parent.mkdir(parents=True, exist_ok=True)
-            m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), rec_w)
-            m.vis.global_.offheight = max(int(m.vis.global_.offheight), rec_h)
             stride = max(round(1.0 / (cfg.control_dt * rec_fps)), 1)
             actual_fps = 1.0 / (cfg.control_dt * stride)
-            renderer = mujoco.Renderer(m, height=rec_h, width=rec_w, max_geom=2000)
-            d_vis = mujoco.MjData(m)
-            cam = mujoco.MjvCamera()
-            cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-            cam.azimuth = 135.0
-            cam.elevation = -22.0
-            cam.distance = 3.1 if kind != "ego" else 3.6
-            opt = mujoco.MjvOption()
-            opt.geomgroup[ss.EGO_RAYCAST_GEOM_GROUP] = 1
+            if vis_style == "studio":
+                from footstep_vis import FootstepStudioSession, FootstepVisConfig
+
+                wm_npz_raw = rec_cfg.get("vis_world_model_npz")
+                wm_npz = Path(wm_npz_raw) if wm_npz_raw else (ART / ckpt / "world_model.npz")
+                wr_cfg = waist_roll_from_env()
+                vis_npz_path = mp4_path.with_suffix(".vis.npz") if bool(rec_cfg.get("vis_save_traj", True)) else None
+                vis_cfg_obj = FootstepVisConfig(
+                    style="studio",
+                    ghosts=str(rec_cfg.get("vis_ghosts", "wm_horizon")),
+                    hud=str(rec_cfg.get("vis_hud", "full")),
+                    camera=str(rec_cfg.get("vis_camera", "follow_3q")),
+                    world_model_npz=wm_npz if wm_npz.exists() else None,
+                    wm_every=int(rec_cfg.get("vis_wm_every", 1)),
+                    vis_raycast=vis_raycast,
+                    raycast_style=str(rec_cfg.get("vis_raycast_style", "contours")),
+                    save_traj=bool(rec_cfg.get("vis_save_traj", True)),
+                    title=rec_cfg.get("vis_title"),
+                    width=rec_w,
+                    height=rec_h,
+                    fps=round(actual_fps),
+                )
+                studio_session = FootstepStudioSession(
+                    vis_cfg_obj,
+                    unitree_xml=UNITREE_XML,
+                    lock=lock,
+                    joint_names=cfg.joint_names,
+                    qadr=rob.qadr,
+                    live_mask=rob.live,
+                    fq=rob.fq,
+                    ego_obstacles=ego_scene_obs if ego_scene_obs else None,
+                    waist_roll_range=None if wr_cfg is None else wr_cfg["range"],
+                    profile_name=name,
+                    dr_info=dr,
+                    roughness=roughness,
+                    se2_path_xy=se2_path.xy if se2_path is not None else None,
+                    ego_corridor_xy=ego_corridor_xy,
+                    terminal_ref=terminal_ref if (kind in ("planner", "terminal_stance", "path") or is_random_forest) else None,
+                    is_random_forest=is_random_forest,
+                    rf_goal_xy=rf_goal_xy if is_random_forest else None,
+                    rf_goal_yaw=rf_goal_yaw,
+                    obj_marker=obj_marker,
+                    vis_npz_path=vis_npz_path,
+                )
+            else:
+                m.vis.global_.offwidth = max(int(m.vis.global_.offwidth), rec_w)
+                m.vis.global_.offheight = max(int(m.vis.global_.offheight), rec_h)
+                renderer = mujoco.Renderer(m, height=rec_h, width=rec_w, max_geom=2000)
+                d_vis = mujoco.MjData(m)
+                cam = mujoco.MjvCamera()
+                cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+                cam.azimuth = 135.0
+                cam.elevation = -22.0
+                cam.distance = 3.1 if kind != "ego" else 3.6
+                opt = mujoco.MjvOption()
+                opt.geomgroup[ss.EGO_RAYCAST_GEOM_GROUP] = 1
             writer_ctx = imageio.get_writer(
                 mp4_path,
                 fps=actual_fps,
@@ -5498,59 +5513,6 @@ def _footstep_run_trial(job: dict) -> dict:
                 upcoming_vis: list[FootstepTarget] = []
                 obs_eval_t = float(src.t_now)
                 step_plan_obj = None
-
-                if is_random_forest and not rf_turn_phase_active and advance_now:
-                    mid_pre_rf = 0.5 * (p_l_pre[:2] + p_r_pre[:2])
-                    mid_yaw_pre_rf = math.atan2(
-                        math.sin(psi_l_pre) + math.sin(psi_r_pre),
-                        math.cos(psi_l_pre) + math.cos(psi_r_pre),
-                    )
-                    dist_pre_rf = math.hypot(
-                        float(mid_pre_rf[0] - rf_goal_xy[0]),
-                        float(mid_pre_rf[1] - rf_goal_xy[1]),
-                    )
-                    yaw_err_pre_rf = abs(float(wrap_to_pi_np(mid_yaw_pre_rf - rf_goal_yaw)))
-                    ready_for_turn = False
-                    if dist_pre_rf <= rf_goal_tol_m and yaw_err_pre_rf > math.radians(4.0):
-                        if feedback == "estimator":
-                            in_stop_now = src.active_mode == MODE_DS_STOP
-                            phi_pre_now = float(src.phi)
-                        else:
-                            in_stop_now = bool(orc_done and orc_mode == MODE_DS_STOP)
-                            phi_pre_now = float(orc_phi)
-                        if in_stop_now:
-                            ready_for_turn = True
-                        elif dist_pre_rf <= 0.18 and phi_pre_now <= 0.06:
-                            mujoco.mj_subtreeVel(m, rob.d)
-                            v_com_pre = float(np.linalg.norm(rob.d.subtree_linvel[rob.pelvis, :2]))
-                            if v_com_pre <= 0.25:
-                                ready_for_turn = True
-                    if ready_for_turn:
-                        rf_turn_phase_active = True
-                        se2_path = _fs_make_stationary_turn_se2_path(
-                            rf_goal_xy, mid_yaw_pre_rf, rf_goal_yaw, n_pts=16, stationary_yaw_scale=0.5
-                        )
-                        actual_path_s = 0.0
-                        if feedback == "estimator":
-                            est_rf = src.last_estimate
-                            st_f_rf = int(est_rf.stance_foot) if est_rf is not None else FOOT_LEFT
-                            p_st_m_rf, psi_st_m_rf = (
-                                (p_r_pre, psi_r_pre) if st_f_rf == FOOT_RIGHT else (p_l_pre, psi_l_pre)
-                            )
-                            dpsi_slip_rf = float(est_rf.dpsi_slip) if est_rf is not None else 0.0
-                            aligned_turn = _fs_align_map_path_to_odom(
-                                se2_path,
-                                src.estimator.stance_pos_odom,
-                                float(src.estimator.stance_yaw_odom),
-                                p_st_m_rf,
-                                psi_st_m_rf,
-                                dpsi_slip_rf,
-                            )
-                            src.set_path(aligned_turn, s_cursor=0.0, reset_state=False, is_terminal=True)
-                        elif oracle_planner is not None:
-                            oracle_planner.set_path(se2_path, s_cursor=0.0, reset_state=False, is_terminal=True)
-                            orc_done = False
-                            orc_started = False
 
                 if feedback == "oracle":
                     if not advance_now or orc_done or kind == "standby":
@@ -6243,25 +6205,11 @@ def _footstep_run_trial(job: dict) -> dict:
                         2.0 * (quat_now[0] * quat_now[3] + quat_now[1] * quat_now[2]),
                         1.0 - 2.0 * (quat_now[2] * quat_now[2] + quat_now[3] * quat_now[3]),
                     )
-                    if se2_path.is_stationary:
-                        lat_err_m = float(
-                            math.hypot(float(mid_xy_now[0] - se2_path.xy[0, 0]), float(mid_xy_now[1] - se2_path.xy[0, 1]))
-                        )
-                        if se2_path.total_length > 1e-6 and se2_path.s is not None:
-                            lo_i = int(np.clip(np.searchsorted(se2_path.s, actual_path_s, side="left"), 0, len(se2_path) - 1))
-                            hi_s_t = min(float(se2_path.s_end), actual_path_s + 0.80)
-                            hi_i = int(np.clip(np.searchsorted(se2_path.s, hi_s_t, side="right"), lo_i + 1, len(se2_path)))
-                            y_errs_s = np.abs(wrap_to_pi_np(se2_path.psi[lo_i:hi_i] - pelvis_yaw_now))
-                            best_i = lo_i + int(np.argmin(y_errs_s))
-                            actual_path_s = max(actual_path_s, float(se2_path.s[best_i]))
-                        psi_ref = _fs_eval_se2_path_heading_at_s(se2_path, actual_path_s)
-                    else:
-                        s_lo = max(float(se2_path.s_start), actual_path_s - 0.15)
-                        s_hi = min(float(se2_path.s_end), actual_path_s + 1.00)
-                        s_proj, lat_err_m, _ = se2_path.project_cursor(mid_xy_now, s_min=s_lo, s_max=s_hi)
-                        actual_path_s = max(actual_path_s, float(s_proj))
-                        psi_ref = _fs_eval_se2_path_heading_at_s(se2_path, s_proj)
-                    yaw_err_r = abs(float(wrap_to_pi_np(pelvis_yaw_now - psi_ref)))
+                    s_lo = max(float(se2_path.s_start), actual_path_s - 0.15)
+                    s_proj, lat_err_m, yaw_err_r = project_se2_cursor_np(
+                        metric_knots, mid_xy_now, pelvis_yaw_now, s_lo, actual_path_s + 1.0 - s_lo
+                    )
+                    actual_path_s = max(actual_path_s, s_proj)
                     path_lat_errs.append(float(lat_err_m))
                     path_yaw_errs_rad.append(float(yaw_err_r))
 
@@ -6313,58 +6261,12 @@ def _footstep_run_trial(job: dict) -> dict:
                 stop_hold_finished = ds_converged and ds_hold_count >= post_hold_steps
                 if writer is not None and (st % stride == 0 or did_fall or stop_hold_finished):
                     video_start = time.perf_counter()
-                    d_vis.qpos[:] = rob.d.qpos
-                    if m.nmocap > 0:
-                        d_vis.mocap_pos[:] = rob.d.mocap_pos
-                        d_vis.mocap_quat[:] = rob.d.mocap_quat
-                    d_vis.time = rob.d.time
-                    mujoco.mj_kinematics(m, d_vis)
-                    mujoco.mj_camlight(m, d_vis)
-                    target = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1]), 0.72], dtype=np.float64)
-                    look = target if look is None else 0.78 * look + 0.22 * target
-                    cam.lookat[:] = look
-                    renderer.update_scene(d_vis, camera=cam, scene_option=opt)
-                    scn = renderer.scene
-                    # Reference SE(2) path or ego corridor centerline polyline
-                    if is_random_forest and transit_se2_path is not None:
-                        _fs_mj_add_path_polyline(scn, transit_se2_path.xy)
-                    elif se2_path is not None:
-                        _fs_mj_add_path_polyline(scn, se2_path.xy)
-                    elif ego_corridor_xy is not None:
-                        _fs_mj_add_path_polyline(scn, ego_corridor_xy, rgba=(0.18, 0.72, 0.85, 0.30), max_segments=12)
-
                     cur_tier_vis = str(getattr(diag_step, "fallback_tier", "")) if diag_step is not None else ""
-                    # Live stance sole highlight + HOLD_STEP (green) / EVENT_REPLAN (amber) ring indicator
-                    st_ring_rgba = (
-                        (0.18, 0.90, 0.45, 0.50)
-                        if cur_tier_vis == "hold_step"
-                        else ((0.98, 0.72, 0.18, 0.55) if cur_tier_vis else (0.95, 0.92, 0.35, 0.35))
-                    )
-                    _fs_mj_add_footprint(scn, np.array([p_st_now[0], p_st_now[1], 0.0]), psi_st_now, st_ring_rgba, z_offset=0.002, with_toe_bar=False)
-
-                    # Terminal stance target (for planner, path & random-forest goal heading scenarios)
-                    if (kind in ("planner", "terminal_stance", "path") or is_random_forest) and terminal_ref is not None:
-                        term_alpha = 0.55 if is_random_forest else 0.32
-                        _fs_mj_add_footprint(scn, terminal_ref[0], terminal_ref[1], (0.20, 0.85, 0.35, term_alpha), z_offset=0.0025, with_toe_bar=True)
-                        _fs_mj_add_footprint(scn, terminal_ref[2], terminal_ref[3], (0.20, 0.85, 0.35, term_alpha), z_offset=0.0025, with_toe_bar=True)
-                        if is_random_forest:
-                            _fs_mj_add_segment_bar(
-                                scn,
-                                [float(rf_goal_xy[0]), float(rf_goal_xy[1]), 0.0],
-                                [
-                                    float(rf_goal_xy[0]) + 0.55 * math.cos(rf_goal_yaw),
-                                    float(rf_goal_xy[1]) + 0.55 * math.sin(rf_goal_yaw),
-                                    0.0,
-                                ],
-                                (0.20, 0.95, 0.40, 0.85),
-                                z_offset=0.005,
-                                half_width=0.012,
-                            )
-                    if obj_marker is not None:
-                        _fs_mj_add_cylinder(scn, obj_marker[0], 0.10, 0.85, (0.70, 0.25, 0.90, 0.55))
-
-                    # Full u_1..u_K step sequence with graduated alpha (0.85 -> 0.60 -> 0.45 -> 0.35 -> ...) & step links (§4.3.4)
-                    alpha_sched = (0.85, 0.60, 0.45, 0.35, 0.28, 0.22)
+                    u2_p: np.ndarray | None = None
+                    u2_yaw: float | None = None
+                    u2_dur_vis = 0.42
+                    upcoming_world_vis: list[tuple[int, np.ndarray, float]] = []
+                    upcoming_wm_vis: list[tuple[int, np.ndarray, float, float, bool]] = []
                     if exec_mode in (MODE_L_SWING, MODE_R_SWING):
                         if cur_world_u2 is not None:
                             if odom_to_world_ref is not None:
@@ -6373,15 +6275,13 @@ def _footstep_run_trial(job: dict) -> dict:
                                 )
                             else:
                                 u2_p, u2_yaw = cur_world_u2
+                            if src._scripted_queue and len(src._scripted_queue) >= 2:
+                                u2_dur_vis = float(src._scripted_queue[1].step_duration)
+                            elif src.last_plan is not None and len(src.last_plan.steps) >= 2:
+                                u2_dur_vis = float(src.last_plan.steps[1].step_duration)
                         else:
                             u2_dpsi = float(math.atan2(float(g_cur[15]), float(g_cur[14])))
                             u2_p, u2_yaw = local_to_world_pose_np(g_cur[11:14], u2_dpsi, vis_u1_p, vis_u1_yaw)
-                        u1_foot = FOOT_LEFT if exec_mode == MODE_L_SWING else FOOT_RIGHT
-                        u2_foot = 1 - u1_foot
-                        full_chain: list[tuple[int, np.ndarray, float]] = [
-                            (u1_foot, np.array([vis_u1_p[0], vis_u1_p[1], 0.0], dtype=np.float64), float(vis_u1_yaw)),
-                            (u2_foot, np.array([u2_p[0], u2_p[1], 0.0], dtype=np.float64), float(u2_yaw)),
-                        ]
                         for ft_step in upcoming_vis:
                             if odom_to_world_ref is not None:
                                 up_p, up_yaw = _fs_odom_pose_to_world(
@@ -6389,72 +6289,189 @@ def _footstep_run_trial(job: dict) -> dict:
                                 )
                             else:
                                 up_p, up_yaw = ft_step.pos, ft_step.yaw
-                            full_chain.append(
-                                (int(ft_step.foot), np.array([up_p[0], up_p[1], 0.0], dtype=np.float64), float(up_yaw))
+                            up_p3 = np.array([up_p[0], up_p[1], 0.0], dtype=np.float64)
+                            upcoming_world_vis.append((int(ft_step.foot), up_p3, float(up_yaw)))
+                            upcoming_wm_vis.append(
+                                (int(ft_step.foot), up_p3, float(up_yaw), float(ft_step.step_duration), bool(ft_step.is_stop))
                             )
-                        prev_link_pt = np.array([p_st_now[0], p_st_now[1], 0.0], dtype=np.float64)
-                        for k_vis, (ft_k, pos_k, yaw_k) in enumerate(full_chain):
-                            a_k = alpha_sched[min(k_vis, len(alpha_sched) - 1)]
-                            rgb_k = (0.15, 0.68, 1.0) if ft_k == FOOT_LEFT else (1.0, 0.48, 0.12)
-                            _fs_mj_add_segment_bar(
-                                scn,
-                                prev_link_pt,
-                                pos_k,
-                                (0.75, 0.92, 0.80, max(0.20, 0.60 * a_k)),
-                                z_offset=0.0035,
-                            )
-                            _fs_mj_add_footprint(
-                                scn,
-                                pos_k,
-                                yaw_k,
-                                (rgb_k[0], rgb_k[1], rgb_k[2], a_k),
-                                z_offset=0.004 - 0.0003 * min(k_vis, 5),
-                                with_toe_bar=True,
-                            )
-                            prev_link_pt = pos_k
-                    else:
-                        _fs_mj_add_footprint(scn, np.array([vis_u1_p[0], vis_u1_p[1], 0.0]), float(vis_u1_yaw), (0.20, 0.85, 0.35, 0.65), z_offset=0.004, with_toe_bar=True)
 
-                    # Legacy decorative obstacle cylinders (only when obstacles are not already physical MjSpec geoms)
-                    if not ego_scene_obs:
-                        for ob in obstacles:
-                            _fs_mj_add_cylinder(scn, ob.center_at(obs_eval_t), ob.radius, ob.height, (0.95, 0.18, 0.18, 0.55))
-
-                    # Optional 3D raycast point cloud & cluster envelopes (--vis-raycast, §4.3.4)
-                    if vis_raycast and sensor_sim is not None:
-                        _fs_mj_add_point_cloud(scn, sensor_sim.last_mid360_hits_w, (0.10, 0.92, 0.78, 0.78), radius=0.016, max_points=110)
-                        _fs_mj_add_point_cloud(scn, sensor_sim.last_d435_hits_w, (0.95, 0.22, 0.86, 0.78), radius=0.015, max_points=110)
-                        pl_obs = getattr(active_pl_step, "_obstacles", None) or ()
-                        for cl_ob in pl_obs[:10]:
-                            cl_xy = (
-                                _fs_odom_pose_to_world(cl_ob.pos_xy, 0.0, *odom_to_world_ref)[0][:2]
-                                if odom_to_world_ref is not None
-                                else cl_ob.pos_xy
-                            )
-                            _fs_mj_add_cylinder(scn, cl_xy, cl_ob.radius, 0.03, (0.95, 0.98, 1.0, 0.28), z_base=0.005)
-
-                    frame_rgb = renderer.render()
-                    if grid_builder is not None:
-                        p_td_pip = src.estimator.stance_pos_odom
-                        psi_td_pip = float(src.estimator.stance_yaw_odom)
-                        est_pip = src.last_estimate
-                        pl_pip = est_pip.left_sole_pos_odom if est_pip is not None else None
-                        pr_pip = est_pip.right_sole_pos_odom if est_pip is not None else None
-                        steps_pip = list(step_plan_obj.steps) if (step_plan_obj is not None and step_plan_obj.steps) else []
-                        frame_rgb = ss.render_bev_pip_onto_frame(
-                            frame_rgb,
-                            grid_builder.get_local_grid(),
-                            local_tubes=last_local_tubes,
-                            p_td_odom=p_td_pip,
-                            psi_td_odom=psi_td_pip,
-                            p_left_odom=pl_pip,
-                            p_right_odom=pr_pip,
-                            planned_steps_odom=steps_pip,
-                            tier_name=cur_tier_vis,
-                            pip_size=160,
-                            margin_px=10,
+                    if studio_session is not None:
+                        q_vis_n, dq_vis_n, gyro_vis_n, quat_vis_n = rob.state()
+                        s71_vis = np.empty(71, dtype=np.float64)
+                        s71_vis[0:3] = rob.d.qpos[rob.fq : rob.fq + 3]
+                        s71_vis[3:7] = rob.d.qpos[rob.fq + 3 : rob.fq + 7]
+                        s71_vis[7:36] = q_vis_n
+                        s71_vis[36:39] = rob.d.qvel[rob.fv : rob.fv + 3]
+                        s71_vis[39:42] = rob.d.qvel[rob.fv + 3 : rob.fv + 6]
+                        s71_vis[42:71] = dq_vis_n
+                        obs_vis_n = core.obs_frame(q_vis_n, dq_vis_n, gyro_vis_n, quat_vis_n)
+                        if core.hist is not None:
+                            hist_vis_n = np.concatenate([core.hist[1:], obs_vis_n[None]], axis=0)
+                        else:
+                            hist_vis_n = np.repeat(obs_vis_n[None], int(cfg.obs_history), axis=0)
+                        dist_vis = (
+                            float(ego_actual_s)
+                            if (kind == "ego" and ego_corridor_s is not None)
+                            else (float(actual_path_s) if se2_path is not None else float(np.linalg.norm(s71_vis[:2])))
                         )
-                    writer.append_data(frame_rgb)
+                        est_pip = src.last_estimate
+                        steps_pip = list(step_plan_obj.steps) if (step_plan_obj is not None and step_plan_obj.steps) else []
+                        frame_pkt = {
+                            "sim_time": float(rob.d.time),
+                            "qpos_mj": rob.d.qpos.copy(),
+                            "qpos36": s71_vis[:36].copy(),
+                            "s71": s71_vis,
+                            "hist15x93": hist_vis_n,
+                            "a_prev29": core.last_action.copy(),
+                            "g_cur": g_cur.copy(),
+                            "fallback_policy": policy,
+                            "mocap_pos": rob.d.mocap_pos.copy() if m.nmocap > 0 else None,
+                            "mocap_quat": rob.d.mocap_quat.copy() if m.nmocap > 0 else None,
+                            "exec_mode": int(exec_mode),
+                            "phi": float(exec_phi),
+                            "t1_dur": float(src.current_step_dur if feedback == "estimator" else orc_t1),
+                            "p_st_now": p_st_now.copy(),
+                            "psi_st_now": float(psi_st_now),
+                            "cur_tier": cur_tier_vis,
+                            "vis_u1_p": vis_u1_p.copy(),
+                            "vis_u1_yaw": float(vis_u1_yaw),
+                            "u2_p": None if u2_p is None else u2_p.copy(),
+                            "u2_yaw": u2_yaw,
+                            "t2_dur": u2_dur_vis,
+                            "stop2": float(dec["stop_flag_2"]),
+                            "upcoming_world": upcoming_world_vis,
+                            "upcoming_wm": upcoming_wm_vis,
+                            "legacy_obstacles": () if ego_scene_obs else obstacles,
+                            "obs_eval_t": float(obs_eval_t),
+                            "mid360_hits_w": sensor_sim.last_mid360_hits_w if (vis_raycast and sensor_sim is not None) else None,
+                            "d435_hits_w": sensor_sim.last_d435_hits_w if (vis_raycast and sensor_sim is not None) else None,
+                            "dist_m": dist_vis,
+                            "step_id": int(src.step_id if feedback == "estimator" else orc_step_id),
+                            "grid_4x64x64": grid_builder.get_local_grid() if grid_builder is not None else None,
+                            "local_tubes": last_local_tubes,
+                            "p_td_odom": src.estimator.stance_pos_odom if grid_builder is not None else None,
+                            "psi_td_odom": float(src.estimator.stance_yaw_odom) if grid_builder is not None else 0.0,
+                            "p_left_odom": est_pip.left_sole_pos_odom if est_pip is not None else None,
+                            "p_right_odom": est_pip.right_sole_pos_odom if est_pip is not None else None,
+                            "planned_steps_odom": steps_pip,
+                        }
+                        studio_session.step_and_write(writer, frame_pkt)
+                    else:
+                        d_vis.qpos[:] = rob.d.qpos
+                        if m.nmocap > 0:
+                            d_vis.mocap_pos[:] = rob.d.mocap_pos
+                            d_vis.mocap_quat[:] = rob.d.mocap_quat
+                        d_vis.time = rob.d.time
+                        mujoco.mj_kinematics(m, d_vis)
+                        mujoco.mj_camlight(m, d_vis)
+                        target = np.array([float(rob.d.qpos[rob.fq]), float(rob.d.qpos[rob.fq + 1]), 0.72], dtype=np.float64)
+                        look = target if look is None else 0.78 * look + 0.22 * target
+                        cam.lookat[:] = look
+                        renderer.update_scene(d_vis, camera=cam, scene_option=opt)
+                        scn = renderer.scene
+                        if se2_path is not None:
+                            _fs_mj_add_path_polyline(scn, se2_path.xy)
+                        elif ego_corridor_xy is not None:
+                            _fs_mj_add_path_polyline(scn, ego_corridor_xy, rgba=(0.18, 0.72, 0.85, 0.30), max_segments=12)
+
+                        st_ring_rgba = (
+                            (0.18, 0.90, 0.45, 0.50)
+                            if cur_tier_vis == "hold_step"
+                            else ((0.98, 0.72, 0.18, 0.55) if cur_tier_vis else (0.95, 0.92, 0.35, 0.35))
+                        )
+                        _fs_mj_add_footprint(scn, np.array([p_st_now[0], p_st_now[1], 0.0]), psi_st_now, st_ring_rgba, z_offset=0.002, with_toe_bar=False)
+
+                        if (kind in ("planner", "terminal_stance", "path") or is_random_forest) and terminal_ref is not None:
+                            term_alpha = 0.55 if is_random_forest else 0.32
+                            _fs_mj_add_footprint(scn, terminal_ref[0], terminal_ref[1], (0.20, 0.85, 0.35, term_alpha), z_offset=0.0025, with_toe_bar=True)
+                            _fs_mj_add_footprint(scn, terminal_ref[2], terminal_ref[3], (0.20, 0.85, 0.35, term_alpha), z_offset=0.0025, with_toe_bar=True)
+                            if is_random_forest:
+                                _fs_mj_add_segment_bar(
+                                    scn,
+                                    [float(rf_goal_xy[0]), float(rf_goal_xy[1]), 0.0],
+                                    [
+                                        float(rf_goal_xy[0]) + 0.55 * math.cos(rf_goal_yaw),
+                                        float(rf_goal_xy[1]) + 0.55 * math.sin(rf_goal_yaw),
+                                        0.0,
+                                    ],
+                                    (0.20, 0.95, 0.40, 0.85),
+                                    z_offset=0.005,
+                                    half_width=0.012,
+                                )
+                        if obj_marker is not None:
+                            _fs_mj_add_cylinder(scn, obj_marker[0], 0.10, 0.85, (0.70, 0.25, 0.90, 0.55))
+
+                        alpha_sched = (0.85, 0.60, 0.45, 0.35, 0.28, 0.22)
+                        if exec_mode in (MODE_L_SWING, MODE_R_SWING):
+                            assert u2_p is not None and u2_yaw is not None
+                            u1_foot = FOOT_LEFT if exec_mode == MODE_L_SWING else FOOT_RIGHT
+                            u2_foot = 1 - u1_foot
+                            full_chain: list[tuple[int, np.ndarray, float]] = [
+                                (u1_foot, np.array([vis_u1_p[0], vis_u1_p[1], 0.0], dtype=np.float64), float(vis_u1_yaw)),
+                                (u2_foot, np.array([u2_p[0], u2_p[1], 0.0], dtype=np.float64), float(u2_yaw)),
+                            ]
+                            full_chain.extend(upcoming_world_vis)
+                            prev_link_pt = np.array([p_st_now[0], p_st_now[1], 0.0], dtype=np.float64)
+                            for k_vis, (ft_k, pos_k, yaw_k) in enumerate(full_chain):
+                                a_k = alpha_sched[min(k_vis, len(alpha_sched) - 1)]
+                                rgb_k = (0.15, 0.68, 1.0) if ft_k == FOOT_LEFT else (1.0, 0.48, 0.12)
+                                _fs_mj_add_segment_bar(
+                                    scn,
+                                    prev_link_pt,
+                                    pos_k,
+                                    (0.75, 0.92, 0.80, max(0.20, 0.60 * a_k)),
+                                    z_offset=0.0035,
+                                )
+                                _fs_mj_add_footprint(
+                                    scn,
+                                    pos_k,
+                                    yaw_k,
+                                    (rgb_k[0], rgb_k[1], rgb_k[2], a_k),
+                                    z_offset=0.004 - 0.0003 * min(k_vis, 5),
+                                    with_toe_bar=True,
+                                )
+                                prev_link_pt = pos_k
+                        else:
+                            _fs_mj_add_footprint(scn, np.array([vis_u1_p[0], vis_u1_p[1], 0.0]), float(vis_u1_yaw), (0.20, 0.85, 0.35, 0.65), z_offset=0.004, with_toe_bar=True)
+
+                        if not ego_scene_obs:
+                            for ob in obstacles:
+                                _fs_mj_add_cylinder(scn, ob.center_at(obs_eval_t), ob.radius, ob.height, (0.95, 0.18, 0.18, 0.55))
+
+                        if vis_raycast and sensor_sim is not None:
+                            _fs_mj_add_point_cloud(scn, sensor_sim.last_mid360_hits_w, (0.10, 0.92, 0.78, 0.78), radius=0.016, max_points=110)
+                            _fs_mj_add_point_cloud(scn, sensor_sim.last_d435_hits_w, (0.95, 0.22, 0.86, 0.78), radius=0.015, max_points=110)
+                            pl_obs = getattr(active_pl_step, "_obstacles", None) or ()
+                            for cl_ob in pl_obs[:10]:
+                                cl_xy = (
+                                    _fs_odom_pose_to_world(cl_ob.pos_xy, 0.0, *odom_to_world_ref)[0][:2]
+                                    if odom_to_world_ref is not None
+                                    else cl_ob.pos_xy
+                                )
+                                _fs_mj_add_cylinder(scn, cl_xy, cl_ob.radius, 0.03, (0.95, 0.98, 1.0, 0.28), z_base=0.005)
+
+                        frame_rgb = renderer.render()
+                        if grid_builder is not None:
+                            p_td_pip = src.estimator.stance_pos_odom
+                            psi_td_pip = float(src.estimator.stance_yaw_odom)
+                            est_pip = src.last_estimate
+                            pl_pip = est_pip.left_sole_pos_odom if est_pip is not None else None
+                            pr_pip = est_pip.right_sole_pos_odom if est_pip is not None else None
+                            steps_pip = list(step_plan_obj.steps) if (step_plan_obj is not None and step_plan_obj.steps) else []
+                            frame_rgb = ss.render_bev_pip_onto_frame(
+                                frame_rgb,
+                                grid_builder.get_local_grid(),
+                                local_tubes=last_local_tubes,
+                                p_td_odom=p_td_pip,
+                                psi_td_odom=psi_td_pip,
+                                p_left_odom=pl_pip,
+                                p_right_odom=pr_pip,
+                                planned_steps_odom=steps_pip,
+                                tier_name=cur_tier_vis,
+                                pip_size=160,
+                                margin_px=10,
+                            )
+                        writer.append_data(frame_rgb)
                     video_ms_samples.append((time.perf_counter() - video_start) * 1e3)
                     traj_t.append(round((st + 1) * cfg.control_dt, 4))
                     traj_mode.append(exec_mode)
@@ -6471,6 +6488,9 @@ def _footstep_run_trial(job: dict) -> dict:
                     break
                 if stop_hold_finished:
                     break
+            if studio_session is not None and writer is not None:
+                studio_session.close(writer=writer)
+                studio_session = None
 
         # Capture planner cumulative diagnostics before deterministic teardown
         if feedback == "oracle":
@@ -6479,6 +6499,8 @@ def _footstep_run_trial(job: dict) -> dict:
         else:
             planner_diag_raw = src.get_planner_diagnostics()
     finally:
+        if studio_session is not None:
+            studio_session.close(writer=None)
         if renderer is not None:
             renderer.close()
         try:
@@ -6512,8 +6534,8 @@ def _footstep_run_trial(job: dict) -> dict:
     if se2_path is not None:
         mid_end_xy = 0.5 * (p_l_end[:2] + p_r_end[:2])
         mid_end_yaw = math.atan2(math.sin(psi_l_end) + math.sin(psi_r_end), math.cos(psi_l_end) + math.cos(psi_r_end))
-        if is_random_forest and transit_se2_path is not None:
-            path_length_m = float(transit_se2_path.total_length)
+        if is_random_forest and se2_path is not None:
+            path_length_m = float(se2_path.total_length)
             end_xy = rf_goal_xy
             end_psi = float(rf_goal_yaw)
             path_progress_frac = float(np.clip(ego_actual_s / max(ego_target_s_m, 1e-6), 0.0, 1.0))
@@ -6744,7 +6766,6 @@ def _footstep_run_trial(job: dict) -> dict:
         "final_dist_to_goal_m": round(final_dist_to_goal_m, 4) if final_dist_to_goal_m is not None else None,
         "final_goal_yaw_err_deg": round(final_goal_yaw_err_deg, 2) if final_goal_yaw_err_deg is not None else None,
         "min_dist_to_goal_m": round(ego_min_goal_dist_m, 4) if math.isfinite(ego_min_goal_dist_m) else None,
-        "turn_phase_entered": bool(rf_turn_phase_active) if is_random_forest else False,
         "time_to_goal_pos_s": ego_time_to_goal_pos_s,
         "time_to_goal_s": ego_time_to_goal_s,
         "escaped_arena": bool(ego_escaped_arena) if is_random_forest else False,
@@ -6847,6 +6868,8 @@ def _footstep_run_trial(job: dict) -> dict:
     if mp4_path is not None and json_path is not None:
         row["video"] = str(mp4_path)
         row["sidecar"] = str(json_path)
+        if vis_npz_path is not None and vis_npz_path.exists():
+            row["vis_traj"] = str(vis_npz_path)
         row["video_frames"] = len(traj_t)
         row["video_fps"] = actual_fps
         sidecar = {
@@ -7234,7 +7257,8 @@ def footstep_gate(
     ego_sensor: str = "both",
     mid360_upright: bool = False,
     event_hold: bool = False,
-    vis_raycast: bool = False,
+    vis_raycast: bool | None = None,
+    vis_raycast_style: str = "contours",
     planner: str = "astar",
     ego_planner: str = "thin",
     sampler_npz: str | Path | None = None,
@@ -7252,8 +7276,16 @@ def footstep_gate(
     record_tag: str = "footstep",
     record_all: bool = False,
     record_fps: int = 25,
-    record_width: int = 800,
-    record_height: int = 450,
+    record_width: int | None = None,
+    record_height: int | None = None,
+    vis_style: str = "studio",
+    vis_ghosts: str = "wm_horizon",
+    vis_hud: str = "full",
+    vis_camera: str = "follow_3q",
+    vis_world_model_npz: Path | str | None = None,
+    vis_wm_every: int = 1,
+    vis_save_traj: bool = True,
+    vis_title: str | None = None,
     trials: int = 4,
     workers: int = 8,
     seed: int = 0,
@@ -7306,10 +7338,12 @@ def footstep_gate(
             f"--cmd footstep requires a footstep_walk bundle (ckpt={ckpt!r} has footstep_walk=False, goal_dim={cfg.goal_dim})"
         )
 
+    eff_w = int(record_width) if record_width is not None else (1280 if vis_style == "studio" else 800)
+    eff_h = int(record_height) if record_height is not None else (720 if vis_style == "studio" else 450)
     rec_dir = Path(record_dir) if record_dir is not None else None
     if rec_dir is not None:
-        if record_fps <= 0 or record_width <= 0 or record_height <= 0:
-            raise ValueError(f"record_fps/width/height must be positive, got {record_fps}/{record_width}x{record_height}")
+        if record_fps <= 0 or eff_w <= 0 or eff_h <= 0:
+            raise ValueError(f"record_fps/width/height must be positive, got {record_fps}/{eff_w}x{eff_h}")
         rec_dir.mkdir(parents=True, exist_ok=True)
 
     push_spec = None
@@ -7347,6 +7381,7 @@ def footstep_gate(
     profile_order = list(profiles.keys())
     rec_set = set(record_profiles)
 
+    eff_vis_raycast = (str(vis_style) == "studio") if vis_raycast is None else bool(vis_raycast)
     pool_jobs: list[dict] = []
     rec_jobs: list[dict] = []
     for name in profile_order:
@@ -7359,8 +7394,17 @@ def footstep_gate(
                     "json_path": str(rec_dir / f"{record_tag}__{ckpt}__{name}.json"),
                     "tag": record_tag,
                     "fps": int(record_fps),
-                    "width": int(record_width),
-                    "height": int(record_height),
+                    "width": eff_w,
+                    "height": eff_h,
+                    "vis_style": str(vis_style),
+                    "vis_ghosts": str(vis_ghosts),
+                    "vis_hud": str(vis_hud),
+                    "vis_camera": str(vis_camera),
+                    "vis_world_model_npz": None if vis_world_model_npz is None else str(vis_world_model_npz),
+                    "vis_wm_every": int(vis_wm_every),
+                    "vis_save_traj": bool(vis_save_traj),
+                    "vis_raycast_style": str(vis_raycast_style),
+                    "vis_title": vis_title,
                 }
             job = {
                 "ckpt": ckpt,
@@ -7385,7 +7429,7 @@ def footstep_gate(
                 "event_hold": bool(event_hold),
                 "ego_sensor": str(ego_sensor),
                 "mid360_upright": bool(mid360_upright),
-                "vis_raycast": bool(vis_raycast),
+                "vis_raycast": bool(eff_vis_raycast),
                 "push": push_spec,
                 "record": rec_cfg,
             }
@@ -7545,7 +7589,7 @@ def footstep_gate(
         "ego_suite": bool(ego_suite),
         "ego_sensor": str(ego_sensor),
         "mid360_inverted": not bool(mid360_upright),
-        "vis_raycast": bool(vis_raycast),
+        "vis_raycast": bool(eff_vis_raycast),
         "feedback": feedback,
         "dorsal_imu": eff_dorsal_imu,
         "duration_s": (
@@ -7657,7 +7701,8 @@ def footstep_ab_compare(
     ego_sensor: str = "both",
     mid360_upright: bool = False,
     event_hold: bool = False,
-    vis_raycast: bool = False,
+    vis_raycast: bool | None = None,
+    vis_raycast_style: str = "contours",
     ego_planner: str = "thin",
     sampler_npz: str | Path | None = None,
     teacher_npz: str | Path | None = None,
@@ -7674,8 +7719,16 @@ def footstep_ab_compare(
     record_tag: str = "footstep",
     record_all: bool = False,
     record_fps: int = 25,
-    record_width: int = 800,
-    record_height: int = 450,
+    record_width: int | None = None,
+    record_height: int | None = None,
+    vis_style: str = "studio",
+    vis_ghosts: str = "wm_horizon",
+    vis_hud: str = "full",
+    vis_camera: str = "follow_3q",
+    vis_world_model_npz: Path | str | None = None,
+    vis_wm_every: int = 1,
+    vis_save_traj: bool = True,
+    vis_title: str | None = None,
     trials: int = 4,
     workers: int = 8,
     seed: int = 0,
@@ -7706,6 +7759,7 @@ def footstep_ab_compare(
         "mid360_upright": mid360_upright,
         "event_hold": event_hold,
         "vis_raycast": vis_raycast,
+        "vis_raycast_style": vis_raycast_style,
         "ego_planner": ego_planner,
         "async_astar": async_astar,
         "lock": lock,
@@ -7716,6 +7770,14 @@ def footstep_ab_compare(
         "record_fps": record_fps,
         "record_width": record_width,
         "record_height": record_height,
+        "vis_style": vis_style,
+        "vis_ghosts": vis_ghosts,
+        "vis_hud": vis_hud,
+        "vis_camera": vis_camera,
+        "vis_world_model_npz": vis_world_model_npz,
+        "vis_wm_every": vis_wm_every,
+        "vis_save_traj": vis_save_traj,
+        "vis_title": vis_title,
         "trials": trials,
         "workers": workers,
         "seed": seed,
@@ -7890,10 +7952,26 @@ def main() -> None:
                          "(nominal trial 0; default 'sequence' or selected --footstep-profiles / 'custom')")
     ap.add_argument("--record-fps", type=int, default=25,
                     help="--cmd vel / footstep --record-dir: target video frame rate (default: 25)")
-    ap.add_argument("--record-width", type=int, default=800,
-                    help="--cmd vel / footstep --record-dir: video frame width in pixels (default: 800)")
-    ap.add_argument("--record-height", type=int, default=450,
-                    help="--cmd vel / footstep --record-dir: video frame height in pixels (default: 450)")
+    ap.add_argument("--record-width", type=int, default=None,
+                    help="--cmd vel / footstep --record-dir: video frame width in pixels (default: 1280 for footstep studio, 800 otherwise)")
+    ap.add_argument("--record-height", type=int, default=None,
+                    help="--cmd vel / footstep --record-dir: video frame height in pixels (default: 720 for footstep studio, 450 otherwise)")
+    ap.add_argument("--vis-style", choices=("studio", "legacy"), default="studio",
+                    help="--cmd footstep --record-dir: visual rendering preset ('studio' architectural + holographic ghosts, or 'legacy')")
+    ap.add_argument("--vis-ghosts", choices=("wm_horizon", "wm_compare", "future", "plan_ik", "off"), default="wm_horizon",
+                    help="--cmd footstep --vis-style studio: holographic ghost source (default: wm_horizon)")
+    ap.add_argument("--vis-hud", choices=("full", "minimal", "none"), default="full",
+                    help="--cmd footstep --vis-style studio: 2D overlay mode ('full', 'minimal', 'none')")
+    ap.add_argument("--vis-camera", choices=("follow_3q", "fixed"), default="follow_3q",
+                    help="--cmd footstep --vis-style studio: camera tracking mode ('follow_3q' with occlusion guard or 'fixed')")
+    ap.add_argument("--vis-world-model-npz", type=Path, default=None,
+                    help="--cmd footstep --vis-ghosts wm_*: path to exported world_model.npz (auto-discovers deploy_artifacts/<ckpt>/world_model.npz)")
+    ap.add_argument("--vis-wm-every", type=int, default=1,
+                    help="--cmd footstep --vis-ghosts wm_horizon: recompute closed-loop WM rollout every N rendered frames (default: 1)")
+    ap.add_argument("--vis-save-traj", action=argparse.BooleanOptionalAction, default=True,
+                    help="--cmd footstep --vis-style studio: save .vis.npz sidecar alongside .mp4 for fast GPU offline rerendering")
+    ap.add_argument("--vis-title", type=str, default=None,
+                    help="--cmd footstep --vis-style studio: optional override for top-left title pill")
     ap.add_argument("--footstep-profiles", nargs="+", default=None,
                     help=f"--cmd footstep: subset of profiles to run (default suite: {', '.join(FOOTSTEP_DEFAULT_PROFILES)}; "
                          f"path suite: {', '.join(FOOTSTEP_PATH_PROFILES)}; ego suite: {', '.join(FOOTSTEP_EGO_PROFILES)}; "
@@ -7909,8 +7987,19 @@ def main() -> None:
                     help="--cmd footstep: ablation switch mounting Livox Mid-360 upright (roll=0, [-7,+52] deg) instead of default Unitree G1 EDU inverted mount (roll=pi, [-52,+7] deg)")
     ap.add_argument("--footstep-event-hold", action="store_true",
                     help="--cmd footstep: enable touchdown-triggered step planning + HYBRID_TIER_HOLD_STEP intra-step silence lock (enabled by default on ego_suite)")
-    ap.add_argument("--vis-raycast", action="store_true",
-                    help="--cmd footstep --record-dir: overlay 3D Mid-360 (cyan-green) & D435i (magenta) raycast point clouds and BEV cluster rings")
+    ap.add_argument(
+        "--vis-raycast",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="--cmd footstep --record-dir: overlay 3D raycast perception visualization "
+        "(default: ON in studio mode, OFF in legacy unless specified)",
+    )
+    ap.add_argument(
+        "--vis-raycast-style",
+        choices=("contours", "rays", "fov", "dots"),
+        default="contours",
+        help="--cmd footstep --vis-style studio: 3D perception display style ('contours'=obstacle surface points+FOV, 'rays'=head laser rays, 'fov'=ground FOV+cluster rings, 'dots'=raw full point cloud)",
+    )
     ap.add_argument("--footstep-file", type=Path, default=None,
                     help="--cmd footstep: custom scenario file (.json or text lines 'L|R dx dy dz dpsi T_1 [T_DS [stop]]')")
     ap.add_argument("--footstep-duration", type=float, default=8.0,
@@ -8037,8 +8126,8 @@ def main() -> None:
                 record_dir=a.record_dir,
                 record_tag=rec_tag,
                 record_fps=a.record_fps,
-                record_width=a.record_width,
-                record_height=a.record_height,
+                record_width=800 if a.record_width is None else a.record_width,
+                record_height=450 if a.record_height is None else a.record_height,
                 trials=a.vel_trials,
                 workers=a.workers,
                 seed=a.vel_seed,
@@ -8070,6 +8159,7 @@ def main() -> None:
                     mid360_upright=a.mid360_upright,
                     event_hold=a.footstep_event_hold,
                     vis_raycast=a.vis_raycast,
+                    vis_raycast_style=a.vis_raycast_style,
                     ego_planner=a.ego_planner,
                     sampler_npz=a.footstep_sampler_npz,
                     teacher_npz=a.ego_teacher_npz,
@@ -8087,6 +8177,14 @@ def main() -> None:
                     record_fps=a.record_fps,
                     record_width=a.record_width,
                     record_height=a.record_height,
+                    vis_style=a.vis_style,
+                    vis_ghosts=a.vis_ghosts,
+                    vis_hud=a.vis_hud,
+                    vis_camera=a.vis_camera,
+                    vis_world_model_npz=a.vis_world_model_npz,
+                    vis_wm_every=a.vis_wm_every,
+                    vis_save_traj=a.vis_save_traj,
+                    vis_title=a.vis_title,
                     trials=a.footstep_trials,
                     workers=a.workers,
                     seed=a.footstep_seed,
@@ -8112,6 +8210,7 @@ def main() -> None:
                     mid360_upright=a.mid360_upright,
                     event_hold=a.footstep_event_hold,
                     vis_raycast=a.vis_raycast,
+                    vis_raycast_style=a.vis_raycast_style,
                     planner=a.footstep_planner,
                     ego_planner=a.ego_planner,
                     sampler_npz=a.footstep_sampler_npz,
@@ -8130,6 +8229,14 @@ def main() -> None:
                     record_fps=a.record_fps,
                     record_width=a.record_width,
                     record_height=a.record_height,
+                    vis_style=a.vis_style,
+                    vis_ghosts=a.vis_ghosts,
+                    vis_hud=a.vis_hud,
+                    vis_camera=a.vis_camera,
+                    vis_world_model_npz=a.vis_world_model_npz,
+                    vis_wm_every=a.vis_wm_every,
+                    vis_save_traj=a.vis_save_traj,
+                    vis_title=a.vis_title,
                     trials=a.footstep_trials,
                     workers=a.workers,
                     seed=a.footstep_seed,

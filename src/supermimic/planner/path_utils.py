@@ -17,6 +17,7 @@ Locked representation contracts (see ``docs/FOOTSTEP_PLANNER_TRAINING_DESIGN.md`
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -676,6 +677,40 @@ def local_trajectory_to_se2_path_np(
     return SE2Path(xy=xy_odom, psi=psi_odom, v_ref=v_ref)
 
 
+def cache_se2_knots(path: SE2Path):
+    """Cache scalar knots once per path for the small CPU projection and slicing loops."""
+    return path.s.tolist(), path.xy[:, 0].tolist(), path.xy[:, 1].tolist(), path.psi.tolist()
+
+
+def project_se2_cursor_np(knots, xy, yaw, cursor, search_ahead_m=1.2):
+    """Project onto each segment in its progress metric, including zero-length XY chords."""
+    s, x, y, psi = knots
+    lo, hi = max(s[0], min(s[-1], cursor)), min(s[-1], cursor + search_ahead_m)
+    qx, qy = float(xy[0]), float(xy[1])
+    best, progress = math.inf, lo
+    lat, heading = math.hypot(qx - x[0], qy - y[0]), psi[0]
+    begin = max(0, bisect.bisect_left(s, lo) - 1)
+    for i in range(begin, min(len(s) - 1, bisect.bisect_right(s, hi))):
+        dx, dy, ds = x[i + 1] - x[i], y[i + 1] - y[i], s[i + 1] - s[i]
+        ax, ay = qx - x[i], qy - y[i]
+        dp = math.remainder(psi[i + 1] - psi[i], math.tau)
+        weight = 0.25 if dx * dx + dy * dy < 1e-12 else 0.0
+        ap = math.remainder(yaw - psi[i], math.tau)
+        t = (ax * dx + ay * dy + weight * ap * dp) / max(
+            dx * dx + dy * dy + weight * dp * dp, 1e-12
+        )
+        t = min(1.0, (hi - s[i]) / max(ds, 1e-12), max(0.0, (lo - s[i]) / max(ds, 1e-12), t))
+        d2 = (ax - t * dx) ** 2 + (ay - t * dy) ** 2
+        error = d2 + weight * (ap - t * dp) ** 2
+        if error < best:
+            best, progress, lat, heading = error, s[i] + ds * t, math.sqrt(d2), psi[i] + t * dp
+    return max(lo, progress), lat, abs(math.remainder(yaw - heading, math.tau))
+
+
+def terminal_pose_path(xy, yaw):
+    return SE2Path(np.tile(np.asarray(xy)[:2], (2, 1)), float(yaw), 0.0)
+
+
 def resample_ref_path_5d_np(
     path: SE2Path | None,
     p_td_xy: np.ndarray,
@@ -689,6 +724,7 @@ def resample_ref_path_5d_np(
     mid_yaw: float | None = None,
     is_terminal: bool = True,
     dtype: np.dtype | type = np.float32,
+    knots=None,
 ) -> np.ndarray:
     """Resample ``SE2Path`` into ``(12, 5)`` ``[x, y, cos_psi, sin_psi, is_terminal]`` in ``F_td``."""
     n = int(num_waypoints)
@@ -698,47 +734,35 @@ def resample_ref_path_5d_np(
     if lh < 0.0:
         raise ValueError(f"lookahead_m must be >= 0, got {lookahead_m}.")
 
-    p_td = _as_point_xy(p_td_xy, "p_td_xy")
-    psi_td_f = float(psi_td)
-
-    if bool(stop_req) or path is None:
-        p_stop = p_td if p_mid_xy is None else _as_point_xy(p_mid_xy, "p_mid_xy")
-        psi_stop = psi_td_f if mid_yaw is None else float(mid_yaw)
-        dx = p_stop[0] - p_td[0]
-        dy = p_stop[1] - p_td[1]
-        c_td = math.cos(psi_td_f)
-        s_td = math.sin(psi_td_f)
-        x_s = c_td * dx + s_td * dy
-        y_s = -s_td * dx + c_td * dy
-        psi_s = float(wrap_to_pi_np(psi_stop - psi_td_f))
-        row = np.array(
-            [x_s, y_s, math.cos(psi_s), math.sin(psi_s), 1.0],
-            dtype=np.float64,
+    if stop_req or path is None:
+        path = terminal_pose_path(
+            p_td_xy if p_mid_xy is None else p_mid_xy, psi_td if mid_yaw is None else mid_yaw
         )
-        out = np.broadcast_to(row, (n, 5)).copy()
-        return out.astype(dtype, copy=False)
-
-    wp6 = resample_path_local_np(
-        path.xy,
-        path.psi,
-        path.v_ref,
-        p_td,
-        psi_td_f,
-        s_cursor=s_cursor,
-        num_waypoints=n,
-        lookahead_m=lh,
-        path_s=path.s,
-        include_current=True,
-        dtype=np.float64,
-    )
-    out = wp6[:, (0, 1, 2, 3, 5)].copy()
-    if not is_terminal:
-        out[:, 4] = 0.0
-    norm = np.hypot(out[:, 2], out[:, 3])
-    safe_norm = np.where(norm > 1e-12, norm, 1.0)
-    out[:, 2] = np.where(norm > 1e-12, out[:, 2] / safe_norm, 1.0)
-    out[:, 3] = np.where(norm > 1e-12, out[:, 3] / safe_norm, 0.0)
-    return out.astype(dtype, copy=False)
+        knots, is_terminal = None, True
+    s, x, y, psi = cache_se2_knots(path) if knots is None else knots
+    out = np.empty((n, 5), dtype=dtype)
+    dst = memoryview(out)
+    st_x, st_y = float(p_td_xy[0]), float(p_td_xy[1])
+    c, sn = math.cos(psi_td), math.sin(psi_td)
+    step = lh / max(1, n - 1)
+    hi = max(1, bisect.bisect_right(s, s_cursor))
+    for i in range(n):
+        q = max(s[0], s_cursor + i * step)
+        end = q >= s[-1] - 1e-5
+        if end:
+            px, py, angle = x[-1], y[-1], psi[-1]
+        else:
+            while s[hi] <= q:
+                hi += 1
+            j = hi - 1
+            t = (q - s[j]) / (s[hi] - s[j])
+            px, py = x[j] + t * (x[hi] - x[j]), y[j] + t * (y[hi] - y[j])
+            angle = psi[j] + t * math.remainder(psi[hi] - psi[j], math.tau)
+        dx, dy = px - st_x, py - st_y
+        dst[i, 0], dst[i, 1] = c * dx + sn * dy, c * dy - sn * dx
+        dst[i, 2], dst[i, 3] = math.cos(angle - psi_td), math.sin(angle - psi_td)
+        dst[i, 4] = float(is_terminal and end)
+    return out
 
 
 __all__ = [

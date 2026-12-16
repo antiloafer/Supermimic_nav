@@ -17,14 +17,13 @@ The fit is symmetric in the pitch sign, the data is not: at pitch > 0 the hull i
 roll slack where lean35 fails); at pitch < 0 the observed |roll| is smaller (<= 0.27 above |pitch| 0.2, few samples), so
 the envelope is loose there. Only joint positions are limited: the linkage's shared motor torque is not modelled.
 
-Only ``mujoco`` is imported here, so the robot-side venv (sim2sim) can use it as well.
+The caller supplies the model or spec. Importing this module needs no simulator.
 """
 
 from __future__ import annotations
 
 import os
-
-import mujoco
+from typing import Any
 
 WAIST_COUPLING_K = 1.4
 WAIST_COUPLING_C = 0.95
@@ -43,7 +42,7 @@ def _short(name: str | None) -> str:
     return (name or "").split("/")[-1]
 
 
-def add_waist_coupling(spec: mujoco.MjSpec, k: float = WAIST_COUPLING_K, c: float = WAIST_COUPLING_C) -> mujoco.MjSpec:
+def add_waist_coupling(spec: Any, k: float = WAIST_COUPLING_K, c: float = WAIST_COUPLING_C) -> Any:
     """Add the two limited fixed tendons to ``spec`` (in place; also returned). Joint names may carry a prefix."""
     if k < 0 or c <= 0:
         raise ValueError(f"waist coupling needs k >= 0 and c > 0, got k={k} c={c}")
@@ -54,7 +53,7 @@ def add_waist_coupling(spec: mujoco.MjSpec, k: float = WAIST_COUPLING_K, c: floa
     for tname, sgn in zip(TENDON_NAMES, (1.0, -1.0)):
         t = spec.add_tendon()
         t.name = prefix + tname
-        t.limited = mujoco.mjtLimited.mjLIMITED_TRUE
+        t.limited = type(t.limited).mjLIMITED_TRUE
         t.range = [-c, c]
         t.solref_limit = list(SOLREF_LIMIT)
         t.solimp_limit = list(SOLIMP_LIMIT)

@@ -16,7 +16,7 @@ Covers:
      when all 3 modes have ``clr_m < 0.0`` without falling back to ``capture_stop``, respects
      ``phi > 0.65`` lock on ``u_1``, and reserves ``capture_stop`` strictly for all-3-modes
      ``p_feasible < 0.35``.
-  5. Omnidirectional zero false-veto: in-place turn (``is_stationary=True``), lateral strafe,
+  5. Omnidirectional zero false-veto: in-place turn, lateral strafe,
      and backward ``SE2Path`` all emit valid non-stop walking steps.
   6. Phase R1 ``ego_grid``: azimuth-folded 2.5D ray clearing (D435i 48x36 low/body height-band
      gating, no clearing behind hits, moving obstacle wake clearing with zero blind stripes) and
@@ -285,14 +285,12 @@ def _sampler_bruteforce_ref(sampler: NumpyEgoFootstepSampler, *inputs: np.ndarra
 
 def test_ast_and_subprocess_zero_heavy_dependency_isolation() -> None:
     """Verify strict AST zero-heavy-dependency isolation & runtime import with blocked modules."""
-    strict_zero_all = (
-        REPO_ROOT / "src" / "supermimic" / "planner" / "ego_path_planner.py",
-        REPO_ROOT / "src" / "supermimic" / "planner" / "ego_grid.py",
-        REPO_ROOT / "src" / "supermimic" / "planner" / "ego_sampler_np.py",
-        REPO_ROOT / "src" / "supermimic" / "planner" / "ego_esdf.py",
-        REPO_ROOT / "src" / "supermimic" / "planner" / "path_utils.py",
-        REPO_ROOT / "src" / "supermimic" / "deploy" / "core.py",
-    )
+    root = REPO_ROOT / "src" / "supermimic"
+    strict_zero_all = [
+        path for package in ("planner", "deploy") for path in (root / package).rglob("*.py")
+        if path != root / "planner/dcm_dcbf_qp.py"
+    ]
+    assert len((root / "planner/ego_path_planner.py").read_text().splitlines()) <= 750
     forbidden_onboard = {"torch", "mjlab", "mujoco", "scipy"}
     for path in strict_zero_all:
         assert path.exists(), f"Expected file missing: {path}"
@@ -318,21 +316,14 @@ def test_ast_and_subprocess_zero_heavy_dependency_isolation() -> None:
 
     # Runtime subprocess isolation: explicitly block torch, mjlab, mujoco, AND scipy
     code_runtime = f"""
-import importlib.util
 import sys
-import types
-from pathlib import Path
-
+sys.path.insert(0, {str(REPO_ROOT / "src")!r})
 for mod_name in ("torch", "mjlab", "mujoco", "scipy", "scipy.ndimage", "scipy.optimize", "scipy.special"):
     sys.modules[mod_name] = None
 
-# Load onboard planner leaf modules without triggering planner/__init__.py -> dcm_dcbf_qp
-root = Path({str(REPO_ROOT)!r}) / "src" / "supermimic"
-sys.modules["supermimic"] = types.ModuleType("supermimic")
-sys.modules["supermimic"].__path__ = [str(root)]
-sys.modules["supermimic.planner"] = types.ModuleType("supermimic.planner")
-sys.modules["supermimic.planner"].__path__ = [str(root / "planner")]
-
+import supermimic.deploy.export
+import supermimic.deploy.waist_coupling
+import supermimic.deploy.waist_roll
 import supermimic.planner.types
 import supermimic.planner.path_utils
 import supermimic.planner.ego_esdf
@@ -518,11 +509,11 @@ print(json.dumps({"median": float(np.median(arr)), "p95": float(np.percentile(ar
 
 
 # ---------------------------------------------------------------------------
-# 3. Atomic Stop Lock, Early/Late stop_req, Watchdog & 2-Phase Turn Unlock
+# 3. Atomic Stop Lock, Early/Late stop_req, Watchdog & New Intent Unlock
 # ---------------------------------------------------------------------------
 
 
-def test_atomic_stop_lock_watchdog_and_two_phase_turn_unlock() -> None:
+def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     """Verify atomic closing snap lock -> HOLD_STEP -> DS_STOP, Watchdog, and turn unlock."""
     teacher = _DeterministicMockTeacher(dx=0.0, dy_mag=0.24, dpsi=0.22)
     planner = EgoPathFootstepPlanner(teacher=teacher, cfg=EgoPathPlannerCfg())
@@ -539,7 +530,10 @@ def test_atomic_stop_lock_watchdog_and_two_phase_turn_unlock() -> None:
 
     # Watchdog expires at t_now = 1.20 > 1.0 at mid-step phi = 0.30 <= 0.65 -> atomic closing snap!
     p_wd = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.30, xi_dcm=xi, t_now=1.20, step_id=1)
-    assert planner._stop_req is True
+    assert planner.path is not None and len(planner.path) == 2 and planner.path.total_length == 0.0
+    assert planner._path_expire_t is None and planner._path_is_terminal
+    np.testing.assert_allclose(planner.path.xy, 0.0)
+    np.testing.assert_allclose(planner._committed_ref[:, 4], 1.0)
     assert planner._stop_committed is True
     assert p_wd.diagnostics.fallback_tier == "closing_snap"
     assert p_wd.steps[0].is_stop is True
@@ -570,14 +564,13 @@ def test_atomic_stop_lock_watchdog_and_two_phase_turn_unlock() -> None:
     assert planner.in_ds_stop is True
 
     # 2. Load a new non-stop terminal in-place turn path via set_path(..., reset_state=False)
-    #    (matching ego_random_forest phase-2 terminal turn!)
     planner.set_obstacles([])
     mid_now = 0.5 * (p_L_td[:2] + p_R[:2])
     turn_path = _make_stationary_turn_path((float(mid_now[0]), float(mid_now[1])), 0.0, math.radians(95.0))
     planner.set_path(turn_path, reset_state=False, is_terminal=True)
     assert planner._stop_committed is False
     assert planner.in_ds_stop is False
-    assert planner._stop_req is False
+    assert planner.path is turn_path
 
     # Exit DS-stop and execute turning steps
     init_mode = planner.choose_initial_swing_mode(p_L_td, 0.0, p_R, 0.0, t_now=1.60)
@@ -587,7 +580,7 @@ def test_atomic_stop_lock_watchdog_and_two_phase_turn_unlock() -> None:
     assert p_turn1.diagnostics.fallback_tier == "sampler_qp"
     assert p_turn1.steps[0].is_stop is False
 
-    # Once robot yaw aligns within stationary_yaw_tol_rad (6 deg) of goal_yaw (95 deg), stops cleanly!
+    # Once robot yaw aligns within terminal_yaw_tol_rad (8 deg) of goal_yaw (95 deg), stops cleanly!
     goal_yaw = math.radians(95.0)
     c_g, s_g = math.cos(goal_yaw), math.sin(goal_yaw)
     p_L_al = np.array([mid_now[0] - 0.12 * s_g, mid_now[1] + 0.12 * c_g, 0.0])
@@ -1163,7 +1156,7 @@ def test_dual_mode_thin_vs_legacy_goal_source_and_sim2sim_smoke() -> None:
     assert sr1.abort is None
     assert src_thin.active_mode in (MODE_LEFT_SWING, MODE_RIGHT_SWING)
     src_thin._plan_emergency_stop_goal(src_thin.last_estimate)
-    assert pl_thin._stop_req is True
+    assert len(pl_thin.path) == 2 and pl_thin.path.total_length == 0.0 and pl_thin._path_is_terminal
 
     # Short closed-loop 1 kHz sim2sim.py smoke for BOTH thin and legacy
     import sim2sim

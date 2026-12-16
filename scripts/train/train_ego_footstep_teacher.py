@@ -60,6 +60,7 @@ from supermimic.policy.ego_footstep_net import (
     EgoFootstepSamplerNet,
     export_ego_teacher,
 )
+from supermimic.training.ego_ppo import EGO_TRAIN_MAX_STEPS
 
 ROOT = Path(__file__).resolve().parents[2]
 V3_CHECKPOINT = ROOT / "logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt"
@@ -282,7 +283,7 @@ def load_rl_checkpoint(
         "optimizer": optimizer,
         "scheduler": scheduler,
         "start_update": start_update,
-        "w_kl_bc": float(ckpt.get("w_kl_bc", 0.06)),
+        "w_kl_bc": float(ckpt.get("w_kl_bc", 0.015)),
         "best_score": float(ckpt.get("best_score", float("-inf"))),
         "best_update": int(ckpt.get("best_update", 0)),
         "ema_return": ckpt.get("ema_return"),
@@ -313,6 +314,14 @@ def _export_named_teacher(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _demo_lengths(data: Mapping[str, np.ndarray]) -> dict[str, int]:
+    mask = data["mask"]
+    return {
+        "max_demo_steps": int((mask & ~data["event"]).sum(axis=0).max()),
+        "max_demo_decisions": int(mask.sum(axis=0).max()),
+    }
+
+
 def run_bc(args: argparse.Namespace) -> None:
     from supermimic.training.ego_imitation import imitation_loss
 
@@ -334,8 +343,10 @@ def run_bc(args: argparse.Namespace) -> None:
         raise ValueError("The demonstration dataset must contain both scene-seed splits")
 
     def make_batch(indices: np.ndarray) -> dict[str, torch.Tensor]:
+        # A step can include extra decisions. Trim only the all-padding suffix.
+        end = np.flatnonzero(dataset["mask"][:, indices].any(axis=1))[-1] + 1
         return {
-            key: torch.as_tensor(x[:, indices], device=args.device)
+            key: torch.as_tensor(x[:end, indices], device=args.device)
             for key, x in dataset.items()
             if x.ndim >= 2
         }
@@ -349,7 +360,6 @@ def run_bc(args: argparse.Namespace) -> None:
                         model,
                         make_batch(validation[i : i + args.batch]),
                         augment=False,
-                        calibrated_loss=True,
                     ).item()
                 )
                 for i in range(0, len(validation), args.batch)
@@ -449,6 +459,7 @@ def run_bc(args: argparse.Namespace) -> None:
         "train_seeds": dataset["seed"][training].tolist(),
         "validation_seeds": dataset["seed"][validation].tolist(),
         "event_fraction": float(dataset["event"].sum() / dataset["mask"].sum()),
+        **_demo_lengths(dataset),
         "elapsed_s": total_elapsed_s,
     }
     write_report(args.out / "bc.json", {**metrics, "args": vars(args)})
@@ -585,7 +596,6 @@ def _aggregate_rollout_report_ddp(
 
     import torch.distributed as dist
 
-    from supermimic.envs.ego_clutter_generator import ALL_LAYOUTS
     from supermimic.training.distributed import reduce_tensor
 
     local_decisions = float(report.get("total_decisions", 0))
@@ -604,19 +614,16 @@ def _aggregate_rollout_report_ddp(
     )
     reward_comp = report.get("reward_components", {})
     comp_keys = sorted(reward_comp.keys())
-    layout_counts_in = report.get("layout_counts", {})
-    layout_keys = tuple(ALL_LAYOUTS)
-
     sum_vals: list[float] = [
         float(report.get("total_touchdowns", 0)),
         local_decisions,
         local_within,
         float(report.get("env_steps", 0)),
         float(report.get("env_steps_per_s", 0.0)),
+        float(report.get("nonfinite_envs", 0)),
     ]
     sum_vals.extend(float(report.get(k, 0.0)) for k in mean_keys)
     sum_vals.extend(float(reward_comp.get(k, 0.0)) for k in comp_keys)
-    sum_vals.extend(float(layout_counts_in.get(fam, 0)) for fam in layout_keys)
 
     sum_t = torch.tensor(sum_vals, device=device, dtype=torch.float64)
     reduce_tensor(sum_t, op=dist.ReduceOp.SUM)
@@ -649,7 +656,8 @@ def _aggregate_rollout_report_ddp(
     global_env_steps = round(sum_list[3])
     global_sps = round(float(sum_list[4]), 1)
 
-    off = 5
+    global_nonfinite = round(sum_list[5])
+    off = 6
     reduced_means: dict[str, float] = {}
     for idx, key in enumerate(mean_keys):
         reduced_means[key] = float(sum_list[off + idx]) * inv_w
@@ -658,13 +666,6 @@ def _aggregate_rollout_report_ddp(
     reduced_comp: dict[str, float] = {}
     for idx, key in enumerate(comp_keys):
         reduced_comp[key] = float(sum_list[off + idx]) * inv_w
-    off += len(comp_keys)
-
-    reduced_layouts: dict[str, int] = {}
-    for idx, fam in enumerate(layout_keys):
-        cnt = round(float(sum_list[off + idx]))
-        if cnt > 0:
-            reduced_layouts[fam] = cnt
 
     return {
         "batch": int(global_batch),
@@ -674,18 +675,19 @@ def _aggregate_rollout_report_ddp(
         "steps_target": int(report.get("steps_target", 0)),
         "curriculum_progress": float(report.get("curriculum_progress", 0.0)),
         "density_target_mean": reduced_means["density_target_mean"],
-        "layout_counts": reduced_layouts,
         "total_touchdowns": global_td,
         "mean_touchdowns": reduced_means["mean_touchdowns"],
         "min_touchdowns": min_td,
         "max_touchdowns": round(max_list[0]),
         "total_decisions": global_dec,
         "mean_decisions": reduced_means["mean_decisions"],
+        "decision_capacity": int(report["decision_capacity"]),
         "max_decisions_used": round(max_list[1]),
         "within_step_decision_frac": float(global_within / max(float(global_dec), 1.0)),
         "contact_rate": reduced_means["contact_rate"],
         "contact_ticks_mean": reduced_means["contact_ticks_mean"],
         "fall_rate": reduced_means["fall_rate"],
+        "nonfinite_envs": global_nonfinite,
         "goal_reach_rate": reduced_means["goal_reach_rate"],
         "completion_rate": reduced_means["completion_rate"],
         "mean_return": reduced_means["mean_return"],
@@ -1250,6 +1252,7 @@ def run_rl(args: argparse.Namespace) -> None:
                         "goal_reach_rate",
                         "contact_rate",
                         "fall_rate",
+                        "nonfinite_envs",
                         "within_step_decision_frac",
                         "env_steps_per_s",
                         "global_env_steps_per_s",
@@ -1272,6 +1275,7 @@ def run_rl(args: argparse.Namespace) -> None:
                     f"td={report.get('mean_touchdowns', 0.0):.2f} "
                     f"comp={report.get('completion_rate', 0.0):.2f} "
                     f"fall={report.get('fall_rate', 0.0):.2f} "
+                    f"nonfinite={report.get('nonfinite_envs', 0)} "
                     f"cont={report.get('contact_rate', 0.0):.2f} "
                     f"kl_bc={update_report.get('kl_bc', 0.0):.4f} "
                     f"w_kl={cur_w_kl_bc:.3f} "
@@ -1471,8 +1475,9 @@ def build_parser() -> argparse.ArgumentParser:
     demos = commands.add_parser("collect", parents=[common])
     demos.add_argument("--sequences", type=int, default=20)
     demos.add_argument("--obs-dim", type=int, choices=(34, 40), default=40)
-    demos.add_argument("--min-steps", type=int, choices=range(8, 17), default=8)
-    demos.add_argument("--max-steps", type=int, choices=range(8, 17), default=16)
+    demo_steps = range(8, EGO_TRAIN_MAX_STEPS + 1)
+    demos.add_argument("--min-steps", type=int, choices=demo_steps, default=12)
+    demos.add_argument("--max-steps", type=int, choices=demo_steps, default=EGO_TRAIN_MAX_STEPS)
     demos.add_argument("--workers", type=int, default=min(32, os.cpu_count() or 1))
 
     bc = commands.add_parser("bc", parents=[common])
@@ -1492,7 +1497,13 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--policy", type=Path, default=V3_CHECKPOINT)
     rl.add_argument("--landability", type=Path, default=LANDABILITY)
     rl.add_argument("--deploy-config", type=Path, default=DEPLOY_CONFIG)
-    rl.add_argument("--steps", type=int, choices=range(4, 17), default=14)
+    rl.add_argument(
+        "--steps",
+        type=int,
+        choices=range(4, EGO_TRAIN_MAX_STEPS + 1),
+        default=EGO_TRAIN_MAX_STEPS,
+        help="Maximum foot touchdowns per environment in a rollout (default: %(default)s).",
+    )
     rl.add_argument("--batch", type=int, default=512)
     rl.add_argument("--updates", type=int, default=450)
     rl.add_argument("--epochs", type=int, default=4)
@@ -1501,7 +1512,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--lr-critic", type=float, default=1e-4)
     rl.add_argument("--lr-schedule", choices=("cosine", "constant"), default="cosine")
     rl.add_argument("--min-lr-ratio", type=float, default=0.20)
-    rl.add_argument("--w-kl-bc", type=float, default=0.06)
+    rl.add_argument("--w-kl-bc", type=float, default=0.015)
     rl.add_argument("--kl-bc-target", type=_optional_float, default=0.30)
     rl.add_argument("--ent-coef-discrete", type=float, default=0.005)
     rl.add_argument("--ent-coef-continuous", type=float, default=0.001)
@@ -1621,6 +1632,7 @@ def main(argv: list[str] | None = None) -> None:
             "elapsed_s": elapsed_s,
             "decisions": int(data["mask"].sum()),
             "events": int(data["event"].sum()),
+            **_demo_lengths(data),
             "seeds": data["seed"].tolist(),
         }
         write_report(args.out / "collection.json", summary)
