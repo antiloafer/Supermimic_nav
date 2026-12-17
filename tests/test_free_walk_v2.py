@@ -35,6 +35,7 @@ from supermimic.deploy.core import (
     SafetyCfg,
 )
 from supermimic.envs import SuperMimicEnvCfgArgs, make_default_free_walk_reward_cfg, make_env
+from supermimic.envs.lock_waist import full_joint_constants
 from supermimic.envs.mdp.free_vel_commands import (
     FREE_CMD_DIM,
     VX_MAX,
@@ -50,6 +51,7 @@ from supermimic.envs.mdp.rewards import (
     get_free_walk_reward_tracker,
     joint_torque_constants,
 )
+from supermimic.envs.state_io import StateIO
 from supermimic.envs.tracking_env_cfg import ANCHOR_BODY, ROOT_BODY, TRACKED_BODIES
 from supermimic.imagination.policy_trainer import PolicyTrainer, PolicyTrainerCfg
 from supermimic.imagination.rollout import imagine
@@ -60,7 +62,6 @@ from supermimic.policy.amp import (
     AMPDiscriminator,
     AMPExpertBuffer,
     AMPTrainer,
-    extract_amp_features,
 )
 from supermimic.policy.nets import (
     Critic,
@@ -70,10 +71,8 @@ from supermimic.policy.nets import (
     warmstart_wm_from_mimic_ckpt,
 )
 from supermimic.training.schedule import FreeWalkCurriculumCfg, free_walk_curriculum_at
-from supermimic.envs.lock_waist import full_joint_constants
 from supermimic.world_model.heads import AnalyticHeads, compute_vel_step_error
-from supermimic.envs.state_io import StateIO
-from supermimic.world_model.state_spec import StateSpec, StateSpecCfg
+from supermimic.world_model.state_spec import StateSpecCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg, WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel, WorldModelCfg
 
@@ -105,19 +104,19 @@ def _make_dummy_body_inputs(batch: int = 8, device: str = "cpu"):
     soft_limits[18, 1] = 1.30
     soft_limits[25, 1] = 1.30
     cmd_vel = torch.zeros(batch, 3, device=device)
-    return dict(
-        robot_body_pos_w=pos,
-        robot_body_quat_w=quat,
-        robot_body_lin_vel_w=lin_vel,
-        robot_body_ang_vel_w=ang_vel,
-        anchor_index=anchor_idx,
-        action=action,
-        prev_action=prev_action,
-        joint_pos=joint_pos,
-        joint_vel=joint_vel,
-        soft_limits=soft_limits,
-        cmd_vel=cmd_vel,
-    )
+    return {
+        "robot_body_pos_w": pos,
+        "robot_body_quat_w": quat,
+        "robot_body_lin_vel_w": lin_vel,
+        "robot_body_ang_vel_w": ang_vel,
+        "anchor_index": anchor_idx,
+        "action": action,
+        "prev_action": prev_action,
+        "joint_pos": joint_pos,
+        "joint_vel": joint_vel,
+        "soft_limits": soft_limits,
+        "cmd_vel": cmd_vel,
+    }
 
 
 # --------------------------------------------------------------------------- 1. FreeVelocityCommand sampling & symmetry

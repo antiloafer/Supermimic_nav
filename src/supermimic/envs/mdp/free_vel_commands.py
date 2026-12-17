@@ -211,10 +211,10 @@ def sample_free_velocity_commands(
 class FreeVelocityCommand(CommandTerm):
     """Raw 3D omnidirectional velocity command term for Omni-Walk V2 (``free_walk``)."""
 
-    cfg: "FreeVelocityCommandCfg"
-    _env: "ManagerBasedRlEnv"
+    cfg: FreeVelocityCommandCfg
+    _env: ManagerBasedRlEnv
 
-    def __init__(self, cfg: "FreeVelocityCommandCfg", env: "ManagerBasedRlEnv"):
+    def __init__(self, cfg: FreeVelocityCommandCfg, env: ManagerBasedRlEnv):
         super().__init__(cfg, env)
         self.robot: Entity = env.scene[cfg.entity_name]
         self.robot_anchor_body_index = self.robot.body_names.index(cfg.anchor_body_name)
@@ -519,5 +519,5 @@ class FreeVelocityCommandCfg(CommandTermCfg):
     locked_joint_ids: tuple[int, ...] = ()
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
 
-    def build(self, env: "ManagerBasedRlEnv") -> FreeVelocityCommand:
+    def build(self, env: ManagerBasedRlEnv) -> FreeVelocityCommand:
         return FreeVelocityCommand(self, env)

@@ -89,6 +89,7 @@ class EgoRolloutBatch:
     old_value: torch.Tensor  # (T, B) float32
     rewards: torch.Tensor  # (T, B) float32
     bootstrap_value: torch.Tensor | None = None  # (B,) float32
+    executed_stops: torch.Tensor | None = None  # (T, B, 6) geometry-gated actions in physical rollouts
 
 
 class EgoAsymmetricCritic(nn.Module):
@@ -166,7 +167,7 @@ class EgoPPOConfig:
     ent_coef_discrete: float = 0.005
     ent_coef_continuous: float = 0.001
     w_kl_bc: float = 0.015
-    kl_bc_target: float | None = 0.08
+    kl_bc_target: float | None = 0.45
     w_kl_bc_min: float = 0.01
     w_kl_bc_max: float = 2.0
     target_kl: float | None = 0.05
@@ -430,6 +431,7 @@ def evaluate_ego_action_torch(
     first_swing_mask: torch.Tensor,
     u1_locked_mask: torch.Tensor,
     *,
+    geometric_stops: bool = False,
     ref_raw_chosen: torch.Tensor | None = None,
     ref_first_swing_logit: torch.Tensor | None = None,
     include_tanh_jacobian: bool = True,
@@ -464,7 +466,10 @@ def evaluate_ego_action_torch(
     fs_bool = first_swing_mask.to(device=dev, dtype=torch.bool)
     ff_bin = (first_foot.to(device=dev, dtype=dtype) > 0.5).to(dtype=dtype)
 
-    cont_mask, stop_mask = compute_action_masks_torch(stops_bin, u1_locked_mask, fs_bool)
+    # Geometry controls execution. A sampled stop cannot mask subsequent actions
+    # that contributed to the best-pair reward, or cancel the first DS-exit step.
+    mask_stops = torch.zeros_like(stops_bin) if geometric_stops else stops_bin
+    cont_mask, stop_mask = compute_action_masks_torch(mask_stops, u1_locked_mask, fs_bool)
     cont_active = cont_mask > 0.5
     stop_active = stop_mask > 0.5
 
@@ -603,6 +608,7 @@ def sample_ego_action_torch(
     u1_locked_mask: torch.Tensor,
     *,
     first_foot: torch.Tensor | None = None,
+    geometric_stops: bool = False,
     active_stop_1: torch.Tensor | None = None,
     deterministic: bool = False,
     generator: torch.Generator | None = None,
@@ -649,7 +655,7 @@ def sample_ego_action_torch(
         eps = _randn_tensor(mu_m.shape, device=dev, dtype=dtype, generator=generator)
         latent = (mu_m + torch.exp(ls_m) * eps).detach()
 
-    # 3. Sample monotone stops ~ Bernoulli(logits=stop_logits[mode, :, 0]).
+    # 3. Sample stop proposals ~ Bernoulli(logits=stop_logits[mode, :, 0]).
     sl_m = _gather_mode(stop_logits, mode_idx, mode_dim=-2)  # (*lead, K)
     if deterministic:
         stop_raw = (sl_m >= 0.0).to(dtype=dtype)
@@ -664,7 +670,7 @@ def sample_ego_action_torch(
         s1_locked = torch.zeros(lead, device=dev, dtype=dtype)
     s0 = torch.where(u1_locked, s1_locked, stop_raw[..., 0]).unsqueeze(-1)
     stop_pre = torch.cat((s0, stop_raw[..., 1:]), dim=-1) if EGO_HORIZON > 1 else s0
-    stops = torch.cummax(stop_pre, dim=-1).values.detach()
+    stops = (stop_pre if geometric_stops else torch.cummax(stop_pre, dim=-1).values).detach()
 
     # 4. First foot (reuse value sampled during forward_ego_step_torch if provided).
     if first_foot is not None:
@@ -684,6 +690,7 @@ def sample_ego_action_torch(
         chosen_first_foot,
         first_swing_mask,
         u1_locked,
+        geometric_stops=geometric_stops,
         include_tanh_jacobian=include_tanh_jacobian,
         tanh_eps=tanh_eps,
         log_std_min=log_std_min,
@@ -1116,6 +1123,7 @@ def ppo_update_batched(
                 mb_ff,
                 mb_fs_mask,
                 u1_locked_mask[:, mb_idx],
+                geometric_stops=batch.executed_stops is not None,
                 ref_raw_chosen=ref_raw_seq,
                 ref_first_swing_logit=ref_fs_seq,
                 include_tanh_jacobian=use_cfg.include_tanh_jacobian,

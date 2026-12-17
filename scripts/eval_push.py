@@ -72,7 +72,8 @@ def _resolve_omni_library(cfg: dict, library: Path | None) -> Path:
 
 
 def _env_common_kwargs(cfg: dict) -> dict:
-    from supermimic.deploy.waist_coupling import env_args as coupling_args, resolve_coupling
+    from supermimic.deploy.waist_coupling import env_args as coupling_args
+    from supermimic.deploy.waist_coupling import resolve_coupling
 
     env_cfg = cfg.get("env", {})
     lock = bool(env_cfg.get("lock_waist", False))
@@ -89,7 +90,12 @@ def _env_common_kwargs(cfg: dict) -> dict:
 
 def make_tpose_clip(out: Path, seconds: float = 20.0, fps: int = 50) -> Path:
     """Write a 50 Hz T-pose npz (standing still) via the converter's FK."""
-    from supermimic.data.motion_convert import G1_JOINT_NAMES, ResampledMotion, forward_kinematics, load_g1_model
+    from supermimic.data.motion_convert import (
+        G1_JOINT_NAMES,
+        ResampledMotion,
+        forward_kinematics,
+        load_g1_model,
+    )
 
     T = int(seconds * fps)
     q = np.zeros((T, len(G1_JOINT_NAMES)))
@@ -353,8 +359,8 @@ def _eval_vel_push(
         cmd = env.command_manager.get_term("motion")
         elbow_ids, torso_idx = _elbow_and_torso_indices(robot)
         dt = float(env.step_dt)
-        settle_steps_needed = max(1, int(round(0.5 / dt)))
-        n_steps = max(1, int(round(horizon_s / dt)))
+        settle_steps_needed = max(1, round(0.5 / dt))
+        n_steps = max(1, round(horizon_s / dt))
         rows: list[dict] = []
         gen = torch.Generator(device=device)
 

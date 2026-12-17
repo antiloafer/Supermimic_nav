@@ -3,7 +3,11 @@
 import torch
 
 from supermimic.config import EnvCfg
-from supermimic.envs.mdp.rewards import TrackingRewardCfg, joint_torque_constants, tracking_reward_terms
+from supermimic.envs.mdp.rewards import (
+    TrackingRewardCfg,
+    joint_torque_constants,
+    tracking_reward_terms,
+)
 from supermimic.imagination.compiled import REWARD_TERM_NAMES
 
 

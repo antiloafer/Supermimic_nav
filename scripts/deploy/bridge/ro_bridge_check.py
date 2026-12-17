@@ -11,8 +11,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo layout: g1_common.py in scripts/deploy/
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # deploy-tree layout: all in one dir (searched first)
-import g1_bridge_io as gb  # noqa: E402
-import g1_common as gc  # noqa: E402
+import g1_bridge_io as gb
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--iface", default="eth0")
@@ -48,4 +47,4 @@ try:
     print(f"rt/lowcmd samples from other publishers during the check: {W.count - lc0}")
 finally:
     B.quit()
-    print(open("/tmp/ro_bridge_check.log").read().strip())
+    print(Path("/tmp/ro_bridge_check.log").read_text().strip())

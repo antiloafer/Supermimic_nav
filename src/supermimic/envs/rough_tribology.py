@@ -278,7 +278,7 @@ class SpatialFootTribology:
         # First 20% of columns correspond to BoxFlatTerrainCfg (smooth 0 mm); remaining columns scale up to max_roughness_m.
         num_cols = max(int(gen_cfg.num_cols), 1)
         num_rows = max(int(gen_cfg.num_rows), 1)
-        flat_cols = int(round(0.20 * num_cols))
+        flat_cols = round(0.20 * num_cols)
         col = terrain.terrain_types.to(device=dev, dtype=torch.long)
         row = terrain.terrain_levels.to(device=dev, dtype=torch.float32)
         level_frac = (row + 1.0) / float(num_rows)

@@ -43,7 +43,12 @@ from supermimic.imagination.compiled import OMNI_REWARD_TERM_NAMES, ImagStep
 from supermimic.imagination.policy_trainer import PolicyTrainer, PolicyTrainerCfg
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.policy.nets import Critic, CriticCfg, HybridPolicy, PolicyCfg
-from supermimic.world_model.heads import AnalyticHeads, ReferenceFrame, analytic_observation, flatten_history_term_major
+from supermimic.world_model.heads import (
+    AnalyticHeads,
+    ReferenceFrame,
+    analytic_observation,
+    flatten_history_term_major,
+)
 from supermimic.world_model.wm_trainer import WMTrainerCfg, WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel, WorldModelCfg
 

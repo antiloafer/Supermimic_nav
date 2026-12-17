@@ -9,9 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.nn.utils import parametrize
 from torch.nn.utils.parametrizations import _SpectralNorm
 
@@ -255,7 +254,7 @@ def test_expert_buffer_and_amp_trainer_update_gp_and_state_dict(tmp_path: Path):
     assert len(expert_direct) == N
 
     # Policy transitions shifted away from expert.
-    s_pol_t, az_pol_t, _ = _make_random_states((N,), seed=200)
+    s_pol_t, _az_pol_t, _ = _make_random_states((N,), seed=200)
     s_pol_t[:, 7:19] += 1.2
     s_pol_t[:, 36:39] -= 1.5
     s_pol_tp1 = s_pol_t.clone()
@@ -538,7 +537,7 @@ def test_prepare_amp_loco_cli_smoke(tmp_path: Path):
     # Verify AMPExpertBuffer loads the CLI artifact cleanly and feeds AMPTrainer.
     expert = AMPExpertBuffer(path=out_pt, device="cpu")
     assert len(expert) == int(pack["phi_t"].shape[0])
-    e0, e1 = expert.sample(32)
+    e0, _e1 = expert.sample(32)
     assert e0.dtype == torch.float32 and e0.shape == (32, AMP_FEAT_DIM)
 
     # Also verify Python API directly with mirror=False (smoke check).

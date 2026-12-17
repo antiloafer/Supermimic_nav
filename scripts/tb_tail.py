@@ -11,7 +11,7 @@ import tyro
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 
-def main(run_dir: Path, last: int = 3, filter: str = "") -> None:  # noqa: A002
+def main(run_dir: Path, last: int = 3, filter: str = "") -> None:
     tb = run_dir / "tb" if (run_dir / "tb").exists() else run_dir
     acc = EventAccumulator(str(tb), size_guidance={"scalars": 0})
     acc.Reload()

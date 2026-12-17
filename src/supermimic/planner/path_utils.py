@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from supermimic.planner.types import DynamicObstacleTube, wrap_to_pi_np
+from supermimic.planner.types import G1_NOMINAL_STANCE_WIDTH, DynamicObstacleTube, wrap_to_pi_np
 
 # ---------------------------------------------------------------------------
 # Locked Canonical Constants (Decision B1 — shared with envs/path_generator.py)
@@ -705,6 +705,13 @@ def project_se2_cursor_np(knots, xy, yaw, cursor, search_ahead_m=1.2):
         if error < best:
             best, progress, lat, heading = error, s[i] + ds * t, math.sqrt(d2), psi[i] + t * dp
     return max(lo, progress), lat, abs(math.remainder(yaw - heading, math.tau))
+
+
+def terminal_foot_pair_np(path: SE2Path, width: float = G1_NOMINAL_STANCE_WIDTH):
+    """Left/right sole centers and common heading at the terminal SE(2) knot."""
+    yaw = float(path.psi[-1])
+    offset = (0.5 * width) * np.array((-math.sin(yaw), math.cos(yaw)))
+    return path.xy[-1] + offset, path.xy[-1] - offset, yaw
 
 
 def terminal_pose_path(xy, yaw):

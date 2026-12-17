@@ -24,7 +24,12 @@ needs_env = [
 def test_locked_model_is_29dof_minus_waist_roll_pitch():
     from mjlab.asset_zoo.robots.unitree_g1.g1_constants import get_spec
 
-    from supermimic.envs.lock_waist import ACTIVE_JOINT_IDS, LOCKED_JOINT_IDS, LOCKED_JOINT_NAMES, lock_waist_spec
+    from supermimic.envs.lock_waist import (
+        ACTIVE_JOINT_IDS,
+        LOCKED_JOINT_IDS,
+        LOCKED_JOINT_NAMES,
+        lock_waist_spec,
+    )
 
     full, locked = get_spec().compile(), lock_waist_spec().compile()
     assert (full.nq, full.nv, full.njnt) == (36, 35, 30)

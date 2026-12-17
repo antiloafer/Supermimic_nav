@@ -41,7 +41,7 @@ def setup():
         soft_limits=robot.data.soft_joint_pos_limits[0].clone(),
         default_joint_pos=robot.data.default_joint_pos[0].clone(),
     )
-    yield dict(env=env, heads=heads, io=StateIO(env), track_mdp=track_mdp, robot=robot)
+    yield {"env": env, "heads": heads, "io": StateIO(env), "track_mdp": track_mdp, "robot": robot}
     env.close()
 
 
@@ -57,7 +57,7 @@ def _ref_from_command(cmd):
 
 
 def test_reward_terms_match_mjlab(setup):
-    env, heads, io, mdp, robot = setup["env"], setup["heads"], setup["io"], setup["track_mdp"], setup["robot"]
+    env, heads, io, mdp, _robot = setup["env"], setup["heads"], setup["io"], setup["track_mdp"], setup["robot"]
     from mjlab.envs import mdp as base_mdp
     from mjlab.managers.scene_entity_config import SceneEntityCfg
 
@@ -90,7 +90,7 @@ def test_reward_terms_match_mjlab(setup):
 
 
 def test_observation_head_matches_env(setup):
-    env, heads, io, robot = setup["env"], setup["heads"], setup["io"], setup["robot"]
+    env, _heads, io, robot = setup["env"], setup["heads"], setup["io"], setup["robot"]
     from supermimic.world_model.heads import analytic_observation, flatten_history_term_major
 
     obs, _ = env.reset()

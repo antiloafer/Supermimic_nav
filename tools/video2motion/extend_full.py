@@ -30,14 +30,13 @@ import argparse
 import json
 import os
 
+import g1_model
 import mujoco
 import numpy as np
 import torch
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
-
-import g1_model
 
 FPS = g1_model.FPS
 FADE = 12
@@ -184,7 +183,7 @@ def build(cfg):
     out[L:, :3] = Nw[L:, :3] + fw[:, None] * o_pos
     out[L:, 3:7] = (R.from_rotvec(fw[:, None] * o_rot.as_rotvec()) * R.from_quat(Nw[L:, 3:7])).as_quat()
     out[L:, 7:] = N[L:, 7:] + fw[:, None] * o_j
-    log["seam_fit"] = dict(dyaw_deg=np.degrees(dyaw), o_pos=o_pos.round(3).tolist(), o_rot_deg=float(np.degrees(o_rot.magnitude())))
+    log["seam_fit"] = {"dyaw_deg": np.degrees(dyaw), "o_pos": o_pos.round(3).tolist(), "o_rot_deg": float(np.degrees(o_rot.magnitude()))}
 
     # ---- place C with the static wide-shot camera
     go = R.from_rotvec(res["smpl_params_incam"]["global_orient"].numpy())
@@ -205,12 +204,12 @@ def build(cfg):
         scale = 0.9 * cfg["height"] / 1.8  # GMR smplx_to_g1 root scale
         dw = scale * rotz(cam_off).apply([-dc[2], dc[0], 0])[:2]
         shift = a_end[:2] + dw - Cw[0, :2]
-        log["C_place"] = dict(cam_disp_m=dc[[0, 2]].round(3).tolist(), world_disp_m=dw.round(3).tolist())
+        log["C_place"] = {"cam_disp_m": dc[[0, 2]].round(3).tolist(), "world_disp_m": dw.round(3).tolist()}
     else:
         fa = feet(a_end)
         fc = feet(Cw[0])
         shift = np.mean([fa[s][0][:2] - fc[s][0][:2] for s in range(2)], 0)
-        log["C_place"] = dict(per_foot_residual_m=[float(np.linalg.norm(fa[s][0][:2] - fc[s][0][:2] - shift)) for s in range(2)])
+        log["C_place"] = {"per_foot_residual_m": [float(np.linalg.norm(fa[s][0][:2] - fc[s][0][:2] - shift)) for s in range(2)]}
     Cw[:, :2] += shift
     # floorfix (same 1 s rolling lower envelope as gvhmr_to_supermimic --floor_mode drift) on C's own frames, so
     # the hallucinated B legs of the whole-clip run do not leak into C's floor
@@ -467,21 +466,21 @@ def build(cfg):
     qd = np.abs(np.diff(out[:, 7:], axis=0)) * 30
     rv = np.linalg.norm(np.diff(out[:, :3], axis=0), axis=1) * 30
     S = cfg["start"]
-    log["checks"] = dict(
-        rows=len(out),
-        new_rows=len(out) - L,
-        new_src=(L + S, len(out) - 1 + S),
-        A_tail_src=(L + S, c0 - 1 + S),
-        B_src=(c0 + S, c1 - 1 + S),
-        C_src=(c1 + S, len(out) - 1 + S),
-        max_qd_new=float(qd[L - 1 :].max()),
-        max_qd_A_old=float(qd[: L - 1].max()),
-        qd_at_seams={f"{nm}({r + S - 1}->{r + S})": float(qd[r - 3 : r + 2].max()) for nm, r in (("A_old->new", L), ("A->B", c0), ("B->C", c1))},
-        root_step_at_seams_m={f"{nm}": float(np.linalg.norm(out[r, :3] - out[r - 1, :3])) for nm, r in (("A_old->new", L), ("A->B", c0), ("B->C", c1))},
-        max_root_speed_new=float(rv[L - 1 :].max()),
-        last15_max_qd=float(qd[-15:].max()),
-        joint_limit_violations=int(((out[:, 7:] < LO - 1e-6) | (out[:, 7:] > HI + 1e-6)).sum()),
-    )
+    log["checks"] = {
+        "rows": len(out),
+        "new_rows": len(out) - L,
+        "new_src": (L + S, len(out) - 1 + S),
+        "A_tail_src": (L + S, c0 - 1 + S),
+        "B_src": (c0 + S, c1 - 1 + S),
+        "C_src": (c1 + S, len(out) - 1 + S),
+        "max_qd_new": float(qd[L - 1 :].max()),
+        "max_qd_A_old": float(qd[: L - 1].max()),
+        "qd_at_seams": {f"{nm}({r + S - 1}->{r + S})": float(qd[r - 3 : r + 2].max()) for nm, r in (("A_old->new", L), ("A->B", c0), ("B->C", c1))},
+        "root_step_at_seams_m": {f"{nm}": float(np.linalg.norm(out[r, :3] - out[r - 1, :3])) for nm, r in (("A_old->new", L), ("A->B", c0), ("B->C", c1))},
+        "max_root_speed_new": float(rv[L - 1 :].max()),
+        "last15_max_qd": float(qd[-15:].max()),
+        "joint_limit_violations": int(((out[:, 7:] < LO - 1e-6) | (out[:, 7:] > HI + 1e-6)).sum()),
+    }
     # foot slip of planted feet in B (sole < 1 cm both consecutive frames)
     slip = []
     prev = feet(out[c0 - 1])
@@ -515,10 +514,10 @@ def main():
     ap.add_argument("--log", default=None, help="JSON log (default: <out stem>_log.json)")
     a = ap.parse_args()
     init_model(a.robot_xml)
-    cfg = dict(
-        old_csv=a.old_csv, whole_csv=a.whole_csv, gvhmr_pred=a.gvhmr_pred, cuts=tuple(a.cuts), feet=a.feet,
-        place=a.place, height=a.human_height, start=a.src_offset, out=a.out,
-    )
+    cfg = {
+        "old_csv": a.old_csv, "whole_csv": a.whole_csv, "gvhmr_pred": a.gvhmr_pred, "cuts": tuple(a.cuts), "feet": a.feet,
+        "place": a.place, "height": a.human_height, "start": a.src_offset, "out": a.out,
+    }
     lg = build(cfg)
     js = json.dumps(lg, indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
     print(js)

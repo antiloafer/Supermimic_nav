@@ -48,7 +48,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 import tyro
-from scipy.optimize import linprog, minimize
+from scipy.optimize import linprog
 
 from supermimic.data.motion_convert import (
     G1_JOINT_NAMES,
@@ -126,9 +126,9 @@ def solve_qp(H: np.ndarray, x0: np.ndarray, A_ub: np.ndarray | None = None, b_ub
     P, q = 2.0 * H, f
     blocks, lo_, hi_ = [], [], []
     if A_ub is not None and len(A_ub):
-        blocks.append(A_ub), lo_.append(np.full(len(b_ub), -np.inf)), hi_.append(b_ub)  # noqa: E702
+        blocks.append(A_ub), lo_.append(np.full(len(b_ub), -np.inf)), hi_.append(b_ub)
     if A_eq is not None and len(A_eq):
-        blocks.append(A_eq), lo_.append(b_eq), hi_.append(b_eq)  # noqa: E702
+        blocks.append(A_eq), lo_.append(b_eq), hi_.append(b_eq)
     if not blocks:
         x = np.linalg.solve(P, -q)
         return x, _Res(True, "unconstrained", 0, 0.0)
@@ -321,7 +321,7 @@ def landing_targets(kin: Kin, rp, rq, q0, tg0, fps, off, win, touch, lift, flat_
     rf = FEET[1]
     P0 = np.array([tg0[t][rf][0] for t in range(T)])
     R0 = np.array([tg0[t][rf][1] for t in range(T)])
-    s = lambda f: int(f) - off  # noqa: E731  padded -> source
+    s = lambda f: int(f) - off
     w0, w1, td, lo = s(win[0]), s(win[1]), s(touch), s(lift)
     # ---- orientation: blend to a flat sole (yaw of the original foot) and back
     yaw = np.unwrap(np.array([yaw_of_R(R) for R in R0]))
@@ -680,7 +680,7 @@ def main(src: Path, dst: Path, frame_offset: int = 149, spin_window: tuple[int, 
             bb += [cap_y - w_[rows] + J_[rows] @ psi, cap_y + w_[rows] - J_[rows] @ psi]
         # joint q(t) ~ q_lin(t) + S(t) (x_t - psi_t) on window frames; outside the window q is fixed
         # selection: E[t] maps x to x_t (zero rows outside the window)
-        def qrow(t, j):
+        def qrow(t, j, q_lin=q_lin, S=S, psi=psi):
             row = np.zeros(n)
             c0 = q_lin[t, j]
             if s0 <= t <= s1:
@@ -730,7 +730,6 @@ def main(src: Path, dst: Path, frame_offset: int = 149, spin_window: tuple[int, 
             pass
         lp = linprog(np.zeros(n), A_ub=A_ub, b_ub=b_ub, bounds=[(None, None)] * n, method="highs")
         if lp.status != 0:
-            cats = sorted(set(x.split(":")[0] for x in tags))
             for nm in sorted(set(tags)):
                 keep = np.array([x == nm or x == "yaw" for x in tags])
                 lp2 = linprog(np.zeros(n), A_ub=A_ub[keep], b_ub=b_ub[keep], bounds=[(None, None)] * n, method="highs")

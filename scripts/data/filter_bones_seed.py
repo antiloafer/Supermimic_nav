@@ -77,9 +77,8 @@ def feasibility_filter(npz_path: str) -> str | None:
         quat = d["body_quat_w"]  # (T, 30, 4) wxyz
         jv = d["joint_vel"]
         lin = d["body_lin_vel_w"]
-    T = pos.shape[0]
     zmin = pos[:, :, 2].min(1)
-    lf, rf, pel = names.index("left_ankle_roll_link"), names.index("right_ankle_roll_link"), names.index("pelvis")
+    _lf, _rf, pel = names.index("left_ankle_roll_link"), names.index("right_ankle_roll_link"), names.index("pelvis")
     # elevated support: zmin > 0.20 for >= 0.6 s
     if _longest_run(zmin > ELEVATED_Z) >= ELEVATED_S * FPS:
         return "elevated_support"
@@ -109,8 +108,9 @@ _FOOT_GEOMS = None
 def _foot_sole_height(npz_path: str, gate: np.ndarray) -> np.ndarray:
     """Lowest point over both feet's collision capsules, for the gated frames (returns len(gate.sum()),)."""
     global _MODEL, _FOOT_GEOMS
-    import mujoco
     import re
+
+    import mujoco
 
     if _MODEL is None:
         from supermimic.data.motion_convert import load_g1_model
@@ -193,7 +193,6 @@ def main(npz_dir: Path, scope: Literal["paper", "d16"] = "paper", workers: int =
     reasons = Counter(r for _, _, r in rows)
     kept = sum(1 for _, _, r in rows if r is None)
     name_removed = sum(1 for _, _, r in rows if r and r.startswith("name:"))
-    feas_removed = sum(1 for _, _, r in rows if r and not r.startswith("name:"))
     hours = sum(fr for _, fr, r in rows if r is None) / FPS / 3600
     print(f"raw {len(rows)} -> after name filter {len(rows) - name_removed} (paper 129,667) -> after feasibility {kept} (paper 129,514); {hours:.2f} h kept (paper 264.56)")
     print("by reason:", dict(reasons.most_common(40)))

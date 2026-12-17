@@ -20,7 +20,8 @@ import tyro
 from mjlab.rl import RslRlVecEnvWrapper
 from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
 
-from supermimic.deploy.waist_coupling import env_args as coupling_args, resolve_coupling
+from supermimic.deploy.waist_coupling import env_args as coupling_args
+from supermimic.deploy.waist_coupling import resolve_coupling
 from supermimic.deploy.waist_roll import resolve_range as resolve_waist_roll_range
 from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.mdp.motion_library import discover_npz

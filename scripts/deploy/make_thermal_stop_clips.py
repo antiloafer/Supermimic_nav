@@ -23,7 +23,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 ART = REPO / "deploy_artifacts"
 sys.path.insert(0, str(REPO / "src"))
-from supermimic.deploy.core import Clip, static_clip  # noqa: E402
+from supermimic.deploy.core import Clip, static_clip
 
 
 def load_runner(path: Path):
@@ -49,8 +49,8 @@ def main():
     clip = Clip.load(src)
     raw = dict(np.load(src))
     dt = 1.0 / float(np.asarray(raw["fps"]).reshape(-1)[0])
-    n = max(2, int(round(a.stop_s / dt)))
-    nh = int(round(a.hold_s / dt))
+    n = max(2, round(a.stop_s / dt))
+    nh = round(a.hold_s / dt)
     stand = static_clip(clip, 0)
     names = []
     for k in a.frames:
@@ -64,7 +64,8 @@ def main():
         jp = np.concatenate([clip.joint_pos[: k + 1], stop.joint_pos[1:], np.repeat(hold.joint_pos[:1], nh, 0)])
         pg = np.concatenate([clip.proj_grav[: k + 1], stop.proj_grav[1:], np.repeat(hold.proj_grav[:1], nh, 0)])
         T, extra = goal.shape[0], goal.shape[0] - (k + 1)
-        name = f"{a.clip}_thstop{dict(frame0='', current='cur', upright='up')[a.pose]}{k}"
+        pose_tag = {"frame0": "", "current": "cur", "upright": "up"}[a.pose]
+        name = f"{a.clip}_thstop{pose_tag}{k}"
         out = {key: v for key, v in raw.items()}
         out.update(name=np.array(name), goal=goal.astype(np.float32), joint_pos=jp, proj_grav=pg)
         for key in ("root_pos", "root_quat_wxyz", "root_lin_vel_w", "root_ang_vel_w", "joint_vel"):

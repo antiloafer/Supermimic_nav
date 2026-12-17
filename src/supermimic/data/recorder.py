@@ -400,14 +400,14 @@ class ReplayRecorder(RecorderTerm):
         env = self._env
         omni_kw = {}
         if self._use_vel_ctx:
-            omni_kw = dict(
-                ema_vel_err=self.prev_ema_vel_err[ids],
-                cmd_raw=self.prev_cmd_raw[ids],
-                c_cmd=self.prev_c_cmd[ids] if self.omni_walk else None,
-                ref_root_pos=self.prev_ref_root_pos[ids],
-                ref_root_quat=self.prev_ref_root_quat[ids],
-                extra_state={k: v[ids] for k, v in self.prev_extra.items()} if self.prev_extra else None,
-            )
+            omni_kw = {
+                "ema_vel_err": self.prev_ema_vel_err[ids],
+                "cmd_raw": self.prev_cmd_raw[ids],
+                "c_cmd": self.prev_c_cmd[ids] if self.omni_walk else None,
+                "ref_root_pos": self.prev_ref_root_pos[ids],
+                "ref_root_quat": self.prev_ref_root_quat[ids],
+                "extra_state": {k: v[ids] for k, v in self.prev_extra.items()} if self.prev_extra else None,
+            }
         push_mask = getattr(env, "_sm_push_step_mask", None)
         pushed = push_mask[ids] if push_mask is not None else None
         prev_c = getattr(self, "prev_contacts", None)

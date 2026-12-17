@@ -113,15 +113,17 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo layout: g1_common.py in scripts/deploy/
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # deploy-tree layout: all in one dir (searched first)
-import g1_bridge_io as gb  # noqa: E402
-import g1_common as gc  # noqa: E402
-from supermimic.deploy.core import (  # noqa: E402
+import g1_bridge_io as gb
+import g1_common as gc
+
+from supermimic.deploy.core import (
     Clip,
     DeployConfig,
     DeployCore,
@@ -156,11 +158,11 @@ _CORE = SafetyCfg()
 # --stage profiles: SafetyCfg overrides + tilt guard (rad) in INTERP/HOLD/END_HOLD. clamp_soft_limits stays at
 # the core default (False, sim2sim: clamping is out of distribution).
 STAGES = {
-    "air": dict(max_vel_frac=0.3, max_abs_action=10.0, torque_clamp_factor=0.5, max_tilt_hold=0.35),
-    "feet": dict(max_vel_frac=0.3, max_abs_action=10.0, torque_clamp_factor=0.5, max_tilt_hold=0.35),
-    "slack": dict(max_vel_frac=0.5, max_abs_action=15.0, torque_clamp_factor=1.0, max_tilt_hold=0.5),
-    "ground": dict(max_vel_frac=_CORE.max_vel_frac, max_abs_action=_CORE.max_abs_action,
-                   torque_clamp_factor=_CORE.torque_clamp_factor, max_tilt_hold=0.8),
+    "air": {"max_vel_frac": 0.3, "max_abs_action": 10.0, "torque_clamp_factor": 0.5, "max_tilt_hold": 0.35},
+    "feet": {"max_vel_frac": 0.3, "max_abs_action": 10.0, "torque_clamp_factor": 0.5, "max_tilt_hold": 0.35},
+    "slack": {"max_vel_frac": 0.5, "max_abs_action": 15.0, "torque_clamp_factor": 1.0, "max_tilt_hold": 0.5},
+    "ground": {"max_vel_frac": _CORE.max_vel_frac, "max_abs_action": _CORE.max_abs_action,
+                   "torque_clamp_factor": _CORE.torque_clamp_factor, "max_tilt_hold": 0.8},
 }
 
 
@@ -188,16 +190,15 @@ class Printer:
         self.q = queue.SimpleQueue()
         self.out = sys.__stdout__
         self.file = None
+        self.logs = ExitStack()
         self.n_fail = 0
         self.th = threading.Thread(target=self._loop, name="printer", daemon=True)
         self.th.start()
 
     def open_file(self, path: Path):
-        try:
+        with suppress(Exception):
             path.parent.mkdir(parents=True, exist_ok=True)
             self.q.put(("__open__", path))
-        except Exception:  # noqa: BLE001
-            pass
 
     def _loop(self):
         while True:
@@ -206,7 +207,7 @@ class Printer:
                 return
             if isinstance(s, tuple):
                 try:
-                    self.file = open(s[1], "a", buffering=1)
+                    self.file = self.logs.enter_context(s[1].open("a", buffering=1))
                 except Exception:  # noqa: BLE001
                     self.file = None
                 continue
@@ -216,19 +217,14 @@ class Printer:
             except Exception:  # noqa: BLE001  (EIO / EPIPE / closed stdout: keep running, keep the file log)
                 self.n_fail += 1
             if self.file is not None:
-                try:
+                with suppress(Exception):
                     self.file.write(s)
-                except Exception:  # noqa: BLE001
-                    pass
 
     def close(self, timeout=2.0):
         self.q.put(None)
         self.th.join(timeout)
-        try:
-            if self.file is not None:
-                self.file.close()
-        except Exception:  # noqa: BLE001
-            pass
+        with suppress(Exception):
+            self.logs.close()
 
 
 class LowcmdWatcher:
@@ -292,10 +288,8 @@ class LowcmdWatcher:
         return self.count - n0
 
     def close(self):
-        try:
+        with suppress(Exception):
             self.p.kill()
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def watcher_child(domain: int, iface: str):
@@ -312,7 +306,7 @@ def watcher_child(domain: int, iface: str):
     sub = ChannelSubscriber("rt/lowcmd", LowCmd_)
     sub.Init(h, 0)
     out = sys.stdout
-    try:
+    with suppress(Exception):
         out.write("ready\n")
         out.flush()
         while True:
@@ -321,8 +315,6 @@ def watcher_child(domain: int, iface: str):
                 break
             out.write(f"{cnt[0]} {time.monotonic():.6f}\n")
             out.flush()
-    except Exception:  # noqa: BLE001  (parent gone: broken pipe)
-        pass
     os._exit(0)
 
 
@@ -521,10 +513,8 @@ class Runner:
             with self.cmd_lock:
                 self.cmd = (None, np.zeros(N), np.full(N, DAMP_KD))
         if self.cmd_started:
-            try:
+            with suppress(Exception):
                 self.send()
-            except Exception:  # noqa: BLE001
-                pass
         self.event("DAMP", f"{old} -> DAMP: {reason}")
 
     def set_cmd(self, q, kp, kd, expect_state: str):
@@ -724,10 +714,8 @@ class Runner:
             except Exception as e:  # noqa: BLE001
                 self.n_cmd_exc += 1
                 self.event("ERROR", f"command thread exception {e!r}: {traceback.format_exc(limit=3)}")
-                try:
+                with suppress(Exception):
                     self.damp(f"command thread exception {e!r}")
-                except Exception:  # noqa: BLE001
-                    pass
             rem = dl - time.monotonic()
             if rem > 0:
                 time.sleep(rem)
@@ -1033,8 +1021,8 @@ class Runner:
                         # same gain/target blend as the legacy END_HOLD; STANDBY_POST: then INTERP to the next clip's f0;
                         # STANDBY_PRE: target = this clip's f0, then HOLD of the same clip (clip_idx unchanged)
                         pre = state == "STANDBY_PRE"
-                        self.end = dict(q0=(self.last_cmd_q if self.last_cmd_q is not None else st.q).copy(),
-                                        f_end=(f0 if pre else self.fends[self.clip_idx]), then_interp=not pre, then_hold=pre)
+                        self.end = {"q0": (self.last_cmd_q if self.last_cmd_q is not None else st.q).copy(),
+                                        "f_end": (f0 if pre else self.fends[self.clip_idx]), "then_interp": not pre, "then_hold": pre}
                         self.set_state("END_HOLD", f"L2+up x2 from {state}: {a.end_blend_s} s blend to stand gains, then "
                                        + (f"HOLD of {clip.name} (same clip)" if pre else f"INTERP to f0 of {self.clips[self.clip_idx + 1].name}"))
                         self.event("WARN", "stand gains from now on: the robot CANNOT balance by itself -> the HOIST MUST CARRY IT")
@@ -1181,7 +1169,7 @@ class Runner:
                         why = (f"thermal stop done ({c.joint_names[th['motor']]} {th['temp']:.0f} C at frame {th['frame']}); "
                                "NO next clip: re-hoist (gantry over the robot, take up slack only), then L2+B")
                         if a.end_hold_legacy:
-                            self.end = dict(q0=q_t.copy(), f_end=f0, then_interp=False)
+                            self.end = {"q0": q_t.copy(), "f_end": f0, "then_interp": False}
                             self.set_state("END_HOLD", why + " (--end-hold-legacy: stand gains, the HOIST MUST CARRY)")
                             if not a.sim_no_band_end_hold:
                                 self.sim_band_on("END_HOLD after the thermal stop")
@@ -1190,7 +1178,7 @@ class Runner:
                             self.set_state("STANDBY_POST", f"policy keeps standing in the thermal-stop pose ({a.thermal_stop_pose}); " + why)
                     elif state == "POLICY" and r.done:
                         if a.end_hold_legacy:
-                            self.end = dict(q0=q_t.copy(), f_end=self.fends[self.clip_idx], then_interp=False)
+                            self.end = {"q0": q_t.copy(), "f_end": self.fends[self.clip_idx], "then_interp": False}
                             self.set_state("END_HOLD", f"clip {clip.name} done at frame {r.frame}; blending gains over {a.end_blend_s} s "
                                                        "(--end-hold-legacy)")
                             if not a.sim_no_band_end_hold:
@@ -1288,7 +1276,7 @@ class Runner:
                                f"{a.thermal_stop_temp + self.temp_hr[motor, sensor]:.0f}: ramping cmd_vel -> 0 over {a.stop_ramp_s} s")
             return
         frame = min(core.frame, core.clip.num_frames - 1)
-        n = max(2, int(round(a.thermal_stop_s / self.cfg.control_dt)))
+        n = max(2, round(a.thermal_stop_s / self.cfg.control_dt))
         target = self.static_pre[self.clip_idx] if a.thermal_stop_pose == "frame0" else static_clip(core.clip, frame)
         if a.thermal_stop_pose == "upright":
             target.goal[:, WAIST_IDX] = self.static_pre[self.clip_idx].goal[0, WAIST_IDX]
@@ -1412,14 +1400,14 @@ class Runner:
             s["leg_over_t"] = None
         dyaw_deg = float(np.degrees(s["dyaw"]))
         conds = {
-            "yaw": (abs(dyaw_deg) > a.warn_yaw_deg, f"yaw changed {dyaw_deg:+.0f} deg since entering {state} (> {a.warn_yaw_deg:.0f}): "
-                    "the motion runs relative to the current heading -> re-aim the gantry or re-hoist"),
+            "yaw": (abs(dyaw_deg) > a.warn_yaw_deg, (f"yaw changed {dyaw_deg:+.0f} deg since entering {state} (> {a.warn_yaw_deg:.0f}): "
+                    "the motion runs relative to the current heading -> re-aim the gantry or re-hoist")),
             "leg": (s["leg_over_t"] is not None and t - s["leg_over_t"] > a.warn_leg_dq_s,
-                    f"leg |dq| > {a.warn_leg_dq} rad/s for > {a.warn_leg_dq_s} s (stepping?) -> re-hoist (gantry over the robot, take up "
-                    "slack only), then L2+B"),
+                    (f"leg |dq| > {a.warn_leg_dq} rad/s for > {a.warn_leg_dq_s} s (stepping?) -> re-hoist (gantry over the robot, take up "
+                    "slack only), then L2+B")),
             "temp": (tmax > a.warn_temp, f"max motor temperature {tmax:.0f} C > --warn-temp {a.warn_temp} (DAMP at {a.max_temp})"),
-            "long": (t_in > a.standby_warn_s, f"{state} for {t_in:.0f} s > {a.standby_warn_s:.0f} s (documented standby cap: long "
-                     "unsupported standby is unmeasured on the robot) -> start the motion or re-hoist"),
+            "long": (t_in > a.standby_warn_s, (f"{state} for {t_in:.0f} s > {a.standby_warn_s:.0f} s (documented standby cap: long "
+                     "unsupported standby is unmeasured on the robot) -> start the motion or re-hoist")),
         }
         warn_now = []
         for k, (on, msg) in conds.items():
@@ -1616,7 +1604,7 @@ def summarize(path):
     meta = json.loads(str(z["meta"]))
     t, st = z["t"], z["state"]
     names = meta.get("states", STATES)
-    SID = {n: i for i, n in enumerate(names)}  # noqa: N806  (state ids as written by the run that made the log)
+    SID = {n: i for i, n in enumerate(names)}
     print("[summary] events:")
     for e in meta["events"]:
         print(f"    {e['t']:8.3f}  {e['kind']:<8} {e['msg']}")

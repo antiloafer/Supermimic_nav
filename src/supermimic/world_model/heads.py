@@ -190,7 +190,7 @@ def _omni_reward_fallback(
     # Yaw-reanchored body linear/angular velocities and anisotropic body position tracking.
     delta_ori = yaw_quat(quat_mul(ra_quat, quat_inv(ma_quat)))
     delta_ori_b = delta_ori[..., None, :].expand_as(ref.body_quat_w)
-    rel_pos, rel_quat = reanchor_reference(ref.body_pos_w, ref.body_quat_w, ma_pos, ma_quat, ra_pos, ra_quat)
+    rel_pos, _rel_quat = reanchor_reference(ref.body_pos_w, ref.body_quat_w, ma_pos, ma_quat, ra_pos, ra_quat)
     ref_lin_re = quat_apply(delta_ori_b, ref.body_lin_vel_w)
     ref_ang_re = quat_apply(delta_ori_b, ref.body_ang_vel_w)
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 from supermimic.world_model.dynamics import MLP
 from supermimic.world_model.heads import OBS_TERMS
@@ -461,7 +461,7 @@ def warmstart_omni_from_mimic_ckpt(
     if isinstance(ckpt_state, (str, Path)):
         ckpt_state = torch.load(ckpt_state, map_location=dev, weights_only=False)
 
-    p_sd: dict[str, torch.Tensor] = ckpt_state["policy"] if "policy" in ckpt_state else ckpt_state
+    p_sd: dict[str, torch.Tensor] = ckpt_state.get("policy", ckpt_state)
     wm_sd: dict[str, torch.Tensor] | None = ckpt_state.get("wm") if isinstance(ckpt_state, dict) else None
 
     # 1. MotionEncoder: exact 1:1 copy (680 -> 2048 -> 1024 -> 512 -> 256 -> 32).

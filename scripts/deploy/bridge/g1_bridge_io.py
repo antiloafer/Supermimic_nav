@@ -18,11 +18,11 @@ import socket
 import struct
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 
-import numpy as np
-
 import g1_common as gc
+import numpy as np
 
 NM = 35
 RING = 256
@@ -207,8 +207,8 @@ class Bridge:
         env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "CYCLONEDDS_URI")}  # SDK libs via rpath
         self.log_path = log_path
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log = open(log_path, "ab")
-        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=self.log, stderr=self.log, env=env, start_new_session=True)
+        with log_path.open("ab") as log:
+            self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=log, env=env, start_new_session=True)
         self.args = args
         self.shm = None
         t_end = time.monotonic() + start_timeout
@@ -336,17 +336,11 @@ class Bridge:
             self.p.wait(timeout)
         except subprocess.TimeoutExpired:
             self.kill()
-        try:
-            self.log.close()
-        except Exception:  # noqa: BLE001
-            pass
 
     def kill(self):
-        try:
+        with suppress(Exception):
             self.p.kill()
             self.p.wait(1.0)
-        except Exception:  # noqa: BLE001
-            pass
         for f in (self.sock_path, "/dev/shm" + self.shm_name):
             try:
                 os.unlink(f)

@@ -5783,7 +5783,6 @@ def _footstep_run_trial(job: dict) -> dict:
                             psil_c: float,
                             pr_c: np.ndarray,
                             psir_c: float,
-                            s_cursor_c: float = actual_path_s,
                             _se2_path: SE2Path | None = se2_path,
                         ) -> None:
                             if _se2_path is not None and bool(est_c.stance_switched):
@@ -5798,7 +5797,7 @@ def _footstep_run_trial(job: dict) -> dict:
                                 )
                                 src.set_path(
                                     aligned,
-                                    s_cursor=float(s_cursor_c),
+                                    s_cursor=None,
                                     reset_state=False,
                                     is_terminal=True,
                                 )
@@ -5879,7 +5878,7 @@ def _footstep_run_trial(job: dict) -> dict:
 
                                         trial_planner.set_teacher_perception(
                                             grid_builder.get_local_grid(),
-                                            DualESDF(*grid_builder.get_static_dual_esdf_m()),
+                                            DualESDF(*grid_builder.get_static_dual_esdf_m(), margin=0.01),
                                         )
                                 if sensor_sim.last_ray_ms:
                                     ego_raycast_ms_samples.append(sensor_sim.last_ray_ms)

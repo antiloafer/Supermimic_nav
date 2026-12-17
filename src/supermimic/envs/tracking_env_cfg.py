@@ -203,17 +203,17 @@ def _build_footstep_command_cfg(
     locked_ids: tuple[int, ...],
 ) -> FootstepWalkCommandCfg:
     """Build ``FootstepWalkCommandCfg`` for discrete 17-D ``footstep_walk`` mode."""
-    base_kwargs = dict(
-        entity_name="robot",
-        anchor_body_name=ANCHOR_BODY,
-        root_body_name=ROOT_BODY,
-        body_names=TRACKED_BODIES,
-        pose_range=pose_range if a.reset_noise else {},
-        velocity_range=vel_range if a.reset_noise else {},
-        joint_position_range=(-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
-        stand_pelvis_z=float(a.stand_pelvis_z),
-        locked_joint_ids=locked_ids,
-    )
+    base_kwargs = {
+        "entity_name": "robot",
+        "anchor_body_name": ANCHOR_BODY,
+        "root_body_name": ROOT_BODY,
+        "body_names": TRACKED_BODIES,
+        "pose_range": pose_range if a.reset_noise else {},
+        "velocity_range": vel_range if a.reset_noise else {},
+        "joint_position_range": (-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
+        "stand_pelvis_z": float(a.stand_pelvis_z),
+        "locked_joint_ids": locked_ids,
+    }
     if a.rough_flat:
         base_kwargs["reset_z_offset"] = compute_roughness_reset_z_clearance(
             a.max_roughness_m, base_offset_m=FootstepWalkCommandCfg.reset_z_offset
@@ -236,17 +236,17 @@ def _build_free_command_cfg(
     locked_ids: tuple[int, ...],
 ) -> FreeVelocityCommandCfg:
     """Build ``FreeVelocityCommandCfg`` for Omni-Walk V2 (no motion library / synthesizer)."""
-    base_kwargs = dict(
-        entity_name="robot",
-        anchor_body_name=ANCHOR_BODY,
-        root_body_name=ROOT_BODY,
-        body_names=TRACKED_BODIES,
-        pose_range=pose_range if a.reset_noise else {},
-        velocity_range=vel_range if a.reset_noise else {},
-        joint_position_range=(-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
-        stand_pelvis_z=float(a.stand_pelvis_z),
-        locked_joint_ids=locked_ids,
-    )
+    base_kwargs = {
+        "entity_name": "robot",
+        "anchor_body_name": ANCHOR_BODY,
+        "root_body_name": ROOT_BODY,
+        "body_names": TRACKED_BODIES,
+        "pose_range": pose_range if a.reset_noise else {},
+        "velocity_range": vel_range if a.reset_noise else {},
+        "joint_position_range": (-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
+        "stand_pelvis_z": float(a.stand_pelvis_z),
+        "locked_joint_ids": locked_ids,
+    }
     valid_names = {f.name for f in dataclasses.fields(FreeVelocityCommandCfg)}
     for k, v in a.extra_command_kwargs.items():
         if k in valid_names:
@@ -439,7 +439,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
         from supermimic.envs.lock_waist import LOCKED_JOINT_IDS, NUM_JOINTS
 
         assert a.lock_waist_refs in ("feasible", "original"), a.lock_waist_refs
-        jnoise = lambda h: noise(  # noqa: E731
+        jnoise = lambda h: noise(
             tuple(0.0 if i in LOCKED_JOINT_IDS else -h for i in range(NUM_JOINTS)),
             tuple(0.0 if i in LOCKED_JOINT_IDS else h for i in range(NUM_JOINTS)),
         )

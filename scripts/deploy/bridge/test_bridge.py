@@ -15,15 +15,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # repo layout: g1_common.py in scripts/deploy/
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # deploy-tree layout: all in one dir (searched first)
-import g1_bridge_io as gb  # noqa: E402
-import g1_common as gc  # noqa: E402
+import g1_bridge_io as gb
+import g1_common as gc
 
 DOM, IF = 2, "lo"
 gc.init_dds(DOM, IF)
-from unitree_sdk2py.core.channel import ChannelPublisher, ChannelSubscriber  # noqa: E402
-from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_  # noqa: E402
-from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_  # noqa: E402
-from unitree_sdk2py.utils.crc import CRC  # noqa: E402
+from unitree_sdk2py.core.channel import ChannelPublisher, ChannelSubscriber
+from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowState_
+from unitree_sdk2py.idl.unitree_hg.msg.dds_ import LowCmd_, LowState_
+from unitree_sdk2py.utils.crc import CRC
 
 crc = CRC()
 fails = []
@@ -208,5 +208,5 @@ with rx_lock:
     n2 = len(rx)
 check("QUIT stops stream", n1 == n2 and B.p.poll() == 0, f"rc {B.p.poll()}")
 state["stop"] = True
-print(open(log).read())
+print(log.read_text())
 print("ALL PASS" if not fails else f"FAILED: {fails}")

@@ -84,8 +84,8 @@ def main(combo_json: str, out_dir: str = "videos/source", src: str = SRC) -> Non
     # per output frame: source frame index
     plan = []
     clip_segs = [g for g in segs if g["kind"] == "clip" and g["name"] in START]
-    first, last = clip_segs[0], clip_segs[-1]
-    src_of = lambda g, k: START[g["name"]] + int(round((k - g["start"]) / fps * SRC_FPS))
+    first, _last = clip_segs[0], clip_segs[-1]
+    src_of = lambda g, k: START[g["name"]] + round((k - g["start"]) / fps * SRC_FPS)
     end_src = lambda g: src_of(g, g["end"] - 1)
     for i, g in enumerate(segs):
         for k in range(g["start"], g["end"]):
@@ -103,11 +103,11 @@ def main(combo_json: str, out_dir: str = "videos/source", src: str = SRC) -> Non
 
     # audio: source audio under clip segments, silence elsewhere (5 ms fades at the edges against clicks)
     a_src, nfade = source_audio(src), int(0.005 * SR)
-    audio = np.zeros((int(round(meta["frames"] / fps * SR)), 2), np.float32)
+    audio = np.zeros((round(meta["frames"] / fps * SR), 2), np.float32)
     ramp = np.linspace(0, 1, nfade, dtype=np.float32)[:, None]
     for g in clip_segs:
-        a0, i0 = int(round(START[g["name"]] / SRC_FPS * SR)), int(round(g["start"] / fps * SR))
-        n = min(int(round((g["end"] - g["start"]) / fps * SR)), len(audio) - i0, len(a_src) - a0)
+        a0, i0 = round(START[g["name"]] / SRC_FPS * SR), round(g["start"] / fps * SR)
+        n = min(round((g["end"] - g["start"]) / fps * SR), len(audio) - i0, len(a_src) - a0)
         seg = a_src[a0:a0 + n].copy()
         seg[:nfade] *= ramp
         seg[-nfade:] *= ramp[::-1]

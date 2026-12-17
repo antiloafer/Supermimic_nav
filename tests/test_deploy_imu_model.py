@@ -8,7 +8,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from supermimic.deploy.imu_model import ENV_VAR, GYRO_LIMIT, ImuModel, angle_deg, gravity_b, imu_model_from_env, quat_exp, quat_mul
+from supermimic.deploy.imu_model import (
+    ENV_VAR,
+    GYRO_LIMIT,
+    ImuModel,
+    angle_deg,
+    gravity_b,
+    imu_model_from_env,
+    quat_exp,
+    quat_mul,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -19,7 +28,7 @@ def _rx(a):  # world-from-body quaternion of a roll a
 
 def _true_after(q0, w, t, dt):
     q = q0.copy()
-    for _ in range(int(round(t / dt))):
+    for _ in range(round(t / dt)):
         q = quat_mul(q, quat_exp(w, dt))
     return q / np.linalg.norm(q)
 

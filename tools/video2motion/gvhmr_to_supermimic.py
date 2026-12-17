@@ -21,11 +21,10 @@ import argparse
 import os
 import pickle
 
+import g1_model
 import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation as R
-
-import g1_model
 
 parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
 parser.add_argument("--gvhmr_pred", required=True, help="GVHMR output hmr4d_results.pt")
@@ -64,8 +63,8 @@ parser.add_argument("--smooth_sigma", type=float, default=0.0, help=">0: Gaussia
 args = parser.parse_args()
 
 # GMR is imported after argparse so that --help works without it
-from general_motion_retargeting import GeneralMotionRetargeting as GMR  # noqa: E402
-from general_motion_retargeting.utils.smpl import get_gvhmr_data_offline_fast, load_gvhmr_pred_file  # noqa: E402
+from general_motion_retargeting import GeneralMotionRetargeting as GMR
+from general_motion_retargeting.utils.smpl import get_gvhmr_data_offline_fast, load_gvhmr_pred_file
 
 body_models = args.body_models or os.environ.get("SMPLX_BODY_MODELS")
 if body_models is None:

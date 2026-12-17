@@ -72,19 +72,29 @@ from supermimic.imagination.policy_trainer import PolicyTrainer, PolicyTrainerCf
 from supermimic.imagination.rollout import apply_footstep_push_update, imagine
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import heading_yaw, quat_from_rotvec, quat_mul, quat_normalize
-from supermimic.policy.amp import AMP_FEAT_DIM, AMPCfg, AMPDiscriminator, AMPExpertBuffer, AMPTrainer
+from supermimic.policy.amp import (
+    AMP_FEAT_DIM,
+    AMPCfg,
+    AMPDiscriminator,
+    AMPExpertBuffer,
+    AMPTrainer,
+)
 from supermimic.policy.nets import (
     Critic,
     CriticCfg,
     FootstepWalkPolicy,
     FreeWalkPolicy,
-    Policy,
     PolicyCfg,
     warmstart_footstep_from_free_walk_ckpt,
     warmstart_wm_from_mimic_ckpt,
 )
 from supermimic.training.schedule import FootstepCurriculumCfg, footstep_walk_curriculum_at
-from supermimic.world_model.heads import AnalyticHeads, ReferenceFrame, analytic_observation, flatten_history_term_major
+from supermimic.world_model.heads import (
+    AnalyticHeads,
+    ReferenceFrame,
+    analytic_observation,
+    flatten_history_term_major,
+)
 from supermimic.world_model.state_spec import StateSpecCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg, WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel, WorldModelCfg
@@ -278,7 +288,7 @@ def test_sampler_no_crossover_mid_swing_freeze_and_ds_transitions(cpu_fk_and_hea
     torch.manual_seed(42)
     n = 4096
     sw_l = torch.arange(n) < (n // 2)
-    dx, dy, dz, dpsi = sample_relative_footstep(sw_l, step_scale=1.0)
+    _dx, dy, dz, dpsi = sample_relative_footstep(sw_l, step_scale=1.0)
     assert (dy[: n // 2] >= MIN_LATERAL_CLEARANCE - 1e-6).all(), "Left swing crossed over Right stance!"
     assert (dy[n // 2 :] <= -MIN_LATERAL_CLEARANCE + 1e-6).all(), "Right swing crossed over Left stance!"
     assert torch.allclose(dz, torch.zeros_like(dz))
@@ -308,7 +318,7 @@ def test_sampler_no_crossover_mid_swing_freeze_and_ds_transitions(cpu_fk_and_hea
     # At phi <= 0.65, re-targeting changes u_1 while respecting ||u1_new - p_swing||_xy <= v_max*(1-phi)*T_1
     phi_lo = torch.full((m,), 0.40)
     p_sw_curr = p1_w.clone()
-    p1_ret, psi1_ret, _, _ = maybe_retarget_mid_swing(
+    p1_ret, _psi1_ret, _, _ = maybe_retarget_mid_swing(
         mode, phi_lo, t1_dur, p0_w, psi0_w, p1_w, psi1_w, p2_w, psi2_w, sf2,
         p_swing_curr_w=p_sw_curr, retarget_mask=torch.ones(m, dtype=torch.bool), step_scale=1.0,
     )
@@ -359,7 +369,7 @@ def test_sampler_no_crossover_mid_swing_freeze_and_ds_transitions(cpu_fk_and_hea
 
 
 def test_footstep_walk_rewards_and_charbonnier_gradients(cpu_fk_and_heads):
-    fk, q0, _, rcfg, heads = cpu_fk_and_heads
+    fk, q0, _, _rcfg, heads = cpu_fk_and_heads
     assert len(FOOTSTEP_WALK_REWARD_NAMES) == 23
 
     # Build grounded state and perturb by 5 mm in XY on swing foot to verify non-vanishing Charbonnier gradient!
@@ -516,7 +526,7 @@ def test_footstep_policy_warmstart_and_cpu_imagination_trainer_e2e(tmp_path: Pat
     assert policy.decoder.mlp.net[0].in_features == 17 + 16 + 1395  # 1428
     ckpt_file = tmp_path / "footstep_ckpt.pt"
     torch.save({"iteration": 5, "policy": policy.state_dict(), "config": dataclasses.asdict(tcfg)}, ckpt_file)
-    loaded_pol, loaded_cfg = load_policy_from_checkpoint(ckpt_file, device="cpu")
+    loaded_pol, _loaded_cfg = load_policy_from_checkpoint(ckpt_file, device="cpu")
     assert loaded_pol.cfg.footstep_walk is True and loaded_pol.cfg.goal_dim == 17
     obs_rnd = torch.randn(4, 1395)
     goal_rnd = torch.randn(4, 17)
@@ -1178,6 +1188,7 @@ def _make_fake_footstep_env(
     from types import SimpleNamespace
 
     import mujoco
+
     from supermimic.data.motion_convert import G1_JOINT_NAMES
 
     model = load_g1_model()
@@ -1263,6 +1274,7 @@ def _mj_forward_sole_poses_local(
 ):
     """Ground-truth ``mujoco.mj_forward`` local ankle & sole poses for the written reset states."""
     import mujoco
+
     from supermimic.envs.footstep_sampler import sole_center_and_heading_from_ankle
 
     mj_data = mujoco.MjData(model)
@@ -1393,8 +1405,8 @@ def test_resample_command_fk_ignores_stale_sim_bodies_and_handles_variants(cpu_f
     snap_plan = {k: v.clone() for k, v in cmd.plan.items()}
     snap_metrics = {k: v.clone() for k, v in cmd.metrics.items()}
     cmd._resample_command(torch.empty(0, dtype=torch.long))
-    for k in snap_plan:
-        assert torch.equal(cmd.plan[k], snap_plan[k])
+    for k, expected in snap_plan.items():
+        assert torch.equal(cmd.plan[k], expected)
 
     sub_ids = torch.tensor([1, 4], dtype=torch.long)
     keep_ids = torch.tensor([0, 2, 3, 5], dtype=torch.long)
@@ -1495,22 +1507,22 @@ def test_touchdown_reanchoring_se2_invariance_and_open_loop_preservation():
     dpsi2 = torch.tensor([-0.19, 0.25, 0.0, 0.0, 0.0], dtype=torch.float32)
     p2_w, psi2_w = apply_world_rel_step(p1_w, psi1_w, dx2, dy2, torch.zeros(5), dpsi2)
 
-    plan = dict(
-        mode=mode,
-        p0_w=p0_w,
-        psi0_w=psi0_w,
-        p1_w=p1_w,
-        psi1_w=psi1_w,
-        p2_w=p2_w,
-        psi2_w=psi2_w,
-        phi=torch.tensor([0.96, 0.96, 0.96, 0.96, 1.0], dtype=torch.float32),
-        t1_dur=torch.full((5,), 0.40, dtype=torch.float32),
-        t2_dur=torch.full((5,), 0.44, dtype=torch.float32),
-        stop_flag_1=torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
-        stop_flag_2=torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
-        ds_hold_rem=torch.tensor([0.0, 0.0, 0.0, 0.0, 0.01], dtype=torch.float32),
-        retarget_done=torch.zeros(5, dtype=torch.bool),
-    )
+    plan = {
+        "mode": mode,
+        "p0_w": p0_w,
+        "psi0_w": psi0_w,
+        "p1_w": p1_w,
+        "psi1_w": psi1_w,
+        "p2_w": p2_w,
+        "psi2_w": psi2_w,
+        "phi": torch.tensor([0.96, 0.96, 0.96, 0.96, 1.0], dtype=torch.float32),
+        "t1_dur": torch.full((5,), 0.40, dtype=torch.float32),
+        "t2_dur": torch.full((5,), 0.44, dtype=torch.float32),
+        "stop_flag_1": torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+        "stop_flag_2": torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0], dtype=torch.float32),
+        "ds_hold_rem": torch.tensor([0.0, 0.0, 0.0, 0.0, 0.01], dtype=torch.float32),
+        "retarget_done": torch.zeros(5, dtype=torch.bool),
+    }
 
     # Large live slip & non-floor live sole z (should NOT leak into plan z!)
     p_l_live = torch.tensor(
@@ -1649,22 +1661,22 @@ def test_touchdown_reanchoring_se2_invariance_and_open_loop_preservation():
     psi0_init = torch.zeros(1)
     p1_init, psi1_init = apply_world_rel_step(p0_init, psi0_init, torch.tensor([0.20]), torch.tensor([0.24]), torch.zeros(1), torch.zeros(1))
     p2_init, psi2_init = apply_world_rel_step(p1_init, psi1_init, torch.tensor([0.20]), torch.tensor([-0.24]), torch.zeros(1), torch.zeros(1))
-    base = dict(
-        mode=torch.tensor([MODE_LEFT_SWING]),
-        p0_w=p0_init,
-        psi0_w=psi0_init,
-        p1_w=p1_init,
-        psi1_w=psi1_init,
-        p2_w=p2_init,
-        psi2_w=psi2_init,
-        phi=torch.tensor([0.0]),
-        t1_dur=torch.tensor([0.30]),
-        t2_dur=torch.tensor([0.30]),
-        stop_flag_1=torch.tensor([0.0]),
-        stop_flag_2=torch.tensor([0.0]),
-        ds_hold_rem=torch.tensor([0.0]),
-        retarget_done=torch.tensor([False]),
-    )
+    base = {
+        "mode": torch.tensor([MODE_LEFT_SWING]),
+        "p0_w": p0_init,
+        "psi0_w": psi0_init,
+        "p1_w": p1_init,
+        "psi1_w": psi1_init,
+        "p2_w": p2_init,
+        "psi2_w": psi2_init,
+        "phi": torch.tensor([0.0]),
+        "t1_dur": torch.tensor([0.30]),
+        "t2_dur": torch.tensor([0.30]),
+        "stop_flag_1": torch.tensor([0.0]),
+        "stop_flag_2": torch.tensor([0.0]),
+        "ds_hold_rem": torch.tensor([0.0]),
+        "retarget_done": torch.tensor([False]),
+    }
     pl_cl = {k: v.clone() for k, v in base.items()}
     pl_ol = {k: v.clone() for k, v in base.items()}
     slip_xy = torch.tensor([[0.04, -0.02, 0.0]])
@@ -1726,22 +1738,22 @@ def test_stop_flag_1_executes_closing_step_before_ds_stop_and_legacy_compat(cpu_
     p2_close, psi2_close = apply_world_rel_step(
         p1, psi1, torch.tensor([0.04, -0.03]), torch.tensor([-0.24, 0.24]), torch.zeros(2), torch.tensor([0.03, -0.02])
     )
-    plan = dict(
-        mode=mode0.clone(),
-        p0_w=p0.clone(),
-        psi0_w=psi0.clone(),
-        p1_w=p1.clone(),
-        psi1_w=psi1.clone(),
-        p2_w=p2_close.clone(),
-        psi2_w=psi2_close.clone(),
-        phi=torch.zeros(2),
-        t1_dur=torch.full((2,), 0.30),  # 15 ticks at dt=0.02
-        t2_dur=torch.full((2,), 0.36),  # 18 ticks at dt=0.02
-        stop_flag_1=torch.zeros(2),
-        stop_flag_2=torch.ones(2),
-        ds_hold_rem=torch.zeros(2),
-        retarget_done=torch.zeros(2, dtype=torch.bool),
-    )
+    plan = {
+        "mode": mode0.clone(),
+        "p0_w": p0.clone(),
+        "psi0_w": psi0.clone(),
+        "p1_w": p1.clone(),
+        "psi1_w": psi1.clone(),
+        "p2_w": p2_close.clone(),
+        "psi2_w": psi2_close.clone(),
+        "phi": torch.zeros(2),
+        "t1_dur": torch.full((2,), 0.30),  # 15 ticks at dt=0.02
+        "t2_dur": torch.full((2,), 0.36),  # 18 ticks at dt=0.02
+        "stop_flag_1": torch.zeros(2),
+        "stop_flag_2": torch.ones(2),
+        "ds_hold_rem": torch.zeros(2),
+        "retarget_done": torch.zeros(2, dtype=torch.bool),
+    }
 
     # Ticks 1..14: still executing Step 1
     for _ in range(14):
@@ -1860,21 +1872,21 @@ def test_stop_flag_1_executes_closing_step_before_ds_stop_and_legacy_compat(cpu_
     torch.testing.assert_close(psi2_r, r_psi0, atol=1e-6, rtol=0)
 
     # Backward compatibility: legacy dict omitting stop_flag_1 works in _advance_plan_one_tick & rollout_footstep_horizon
-    legacy = dict(
-        mode=torch.tensor([MODE_LEFT_SWING, MODE_DS_STOP], dtype=torch.long),
-        p0_w=p0.clone(),
-        psi0_w=psi0.clone(),
-        p1_w=p1.clone(),
-        psi1_w=psi1.clone(),
-        p2_w=p2_close.clone(),
-        psi2_w=psi2_close.clone(),
-        phi=torch.tensor([0.98, 1.0]),
-        t1_dur=torch.full((2,), 0.30),
-        t2_dur=torch.full((2,), 0.30),
-        stop_flag_2=torch.ones(2),
-        ds_hold_rem=torch.tensor([0.0, 0.50]),
-        retarget_done=torch.zeros(2, dtype=torch.bool),
-    )
+    legacy = {
+        "mode": torch.tensor([MODE_LEFT_SWING, MODE_DS_STOP], dtype=torch.long),
+        "p0_w": p0.clone(),
+        "psi0_w": psi0.clone(),
+        "p1_w": p1.clone(),
+        "psi1_w": psi1.clone(),
+        "p2_w": p2_close.clone(),
+        "psi2_w": psi2_close.clone(),
+        "phi": torch.tensor([0.98, 1.0]),
+        "t1_dur": torch.full((2,), 0.30),
+        "t2_dur": torch.full((2,), 0.30),
+        "stop_flag_2": torch.ones(2),
+        "ds_hold_rem": torch.tensor([0.0, 0.50]),
+        "retarget_done": torch.zeros(2, dtype=torch.bool),
+    }
     assert "stop_flag_1" not in legacy
     leg_nxt = _advance_plan_one_tick(legacy, 0.02, step_scale=1.0, stop_trans_prob=0.0)
     assert "stop_flag_1" in leg_nxt
@@ -2216,10 +2228,10 @@ def test_compute_dt_zero_and_per_env_tensor_dt_handling(cpu_fk_and_heads, monkey
         assert cmd.metrics["error_foot_xy"][0].item() == pytest.approx(0.0, abs=1e-6)
         assert cmd.metrics["error_foot_xy"][1].item() == pytest.approx(0.06, abs=1e-6)
         assert cmd.metrics["error_foot_xy"][3].item() == pytest.approx(0.06, abs=1e-6)
-        for k in snap_plan:
-            assert torch.equal(cmd.plan[k], snap_plan[k]), f"plan[{k}] mutated for dt={dt_zero}, env_ids={eids}"
-        for k in snap_td:
-            assert torch.equal(cmd.metrics[k], snap_td[k]), f"metrics[{k}] mutated for dt={dt_zero}, env_ids={eids}"
+        for k, expected in snap_plan.items():
+            assert torch.equal(cmd.plan[k], expected), f"plan[{k}] mutated for dt={dt_zero}, env_ids={eids}"
+        for k, expected in snap_td.items():
+            assert torch.equal(cmd.metrics[k], expected), f"metrics[{k}] mutated for dt={dt_zero}, env_ids={eids}"
 
     # 3. Mixed 1-D command_dt tensor (auto-reset path) combined with reset_buf & zero Tensor.item() syncs:
     #    env 0: dt=0.0 (phi=1.0 -> MUST stay unchanged, no TD latch)
@@ -2714,11 +2726,11 @@ def test_m1_foot_ground_contact_tracker_sync_free_and_cfg_wiring(cpu_fk_and_head
     # make_env_cfg wires native ContactSensor + tracker for footstep/omni/free/rough even when DR is off,
     # while leaving legacy tracking untouched.
     for kw in (
-        dict(footstep_walk=True, domain_randomization=False),
-        dict(footstep_walk=True, domain_randomization=True),
-        dict(free_walk=True, domain_randomization=False),
-        dict(omni_walk=True, domain_randomization=False),
-        dict(rough_flat=True, domain_randomization=False),
+        {"footstep_walk": True, "domain_randomization": False},
+        {"footstep_walk": True, "domain_randomization": True},
+        {"free_walk": True, "domain_randomization": False},
+        {"omni_walk": True, "domain_randomization": False},
+        {"rough_flat": True, "domain_randomization": False},
     ):
         ecfg = make_env_cfg(SuperMimicEnvCfgArgs(**kw))
         snames = [s.name for s in ecfg.scene.sensors]
@@ -2842,22 +2854,22 @@ def test_m6_replan_on_push_enforces_freeze_phi_lock_and_dt_guard():
     psi2 = torch.zeros(n)
     p_l = torch.where((mode == MODE_LEFT_SWING).unsqueeze(-1), p1.clone(), p0.clone())
     p_r = torch.where((mode == MODE_LEFT_SWING).unsqueeze(-1), p0.clone(), p1.clone())
-    plan = dict(
-        mode=mode,
-        p0_w=p0,
-        psi0_w=psi0,
-        p1_w=p1,
-        psi1_w=psi1,
-        p2_w=p2,
-        psi2_w=psi2,
-        phi=phis,
-        t1_dur=torch.full((n,), 0.50),
-        t2_dur=torch.full((n,), 0.40),
-        stop_flag_1=(mode == MODE_DS_STOP).float(),
-        stop_flag_2=(mode == MODE_DS_STOP).float(),
-        ds_hold_rem=torch.where(mode == MODE_DS_STOP, torch.full((n,), 0.5), torch.zeros(n)),
-        retarget_done=torch.zeros(n, dtype=torch.bool),
-    )
+    plan = {
+        "mode": mode,
+        "p0_w": p0,
+        "psi0_w": psi0,
+        "p1_w": p1,
+        "psi1_w": psi1,
+        "p2_w": p2,
+        "psi2_w": psi2,
+        "phi": phis,
+        "t1_dur": torch.full((n,), 0.50),
+        "t2_dur": torch.full((n,), 0.40),
+        "stop_flag_1": (mode == MODE_DS_STOP).float(),
+        "stop_flag_2": (mode == MODE_DS_STOP).float(),
+        "ds_hold_rem": torch.where(mode == MODE_DS_STOP, torch.full((n,), 0.5), torch.zeros(n)),
+        "retarget_done": torch.zeros(n, dtype=torch.bool),
+    }
     state = torch.zeros(n, 71)
     state[:, 0] = 0.05
     state[:, 36] = 0.45
@@ -2997,9 +3009,9 @@ def test_m8_footstep_push_dw_cap_and_zero_dv_disables_all_impulse():
     # footstep_push_dv_xy == 0.0 OR free_push_dv_xy <= 0.0 zeroes dw_max, disables event,
     # and matches TrainConfig.sync_footstep_push_cfg() (zero unmatched pure-angular impulses/replan).
     for zero_kw, exp_clamp in (
-        (dict(footstep_push_dv_xy=0.0), 0.0),
-        (dict(free_push_dv_xy=0.0, footstep_push_dv_xy=0.45), 0.45),
-        (dict(free_push_dv_xy=-0.1, footstep_push_dv_xy=0.45), 0.45),
+        ({"footstep_push_dv_xy": 0.0}, 0.0),
+        ({"free_push_dv_xy": 0.0, "footstep_push_dv_xy": 0.45}, 0.45),
+        ({"free_push_dv_xy": -0.1, "footstep_push_dv_xy": 0.45}, 0.45),
     ):
         ecfg_z = make_env_cfg(SuperMimicEnvCfgArgs(footstep_walk=True, free_push_enabled=True, **zero_kw))
         pz = ecfg_z.events["random_velocity_impulse"].params
@@ -3062,6 +3074,7 @@ def test_m8_footstep_push_dw_cap_and_zero_dv_disables_all_impulse():
 
 def test_m9_planner_types_single_source_reverse_fland_and_ellipsoid():
     import numpy as np
+
     from supermimic.envs import footstep_sampler as fs
     from supermimic.planner import types as pt
 
@@ -3272,7 +3285,7 @@ def test_m11_compute_e_step_priv_3pt_csoft_vel_fallback_and_lever_arm(cpu_fk_and
     e_full = compute_e_step_priv(s, st, fk, roughness_amp=0.004)
     # (a) 3-pt c_soft matches rewards.sole_points_fk amax over [heel, center, toe] and differs from center-only
     sp_l, sv_l = sole_points_fk(ap[0], ap[1], lv[0], av[0])
-    sp_r, sv_r = sole_points_fk(ap[2], ap[3], lv[1], av[1])
+    sp_r, _sv_r = sole_points_fk(ap[2], ap[3], lv[1], av[1])
     c_exp_l = torch.sigmoid((0.020 + 0.004 - sp_l[..., 2]) / 0.005).amax(dim=-1)
     c_exp_r = torch.sigmoid((0.020 + 0.004 - sp_r[..., 2]) / 0.005).amax(dim=-1)
     c_ctr_l = torch.sigmoid((0.020 + 0.004 - sp_l[:, 1, 2]) / 0.005)
@@ -3332,20 +3345,20 @@ def test_m12_footstep_walk_locked_action_l2_when_lock_waist(cpu_fk_and_heads):
     a_val[0, list(LOCKED_JOINT_IDS)] = torch.tensor([0.5, -1.0])
     a_val[1, list(LOCKED_JOINT_IDS)] = torch.tensor([0.0, 0.0])
     a = a_val.clone().requires_grad_(True)
-    common = dict(
-        robot_body_pos_w=b["pos"],
-        robot_body_quat_w=b["quat"],
-        robot_body_lin_vel_w=b["lin_vel"],
-        robot_body_ang_vel_w=b["ang_vel"],
-        anchor_index=heads.anchor_index,
-        action=a,
-        prev_action=torch.zeros(2, 29),
-        joint_pos=s[:, 7:36],
-        soft_limits=heads.soft_limits,
-        mode=torch.tensor([MODE_LEFT_SWING, MODE_LEFT_SWING]),
-        p0_w=p_r, psi0_w=psi_r, p1_w=p_l, psi1_w=psi_l,
-        phi=torch.full((2,), 0.5),
-    )
+    common = {
+        "robot_body_pos_w": b["pos"],
+        "robot_body_quat_w": b["quat"],
+        "robot_body_lin_vel_w": b["lin_vel"],
+        "robot_body_ang_vel_w": b["ang_vel"],
+        "anchor_index": heads.anchor_index,
+        "action": a,
+        "prev_action": torch.zeros(2, 29),
+        "joint_pos": s[:, 7:36],
+        "soft_limits": heads.soft_limits,
+        "mode": torch.tensor([MODE_LEFT_SWING, MODE_LEFT_SWING]),
+        "p0_w": p_r, "psi0_w": psi_r, "p1_w": p_l, "psi1_w": psi_l,
+        "phi": torch.full((2,), 0.5),
+    }
     t_ul = footstep_walk_reward_terms(cfg=rcfg_ul, **common)
     assert "locked_action_l2" not in t_ul
 

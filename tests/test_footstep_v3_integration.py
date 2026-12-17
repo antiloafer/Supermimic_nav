@@ -41,10 +41,13 @@ from supermimic.data.motion_convert import load_g1_model
 from supermimic.data.recorder import ReplayRecorder
 from supermimic.data.replay_buffer import ReplayBuffer
 from supermimic.deploy import export as deploy_export
-from supermimic.envs import SuperMimicEnvCfgArgs, make_default_footstep_walk_reward_cfg, make_env_cfg
+from supermimic.envs import (
+    SuperMimicEnvCfgArgs,
+    make_default_footstep_walk_reward_cfg,
+    make_env_cfg,
+)
 from supermimic.envs.footstep_sampler import (
     FOOTSTEP_CMD_DIM,
-    FOOTSTEP_PRIV_ERR_DIM,
     MODE_DS_STOP,
     MODE_LEFT_SWING,
     MODE_RIGHT_SWING,
@@ -287,7 +290,7 @@ def test_merged_closed_loop_imagination_reanchor_grad_isolation_and_push(g1_cpu_
     policy = FootstepWalkPolicy()
     B = 4
     s0 = _grounded_stand_states(fk, q0, B)
-    p_l0, psi_l0, p_r0, psi_r0 = fk_sole_centers_and_yaw(s0, fk)
+    _p_l0, psi_l0, p_r0, psi_r0 = fk_sole_centers_and_yaw(s0, fk)
 
     # Start right before touchdown (phi=0.98) so step 0 lands and triggers live closed-loop reanchoring!
     p1_far = p_r0 + torch.tensor([[0.30, 0.24, 0.0]]).expand(B, 3)  # intentionally far from live p_l0
@@ -315,7 +318,7 @@ def test_merged_closed_loop_imagination_reanchor_grad_isolation_and_push(g1_cpu_
     sc_t = torch.tensor(1.0)
     rp_t = torch.tensor(0.0)
 
-    s_next, r, term_vec, logits, obs_clean, g_next, e_sp, ankle_z, plan_next = istep.step_footstep_closed_loop(
+    s_next, _r, term_vec, _logits, _obs_clean, g_next, e_sp, _ankle_z, plan_next = istep.step_footstep_closed_loop(
         s_in, a_in, a_prev, a_prev, xi, xi, plan, dt_t, sc_t, rp_t
     )
     assert g_next.shape == (B, 17) and e_sp.shape == (B, 84)
@@ -685,7 +688,7 @@ def test_external_push_toggle_defaults_and_opt_in_cooldown():
     assert cfg_on.env.free_push_dv_xy <= 0.45 + 1e-9
     assert cfg_on.policy_trainer.push_dv_xy_max <= 0.45 + 1e-9
     # Ramp completes at u=0.72 and stays strictly constant across [0.72, 1.0]
-    it_72 = int(round(0.72 * 60_000))
+    it_72 = round(0.72 * 60_000)
     s72 = footstep_walk_curriculum_at(it_72, 60_000, cfg_on.footstep_curriculum)
     assert s72.push_scale == pytest.approx(cfg_on.footstep_curriculum.push_scale_end)
     assert s72.imag_push_prob == pytest.approx(cfg_on.footstep_curriculum.imag_push_prob_end)
@@ -978,7 +981,7 @@ def test_h1_term_base_separation_scale_preservation_and_analytic_imag(g1_cpu_bun
     # 10a. Recorder + ReplayBuffer separate pure (root_height | root_tilt) term_base from full done.
     E, T = 5, 32
     buf = ReplayBuffer(E, T, 71, 29, 41, device="cpu", omni_walk=True, footstep_walk=True)
-    rec, env, act_term, state_box = _make_stub_recorder(buf, E)
+    rec, env, _act_term, state_box = _make_stub_recorder(buf, E)
     term_masks = {
         "root_height": torch.tensor([True, False, False, False, False]),
         "root_tilt": torch.tensor([False, True, False, False, False]),
@@ -1018,7 +1021,7 @@ def test_h1_term_base_separation_scale_preservation_and_analytic_imag(g1_cpu_bun
     wb = buf.sample_windows(256, 4)
     assert wb.term_base is not None
     assert (wb.done != wb.term_base).any(), "expected windows including td_miss / body_contact terminal rows"
-    loss_tb, m_tb = wmt.loss_on(wb)
+    loss_tb, _m_tb = wmt.loss_on(wb)
     refs = [ReferenceFrame(None, None, None, None, wb.ref_root_pos[j], wb.ref_root_quat[j]) for j in range(4)]
     loss_ref_tb, _ = wm_fs.window_loss(wb.states, wb.a_exec, wb.xi_seq, wb.term_base, refs, a_exec_prev=wb.a_exec_prev)
     loss_ref_done, _ = wm_fs.window_loss(wb.states, wb.a_exec, wb.xi_seq, wb.done, refs, a_exec_prev=wb.a_exec_prev)
@@ -1068,7 +1071,7 @@ def test_h1_term_base_separation_scale_preservation_and_analytic_imag(g1_cpu_bun
     # 10c. Analytic footstep_termination_logits matches 1 - (1-d_base)*(1-d_td)*(1-d_body) with NaN-free grads.
     s_test = _grounded_stand_states(fk, q0, 4).requires_grad_(True)
     bodies = heads.robot_bodies(s_test)
-    p_l, _, p_r, _ = fk_sole_centers_and_yaw(s_test.detach(), fk)
+    p_l, _, _p_r, _ = fk_sole_centers_and_yaw(s_test.detach(), fk)
     # Row 0: exact zero err_xy at touchdown (checks sqrt(0 + eps) grad safety)
     # Row 1: exact 0.30 m err_xy at touchdown (d_td == 0.5)
     # Row 2: 0.45 m err_xy mid-swing (phi=0.5 -> td_mask=False -> d_td == 0)
@@ -1137,7 +1140,7 @@ def test_h1_term_base_separation_scale_preservation_and_analytic_imag(g1_cpu_bun
 
 
 def test_h2_wm_trainer_migrates_legacy_1group_optimizer_state(g1_cpu_bundle, tmp_path: Path):
-    fk, q0, _, _, heads = g1_cpu_bundle
+    _fk, _q0, _, _, heads = g1_cpu_bundle
     torch.manual_seed(202)
 
     wm = WorldModel(
@@ -1354,7 +1357,11 @@ def test_m2_m3_resume_without_config_json_amp_preservation_and_launcher(tmp_path
 
 
 def test_m4_open_loop_push_ankle_pos_and_soft_clamp_tail_parity(g1_cpu_bundle):
-    from supermimic.imagination.rollout import _shift_soft_clamped, _soft_clamp_sym_rollout, apply_footstep_push_update
+    from supermimic.imagination.rollout import (
+        _shift_soft_clamped,
+        _soft_clamp_sym_rollout,
+        apply_footstep_push_update,
+    )
     from supermimic.world_model.heads import _FOOTSTEP_ERR_FN_PARAMS, analytic_observation
 
     fk, q0, _, _, heads = g1_cpu_bundle

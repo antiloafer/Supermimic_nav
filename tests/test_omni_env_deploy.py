@@ -31,10 +31,10 @@ if not LAFAN_NPZ.exists():
     LAFAN_NPZ = REPO_WORKTREE / "data/npz/lafan1"
 
 sys.path.insert(0, str(REPO_WORKTREE / "scripts/deploy"))
-import g1_common as gc  # noqa: E402
+import g1_common as gc
 
-from supermimic.data.motion_convert import G1_JOINT_NAMES, load_g1_model  # noqa: E402
-from supermimic.deploy.core import (  # noqa: E402
+from supermimic.data.motion_convert import G1_JOINT_NAMES, load_g1_model
+from supermimic.deploy.core import (
     OMNI_GOAL_DIM,
     OMNI_HISTORY,
     DeployConfig,
@@ -44,7 +44,7 @@ from supermimic.deploy.core import (  # noqa: E402
     VelCommandFilterDeploy,
     project_feasible_vel_np,
 )
-from supermimic.envs.mdp.rewards import (  # noqa: E402
+from supermimic.envs.mdp.rewards import (
     SOLE_OFFSETS,
     TrackingRewardCfg,
     compute_omni_vel_error_vec,
@@ -54,12 +54,12 @@ from supermimic.envs.mdp.rewards import (  # noqa: E402
     tracking_reward_terms,
     update_ema_vel_err,
 )
-from supermimic.envs.rough_tribology import (  # noqa: E402
+from supermimic.envs.rough_tribology import (
     FOOT_GEOM_REGEX,
     apply_foot_elliptic_condim6,
     build_flat_roughness_terrain_cfg,
 )
-from supermimic.envs.sim_context import (  # noqa: E402
+from supermimic.envs.sim_context import (
     OMNI_ENC_BIAS_SLICE,
     OMNI_XI_DIM,
     OMNI_XI_OFFSET,
@@ -67,9 +67,13 @@ from supermimic.envs.sim_context import (  # noqa: E402
     XI_DIM,
     SimContext,
 )
-from supermimic.envs.tracking_env_cfg import TRACKED_BODIES, SuperMimicEnvCfgArgs, make_env, make_env_cfg  # noqa: E402
-from supermimic.kinematics.g1_fk import G1Kinematics  # noqa: E402
-
+from supermimic.envs.tracking_env_cfg import (
+    TRACKED_BODIES,
+    SuperMimicEnvCfgArgs,
+    make_env,
+    make_env_cfg,
+)
+from supermimic.kinematics.g1_fk import G1Kinematics
 
 # ----------------------------------------------------------------------------- 1. Condim=6 Elliptic Cone & Terrain Cfg
 
@@ -414,7 +418,7 @@ def test_remote_axes_and_passive_pi_f_cone():
     for _ in range(9):
         cs = flt.step(np.zeros(3))
         assert not flt.stand_locked and cs[11] == 1.0
-    cs10 = flt.step(np.zeros(3))
+    flt.step(np.zeros(3))
     assert flt.stand_locked  # latches on exact 10th quiet step!
     for _ in range(25):
         cs_settle = flt.step(np.zeros(3))

@@ -45,6 +45,7 @@ def test_build_state_foot_on_floor_and_static_contact():
 
     sys.path.insert(0, str(ROOT / "scripts/data"))
     import build_real_reset_states as B
+
     from supermimic.data.motion_convert import load_g1_model
 
     m = load_g1_model()
@@ -82,17 +83,17 @@ def _write_file(tmp_path, n=6):
     ref = pack["ref"].float().numpy()[pack["starts"][ci]:]
     rf = np.arange(700, 700 + n)
     r = ref[rf]
-    yaw = lambda q: np.arctan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))  # noqa: E731
+    yaw = lambda q: np.arctan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))
     quat = np.stack([[np.cos(yaw(q) / 2), 0, 0, np.sin(yaw(q) / 2)] for q in r[:, 3:7]]).astype(np.float32)
-    out = dict(
-        joint_pos=r[:, 7:36].astype(np.float32), joint_vel=np.full((n, 29), 0.5, np.float32),
-        root_pos=np.c_[r[:, 0:2], np.full(n, 0.78)].astype(np.float32), root_quat=quat,
-        root_ang_vel_b=np.tile([0.3, -0.2, 4.0], (n, 1)).astype(np.float32),
-        root_lin_vel_clip=np.tile([0.1, 0.0, 0.0], (n, 1)).astype(np.float32),
-        root_lin_vel_foot=np.tile([-0.4, 0.0, 0.0], (n, 1)).astype(np.float32),
-        stance=np.zeros(n, np.int8), clip=np.array(CLIP), log_frame=(rf + 1).astype(np.int32), ref_frame=rf.astype(np.int32),
-        source=np.zeros(n, np.int16), source_names=np.array(["synthetic"]),
-    )
+    out = {
+        "joint_pos": r[:, 7:36].astype(np.float32), "joint_vel": np.full((n, 29), 0.5, np.float32),
+        "root_pos": np.c_[r[:, 0:2], np.full(n, 0.78)].astype(np.float32), "root_quat": quat,
+        "root_ang_vel_b": np.tile([0.3, -0.2, 4.0], (n, 1)).astype(np.float32),
+        "root_lin_vel_clip": np.tile([0.1, 0.0, 0.0], (n, 1)).astype(np.float32),
+        "root_lin_vel_foot": np.tile([-0.4, 0.0, 0.0], (n, 1)).astype(np.float32),
+        "stance": np.zeros(n, np.int8), "clip": np.array(CLIP), "log_frame": (rf + 1).astype(np.int32), "ref_frame": rf.astype(np.int32),
+        "source": np.zeros(n, np.int16), "source_names": np.array(["synthetic"]),
+    }
     p = tmp_path / "real.npz"
     np.savez(p, **out)
     return p, out
@@ -106,7 +107,7 @@ def _env(cmd_kwargs=None, **kw):
     return make_env(args, device="cuda:0")
 
 
-_NO_PERT = dict(real_reset_dz=(0.0, 0.0), real_reset_dvz=0.0, real_reset_tilt_deg=0.0, real_reset_joint_pos_noise=0.0, real_reset_joint_vel_noise=0.0)
+_NO_PERT = {"real_reset_dz": (0.0, 0.0), "real_reset_dvz": 0.0, "real_reset_tilt_deg": 0.0, "real_reset_joint_pos_noise": 0.0, "real_reset_joint_vel_noise": 0.0}
 
 
 @GPU
@@ -152,7 +153,7 @@ def test_real_reset_writes_state_and_command_frame(tmp_path):
 @GPU
 def test_real_reset_perturbation_bounds(tmp_path):
     p, st = _write_file(tmp_path)
-    kw = dict(real_reset_prob=0.5, real_reset_file=str(p), real_reset_vel="mix")
+    kw = {"real_reset_prob": 0.5, "real_reset_file": str(p), "real_reset_vel": "mix"}
     env = _env(kw)
     try:
         env.reset()
@@ -233,7 +234,7 @@ def test_real_reset_keeps_waist_roll_overshoot_with_wide_range(tmp_path):
     waist roll of -0.685 is written as is; reference resets still use the soft limits; nominal range clips at 0.52."""
     from supermimic.data.motion_convert import G1_JOINT_NAMES
 
-    p, st = _write_file(tmp_path)
+    p, _st = _write_file(tmp_path)
     z = dict(np.load(p))
     ir = G1_JOINT_NAMES.index("waist_roll_joint")
     z["joint_pos"][:, ir] = -0.685

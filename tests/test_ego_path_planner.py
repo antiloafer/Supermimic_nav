@@ -7,8 +7,8 @@ Covers:
   2. True O(1) ``HOLD_STEP`` fast-path: 0.0% mid-step u1 jitter, zero perception provider calls
      during ``HOLD_STEP``, single-core wall time < 0.05 ms (median/P95 over >= 200 calls),
      immunity to DCM perturbations, and Trigger 1/2 correctness.
-  3. Atomic stop lock: once closing snap is committed (or Watchdog expires), subsequent ticks
-     stay in ``HOLD_STEP`` straight to ``MODE_DS_STOP`` without re-triggering closing snap;
+  3. Atomic stop lock: once the neural landing pair is committed, subsequent ticks
+     stay in ``HOLD_STEP`` straight to ``MODE_DS_STOP`` without replanning;
      loading a new non-stop path via ``set_path(..., reset_state=False)`` clears
      ``_stop_committed`` and executes an in-place turn before stopping again; early/late
      ``stop_req`` respects ``phi > 0.65`` lock on ``u_1``.
@@ -120,6 +120,7 @@ class _DeterministicMockTeacher:
         mode_steps: list[tuple[float, float, float, float]] | None = None,
         pi_logits: tuple[float, float, float] = (2.0, 0.5, 0.0),
     ) -> None:
+        self.stop_logit = -10.0
         self.dx = float(dx)
         self.dy_mag = float(dy_mag)
         self.dpsi = float(dpsi)
@@ -138,7 +139,7 @@ class _DeterministicMockTeacher:
         obs_b = obs if batched else obs[None]
         raw = np.zeros((b, EGO_RAW_DIM), dtype=np.float32)
         raw[:, 0:3] = np.asarray(self.pi_logits, dtype=np.float32)
-        raw[:, 147:165] = -10.0  # stop logits strongly negative
+        raw[:, 147:165] = self.stop_logit
         raw[:, -1] = 1.0 if self.first_left else -1.0
 
         for bi in range(b):
@@ -161,9 +162,9 @@ class _DeterministicMockTeacher:
                     # For non-stationary modes, alternate lateral sign cleanly
                     dy_k = s_k * abs(mdy_mag)
                     # Alternate yaw sign on in-place turn only if requested; otherwise apply mdpsi
-                    pre = physical_to_pretanh_np(np.array([mdx, dy_k, mdpsi, mt], dtype=np.float64))
-                    base = 3 + (m * 6 + k) * 4
-                    raw[bi, base : base + 4] = pre.astype(np.float32)
+                    pre = physical_to_pretanh_np(np.array([mdx, dy_k, mdpsi, mt], dtype=np.float64), sign_y=s_k)
+                    base = 3 + (m * 6 + k) * 8
+                    raw[bi, base : base + 8 : 2] = pre.astype(np.float32)
         h_next = h_prev.astype(np.float32, copy=True)
         return (raw, h_next) if batched else (raw[0], h_next)
 
@@ -288,7 +289,6 @@ def test_ast_and_subprocess_zero_heavy_dependency_isolation() -> None:
     root = REPO_ROOT / "src" / "supermimic"
     strict_zero_all = [
         path for package in ("planner", "deploy") for path in (root / package).rglob("*.py")
-        if path != root / "planner/dcm_dcbf_qp.py"
     ]
     assert len((root / "planner/ego_path_planner.py").read_text().splitlines()) <= 750
     forbidden_onboard = {"torch", "mjlab", "mujoco", "scipy"}
@@ -513,9 +513,132 @@ print(json.dumps({"median": float(np.median(arr)), "p95": float(np.percentile(ar
 # ---------------------------------------------------------------------------
 
 
+def test_neural_terminal_pair_realign_and_touchdown():
+    teacher = _DeterministicMockTeacher(dx=0.24)
+    teacher.stop_logit = 40.0
+    planner = EgoPathFootstepPlanner(teacher)
+    path = _make_straight_path(4.0)
+    planner.set_path(path, s_cursor=3.5)
+    left, right = np.array([3.76, 0.12, 0.0]), np.array([3.76, -0.12, 0.0])
+
+    # A saturated stop logit cannot replace the network's second 24 cm step.
+    early = planner.plan_step(MODE_LEFT_SWING, left, 0, right, 0)
+    assert not early.steps[0].is_stop and early.steps[0].ds_duration == 0.05
+    assert not early.steps[1].is_stop and early.g_step[16] == 0
+    np.testing.assert_allclose(early.steps[1].xy, [4.24, -0.12], atol=1e-6)
+    assert not planner._stop_committed
+
+    # The network predicts two exact targets from one stride away.
+    forward = teacher.forward_raw
+
+    def dock(*args):
+        raw, h = forward(*args)
+        raw[3:147].reshape(3, 6, 4, 2)[:, 1:, 0, 0] = physical_to_pretanh_np(
+            np.array([0.0, 0.24, 0.0, 0.42])
+        )[0]
+        return raw, h
+
+    teacher.forward_raw = dock
+    approach = planner.plan_step(MODE_LEFT_SWING, left, 0, right, 0)
+    assert not approach.steps[0].is_stop and approach.steps[1].is_stop
+    assert approach.g_step[16] == 1
+    left = approach.steps[0].pos
+    teacher.dx = 0.0
+    teacher.stop_logit = -40.0
+    last = planner.plan_step(MODE_RIGHT_SWING, left, 0, right, 0, step_id=2)
+    assert last.steps[0].is_stop and last.steps[0].ds_duration == 0.40
+    assert last.steps[1].is_stop and last.g_step.shape == (17,)
+    np.testing.assert_allclose(last.steps[0].xy, [4, -0.12], atol=1e-6)
+
+    cursor = planner.path_s_cursor
+    aligned = SE2Path(path.xy + (0.012, 0.0), path.psi, path.v_ref)
+    planner.set_path(aligned, s_cursor=None, reset_state=False, is_terminal=True)
+    assert planner._stop_committed and planner.path_s_cursor == cursor > 3.5
+    hold = planner.plan_step(MODE_RIGHT_SWING, left, 0, right, 0, phi=0.5, step_id=2)
+    assert hold.diagnostics.fallback_tier == "hold_step"
+    assert teacher.call_count == 3
+    right = hold.steps[0].pos
+    stopped = planner.plan_step(MODE_LEFT_SWING, left, 0, right, 0, step_id=3,
+                                com_vel_xy=np.array([0.4, 0.0]))
+    assert stopped.mode == MODE_DS_STOP and planner.in_ds_stop
+    planner.set_path(path, reset_state=False)
+    assert planner._stop_committed and planner.in_ds_stop
+    assert planner.get_diagnostics()["tier_counts"]["closing_snap"] == 0
+
+    # An exact midpoint cannot excuse a wrong yaw on either sole.
+    teacher.forward_raw = forward
+    missed = planner.plan_step(MODE_DS_STOP, left, math.radians(7), right, 0)
+    assert missed.mode != MODE_DS_STOP and not planner.in_ds_stop
+
+
+def test_terminal_pair_window_velocity_and_swing_retarget_limits():
+    planner = EgoPathFootstepPlanner(_DeterministicMockTeacher(dx=0.32, step_t=0.30))
+    left, right = np.array([0.0, 0.12, 0.0]), np.array([0.0, -0.12, 0.0])
+    loop = SE2Path(np.array([[0, 0], [3, 0], [0, 0]]), 0.0, 0.0)
+    planner.set_path(loop)
+    assert planner.plan_step(MODE_LEFT_SWING, left, 0, right, 0).mode != MODE_DS_STOP
+    planner.set_path(loop, s_cursor=loop.s_end)
+    fast = planner.plan_step(MODE_LEFT_SWING, left, 0, right, 0, com_vel_xy=np.array([0.37, 0]))
+    assert fast.mode != MODE_DS_STOP
+    for phi in (0.30, 0.65):
+        swing = left + [0.03, 0, 0]
+        plan = planner.plan_step(MODE_LEFT_SWING, left, 0, right, 0, phi=phi,
+                                 p_swing_est=swing, force_replan=True)
+        distance = np.linalg.norm(plan.steps[0].xy - swing[:2])
+        assert distance == pytest.approx(min(0.14, 1.10 * (1 - phi) * plan.steps[0].step_duration))
+
+
+def test_yaw_continuity_breaks_position_tie_and_fuse_is_strict():
+    teacher = _DeterministicMockTeacher(dx=0.20, pi_logits=(0.002, 0.0, -1.0))
+    planner = EgoPathFootstepPlanner(teacher, landability=_ConstantLandability((0.35,) * 3))
+    planner.set_path(_make_straight_path())
+    args = MODE_LEFT_SWING, [0, 0.12, 0], 0, [0, -0.12, 0], 0
+    first = planner.plan_step(*args)
+    assert first.diagnostics.selected_mode == 0 and not first.used_capture_stop
+    forward = teacher.forward_raw
+
+    def turn_on_fourth(*args):
+        raw, h = forward(*args)
+        raw[3:147].reshape(3, 6, 4, 2)[0, 3, 2, 0] = physical_to_pretanh_np(
+            np.array([0.20, -0.24, 0.25, 0.42]), sign_y=-1.0
+        )[2]
+        return raw, h
+
+    teacher.forward_raw = turn_on_fourth
+    next_plan = planner.plan_step(*args, phi=0.04, force_replan=True)
+    assert next_plan.diagnostics.selected_mode == 1
+
+
+def test_default_static_margin_and_capture_projection():
+    # A planar wall at x=0.38 leaves 12 cm at the nominal step, inside the new margin.
+    field = np.broadcast_to((0.38 + 1 - 0.07 * (np.arange(64) + 0.5))[:, None], (64, 64))
+    body = np.ones_like(field)
+    esdf = DualESDF(field, body)
+    assert esdf.margin == EgoPathPlannerCfg().obs_safety_margin_m == 0.05
+    assert esdf.radius(False) == pytest.approx(0.15)
+    assert esdf.radius(True) == pytest.approx(0.37)
+
+    class Wall:
+        def get_static_dual_esdf_m(self):
+            return field, body
+
+        def get_local_grid(self):
+            return np.zeros((4, 64, 64), np.float32)
+
+    for low in (False, True):
+        head = _ConstantLandability((0.1, 0.2, 0.3)) if low else None
+        planner = EgoPathFootstepPlanner(_DeterministicMockTeacher(dx=0.26), landability=head)
+        planner.set_path(_make_straight_path())
+        planner.set_perception_provider(Wall())
+        plan = planner.plan_step(MODE_LEFT_SWING, [0, 0.12, 0], 0, [0, -0.12, 0], 0,
+                                 xi_dcm=np.array([0.08, -0.05]))
+        assert plan.used_capture_stop == low
+        assert plan.steps[0].pos[0] <= 0.23 + 1e-6
+
+
 def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
-    """Verify atomic closing snap lock -> HOLD_STEP -> DS_STOP, Watchdog, and turn unlock."""
-    teacher = _DeterministicMockTeacher(dx=0.0, dy_mag=0.24, dpsi=0.22)
+    """Verify neural stop lock -> HOLD_STEP -> DS_STOP, Watchdog, and turn unlock."""
+    teacher = _DeterministicMockTeacher(dx=0.0, dy_mag=0.24, dpsi=0.0)
     planner = EgoPathFootstepPlanner(teacher=teacher, cfg=EgoPathPlannerCfg())
     p_L = np.array([0.0, 0.12, 0.0], dtype=np.float64)
     p_R = np.array([0.0, -0.12, 0.0], dtype=np.float64)
@@ -528,14 +651,14 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     assert p0.diagnostics.fallback_tier == "sampler_qp"
     assert planner._stop_committed is False
 
-    # Watchdog expires at t_now = 1.20 > 1.0 at mid-step phi = 0.30 <= 0.65 -> atomic closing snap!
+    # Watchdog expires at t_now = 1.20 > 1.0 at mid-step phi = 0.30 <= 0.65 -> neural stop on the new anchor.
     p_wd = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.30, xi_dcm=xi, t_now=1.20, step_id=1)
     assert planner.path is not None and len(planner.path) == 2 and planner.path.total_length == 0.0
     assert planner._path_expire_t is None and planner._path_is_terminal
     np.testing.assert_allclose(planner.path.xy, 0.0)
     np.testing.assert_allclose(planner._committed_ref[:, 4], 1.0)
     assert planner._stop_committed is True
-    assert p_wd.diagnostics.fallback_tier == "closing_snap"
+    assert p_wd.diagnostics.fallback_tier == "sampler_qp"
     assert p_wd.steps[0].is_stop is True
     assert float(p_wd.g_step[16]) == 1.0
     close_u1 = p_wd.steps[0].pos.copy()
@@ -552,7 +675,7 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
         assert pk.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
         assert pk.diagnostics.replanned is False
         np.testing.assert_allclose(pk.steps[0].pos, close_u1, atol=0.0)
-    assert planner.get_diagnostics()["tier_counts"]["closing_snap"] == 1
+    assert planner.get_diagnostics()["tier_counts"]["closing_snap"] == 0
 
     # Touchdown of closing step -> straight into MODE_DS_STOP
     p_L_td = close_u1.copy()
@@ -580,7 +703,7 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     assert p_turn1.diagnostics.fallback_tier == "sampler_qp"
     assert p_turn1.steps[0].is_stop is False
 
-    # Once robot yaw aligns within terminal_yaw_tol_rad (8 deg) of goal_yaw (95 deg), stops cleanly!
+    # Once robot yaw aligns within foot_stop_yaw_tol_rad (6 deg) of goal_yaw (95 deg), stops cleanly!
     goal_yaw = math.radians(95.0)
     c_g, s_g = math.cos(goal_yaw), math.sin(goal_yaw)
     p_L_al = np.array([mid_now[0] - 0.12 * s_g, mid_now[1] + 0.12 * c_g, 0.0])
@@ -600,7 +723,7 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     assert p_stop_turn.mode == MODE_DS_STOP
     assert p_stop_turn.diagnostics.fallback_tier == "ds_stop"
 
-    # 3. Late-swing stop_req (phi > 0.65): step 0 (u1) MUST stay strictly locked exact while step 1 becomes stop!
+    # 3. Late-swing stop_req (phi > 0.65): step 0 (u1) MUST stay strictly locked exact and an off-target pair must keep walking.
     planner_late = EgoPathFootstepPlanner(teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24))
     planner_late.set_local_trajectory(traj, t_obs=0.0, base_pos_odom=np.zeros(2), base_yaw_odom=0.0, timeout_s=2.0)
     ps0 = planner_late.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.0, step_id=1)
@@ -610,11 +733,11 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     )
     ps_late = planner_late.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.78, xi_dcm=xi, t_now=0.32, step_id=1)
     assert ps_late.mode == MODE_LEFT_SWING
-    assert ps_late.diagnostics.fallback_tier == "closing_snap"
+    assert ps_late.diagnostics.fallback_tier == "sampler_qp"
     assert ps_late.diagnostics.u1_locked is True
     np.testing.assert_allclose(ps_late.steps[0].pos, u1_orig, atol=1e-9)
-    assert len(ps_late.steps) >= 2 and ps_late.steps[1].is_stop is True
-    assert float(ps_late.g_step[16]) == 1.0
+    assert len(ps_late.steps) >= 2 and ps_late.steps[1].is_stop is False
+    assert float(ps_late.g_step[16]) == 0.0
 
 
 # ---------------------------------------------------------------------------

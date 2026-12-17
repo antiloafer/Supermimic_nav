@@ -11,11 +11,10 @@ camera is fixed (where a static wide-shot camera would be), so the robot's trave
 import argparse
 
 import cv2
+import g1_model
 import imageio.v2 as imageio
 import mujoco
 import numpy as np
-
-import g1_model
 
 ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
 ap.add_argument("csv")

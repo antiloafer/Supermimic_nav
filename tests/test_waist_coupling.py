@@ -11,7 +11,15 @@ import numpy as np
 import pytest
 import torch
 
-from supermimic.deploy.waist_coupling import ENV_VAR, SOLREF_LIMIT, TENDON_NAMES, WAIST_COUPLING_C as C, WAIST_COUPLING_K as K, add_waist_coupling, coupling_from_env
+from supermimic.deploy.waist_coupling import (
+    ENV_VAR,
+    SOLREF_LIMIT,
+    TENDON_NAMES,
+    add_waist_coupling,
+    coupling_from_env,
+)
+from supermimic.deploy.waist_coupling import WAIST_COUPLING_C as C
+from supermimic.deploy.waist_coupling import WAIST_COUPLING_K as K
 
 ROOT = Path(__file__).resolve().parents[1]
 NPZ = ROOT / "data/npz/lafan1"
@@ -99,11 +107,11 @@ def test_sim2sim_models(monkeypatch):
     d = mujoco.MjData(m)
     # Real effort (50 Nm both): the roll drive slides pitch down along the edge, still on/inside the envelope.
     roll50, pitch50 = _waist_pd(m, d, -1.5, 0.52)
-    print("sim2sim coupled 50 Nm: roll %.3f pitch %.3f envelope %.3f" % (roll50, pitch50, C - K * abs(pitch50)))
+    print(f"sim2sim coupled 50 Nm: roll {roll50:.3f} pitch {pitch50:.3f} envelope {C - K * abs(pitch50):.3f}")
     assert abs(roll50) <= C - K * abs(pitch50) + TOL and pitch50 > 0.25, (roll50, pitch50)
     m.actuator_ctrlrange[:] = m.jnt_actfrcrange[:] = [-500, 500]  # test only: hold pitch ~0.5 against the tendon
     roll, pitch = _waist_pd(m, d, -1.5, 0.52, pitch_effort=500.0, pitch_kp=3000.0)
-    print("sim2sim coupled: roll %.3f pitch %.3f envelope %.3f" % (roll, pitch, C - K * abs(pitch)))
+    print(f"sim2sim coupled: roll {roll:.3f} pitch {pitch:.3f} envelope {C - K * abs(pitch):.3f}")
     assert 0.45 < pitch < 0.56, pitch
     assert abs(roll) <= C - K * abs(pitch) + TOL, (roll, pitch)
     roll0, pitch0 = _waist_pd(m, d, -1.5, 0.0)
@@ -114,7 +122,7 @@ def test_sim2sim_models(monkeypatch):
     m0.opt.timestep = 0.001
     m0.actuator_ctrlrange[:] = m0.jnt_actfrcrange[:] = [-500, 500]
     roll_u, pitch_u = _waist_pd(m0, mujoco.MjData(m0), -1.5, 0.52, pitch_effort=500.0, pitch_kp=3000.0)
-    print("sim2sim uncoupled: roll %.3f pitch %.3f" % (roll_u, pitch_u))
+    print(f"sim2sim uncoupled: roll {roll_u:.3f} pitch {pitch_u:.3f}")
     assert roll_u < -0.48 and pitch_u > 0.45, (roll_u, pitch_u)
 
 
@@ -205,7 +213,7 @@ def test_training_env_enforces_envelope():
         m = env.sim.mj_model
         assert m.ntendon == 2 and m.opt.timestep == 0.005
         roll, pitch = _hold_pitch_cpu(m, -1.5, 0.5)
-        print("training MJCF (CPU) coupled, pitch held: roll %.3f pitch %.3f envelope %.3f" % (roll, pitch, C - K * abs(pitch)))
+        print(f"training MJCF (CPU) coupled, pitch held: roll {roll:.3f} pitch {pitch:.3f} envelope {C - K * abs(pitch):.3f}")
         # 100x pitch actuator presses ~80 Nm into the tendon -> ~0.03 rad soft-constraint penetration (realistic 50 Nm
         # drives: <= 0.003, see the warp check below and test_sim2sim_models)
         assert 0.45 < pitch < 0.53 and abs(roll) <= C - K * abs(pitch) + 0.04, (roll, pitch)
@@ -214,7 +222,7 @@ def test_training_env_enforces_envelope():
         m_off = copy.deepcopy(m)
         m_off.tendon_limited[:] = 0  # same model, coupling disabled
         roll_u, pitch_u = _hold_pitch_cpu(m_off, -1.5, 0.5)
-        print("training MJCF (CPU) uncoupled, pitch held: roll %.3f pitch %.3f" % (roll_u, pitch_u))
+        print(f"training MJCF (CPU) uncoupled, pitch held: roll {roll_u:.3f} pitch {pitch_u:.3f}")
         assert roll_u < -0.48 and pitch_u > 0.45, (roll_u, pitch_u)
 
         env.reset()

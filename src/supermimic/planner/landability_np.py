@@ -284,6 +284,33 @@ def build_step_query_np(
     ).astype(np.float32, copy=False)
 
 
+def rotate_xy_np(x, y, angle):
+    c, s = math.cos(angle), math.sin(angle)
+    return c * x + s * y, c * y - s * x
+
+
+def anchor_landability_core_np(core, left, duration):
+    """Convert the DS observation to the selected swing frame for the frozen head."""
+    out = core.copy()
+    out[:6] = (left, not left, 0.0, 0.0, 1.0, duration)
+    if left:
+        x, y, z, c, sn = core[6:11]
+        angle = math.atan2(sn, c)
+        out[6:11] = (*rotate_xy_np(-x, -y, angle), -z, c, -sn)
+        out[11:14] = 0
+        out[14:17] = (*rotate_xy_np(core[14] - x, core[15] - y, angle), core[16] - z)
+        out[17:19] = rotate_xy_np(*core[17:19], angle)
+        out[19:21] = rotate_xy_np(*core[19:21], angle)
+        out[21:23] = rotate_xy_np(core[21] - x, core[22] - y, angle)
+    return out
+
+
+def contact_or_zeros_np(value):
+    if value is None or np.size(value) != 6 or not np.isfinite(value).all():
+        return np.zeros(6, np.float32)
+    return np.asarray(value, np.float32).reshape(6)
+
+
 def infer_swing_sign_y_from_emode_np(e_mode: np.ndarray) -> float:
     """Infer ``swing_sign_y`` (``+1.0`` L-swing, ``-1.0`` R-swing) from ``e_mode[0:3]``.
 

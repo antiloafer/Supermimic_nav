@@ -128,7 +128,6 @@ def solve_convex_qp_np(
         A_r = np.zeros((0, n), dtype=np.float64) if A_ineq is None else np.asarray(A_ineq, dtype=np.float64)
         b_r = np.zeros(0, dtype=np.float64) if b_ineq is None else np.asarray(b_ineq, dtype=np.float64).reshape(-1)
 
-    r_dim = H_r.shape[0]
     m_ineq = A_r.shape[0]
 
     # Normalize zero/degenerate inequality rows
@@ -266,16 +265,11 @@ def solve_convex_qp_np(
     else:
         gi_failed = True
 
-    # Fallback / infeasibility confirmation via SciPy SLSQP on reduced space
-    def _obj(x_vec: np.ndarray) -> tuple[float, np.ndarray]:
-        hx = H_r @ x_vec
-        return 0.5 * float(np.dot(x_vec, hx)) + float(np.dot(g_r, x_vec)), hx + g_r
+    from supermimic._legacy_qp import confirm_reduced_qp
 
-    cons = [{"type": "ineq", "fun": lambda x_vec: b_r - A_r @ x_vec, "jac": lambda _: -A_r}]
-    from scipy.optimize import minimize
-
-    res = minimize(_obj, np.zeros(r_dim, dtype=np.float64), method="SLSQP", jac=True, constraints=cons, options={"maxiter": 60, "ftol": 1e-8})
-    w_cand = np.asarray(res.x, dtype=np.float64)
+    w_cand = confirm_reduced_qp(H_r, g_r, A_r, b_r)
+    if w_cand is None:
+        return z_p, False
     if np.all(np.isfinite(w_cand)) and np.all(A_r @ w_cand <= b_r + 1e-4):
         return z_p + Z @ w_cand, True
     return z_p, False

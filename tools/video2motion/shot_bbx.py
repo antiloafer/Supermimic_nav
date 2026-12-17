@@ -33,11 +33,12 @@ if not args.gvhmr_root:
 gvhmr_root = Path(args.gvhmr_root).resolve()
 sys.path.insert(0, str(gvhmr_root))
 
-import torch  # noqa: E402
-from ultralytics import YOLO  # noqa: E402
+import itertools
 
-from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy  # noqa: E402
-from hmr4d.utils.video_io_utils import read_video_np  # noqa: E402
+import torch
+from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy
+from hmr4d.utils.video_io_utils import read_video_np
+from ultralytics import YOLO
 
 pre = Path(args.preprocess_dir)
 video = read_video_np(args.clip)  # (L, H, W, 3) RGB
@@ -58,7 +59,7 @@ for i in range(0, len(video), args.batch):
             ok[i + j] = True
 print("frames without detection:", np.where(~ok)[0].tolist())
 bounds = [0, *cuts, len(video)]
-for s, e in zip(bounds[:-1], bounds[1:]):
+for s, e in itertools.pairwise(bounds):
     idx = np.arange(s, e)
     good = idx[ok[s:e]]
     if len(good) == 0:

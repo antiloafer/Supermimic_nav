@@ -29,7 +29,12 @@ from supermimic.policy.nets import (
     warmstart_omni_from_mimic_ckpt,
 )
 from supermimic.world_model.heads import AnalyticHeads, flatten_history_term_major
-from supermimic.world_model.state_spec import OMNI_XI_DIM, OMNI_XI_OFFSET, OMNI_XI_SCALE, StateSpec, StateSpecCfg
+from supermimic.world_model.state_spec import (
+    OMNI_XI_DIM,
+    OMNI_XI_OFFSET,
+    OMNI_XI_SCALE,
+    StateSpecCfg,
+)
 from supermimic.world_model.wm_trainer import WMTrainerCfg, WorldModelTrainer
 from supermimic.world_model.world_model import WorldModel, WorldModelCfg
 
@@ -286,6 +291,7 @@ def test_wm_170d_window_loss_and_h32_imagination_bptt():
     # 4. Verify torch.compile compatibility on both _loss_step_omni and ImagStep._step_omni when CUDA is present.
     if torch.cuda.is_available():
         import torch._inductor.config as ind_cfg
+
         from supermimic.imagination.compiled import ImagStep
 
         ind_cfg.compile_threads = 1

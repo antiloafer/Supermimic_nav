@@ -31,6 +31,7 @@ from supermimic.planner.path_utils import (
     compute_arc_length_np,
     project_se2_cursor_np,
     resample_ref_path_5d_np,
+    terminal_foot_pair_np,
     terminal_pose_path,
 )
 from supermimic.planner.types import (
@@ -126,6 +127,23 @@ def _demo_guide(intent, guide, terminal):
     return SE2Path(xy, psi, speed)
 
 
+def _clean_plan(plan, feet, yaws, target):
+    """Check the actual support and every forecast landing up to the first stop."""
+    if plan.used_capture_stop:
+        return False
+    positions, angles = feet[:, :2].copy(), yaws.copy()
+    for step in plan.steps[:EGO_HORIZON]:
+        positions[step.foot] = step.pos[:2]
+        angles[step.foot] = step.yaw
+        if step.is_stop:
+            if target is None:
+                return False
+            left, right, yaw = terminal_foot_pair_np(target)
+            return (np.linalg.norm(positions - (left, right), axis=1).max() <= 0.03
+                    and np.abs(wrap_to_pi_np(angles - yaw)).max() <= math.radians(3))
+    return True
+
+
 def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: int = 12):
     rng = np.random.default_rng(seed)
     scene = sample_unified_se2_scenario(seed, density=float(rng.uniform(0.05, 0.45)))
@@ -133,6 +151,8 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
     knots = cache_se2_knots(intent)
     cursor = 0.0
     is_terminal = scene["is_terminal"]
+    if not is_terminal:
+        steps = int(rng.integers(min_steps, steps + 1))
     path_se2 = _demo_guide(intent, scene["guide_path_xy"], is_terminal)
     path = intent.xy
     init_yaw = float(intent.psi[0])
@@ -142,6 +162,8 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
     # so search terminates deterministically on max_expansions regardless of CPU load.
     planner = HybridFootstepPlanner(
         use_sampler=False,
+        pos_stop_tol=0.03,
+        yaw_stop_tol=math.radians(3.0),
         step_triggered_hold=True,
         astar_horizon_steps=6,
         lookahead_m=EGO_PATH_LOOKAHEAD_M,
@@ -152,10 +174,11 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
     planner.set_path(path_se2, is_terminal=is_terminal)
     sensor = CylinderSensors(1, device, seed, degradation=bool(seed % 2))
     c0, s0 = math.cos(init_yaw), math.sin(init_yaw)
+    half_width = 0.5 * G1_NOMINAL_STANCE_WIDTH
     feet = np.array(
         [
-            (path[0, 0] - 0.125 * s0, path[0, 1] + 0.125 * c0, 0.0),
-            (path[0, 0] + 0.125 * s0, path[0, 1] - 0.125 * c0, 0.0),
+            (path[0, 0] - half_width * s0, path[0, 1] + half_width * c0, 0.0),
+            (path[0, 0] + half_width * s0, path[0, 1] - half_width * c0, 0.0),
         ]
     )
     yaws = np.array([init_yaw, init_yaw], dtype=np.float64)
@@ -168,7 +191,7 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
     now = 0.0
     records = []
     event_ids = set(rng.choice(steps, max(1, round(0.15 * steps / 0.85)), replace=False).tolist())
-    stop_trigger_k = steps - 2 if steps > min_steps and rng.random() < 0.35 else -1
+    stop_trigger_k = steps - 2 if steps > min_steps and not is_terminal and rng.random() < 0.5 else -1
     stop_at_start = rng.random() < 0.3
     if stop_trigger_k >= 0 and not stop_at_start:
         event_ids.add(stop_trigger_k)
@@ -220,10 +243,11 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
         obs_active_u1_yaw: float | None = None,
         stop_req: bool = False,
     ):
-        nonlocal cursor, stop_path
-        cursor, _, _ = project_se2_cursor_np(knots, p_mid_xy, mid_yaw, cursor)
-        if stop_req and stop_path is None:
-            stop_path = terminal_pose_path(p_mid_xy, mid_yaw)
+        nonlocal cursor
+        if phase > 0:
+            cursor, _, _ = project_se2_cursor_np(
+                knots, p_mid_xy, mid_yaw, cursor, search_ahead_m=1.80
+            )
         # DS observations and first-foot classification always use the left sole.
         is_start = k == 0 and phase == 0
         ref_foot = FOOT_LEFT if is_start else stance_foot
@@ -266,16 +290,11 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
             "event": phase > 0,
         }
 
-    def plan_at(phase, swing_position, *, stop_req: bool = False):
+    def plan_at(phase, swing_position, mid_xy, mid_yaw, *, stop_req: bool = False):
+        nonlocal stop_path
         if stop_req and stop_path is None:
-            planner.set_local_trajectory(
-                np.zeros((2, 3)),
-                t_obs=now,
-                base_pos_odom=0.5 * (stance + swing_position),
-                base_yaw_odom=yaw,
-                is_terminal=True,
-                stop_req=True,
-            )
+            stop_path = terminal_pose_path(mid_xy, mid_yaw)
+            planner.set_path(stop_path, s_cursor=0.0, reset_state=False, is_terminal=True)
         tubes = [
             DynamicObstacleTube(
                 pos_xy=row[:2], vel_xy=row[4:6], radius=row[2], height=row[3], t0=now
@@ -283,7 +302,7 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
             for row in columns_device[0].cpu().numpy()
             if row[2] > 0
         ]
-        return planner.plan_step(
+        plan = planner.plan_step(
             mode,
             feet[0],
             yaws[0],
@@ -296,15 +315,20 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
             step_id=k,
             obstacles=tubes,
             force_astar=True,
+            force_replan=stop_req and phase > 0,
         )
+        target = stop_path if stop_req else (intent if is_terminal else None)
+        return plan if _clean_plan(plan, feet, yaws, target) else None
 
     for k in range(steps):
         swing = 1 - stance_foot
         mode = MODE_LEFT_SWING if swing == FOOT_LEFT else MODE_RIGHT_SWING
         stance, yaw = feet[stance_foot].copy(), yaws[stance_foot]
-        pelvis = 0.5 * feet.sum(axis=0) + (0, 0, 0.757)
+        mid_xy0 = 0.5 * (feet[0, :2] + feet[1, :2])
+        mid_yaw0 = float(yaws[0] + 0.5 * math.remainder(yaws[1] - yaws[0], math.tau))
+        pelvis = np.array((*mid_xy0, 0.757))
         cursor, _, _ = project_se2_cursor_np(
-            knots, pelvis[:2], yaws[0] + 0.5 * math.remainder(yaws[1] - yaws[0], math.tau), cursor
+            knots, mid_xy0, mid_yaw0, cursor, search_ahead_m=1.80
         )
         v_ref_vec, v_loc_vec = motion_state_at(cursor, yaw)
         # DS startup always passes left-to-right, independent of the demonstration label.
@@ -314,13 +338,13 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
         sense(0.0, k > 0)
         if (not stop_active) and stop_at_start and k == stop_trigger_k:
             stop_active = True
-        plan = plan_at(0.0, feet[swing], stop_req=stop_active)
+        plan = plan_at(0.0, feet[swing], mid_xy0, mid_yaw0, stop_req=stop_active)
+        if plan is None:
+            return []
         if plan.mode == MODE_DS_STOP:
             break
         nom_lat = G1_NOMINAL_STANCE_WIDTH if mode == MODE_LEFT_SWING else -G1_NOMINAL_STANCE_WIDTH
         nom_u1_local = np.array((0.0, nom_lat, 0.0), dtype=np.float64)
-        mid_xy0 = 0.5 * (feet[0, :2] + feet[1, :2])
-        mid_yaw0 = float(wrap_to_pi_np(yaws[0] + 0.5 * wrap_to_pi_np(yaws[1] - yaws[0])))
         records.append(
             record(
                 plan,
@@ -343,12 +367,12 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
             stop_phase = rng.uniform(0.71, 0.86) if rng.random() < 0.70 else rng.uniform(0.22, 0.55)
             event_tick = min(max(2, int(count * stop_phase)), max(2, count - 1))
         else:
-            event_tick = max(2, int(count * rng.uniform(0.22, 0.80)))
+            event_tick = max(2, int(count * rng.uniform(0.22, 0.60)))
         for tick in range(1, count + 1):
             now += 0.02
             phase = tick / count
             sense(0.02, False)
-            if (not stop_active) and k in event_ids and tick == event_tick:
+            if not plan.steps[0].is_stop and (not stop_active) and k in event_ids and tick == event_tick:
                 sw = feet[swing] + phase * (plan.steps[0].pos - feet[swing])
                 sw_yaw = float(
                     wrap_to_pi_np(
@@ -362,7 +386,9 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
                 )
                 pre_t1_dur = float(plan.steps[0].step_duration)
                 stop_active = k == stop_trigger_k
-                update = plan_at(phase, sw, stop_req=stop_active)
+                update = plan_at(phase, sw, mid_xy_ev, mid_yaw_ev, stop_req=stop_active)
+                if update is None:
+                    return []
                 if update.mode != MODE_DS_STOP:
                     records.append(
                         record(
@@ -401,10 +427,9 @@ def _init_collect_worker() -> None:
 
 def _collect_single_sequence(args):
     i, seed, obs_dim, min_steps, max_steps, device = args
-    for attempt in range(8):
+    for attempt in range(32):
         scene_seed = seed + 100 * i + attempt
-        steps = int(np.random.default_rng(scene_seed).integers(min_steps, max_steps + 1))
-        records = _demonstrate(scene_seed, steps, obs_dim, device, min_steps)
+        records = _demonstrate(scene_seed, max_steps, obs_dim, device, min_steps)
         # Keep natural early terminal sequences, including short rotations.
         if sum(not r["event"] for r in records) >= min_steps or (
             records and records[-1]["steps"][0, 4] and records[-1]["local_ref_path"][-1, 4]
@@ -536,6 +561,29 @@ def _augment_local_ref_path(local_ref_path: torch.Tensor) -> torch.Tensor:
     return torch.where((end >= 0.5)[..., None], local_ref_path, shifted)
 
 
+def _chain_se2(steps):
+    """Integrate relative XY in each preceding foot frame, starting at F_stance_td."""
+    dx, dy, dyaw = steps[..., :3].unbind(-1)
+    yaw = dyaw.cumsum(-1)
+    c, s = (yaw - dyaw).cos(), (yaw - dyaw).sin()
+    xy = torch.stack((c * dx - s * dy, s * dx + c * dy), dim=-1).cumsum(-2)
+    return xy, yaw
+
+
+def _chain_alignment_loss(prediction, label, valid):
+    xy, yaw = _chain_se2(prediction)
+    target_xy, target_yaw = _chain_se2(label)
+    xy_loss = F.smooth_l1_loss(xy, target_xy, beta=0.03, reduction="none").sum(-1)
+    delta = yaw - target_yaw
+    wrapped = torch.atan2(delta.sin(), delta.cos())
+    yaw_loss = F.smooth_l1_loss(wrapped, torch.zeros_like(wrapped), beta=0.05, reduction="none")
+    # The support of a stop at k is the preceding landing, or the fixed origin at k=0.
+    stop = valid * label[..., 4]
+    pair = stop + F.pad(stop[..., 1:], (0, 1))
+    weighted = (xy_loss + 0.5 * yaw_loss) * valid * (1 + 3 * pair)
+    return weighted.sum(-1) / valid.sum(-1).clamp_min(1)
+
+
 def imitation_loss(
     model: EgoFootstepSamplerNet,
     data: dict[str, torch.Tensor],
@@ -654,7 +702,8 @@ def imitation_loss(
             dy_sum_true = (label[..., 2] * vf).sum(dim=-1)
             dy_sum_err = F.smooth_l1_loss(dy_sum_pred, dy_sum_true, beta=0.10, reduction="none")
             pi_ce = F.cross_entropy(pi, winner, label_smoothing=0.05, reduction="none")
-            step_loss = chosen + 0.20 * pi_ce + 3.0 * dy_sum_err
+            chain_loss = _chain_alignment_loss(win_phys, label, vf)
+            step_loss = chosen + 0.20 * pi_ce + 3.0 * dy_sum_err + chain_loss
             step_loss = step_loss + 0.5 * ds * F.binary_cross_entropy_with_logits(
                 first_logit,
                 data["first_left"][t].float(),

@@ -12,9 +12,19 @@ import numpy as np
 import pytest
 import torch
 
-from supermimic.deploy.waist_coupling import ENV_VAR as WC_ENV, WAIST_COUPLING_C as C, WAIST_COUPLING_K as K
-from supermimic.deploy.waist_roll import (ENV_VAR, NOMINAL_RANGE, apply_actuator_model, env_string, resolve_range, roll_dof,
-                                          set_waist_roll_range, waist_roll_from_env)
+from supermimic.deploy.waist_coupling import ENV_VAR as WC_ENV
+from supermimic.deploy.waist_coupling import WAIST_COUPLING_C as C
+from supermimic.deploy.waist_coupling import WAIST_COUPLING_K as K
+from supermimic.deploy.waist_roll import (
+    ENV_VAR,
+    NOMINAL_RANGE,
+    apply_actuator_model,
+    env_string,
+    resolve_range,
+    roll_dof,
+    set_waist_roll_range,
+    waist_roll_from_env,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 NPZ = ROOT / "data/npz/lafan1"
@@ -24,7 +34,7 @@ R = 0.72
 
 
 def _roll_range(m):
-    j = [i for i in range(m.njnt) if m.joint(i).name.split("/")[-1] == "waist_roll_joint"][0]
+    j = next(i for i in range(m.njnt) if m.joint(i).name.split("/")[-1] == "waist_roll_joint")
     return m.jnt_range[j].tolist()
 
 
@@ -48,7 +58,7 @@ def test_training_spec_range_only_roll_and_keeps_coupling():
     base = robot_cfg().spec_fn().compile()
     m = robot_cfg(waist_roll_range=R).spec_fn().compile()
     np.testing.assert_allclose(_roll_range(m), [-R, R])
-    j = [i for i in range(m.njnt) if m.joint(i).name.endswith("waist_roll_joint")][0]
+    j = next(i for i in range(m.njnt) if m.joint(i).name.endswith("waist_roll_joint"))
     other = np.ones(m.njnt, bool)
     other[j] = False
     np.testing.assert_array_equal(m.jnt_range[other], base.jnt_range[other])
@@ -217,7 +227,7 @@ def test_training_env():
     from supermimic.envs.mdp.motion_library import discover_npz
 
     files = [str(f) for f in discover_npz(NPZ, names=CLIPS)]
-    kw = dict(npz_files=files, num_envs=8, record_transitions=False, seed=0, waist_coupling=True, waist_roll_range=R)
+    kw = {"npz_files": files, "num_envs": 8, "record_transitions": False, "seed": 0, "waist_coupling": True, "waist_roll_range": R}
     env = make_env(SuperMimicEnvCfgArgs(**kw, dr_waist_roll_damping=(0.5, 3.6), dr_waist_roll_friction=(0.2, 2.0)), device="cuda:0")
     try:
         robot = env.scene["robot"]

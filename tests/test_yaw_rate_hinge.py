@@ -7,7 +7,10 @@ import pytest
 import torch
 
 from supermimic.config import EnvCfg
-from supermimic.envs.mdp.rewards import TrackingRewardCfg, tracking_reward_terms, yaw_rate_hinge_value
+from supermimic.envs.mdp.rewards import (
+    TrackingRewardCfg,
+    tracking_reward_terms,
+)
 from supermimic.imagination.compiled import REWARD_TERM_NAMES
 
 ROOT = Path(__file__).resolve().parents[1]

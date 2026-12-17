@@ -5,7 +5,9 @@ Includes generator determinism, reference parity, sensor, rollout, PPO and expor
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import json
 import math
 import os
@@ -1072,6 +1074,21 @@ def _resolve_policy_and_landability_ckpts() -> tuple[Path, Path]:
     return g2_p, g2_l
 
 
+def test_collect_physics_tick_has_no_host_reads():
+    from supermimic.training.ego_physical_rollout import collect_physics_gpu
+
+    tree = ast.parse(inspect.getsource(collect_physics_gpu))
+    (loop,) = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "tick"
+    ]
+    assert not [
+        ast.unparse(call) for call in ast.walk(loop)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+        and call.func.attr in {"cpu", "numpy", "item"}
+    ]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GPU physical rollout")
 def test_collect_physics_gpu_zero_sync_and_frozen_assets() -> None:
     """``collect_physics_gpu`` passes strict zero-sync mode & keeps frozen assets bit-identical."""
@@ -1159,6 +1176,10 @@ def test_collect_physics_gpu_zero_sync_and_frozen_assets() -> None:
         env.close()
 
     assert isinstance(batch, EgoRolloutBatch)
+    assert batch.executed_stops.shape == batch.stops.shape
+    assert not batch.executed_stops[batch.local_ref_path[..., -1, 4] < 0.5].any()
+    assert math.isfinite(report["reward_components"]["terminal_plan"])
+    assert "goal_approach" not in report["reward_components"]
     assert report["total_touchdowns"] > 0
     assert report["total_decisions"] > 0
     assert report["fall_rate"] < 0.5
@@ -2113,6 +2134,8 @@ def test_teacher_step_budgets(monkeypatch, tmp_path):
     parser = build_parser()
     args = ["rl", "--out", str(tmp_path)]
     assert parser.parse_args(args).steps == 32
+    assert parser.parse_args(args).kl_bc_target == pytest.approx(0.45)
+    assert parser.parse_args(args).w_kl_bc == pytest.approx(0.015)
     assert signature(collect_physics_gpu).parameters["steps"].default == 32
     for steps in (4, 14, 24, 32):
         assert parser.parse_args([*args, "--steps", str(steps)]).steps == steps
@@ -2222,5 +2245,109 @@ def test_critic_geodesic_in_locked_frame_and_angular_potential():
     torch.testing.assert_close(
         priv[:, 5:8], torch.tensor([[0.5, 0.0, 1.0], [math.pi / 20, 1.0, 0.0]], device=dev)
     )
-    psi = _potential(remaining, yaw, goal_yaw / 2, weight)
-    torch.testing.assert_close(psi, torch.tensor([2.5 + math.pi / 4, math.pi / 4], device=dev))
+    errors = torch.tensor([[2.5, 2.5], [0.20, 0.30]], device=dev)
+    headings = goal_yaw[:, None].expand(-1, 2)
+    psi = _potential(remaining, errors, headings, torch.ones_like(weight, dtype=torch.bool))
+    torch.testing.assert_close(psi, torch.tensor([2.5, 0.25 + math.pi / 4], device=dev))
+    # Pelvis-only motion cannot earn progress at a stationary, off-target pair.
+    drift = _potential(remaining - 0.15, errors, headings, torch.ones_like(weight, dtype=torch.bool))
+    torch.testing.assert_close(drift[1], psi[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sync debug")
+def test_terminal_plan_swing_chords_and_retarget_zero_sync():
+    from supermimic.planner.types import MODE_DS_STOP, MODE_LEFT_SWING
+    from supermimic.training.ego_physical_rollout import (
+        _foot_errors,
+        _goal_reached_and_bonus,
+        _plan_dual_envelope_penalty_torch,
+        _retarget_u1,
+        _terminal_plan,
+        _terminal_slots,
+    )
+
+    dev = "cuda"
+    n = 5
+    z = torch.zeros(n, device=dev)
+    stance = torch.zeros(n, 3, device=dev)
+    stance[:, 1] = -0.12
+    stance[1, 0] = -0.24
+    feet = torch.arange(6, device=dev)[None].expand(n, 6) % 2
+    poses = torch.zeros(n, 6, 3, device=dev)
+    poses[:, :, 1] = 0.12 - 0.24 * feet
+    poses[2, :, 0] = 0.24
+    headings = torch.zeros_like(poses[..., 0])
+    headings[3, 0] = math.radians(7)
+    visible = torch.tensor([True, True, True, True, False], device=dev)
+    proposals = torch.zeros_like(headings)
+    proposals[:, 0] = 1
+    swing_local = torch.tensor([[0.0, 0.24]] * n, device=dev)
+    dt = torch.tensor([0.3, 0.11, 0.3, 0.3, 0.3], device=dev)
+    modes = torch.full((n,), MODE_DS_STOP, device=dev)
+    modes[2] = MODE_LEFT_SWING
+    measured = poses[:, :2].clone()
+    measured[1, 1, 0] = 0.03
+    measured[2, :, 0] = 0.0
+
+    # Only one landing is active. Each column is clear at touchdown. Row 2's
+    # cylinder crosses the 50% sample at t=0.2 s but has moved away by touchdown.
+    columns = torch.zeros(n, 1, 6, device=dev)
+    columns[:3, 0, 0] = torch.tensor([0.5, 0.75, 0.5], device=dev)
+    columns[:3, 0, 2:4] = torch.tensor([0.08, 0.15], device=dev)
+    columns[2, 0, 1], columns[2, 0, 5] = -0.12, 0.60
+    targets = torch.zeros_like(poses)
+    targets[:, :, 0] = 1.0
+    k = torch.arange(6, device=dev)
+
+    class Sensor:
+        def sample_dual_esdf_torch(self, xy, *, body):
+            clear = torch.ones_like(xy[..., 0])
+            if not body:
+                clear[3] = (xy[3, :, 0] - 0.75).abs() + 0.12
+            return clear
+
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        slots = _terminal_slots(stance[:, :2] * 0, z)
+        xy, _, hit = _foot_errors(measured, headings[:, :2], slots, z)
+        reached, bonus = _goal_reached_and_bonus(modes, visible, xy, hit)
+        stops, reward = _terminal_plan(
+            stance, z, poses, headings, feet, slots, z, visible, proposals
+        )
+        dx, dy, _ = _retarget_u1(z + 0.35, z + 0.24, z, z + 1, swing_local, dt, visible)
+        penalty = _plan_dual_envelope_penalty_torch(
+            stance, z, targets, headings * 0 + 0.4, proposals, z, z.bool(), z.bool(),
+            columns, Sensor(), torch.zeros_like(stance), z, torch.ones_like(k), k,
+            torch.zeros_like(stance),
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    assert reached.tolist() == [True, True, False, False, False]
+    torch.testing.assert_close(bonus, z.new_tensor([6.0, 4.5, 0.0, 0.0, 0.0]))
+    assert stops[:, :2].tolist() == [[1, 1], [0, 1], [0, 0], [0, 0], [0, 0]]
+    assert reward[0].item() == pytest.approx(1.20)
+    assert reward[1] < reward[0] and reward[2] < reward[1] and reward[4] == 0
+    torch.testing.assert_close(dx, z.new_tensor([0.14, 0.121, 0.14, 0.14, 0.35]))
+    torch.testing.assert_close(dy, z + 0.24)
+    torch.testing.assert_close(penalty, z.new_tensor([0.36, 0.36, 0.36, 0.16, 0.0]))
+
+
+def test_geometry_gated_ppo_replays_raw_stop_actions():
+    dev = _device()
+    raw = torch.zeros(1, 166, device=dev, requires_grad=True)
+    fs = torch.ones(1, device=dev)
+    first, locked = fs.bool(), ~fs.bool()
+    action = sample_ego_action_torch(
+        raw, fs, first, locked, deterministic=True, geometric_stops=True
+    )
+    assert action["stops"].all()
+    replay = evaluate_ego_action_torch(
+        raw, fs, action["mode"], action["latent"], action["stops"], action["first_foot"],
+        first, locked, geometric_stops=True,
+    )
+    torch.testing.assert_close(action["log_prob"], replay["log_prob"])
+    replay["log_prob"].sum().backward()
+    # A premature sampled stop cannot suppress the first landing or any scored tail step.
+    assert raw.grad[0, 3:51].reshape(6, 4, 2)[..., 1].abs().sum(1).min() > 0
+    assert raw.grad[0, 147:153].abs().min() > 0

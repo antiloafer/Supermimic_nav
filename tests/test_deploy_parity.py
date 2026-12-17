@@ -121,7 +121,16 @@ def _term_slices(blocks: tuple[tuple[str, int], ...], reps: int):
 
 
 def replay_core(ckpt_tag: str, clips: tuple[str, ...], rec: dict) -> dict:
-    from supermimic.deploy.core import FUTURE, HISTORY, OBS_TERMS, Clip, DeployConfig, DeployCore, OnnxPolicy, SafetyCfg
+    from supermimic.deploy.core import (
+        FUTURE,
+        HISTORY,
+        OBS_TERMS,
+        Clip,
+        DeployConfig,
+        DeployCore,
+        OnnxPolicy,
+        SafetyCfg,
+    )
 
     dc = DeployConfig.load(ART / ckpt_tag / "deploy_config.json")
     onnx = OnnxPolicy(ART / ckpt_tag / "policy.onnx")
@@ -137,7 +146,7 @@ def replay_core(ckpt_tag: str, clips: tuple[str, ...], rec: dict) -> dict:
         T = int(rec["valid"][e].sum())
         seen = []
 
-        def pol(o, g):
+        def pol(o, g, seen=seen):
             seen.append((o.copy(), g.copy()))
             return onnx(o, g)
 

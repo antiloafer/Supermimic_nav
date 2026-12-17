@@ -1382,13 +1382,18 @@ class FootstepGoalSource:
         self,
         path: Any,
         *,
-        s_cursor: float = 0.0,
+        s_cursor: float | None = None,
         reset_state: bool = True,
         terminal_stance_width: float = G1_NOMINAL_STANCE_WIDTH,
         **kwargs: Any,
     ) -> Any:
         """Set a decoupled SE(2) reference path for closed-loop hybrid/A* path-following planning."""
         planner = self._ensure_path_planner()
+        # Hybrid's v1.1 entry point still takes a numeric cursor.
+        from supermimic.planner.hybrid_planner import HybridFootstepPlanner
+
+        if s_cursor is None and isinstance(planner, HybridFootstepPlanner):
+            s_cursor = 0.0 if reset_state else planner.path_s_cursor
         res = planner.set_path(
             path,
             s_cursor=s_cursor,

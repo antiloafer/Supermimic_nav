@@ -34,8 +34,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import g1_common as gc  # noqa: E402
-from supermimic.deploy.core import DeployConfig, projected_gravity  # noqa: E402
+import g1_common as gc
+
+from supermimic.deploy.core import DeployConfig, projected_gravity
 
 
 def main():
@@ -167,7 +168,7 @@ def main():
             if locked:
                 lines.append(f"waist LOCKED motors: {gc.waist_locked_values(s)}  -> "
                              + ("OK (absent/locked)" if gc.waist_active(s) is None else "ACTIVE?! runner would refuse / DAMP"))
-            extra = [f"motors 29..34 q: " + " ".join(f"{msg.motor_state[i].q:.2f}" for i in range(29, 35))]
+            extra = ["motors 29..34 q: " + " ".join(f"{msg.motor_state[i].q:.2f}" for i in range(29, 35))]
             lines += extra
         else:
             if zero["req"]:

@@ -34,7 +34,7 @@ def test_spaces_and_step(env):
     assert env.action_manager.total_action_dim == 29
     for _ in range(40):
         act = 0.3 * torch.randn(32, 29, device=env.device)
-        obs, rew, term, tout, extras = env.step(act)
+        obs, rew, _term, _tout, _extras = env.step(act)
         assert torch.isfinite(obs["policy"]).all() and torch.isfinite(obs["goal"]).all()
         assert torch.isfinite(rew).all()
     # Rewards are dt-scaled; the positive terms sum to at most 0.1 per step.
@@ -121,6 +121,6 @@ def test_episode_never_crosses_clip_boundary(env):
     cmd.update_relative_body_poses()
     fired = False
     for _ in range(3):  # targets last-1 -> last -> (clip_end set) -> time-out on the next check
-        obs, rew, term, tout, _ = env.step(torch.zeros(env.num_envs, 29, device=env.device))
+        _obs, _rew, term, tout, _ = env.step(torch.zeros(env.num_envs, 29, device=env.device))
         fired = fired or bool(tout[0]) or bool(term[0])
     assert fired

@@ -841,7 +841,7 @@ def test_oriented_ds_dwell_dcm_check_and_async_astar_worker() -> None:
     )
     assert not ok_lat_uncap
     assert y_lat_end > 0.25
-    ok_uncap, x_end, y_end = propagate_and_check_dcm_capture(
+    ok_uncap, x_end, _y_end = propagate_and_check_dcm_capture(
         0.0, -0.12, 0.0, 0.18, 0.0, 0.0, 0.12, 0.0, FOOT_LEFT, 0.32, 0.40
     )
     assert not ok_uncap

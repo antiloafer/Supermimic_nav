@@ -17,7 +17,12 @@ from supermimic.envs.imu_model import (
     random_tilt,
     rotate_gravity,
 )
-from supermimic.kinematics.rotations import projected_gravity, quat_from_rotvec, quat_mul, quat_normalize
+from supermimic.kinematics.rotations import (
+    projected_gravity,
+    quat_from_rotvec,
+    quat_mul,
+    quat_normalize,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 NPZ = ROOT / "data/npz/lafan1"

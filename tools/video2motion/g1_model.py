@@ -66,7 +66,7 @@ def resolve_robot_xml(path: str | None = None) -> str:
             raise SystemExit(f"robot xml not found: {path}")
         return str(path)
     try:
-        import mjlab  # noqa: PLC0415
+        import mjlab
 
         p = Path(mjlab.__file__).parent / "asset_zoo/robots/unitree_g1/xmls/g1.xml"
         if p.is_file():

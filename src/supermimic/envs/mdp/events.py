@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
 import torch
@@ -323,10 +324,9 @@ class FootstepTerminationStats:
             return
         dev = env.device
         for name in getattr(tm, "active_terms", ()):
-            try:
+            mask = None
+            with suppress(Exception):
                 mask = tm.get_term(name)
-            except Exception:
-                continue
             if not isinstance(mask, torch.Tensor):
                 continue
             acc = self.counts.get(name)

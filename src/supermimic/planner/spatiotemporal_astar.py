@@ -264,8 +264,7 @@ def _oriented_ds_dwell_dcm(
             nd = nx * dir_x + ny * dir_y
             if nd < -1e-12:
                 cand = 0.0 if s0 <= 0.0 else s0 / (-nd)
-                if cand < t_max:
-                    t_max = cand
+                t_max = min(t_max, cand)
         cop_x = xi_td_x + t_max * dir_x
         cop_y = xi_td_y + t_max * dir_y
         xi_end_x = cop_x + b_ds * (xi_td_x - cop_x)
@@ -849,7 +848,7 @@ class SpatiotemporalFootstepAStar:
         ) -> None:
             nonlocal tie_counter, best_anytime_node, best_anytime_score
             nt = cur_n.t + eff_tk + ds_dur
-            prox_cost = 2.8 * (0.25 - (min_clear if min_clear > 0.0 else 0.0)) ** 2 if min_clear < 0.25 else 0.0
+            prox_cost = 2.8 * (0.25 - max(0.0, min_clear)) ** 2 if min_clear < 0.25 else 0.0
             dcm_cost = 0.35 * math.hypot(n_xi_x - nx, n_xi_y - ny)
             ng = cur_n.g_cost + effort + prox_cost + dcm_cost
             if not is_snap:
@@ -942,9 +941,9 @@ class SpatiotemporalFootstepAStar:
             if check_step_kinematics(cur.x, cur.y, cur.psi, cur.foot, gx, gy, gpsi, swing_foot):
                 for tk in STEP_DURATIONS:
                     eff_tk = max(0.05, (1.0 - phi_c) * tk) if (cur.depth == 0 and phi_c > 0.0) else tk
-                    if cur.depth == 0 and 0.0 < phi_c <= 0.65:
-                        if math.hypot(gx - psw_x, gy - psw_y) > v_swing_max * eff_tk + 1e-6:
-                            continue
+                    if (cur.depth == 0 and 0.0 < phi_c <= 0.65
+                            and math.hypot(gx - psw_x, gy - psw_y) > v_swing_max * eff_tk + 1e-6):
+                        continue
                     cap_ok, n_xi_x, n_xi_y = propagate_and_check_dcm_capture(
                         cur.x, cur.y, cur.psi, cur.xi_x, cur.xi_y,
                         gx, gy, gpsi, swing_foot, eff_tk, 0.05, omega_0=omega_0,
@@ -965,7 +964,6 @@ class SpatiotemporalFootstepAStar:
             if p_dx.size == 0:
                 continue
             p_dy = tab["dy"]
-            p_dpsi = tab["dpsi"]
             p_tk = tab["tk"]
             p_ds = tab["ds"]
             p_eff = tab["effort"]
@@ -1066,20 +1064,18 @@ class SpatiotemporalFootstepAStar:
                 t_chk_b = cur.t + 1.30
                 for ob in obs_list:
                     dta = t_chk_a - ob.t0
-                    if dta < 0.0:
-                        dta = 0.0
+                    dta = max(dta, 0.0)
                     dtb = t_chk_b - ob.t0
-                    if dtb < 0.0:
-                        dtb = 0.0
+                    dtb = max(dtb, 0.0)
                     c_ax = float(ob.pos_xy[0]) + float(ob.vel_xy[0]) * dta
                     c_ay = float(ob.pos_xy[1]) + float(ob.vel_xy[1]) * dta
                     c_bx = float(ob.pos_xy[0]) + float(ob.vel_xy[0]) * dtb
                     c_by = float(ob.pos_xy[1]) + float(ob.vel_xy[1]) * dtb
                     margin_o = ob.radius + ob.sigma_v * dtb + body_r + 0.85
-                    min_ox = (c_ax if c_ax < c_bx else c_bx) - margin_o
-                    max_ox = (c_ax if c_ax > c_bx else c_bx) + margin_o
-                    min_oy = (c_ay if c_ay < c_by else c_by) - margin_o
-                    max_oy = (c_ay if c_ay > c_by else c_by) + margin_o
+                    min_ox = min(c_bx, c_ax) - margin_o
+                    max_ox = max(c_bx, c_ax) + margin_o
+                    min_oy = min(c_by, c_ay) - margin_o
+                    max_oy = max(c_by, c_ay) + margin_o
                     if (min_ox <= cur.x <= max_ox and min_oy <= cur.y <= max_oy) or (
                         min_ox <= cur.other_x <= max_ox and min_oy <= cur.other_y <= max_oy
                     ):
@@ -1197,7 +1193,7 @@ class SpatiotemporalFootstepAStar:
             xix_l = xi_out_x.tolist(); xiy_l = xi_out_y.tolist()
             otk_l = otk_s.tolist(); ds_l = ds_s.tolist()
             next_depth = cur.depth + 1
-            depth_bonus = 0.15 * (next_depth if next_depth < min_steps else min_steps)
+            depth_bonus = 0.15 * min(min_steps, next_depth)
             other_ok = (d2_c <= 0.035) and (a2_c <= 0.06)
             d1_l = d1_a.tolist() if other_ok else None
             a1_l = a1_a.tolist() if other_ok else None

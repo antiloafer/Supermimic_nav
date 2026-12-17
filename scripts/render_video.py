@@ -23,7 +23,8 @@ import torch
 import tyro
 
 from supermimic.data.motion_convert import g1_xml_path
-from supermimic.deploy.waist_coupling import env_args as coupling_args, resolve_coupling
+from supermimic.deploy.waist_coupling import env_args as coupling_args
+from supermimic.deploy.waist_coupling import resolve_coupling
 from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.eval.benchmark import load_policy_from_checkpoint

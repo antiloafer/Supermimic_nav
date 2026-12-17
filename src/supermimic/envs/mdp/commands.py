@@ -58,11 +58,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from pathlib import Path
-
 from mjlab.managers import CommandTerm, CommandTermCfg
 from mjlab.utils.lab_api.math import (
     quat_apply,
@@ -132,7 +131,7 @@ def load_real_reset_states(path: str | Path, lib: MotionLibrary, device) -> dict
     length = int(lib.clip_len[ci])
     if int(rf.min()) < 0 or int(rf.max()) > length - 3:
         raise ValueError(f"real-reset file {path}: ref frames {int(rf.min())}..{int(rf.max())} outside clip {clip} (len {length})")
-    t = lambda k: torch.as_tensor(d[k], dtype=torch.float32, device=device)  # noqa: E731
+    t = lambda k: torch.as_tensor(d[k], dtype=torch.float32, device=device)
     out = {k: t(k) for k in ("joint_pos", "joint_vel", "root_pos", "root_quat", "root_ang_vel_b", "root_lin_vel_clip", "root_lin_vel_foot")}
     out["frame"] = lib.clip_start[ci] + rf
     out["source"] = torch.as_tensor(d["source"].astype(np.int64), device=device)
@@ -194,7 +193,6 @@ class MultiClipMotionCommand(CommandTerm):
             zero_joints=self._locked if cfg.feasible_refs else (),
         )
         print(f"[INFO] {self.library.summary()}")
-        lib = self.library
 
         n = self.num_envs
         self.frame = torch.zeros(n, dtype=torch.long, device=self.device)
@@ -206,7 +204,7 @@ class MultiClipMotionCommand(CommandTerm):
 
         # Evaluation hook: when >= 0, the next reset of that env starts exactly at this global frame.
         self.forced_frame = torch.full((n,), -1, dtype=torch.long, device=self.device)
-        self._init_sampler_state(min(int(math.ceil(env.cfg.episode_length_s / env.step_dt)) + 2, cfg.max_logged_steps))
+        self._init_sampler_state(min(math.ceil(env.cfg.episode_length_s / env.step_dt) + 2, cfg.max_logged_steps))
 
         for k in ("error_anchor_pos", "error_anchor_rot", "error_body_pos", "error_body_rot",
                   "error_joint_pos", "error_joint_vel", "sampling_entropy", "episode_return_to_go"):
@@ -513,7 +511,7 @@ class MultiClipMotionCommand(CommandTerm):
         j = torch.randint(0, self.fail_frames.shape[0], (n,), device=self.device)
         ff = self.fail_frames[j]
         cs = lib.clip_start[lib.frame_clip[ff]]
-        w = max(1, int(round(cfg.fail_reset_window_s / self._env.step_dt)))  # one reference frame per env step
+        w = max(1, round(cfg.fail_reset_window_s / self._env.step_dt))  # one reference frame per env step
         back = torch.randint(1, w + 1, (n,), device=self.device)
         g = torch.minimum(ff - back, lib.last_frame_of(ff) - 2).clamp_min(cs)
         return torch.where(use, g, f)

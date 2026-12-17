@@ -98,14 +98,14 @@ def build_state(m, d, feet, q, dq, quat, gyro, ref_root_pos, ref_root_quat, ref_
     mujoco.mj_jac(m, d, jac, None, pt, m.geom_bodyid[g])
     v_pt = jac[:, 3:] @ d.qvel[3:]  # contact-point velocity with zero root linear velocity
     other = "right" if stance == "left" else "left"
-    return dict(
-        joint_pos=np.asarray(q, np.float32), joint_vel=np.asarray(dq, np.float32),
-        root_pos=d.qpos[0:3].astype(np.float32), root_quat=quat.astype(np.float32),
-        root_ang_vel_b=np.asarray(gyro, np.float32),
-        root_lin_vel_clip=np.asarray(ref_lin_vel, np.float32), root_lin_vel_foot=(-v_pt).astype(np.float32),
-        stance=np.int8(0 if stance == "left" else 1),
-        other_foot_height=np.float32(lows[other][0] - z + clearance),
-    )
+    return {
+        "joint_pos": np.asarray(q, np.float32), "joint_vel": np.asarray(dq, np.float32),
+        "root_pos": d.qpos[0:3].astype(np.float32), "root_quat": quat.astype(np.float32),
+        "root_ang_vel_b": np.asarray(gyro, np.float32),
+        "root_lin_vel_clip": np.asarray(ref_lin_vel, np.float32), "root_lin_vel_foot": (-v_pt).astype(np.float32),
+        "stance": np.int8(0 if stance == "left" else 1),
+        "other_foot_height": np.float32(lows[other][0] - z + clearance),
+    }
 
 
 def main() -> None:

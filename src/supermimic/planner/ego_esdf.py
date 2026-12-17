@@ -28,7 +28,7 @@ class DualESDF:
     body_m: np.ndarray
     origin: tuple[float, float] = (-1.0, -2.24)
     resolution: float = 0.07
-    margin: float = 0.01
+    margin: float = 0.05
 
     def sample(
         self, xy: np.ndarray, stance_xy: np.ndarray, stance_yaw: float, *, body: bool

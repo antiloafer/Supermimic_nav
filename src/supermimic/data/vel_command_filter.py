@@ -141,7 +141,7 @@ class VelFilterStateTorch:
     hold_count: torch.Tensor  # (N,) int32 consecutive steps inside stand enter deadzone
     stand_locked: torch.Tensor  # (N,) bool Schmitt stand-lock latch
 
-    def clone(self) -> "VelFilterStateTorch":
+    def clone(self) -> VelFilterStateTorch:
         return VelFilterStateTorch(
             v=self.v.clone(),
             dv=self.dv.clone(),

@@ -162,11 +162,11 @@ def test_sim2sim_footstep_parsers_and_anti_crossover(tmp_path: Path) -> None:
         {"foot": 1, "dx": 0.38, "dy": -0.15, "dz": 0.0, "dpsi": -0.45, "step_duration": 0.42, "ds_duration": 0.05},
     ]
     ext_targets, _ = sim2sim._materialize_rel_queue(ext_specs, p_l0, 0.0, p_r0, 0.0, cmd_scale=1.15)
-    loc0, yaw0 = world_to_local_pose_np(ext_targets[0].pos, ext_targets[0].yaw, p_r0, 0.0)
+    _loc0, yaw0 = world_to_local_pose_np(ext_targets[0].pos, ext_targets[0].yaw, p_r0, 0.0)
     assert yaw0 >= -G1_MAX_DPSI_INWARD - 1e-6
     rev0, _ = world_to_local_pose_np(p_r0, 0.0, ext_targets[0].pos, ext_targets[0].yaw)
     assert -rev0[1] >= G1_MIN_ANTI_CROSSOVER_Y - 1e-6
-    loc1, yaw1 = world_to_local_pose_np(ext_targets[1].pos, ext_targets[1].yaw, ext_targets[0].pos, ext_targets[0].yaw)
+    _loc1, yaw1 = world_to_local_pose_np(ext_targets[1].pos, ext_targets[1].yaw, ext_targets[0].pos, ext_targets[0].yaw)
     assert -yaw1 <= G1_MAX_DPSI_OUTWARD + 1e-6
     rev1, _ = world_to_local_pose_np(ext_targets[0].pos, ext_targets[0].yaw, ext_targets[1].pos, ext_targets[1].yaw)
     assert rev1[1] >= G1_MIN_ANTI_CROSSOVER_Y - 1e-6
@@ -282,7 +282,7 @@ def test_render_imagination_footstep_pure_e2e(tmp_path: Path) -> None:
     ri = _load_module("render_imagination_test_mod", RENDER_IMAG_PATH)
     ckpt_path = _make_tiny_footstep_ckpt(tmp_path / "tiny_fs_wm.pt")
 
-    wm, policy, cfg, meta = ri.load_world_model_and_policy(ckpt_path, "cpu")
+    _wm, _policy, _cfg, meta = ri.load_world_model_and_policy(ckpt_path, "cpu")
     assert meta["footstep_walk"] is True
     assert meta["free_walk"] is False and meta["omni_walk"] is False
     assert meta["obs_history"] == 15
@@ -339,7 +339,7 @@ def test_render_imagination_asymmetric_dpsi_and_ds_dwell_m13_m14() -> None:
             for ft, pw, psiw in trail:
                 p_st, y_st = (cr, cyr) if ft == 0 else (cl, cyl)
                 sgn = 1.0 if ft == 0 else -1.0
-                loc_p, loc_yaw = world_to_local_pose_np(pw, psiw, p_st, y_st)
+                _loc_p, loc_yaw = world_to_local_pose_np(pw, psiw, p_st, y_st)
                 assert -G1_MAX_DPSI_INWARD - 1e-6 <= sgn * loc_yaw <= G1_MAX_DPSI_OUTWARD + 1e-6, (pname, sc, loc_yaw)
                 rev_p, _ = world_to_local_pose_np(p_st, y_st, pw, psiw)
                 assert (-sgn * rev_p[1]) >= G1_MIN_ANTI_CROSSOVER_Y - 1e-6, (pname, sc, rev_p)

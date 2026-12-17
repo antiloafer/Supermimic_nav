@@ -33,7 +33,13 @@ import numpy as np
 import tyro
 from scipy.optimize import minimize
 
-from supermimic.data.motion_convert import G1_JOINT_NAMES, ResampledMotion, _so3_derivative, forward_kinematics, load_g1_model
+from supermimic.data.motion_convert import (
+    G1_JOINT_NAMES,
+    ResampledMotion,
+    _so3_derivative,
+    forward_kinematics,
+    load_g1_model,
+)
 
 KNEES = {"left": 3, "right": 9}
 HIP_PITCH = {"left": 0, "right": 6}

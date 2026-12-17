@@ -16,7 +16,8 @@ import numpy as np
 import torch
 import tyro
 
-from supermimic.deploy.waist_coupling import env_args as coupling_args, resolve_coupling
+from supermimic.deploy.waist_coupling import env_args as coupling_args
+from supermimic.deploy.waist_coupling import resolve_coupling
 from supermimic.deploy.waist_roll import resolve_range as resolve_waist_roll_range
 from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.eval.benchmark import load_policy_from_checkpoint
@@ -37,7 +38,7 @@ CLIPS = (
 def main(ckpt: Path, out: Path, tf32: bool = True, npz_dir: Path = Path("data/npz/bones_seed"), device: str = "cuda:0", max_steps: int = 2000,
          clips: tuple[str, ...] = CLIPS) -> None:
     """clips: clip names to roll out (default: the sim2sim SAFE + HARDER set), one env each, in this order."""
-    CLIPS = tuple(clips)  # noqa: N806
+    CLIPS = tuple(clips)
     files = [str(npz_dir / f"{c}.npz") for c in CLIPS]
     policy, cfg = load_policy_from_checkpoint(ckpt, device)
     # waist coupling (default off): SM_WAIST_COUPLING if set, else as the checkpoint was trained; recorded in the npz
@@ -82,7 +83,7 @@ def main(ckpt: Path, out: Path, tf32: bool = True, npz_dir: Path = Path("data/np
         for t in range(max_steps):
             act = policy(obs["policy"], obs["goal"])
             acts.append(act.cpu())
-            obs, rew, term, tout, _ = env.step(act)
+            obs, _rew, term, tout, _ = env.step(act)
             done = (term | tout) & active
             fail_step[term & active] = t + 1
             length[active & ~done] = t + 1

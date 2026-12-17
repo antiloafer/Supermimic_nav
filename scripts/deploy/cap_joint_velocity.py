@@ -26,7 +26,7 @@ def main(src: Path, dst: Path, deploy_config: Path, cap_frac: float = 0.75, max_
     fps = float(np.ravel(d["fps"])[0]) if "fps" in d else 50.0
     q = d["joint_pos"].astype(np.float64)
     cap = cap_frac * max_vel_frac * np.asarray(cfg["velocity_limit"], np.float64)
-    hw = int(round(half_window_s * fps))
+    hw = round(half_window_s * fps)
     T = len(q)
     for j in range(q.shape[1]):
         for _ in range(10):  # runs can reappear next to a smoothed one

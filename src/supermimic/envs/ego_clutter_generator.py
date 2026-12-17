@@ -50,17 +50,18 @@ def _sample_intent(rng: np.random.Generator) -> tuple[SE2Path, bool]:
     t = np.linspace(0, 1, INTENT_NODES)
     u = rng.random()
     sign = rng.choice((-1, 1))
-    if u < 0.1:
+    if u < 0.12:
         xy = np.tile(start, (len(t), 1))
         psi = yaw + t * sign * math.radians(rng.uniform(45, 165))
     else:
-        if u < 0.35:
-            angle = sign * rng.uniform(1.35, 1.79) if u < 0.24 else math.pi + rng.uniform(-0.2, 0.2)
-            length = rng.uniform(0.5 if abs(angle) < 2 else 0.6, 1.8)
+        if u < 0.34:
+            angle = sign * rng.uniform(1.35, 1.79) if u < 0.23 else math.pi + rng.uniform(-0.2, 0.2)
+            length = rng.uniform(0.20, 1.6)
             direction = np.full_like(t, yaw + angle)
             psi = np.full_like(t, yaw)
         else:
-            length = rng.uniform(3.5, 13.5)
+            # Bias terminal examples toward lengths with room for a large final turn.
+            length = rng.uniform(0.5, 3.5) if u < 0.62 else 3.5 + 7.0 * rng.random() ** 2
             # Continuous bend location and sharpness span arcs, S curves and corners.
             bend = rng.uniform(0.24, 0.76)
             wave = np.sin(rng.uniform(1.0, 2.0) * math.pi * t)
@@ -79,7 +80,11 @@ def _sample_intent(rng: np.random.Generator) -> tuple[SE2Path, bool]:
         goal = rng.uniform(-math.pi, math.pi)
         psi += w**2 * (3 - 2 * w) * float(wrap_to_pi_np(goal - psi[-1]))
     s = compute_se2_progress_np(xy, psi, stationary_yaw_scale=0.5)
-    return SE2Path(xy, psi, 0.0, s), bool(s[-1] < 3.5 or rng.random() < 0.65)
+    # At ~0.20 m per landing, 4.8 m leaves eight of 32 steps for docking.
+    # Longer forest routes still train cruise and occasionally the whole approach.
+    terminal_probability = 0.45 if s[-1] < 6.5 else 0.05
+    terminal = s[-1] <= 4.8 or rng.random() < terminal_probability
+    return SE2Path(xy, psi, 0.0, s), bool(terminal)
 
 
 def _scatter(rng, path, density):

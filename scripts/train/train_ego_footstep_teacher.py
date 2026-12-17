@@ -1513,7 +1513,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--lr-schedule", choices=("cosine", "constant"), default="cosine")
     rl.add_argument("--min-lr-ratio", type=float, default=0.20)
     rl.add_argument("--w-kl-bc", type=float, default=0.015)
-    rl.add_argument("--kl-bc-target", type=_optional_float, default=0.30)
+    rl.add_argument("--kl-bc-target", type=_optional_float, default=0.45)
     rl.add_argument("--ent-coef-discrete", type=float, default=0.005)
     rl.add_argument("--ent-coef-continuous", type=float, default=0.001)
     rl.add_argument("--target-kl", type=_optional_float, default=0.05)

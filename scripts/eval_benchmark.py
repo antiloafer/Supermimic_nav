@@ -19,7 +19,12 @@ import tyro
 from supermimic.deploy.waist_coupling import WAIST_COUPLING_C, WAIST_COUPLING_K, resolve_coupling
 from supermimic.deploy.waist_roll import resolve_range as resolve_waist_roll_range
 from supermimic.envs.mdp.motion_library import discover_npz
-from supermimic.eval.benchmark import load_policy_from_checkpoint, run_benchmark, save_results, summarize
+from supermimic.eval.benchmark import (
+    load_policy_from_checkpoint,
+    run_benchmark,
+    save_results,
+    summarize,
+)
 
 
 def main(ckpt: Path, npz_dir: Path = Path("data/npz/lafan1"), clips: list[str] | None = None, clip_list: Path | None = None, manifest: Path | None = None, num_envs: int = 1024, device: str = "cuda:0", out: Path | None = None,
@@ -27,7 +32,8 @@ def main(ckpt: Path, npz_dir: Path = Path("data/npz/lafan1"), clips: list[str] |
          waist_coupling_k: float = WAIST_COUPLING_K, waist_coupling_c: float = WAIST_COUPLING_C, waist_roll_range: float | None = None) -> None:
     """waist_roll_range: waist_roll_joint range +-r; default SM_WAIST_ROLL range, else as trained, else MJCF +-0.52."""
     if clip_list is not None:
-        clips = [l.strip() for l in open(clip_list) if l.strip()]
+        with open(clip_list) as stream:
+            clips = [line.strip() for line in stream if line.strip()]
     files = [str(f) for f in discover_npz(npz_dir, names=clips, manifest=manifest)]
     policy, cfg = load_policy_from_checkpoint(ckpt, device)
     lock = cfg["env"].get("lock_waist", False) if lock_waist is None else lock_waist

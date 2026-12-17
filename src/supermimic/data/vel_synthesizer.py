@@ -176,8 +176,9 @@ def build_symmetric_stand_ref71(
     model=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact grounded ``KNEES_BENT_KEYFRAME`` ``stand_ref_71 (71,)`` and ``default_joint_pos (29,)``."""
-    import mujoco
     import re
+
+    import mujoco
 
     if default_joint_pos is None:
         from supermimic.deploy.export import constants_from_mjlab
@@ -203,8 +204,7 @@ def build_symmetric_stand_ref71(
         ax = d.geom_xmat[g].reshape(3, 3)[:, 2]
         r, hl = m.geom_size[g, 0], m.geom_size[g, 1]
         z_low = float(c[2] - hl * abs(ax[2]) - r)
-        if z_low < min_z:
-            min_z = z_low
+        min_z = min(min_z, z_low)
     pelvis_z = 0.79 - (min_z if np.isfinite(min_z) else 0.03298)
 
     stand_ref = np.zeros(71, dtype=np.float32)
@@ -461,7 +461,7 @@ class SynthStateTorch:
     anchor_xy: torch.Tensor  # (N, 2) float32 virtual reference xy (origin-relative)
     anchor_yaw: torch.Tensor  # (N,) float32 virtual reference heading yaw
 
-    def clone(self) -> "SynthStateTorch":
+    def clone(self) -> SynthStateTorch:
         return SynthStateTorch(
             frame=self.frame.clone(),
             prev_frame=self.prev_frame.clone(),
@@ -530,7 +530,7 @@ class VelocityMotionSynthesizerTorch:
         else:
             self._ref = torch.as_tensor(np.asarray(ref_71), device=self.device, dtype=store_dt)
 
-        t_f32 = lambda k: torch.as_tensor(np.asarray(index_dict[k]), device=self.device, dtype=dtype)  # noqa: E731
+        t_f32 = lambda k: torch.as_tensor(np.asarray(index_dict[k]), device=self.device, dtype=dtype)
         self.cmd_vel_ref = t_f32("cmd_vel_ref")
         self.gait_phase = t_f32("gait_phase")
         self.clip_last = torch.as_tensor(np.asarray(index_dict["clip_last"]), device=self.device, dtype=torch.long)
@@ -574,7 +574,7 @@ class VelocityMotionSynthesizerTorch:
         device: str | torch.device = "cuda",
         dtype: torch.dtype = torch.float32,
         future_frames: int = FUTURE_FRAMES_DEFAULT,
-    ) -> "VelocityMotionSynthesizerTorch":
+    ) -> VelocityMotionSynthesizerTorch:
         pack = torch.load(pt_path, map_location="cpu", weights_only=False)
         if "bucket_table" not in pack:
             idx = build_omni_index(pack["ref"], pack["starts"], pack["lengths"])
@@ -977,7 +977,7 @@ class VelocityMotionSynthesizerNumpy:
         self.reset()
 
     @classmethod
-    def from_npz(cls, npz_path: str | Path, future_frames: int = FUTURE_FRAMES_DEFAULT) -> "VelocityMotionSynthesizerNumpy":
+    def from_npz(cls, npz_path: str | Path, future_frames: int = FUTURE_FRAMES_DEFAULT) -> VelocityMotionSynthesizerNumpy:
         with np.load(npz_path) as z:
             d = {k: z[k] for k in z.files}
         return cls(d["ref_71"], d, future_frames=future_frames, store_fp16=(d["ref_71"].dtype == np.float16))

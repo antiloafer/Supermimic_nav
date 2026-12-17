@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import numpy as np
 
@@ -82,11 +83,10 @@ sys.modules["config"] = cfgmod
 sys.path.insert(0, os.path.join(UM, "simulate_python"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import mujoco  # noqa: E402
-from unitree_sdk2py.core.channel import ChannelFactoryInitialize  # noqa: E402
-from unitree_sdk2py_bridge import ElasticBand, UnitreeSdk2Bridge  # noqa: E402
-
-import g1_common as gc  # noqa: E402
+import g1_common as gc
+import mujoco
+from unitree_sdk2py.core.channel import ChannelFactoryInitialize
+from unitree_sdk2py_bridge import ElasticBand, UnitreeSdk2Bridge
 
 KNEES_BENT = {}
 for side in ("left", "right"):
@@ -159,7 +159,7 @@ def temp_of(i):
     for m, base, rate, off in temps["rows"]:
         if m == i:
             v = base + rate * (time.monotonic() - temps["t0"])
-            return [int(round(v)), int(round(v - off))]
+            return [round(v), round(v - off)]
     return [args.motor_temp, args.motor_temp]
 
 
@@ -222,13 +222,13 @@ def button_loop():
         txt = ""
         if args.buttons_file and os.path.exists(args.buttons_file):
             try:
-                txt = open(args.buttons_file).read().strip()
+                txt = Path(args.buttons_file).read_text().strip()
             except OSError:
                 pass
         tt = ""
         if args.temp_file and os.path.exists(args.temp_file):
             try:
-                tt = open(args.temp_file).read().strip()
+                tt = Path(args.temp_file).read_text().strip()
             except OSError:
                 tt = temps["txt"]
         if tt != temps["txt"]:
@@ -254,7 +254,7 @@ def button_loop():
         cv = ""
         if args.cmd_vel_file and os.path.exists(args.cmd_vel_file):
             try:
-                cv = open(args.cmd_vel_file).read().strip()
+                cv = Path(args.cmd_vel_file).read_text().strip()
             except OSError:
                 cv = cmd_sched["txt"]
         if cv != cmd_sched["txt"]:

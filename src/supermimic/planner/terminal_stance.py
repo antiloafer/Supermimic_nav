@@ -29,7 +29,6 @@ from supermimic.planner.types import (
     FootstepTarget,
     local_to_world_pose_np,
     parse_foot,
-    rot2d_np,
     world_to_local_pose_np,
     wrap_to_pi_np,
 )
@@ -259,8 +258,7 @@ def dual_foot_zmp_margin(
         if elen <= 1e-12:
             continue
         inward_d = (-ey * (cx - x1) + ex * (cy - y1)) / elen
-        if inward_d < min_inward:
-            min_inward = inward_d
+        min_inward = min(min_inward, inward_d)
     return min_inward
 
 
@@ -419,10 +417,9 @@ def compute_manipulation_terminal_stance(
                         for cx_o, cy_o, rf_o, rb_o, is_tall in obs_pre:
                             d_L = math.hypot(pLx - cx_o, pLy - cy_o) - rf_o
                             d_R = math.hypot(pRx - cx_o, pRy - cy_o) - rf_o
-                            d_B = (math.hypot(mid_x - cx_o, mid_y - cy_o) - rb_o) if is_tall else (d_L if d_L < d_R else d_R)
-                            min_d = d_L if d_L < d_R else d_R
-                            if d_B < min_d:
-                                min_d = d_B
+                            d_B = (math.hypot(mid_x - cx_o, mid_y - cy_o) - rb_o) if is_tall else min(d_R, d_L)
+                            min_d = min(d_R, d_L)
+                            min_d = min(min_d, d_B)
                             if min_d < 0.0:
                                 obs_collision = True
                                 break

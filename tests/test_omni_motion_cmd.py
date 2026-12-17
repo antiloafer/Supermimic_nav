@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from pathlib import Path
@@ -31,7 +30,6 @@ from supermimic.data.vel_command_filter import (
     CMD_SCALE,
     CMD_VEL_DIM,
     DV_XY_MAX,
-    STAND_ENTER_STEPS,
     TWIST_CAP,
     TWIST_WZ_WEIGHT,
     VX_MAX,
@@ -46,9 +44,7 @@ from supermimic.data.vel_synthesizer import (
     OMNI_GOAL_DIM,
     VelocityMotionSynthesizerNumpy,
     VelocityMotionSynthesizerTorch,
-    build_omni_index,
     build_symmetric_stand_ref71,
-    save_deploy_table_npz,
 )
 from supermimic.envs.mdp.vel_commands import (
     NUM_FEASIBLE_BINS,
@@ -197,7 +193,7 @@ def test_vel_command_filter_coulomb_bound_schmitt_and_torch_numpy_parity():
             step_idx += 1
 
     # Check Schmitt latch held during the 0.08 deadband test (steps 8..22):
-    for s in range(0, 23):
+    for s in range(23):
         assert history_c_th[s][1] is True and history_c_th[s][2][11] == 0.0
 
     # Check causal 5-step preview v*_{t+5} matches realized v*_{t+5} whenever c_raw & stand_locked stay constant over t..t+5!
@@ -240,7 +236,7 @@ def mini_omni_bundle(tmp_path_factory):
 
 
 def test_synthesizer_torch_numpy_parity_and_cpu_latency(mini_omni_bundle):
-    out_lib, out_dep, summary = mini_omni_bundle
+    _out_lib, out_dep, summary = mini_omni_bundle
     assert summary["bins_ge_0p5s"] == NUM_FEASIBLE_BINS
     assert summary["max_mirror_bin_count_diff"] == 0
 
@@ -328,7 +324,7 @@ def test_adaptive_omni_command_sampler_symmetry_and_curriculum():
     assert int(m_idx[STAND_BIN_INDEX]) == STAND_BIN_INDEX
 
     # Stage 1: pure 1-axis cardinal or stand -> at most 1 non-zero axis per row!
-    c1, b1, h1 = sampler.sample(2048)
+    c1, b1, _h1 = sampler.sample(2048)
     nonzero_axes = (c1.abs() > 1.0e-6).sum(dim=-1)
     assert int(nonzero_axes.max()) <= 1
     assert int((b1 == STAND_BIN_INDEX).sum()) > 250  # ~20% stand
@@ -418,7 +414,11 @@ def test_bones_seed_120hz_streaming_selector_and_converter(tmp_path):
 def test_omni_velocity_motion_command_stub_env(mini_omni_bundle):
     """Drive OmniVelocityMotionCommand on a lightweight CPU stub env verifying goal(692), cmd_vel, walk_mask & ema_vel_err."""
     from types import SimpleNamespace
-    from supermimic.envs.mdp.vel_commands import OmniVelocityMotionCommand, OmniVelocityMotionCommandCfg
+
+    from supermimic.envs.mdp.vel_commands import (
+        OmniVelocityMotionCommand,
+        OmniVelocityMotionCommandCfg,
+    )
     from supermimic.envs.tracking_env_cfg import TRACKED_BODIES
 
     out_lib, _, _ = mini_omni_bundle
@@ -426,7 +426,7 @@ def test_omni_velocity_motion_command_stub_env(mini_omni_bundle):
     nb_all = 30
     m = load_g1_model()
     all_body_names = [m.body(i).name for i in range(1, m.nbody)]
-    stand_ref, q0 = build_symmetric_stand_ref71(model=m)
+    _stand_ref, q0 = build_symmetric_stand_ref71(model=m)
 
     robot_data = SimpleNamespace(
         default_joint_pos=torch.from_numpy(q0).unsqueeze(0).expand(n_envs, 29).clone(),
@@ -442,7 +442,7 @@ def test_omni_velocity_motion_command_stub_env(mini_omni_bundle):
 
     class StubRobot:
         body_names = all_body_names
-        joint_names = list(G1_JOINT_NAMES)
+        joint_names = tuple(G1_JOINT_NAMES)
         data = robot_data
 
         def find_bodies(self, names, preserve_order=True):

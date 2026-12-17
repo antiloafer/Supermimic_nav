@@ -32,12 +32,10 @@ from scipy.ndimage import binary_erosion, minimum_filter1d, uniform_filter1d
 from scipy.spatial.transform import Rotation
 
 from supermimic.data.motion_convert import (
-    G1_JOINT_NAMES,
     _so3_derivative,
     forward_kinematics,
     load_csv,
     load_g1_model,
-    quat_wxyz_to_xyzw,
     resample_motion,
 )
 from supermimic.data.omni_mirror import mirror_compact_ref
@@ -273,7 +271,7 @@ class _ProceduralGaitIK:
         """Generate a smooth 50 Hz ``ref_71 (T, 71)`` clip realizing constantfeasible ``(vx, vy, wz)``."""
         v_proj = project_feasible_vel_numpy(np.array([vx, vy, wz], dtype=np.float64))
         vx, vy, wz = float(v_proj[0]), float(v_proj[1]), float(v_proj[2])
-        T = int(round(duration_s * FPS))
+        T = round(duration_s * FPS)
         speed_xy = math.hypot(vx, vy)
         cadence = 1.75 + 0.30 * speed_xy  # cycles/s
         T_cycle = 1.0 / cadence

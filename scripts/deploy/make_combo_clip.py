@@ -115,13 +115,13 @@ def fade_extend(p: np.ndarray, q: np.ndarray, jp: np.ndarray, n: int, fps: float
     qa = np.where((np.sum(q * qe, -1) < 0)[:, None], -q, q)
     rv = rotvec_from_quat(quat_mul(qa, quat_conjugate(np.broadcast_to(qe, qa.shape))))  # world-left, 0 at the end
     k = np.arange(1, n + 1)
-    nd = max(2, int(round(decay_s * fps)))
+    nd = max(2, round(decay_s * fps))
     ud = np.minimum(k / nd, 1.0)[:, None]
 
     def decay(x):
         return x[-1] + (x[-1] - x[-2]) * nd * (1 - (1 - ud) ** 3) / 3
 
-    W = min(len(jp), int(round(1.5 * fps)))
+    W = min(len(jp), round(1.5 * fps))
     v = np.diff(jp[-W:, upper_from:], axis=0)
     best, P = -1.0, 0
     for L in range(int(0.3 * fps), min(int(0.9 * fps), len(v) - 10) + 1):
@@ -194,13 +194,13 @@ def main(
     r = body_names.index("pelvis")
     fps = 50.0
     dt = 1.0 / fps
-    n_blend = int(round(blend_s * fps))
+    n_blend = round(blend_s * fps)
     assert n_blend >= 2, "blend too short"
 
     rng = model.jnt_range[1:]
     mid, half = rng.mean(1), 0.5 * (rng[:, 1] - rng[:, 0])
     lo, hi = mid - soft_factor * half, mid + soft_factor * half
-    n_fade = int(round(fade_out_s * fps))
+    n_fade = round(fade_out_s * fps)
     fades = {}
 
     # ---------------------------------------------------------------- assemble pelvis pose + joints
@@ -226,27 +226,27 @@ def main(
             if np.dot(q[0], qa) < 0:
                 q = -q
             # transition A(last) -> B(0)
-            nb = int(round(last_blend_s * fps)) if (last_blend_s is not None and k == len(clips) - 1) else n_blend
+            nb = round(last_blend_s * fps) if (last_blend_s is not None and k == len(clips) - 1) else n_blend
             u = np.arange(1, nb) / nb
             sw = 0.5 - 0.5 * np.cos(np.pi * u)
             tj = ja + sw[:, None] * (jp[0] - ja)
             tp = pa + sw[:, None] * (p[0] - pa)
             tq = slerp(qa, q[0], sw)
             segments.append((f"T{k}: {clips[k - 1]} -> {cname}", "transition", t, t + len(u)))
-            root_pos.append(tp), root_quat.append(tq), joint_pos.append(tj)  # noqa: E702
+            root_pos.append(tp), root_quat.append(tq), joint_pos.append(tj)
             t += len(u)
         xforms.append({"clip": cname, "yaw_offset_deg": float(np.degrees(dpsi)), "src_frame0_xy": src_xy.tolist(), "dst_xy": dst_xy.tolist()})
         segments.append((cname, "clip", t, t + len(p)))
-        root_pos.append(p), root_quat.append(q), joint_pos.append(jp)  # noqa: E702
+        root_pos.append(p), root_quat.append(q), joint_pos.append(jp)
         t += len(p)
         if cname in fade_clips and n_fade > 0:
             fp_, fq_, fj_, info = fade_extend(p, q, jp, n_fade, fps, lo, hi)
             fades[cname] = info
             segments.append((f"{cname} fade-out", "fade", t, t + n_fade))
-            root_pos.append(fp_), root_quat.append(fq_), joint_pos.append(fj_)  # noqa: E702
+            root_pos.append(fp_), root_quat.append(fq_), joint_pos.append(fj_)
             t += n_fade
     root_pos, root_quat, joint_pos = np.concatenate(root_pos), np.concatenate(root_quat), np.concatenate(joint_pos)
-    n_settle = int(round(end_settle_s * fps))
+    n_settle = round(end_settle_s * fps)
     if n_settle > 0:
         # displacement integral of v (1 - u)^2 over [0, u] * end_settle_s; last-frame velocity by backward difference
         u = np.arange(1, n_settle + 1) / n_settle

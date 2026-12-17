@@ -398,7 +398,7 @@ def tracking_reward_terms(
         ang_sq = ((ref_ang_re - robot_body_ang_vel_w) ** 2).sum(-1)  # (..., B)
 
         max_ank = max(cfg.ankle_body_indices) if cfg.ankle_body_indices else -1
-        if nb > max_ank and max_ank >= 0:
+        if nb > max_ank >= 0:
             dtype, dev = robot_body_pos_w.dtype, robot_body_pos_w.device
             w_other = torch.ones(nb, dtype=dtype, device=dev)
             for hk in cfg.hip_knee_body_indices:

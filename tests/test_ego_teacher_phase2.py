@@ -308,8 +308,12 @@ def test_geodesic_connectivity_and_intent_independence():
     from supermimic.planner.path_utils import compute_se2_progress_np
 
     bends = turns = low = total = moving = 0
+    terminal_count = 0
+    lengths = []
     for seed in range(64):
         sc = sample_unified_se2_scenario(seed, 0.35)
+        terminal_count += sc["is_terminal"]
+        lengths.append(sc["intent_path"].spatial_length)
         p, guide = sc["intent_path"], sc["guide_path_xy"]
         np.testing.assert_allclose(p.s, compute_se2_progress_np(p.xy, p.psi))
         np.testing.assert_array_equal(p.xy, sample_unified_se2_scenario(seed, 0)["intent_path"].xy)
@@ -349,6 +353,8 @@ def test_geodesic_connectivity_and_intent_independence():
         assert goal == 0 and start < 40
         if gap(p.xy) < 0 and start > np.linalg.norm(p.xy[-1] - p.xy[0]) + 0.5:
             bends += 1
+    assert terminal_count >= 0.8 * 64
+    assert min(lengths) == 0 and 6 < max(lengths) <= 10.5
     assert bends > 0 and turns > 0 and 0.25 < low / total < 0.35 and moving > 0
 
 
@@ -388,10 +394,34 @@ def test_path_demo_contract_stop_and_bc_grad():
         scene = sample_unified_se2_scenario(int(seed), density=0.0)
         intent = scene["intent_path"]
         yaw = intent.psi[0]
-        left = intent.xy[0] + 0.125 * np.array([-np.sin(yaw), np.cos(yaw)])
+        left = intent.xy[0] + 0.12 * np.array([-np.sin(yaw), np.cos(yaw)])
         expected = resample_ref_path_5d_np(intent, left, yaw, is_terminal=scene["is_terminal"])
         np.testing.assert_allclose(ref[0, i], expected, atol=1e-5)
-        np.testing.assert_allclose(data["step_delta"][0, i], [0, -0.25, 0], atol=1e-6)
+        np.testing.assert_allclose(data["step_delta"][0, i], [0, -0.24, 0], atol=1e-6)
+
+    # Independently reconstruct every labelled stop, including intermediate K-step
+    # forecasts and the left-to-right startup transform.
+    stop_rows = np.argwhere(step_mask & (steps[..., 4] > 0.5))
+    assert len(stop_rows) > 0
+    for t, i, k in stop_rows:
+        x, y, c, sn, terminal = ref[t, i, -1]
+        assert terminal == 1
+        goal = np.array([x, y]) + np.array([1, -1])[:, None] * 0.12 * np.array([-sn, c])
+        foot = FOOT_LEFT if data["first_left"][t, i] else FOOT_RIGHT
+        xy, heading = np.zeros(2), 0.0
+        if data["obs_state"][t, i, 2] and foot == FOOT_LEFT:
+            xy, heading = data["step_delta"][t, i, :2], data["step_delta"][t, i, 2]
+        soles, angles = np.zeros((2, 2)), np.zeros(2)
+        soles[1 - foot], angles[1 - foot] = xy, heading
+        for dx, dy, da, _, _ in steps[t, i, : k + 1]:
+            co, si = np.cos(heading), np.sin(heading)
+            xy = xy + [co * dx - si * dy, si * dx + co * dy]
+            heading += da
+            soles[foot], angles[foot] = xy, heading
+            foot = 1 - foot
+        assert np.linalg.norm(soles - goal, axis=1).max() <= 0.03 + 1e-6
+        err = angles - np.arctan2(sn, c)
+        assert np.abs(np.arctan2(np.sin(err), np.cos(err))).max() <= np.deg2rad(3) + 1e-6
 
     # Step-start swing frames must NOT leak target steps[0] into obs_state[14:19]
     obs_state = data["obs_state"]
@@ -596,3 +626,45 @@ def test_symmetric_cylinder_pocket_routes_around_both_flanks():
     # Both branches give progress after escaping the mouth, independent of the chosen guide.
     x1 = x + 12
     assert field[x1, y + 12] < field[x, y] and field[x1, y - 12] < field[x, y]
+
+
+def test_capture_discards_whole_demonstration(monkeypatch):
+    from supermimic.training.ego_imitation import _demonstrate
+
+    original = HybridFootstepPlanner.plan_step
+    calls = []
+
+    def capture(self, *args, **kwargs):
+        plan = original(self, *args, **kwargs)
+        calls.append(plan)
+        if len(calls) == 2:
+            plan.used_capture_stop = True
+        return plan
+
+    monkeypatch.setattr(HybridFootstepPlanner, "plan_step", capture)
+    assert _demonstrate(7, 32, 40, "cpu") == []
+    assert len(calls) == 2
+
+
+def test_chain_alignment_rotates_offsets_and_weights_both_terminal_feet():
+    import torch
+
+    from supermimic.training.ego_imitation import _chain_alignment_loss, _chain_se2
+
+    label = torch.zeros(1, 6, 5)
+    label[:, 0, 2] = torch.pi / 2
+    label[:, 1:, 0] = 0.1
+    xy, _ = _chain_se2(label)
+    torch.testing.assert_close(xy[0, -1], torch.tensor([0.0, 0.5]))
+    pred = label[..., :4].clone().requires_grad_()
+    valid = torch.ones_like(label[..., 4])
+    for k in (4, 5):
+        drift = torch.zeros_like(pred)
+        drift[:, k, 0] = 0.01
+        plain = _chain_alignment_loss(pred + drift, label, valid)
+        terminal = label.clone()
+        terminal[:, 5, 4] = 1
+        weighted = _chain_alignment_loss(pred + drift, terminal, valid)
+        torch.testing.assert_close(weighted, 4 * plain)
+        weighted.sum().backward()
+    assert pred.grad[0, 0, :2].abs().sum() > 0

@@ -111,7 +111,7 @@ def main() -> None:
         print(f"\n== scope {scope} ({manifest}){flag}")
         print(f"clips {s['clips']} | failed {s['failed']} ({100 * s['failed'] / max(s['clips'], 1):.3f}%) | mean {s['mean_norm_return']:.4f} | "
               f"step-weighted {s['step_weighted_norm_return']:.4f} | not-failed norm_return<0.6: {s['low_return_lt_0.6_not_failed']}")
-        print(f"failures by Table A.8 group (our name rules; [paper SM 1 GPU x 3 h]; clips = group size in this scope):")
+        print("failures by Table A.8 group (our name rules; [paper SM 1 GPU x 3 h]; clips = group size in this scope):")
         for g, _, paper in GROUPS + [(OTHER[0], "", OTHER[1])]:
             print(f"  {g:<20} {groups.get(g, 0):>5}  [{paper:>2}]  clips {sizes.get(g, 0)}")
         print(f"  {'total':<20} {len(fails):>5}  [{PAPER_TOTAL:>2}]")

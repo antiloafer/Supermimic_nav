@@ -69,9 +69,14 @@ import tyro
 
 from supermimic.data.motion_convert import G1_JOINT_NAMES, g1_xml_path, load_g1_model
 from supermimic.data.vel_command_filter import VelCommandFilterTorch
-from supermimic.data.vel_synthesizer import VelocityMotionSynthesizerTorch, build_omni_index, build_symmetric_stand_ref71
+from supermimic.data.vel_synthesizer import (
+    VelocityMotionSynthesizerTorch,
+    build_omni_index,
+    build_symmetric_stand_ref71,
+)
 from supermimic.deploy.export import constants_from_mjlab
-from supermimic.deploy.waist_coupling import env_args as coupling_args, resolve_coupling
+from supermimic.deploy.waist_coupling import env_args as coupling_args
+from supermimic.deploy.waist_coupling import resolve_coupling
 from supermimic.envs import SuperMimicEnvCfgArgs, make_default_omni_reward_cfg, make_env
 from supermimic.envs.lock_waist import LOCKED_JOINT_IDS, full_joint_constants
 from supermimic.envs.mdp.motion_library import MotionLibrary, discover_npz
@@ -298,7 +303,7 @@ def _parse_push_spec(
         return None
     if push_time_s < 0.0:
         raise ValueError(f"push_time_s must be non-negative, got {push_time_s}")
-    push_step = max(0, int(round(push_time_s / SIM_DT)))
+    push_step = max(0, round(push_time_s / SIM_DT))
     rad = math.radians(push_angle_deg)
     dv_x = float(push_speed * math.cos(rad))
     dv_y = float(push_speed * math.sin(rad))
@@ -1363,7 +1368,7 @@ def _build_scripted_fs_timeline(
         }, []
 
     # Materialize world steps
-    from supermimic.planner.types import (  # noqa: PLC0415
+    from supermimic.planner.types import (
         G1_MAX_DPSI_INWARD,
         G1_MAX_DPSI_OUTWARD,
         G1_MAX_DX_BWD,
@@ -1416,7 +1421,7 @@ def _build_scripted_fs_timeline(
         else:
             tmp_r, tmp_psi_r = pw.copy(), psiw
 
-    dwell = max(0, int(round(float(spec.get("init_dwell_s", 0.20)) / SIM_DT)))
+    dwell = max(0, round(float(spec.get("init_dwell_s", 0.20)) / SIM_DT))
     q_idx = 0
     phi_cur = 0.0
     ds_rem = 0.0
@@ -1697,7 +1702,7 @@ def rollout_footstep_compare(
                 s_imag[:, 36] += dv_x
                 s_imag[:, 37] += dv_y
 
-            st_t, sidx_t = _targets_at(st)
+            st_t, _sidx_t = _targets_at(st)
             g_real = build_footstep_goal_tensor(s_real, st_t, wm.heads.fk)
             # Leave cmd.forced_g_step unset when any profile is 'random' so FootstepWalkCommand._update_command advances cmd.plan.
             if all(tl is not None for tl in timelines):
@@ -2709,7 +2714,7 @@ def main(
     if push_time_s is not None and push_time_s < 0.0:
         raise ValueError(f"push_time_s must be non-negative, got {push_time_s}")
 
-    max_steps = max(1, int(round(seconds * SIM_HZ)))
+    max_steps = max(1, round(seconds * SIM_HZ))
     wm, policy, cfg, meta = load_world_model_and_policy(ckpt, device)
     use_ref = (mode == "pure" and not meta["free_walk"] and not meta["footstep_walk"]) if show_ref is None else bool(show_ref)
 

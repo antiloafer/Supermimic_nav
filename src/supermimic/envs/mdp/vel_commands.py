@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -97,7 +96,6 @@ def _build_313_feasible_grid() -> dict[str, np.ndarray]:
     # Note: both ell and cent depend only on |cy| and |cw|, so every mirror pair (ix, 5-iy, 5-iw) has
     # bit-identical (ell, cent) scores, guaranteeing exact L-R symmetry of the selected 312 voxels!
     score = np.maximum(ell / 1.05, cent / 1.34)
-    flat_scores = score.reshape(-1)
     # Select voxels strictly feasible at cell overlap tolerance; calibrate threshold if needed for exact 312.
     mask = (ell <= 1.05) & (cent <= 1.34)
     if int(mask.sum()) != NUM_VOXEL_BINS:
@@ -440,10 +438,10 @@ class AdaptiveOmniCommandSampler:
 class OmniVelocityMotionCommand(CommandTerm):
     """Continuous 3-axis omnidirectional velocity CommandTerm driving ``VelocityMotionSynthesizerTorch``."""
 
-    cfg: "OmniVelocityMotionCommandCfg"
-    _env: "ManagerBasedRlEnv"
+    cfg: OmniVelocityMotionCommandCfg
+    _env: ManagerBasedRlEnv
 
-    def __init__(self, cfg: "OmniVelocityMotionCommandCfg", env: "ManagerBasedRlEnv"):
+    def __init__(self, cfg: OmniVelocityMotionCommandCfg, env: ManagerBasedRlEnv):
         super().__init__(cfg, env)
         self.robot: Entity = env.scene[cfg.entity_name]
         self.robot_anchor_body_index = self.robot.body_names.index(cfg.anchor_body_name)
@@ -532,7 +530,7 @@ class OmniVelocityMotionCommand(CommandTerm):
         self.body_quat_relative_w[:, :, 0] = 1.0
 
         # Per-command-segment return & RMSE tracking for AdaptiveOmniCommandSampler
-        max_steps = min(int(math.ceil(env.cfg.episode_length_s / env.step_dt)) + 2, cfg.max_logged_steps)
+        max_steps = min(math.ceil(env.cfg.episode_length_s / env.step_dt) + 2, cfg.max_logged_steps)
         self.max_ep_steps = max_steps
         self.seg_rewards = torch.zeros(n, max_steps, device=self.device)
         self.seg_sq_err = torch.zeros(n, device=self.device)
@@ -1028,7 +1026,7 @@ class OmniVelocityMotionCommand(CommandTerm):
 
     _ghost_model = None
 
-    def _debug_vis_impl(self, visualizer: "DebugVisualizer") -> None:
+    def _debug_vis_impl(self, visualizer: DebugVisualizer) -> None:
         env_indices = visualizer.get_env_indices(self.num_envs)
         if not env_indices:
             return
@@ -1081,5 +1079,5 @@ class OmniVelocityMotionCommandCfg(CommandTermCfg):
     feasible_refs: bool = False
     resampling_time_range: tuple[float, float] = (1.0e9, 1.0e9)
 
-    def build(self, env: "ManagerBasedRlEnv") -> OmniVelocityMotionCommand:
+    def build(self, env: ManagerBasedRlEnv) -> OmniVelocityMotionCommand:
         return OmniVelocityMotionCommand(self, env)

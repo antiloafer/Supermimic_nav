@@ -168,6 +168,7 @@ _W: dict = {}
 
 def _init_worker(o: dict) -> None:
     import sim2sim as S
+
     from supermimic.deploy.core import Clip, DeployConfig, OnnxPolicy
 
     art = Path(o["artifacts"])
@@ -357,14 +358,15 @@ def main() -> None:
     elapsed = time.time() - t0
     out = a.out or REPO / "deploy_artifacts/reports" / f"realstate_{tag}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    json.dump({"tag": tag, "artifacts": a.artifacts, "clip": clip, "real_logs": real_logs, "log_names": names,
-               "options": {**o, "waist_coupling": wc, "frames": a.frames, "lat": a.lat, "kps": a.kps, "mass": a.mass, "fric": a.fric,
-                           "vel": a.vel, "max_runs": a.max_runs, "p95_max": a.p95_max},
-               "criteria": f"PASS = 0 knee joint-velocity aborts (50 Hz core check, > {KNEE_ABORT:.0f} rad/s) and p95 of the 1 kHz knee "
-                           f"peak <= {a.p95_max:.0f} rad/s", "summary": s, "per_log": per_log,
-               "per_frame": {str(k): v for k, v in per_frame.items()}, "roll_range": rr,
-               "roll_clipped_states": [[names[i], f] for i, f in states], "skipped": skipped, "elapsed_s": elapsed, "rows": rows},
-              open(out, "w"), indent=1, default=lambda x: x.item() if hasattr(x, "item") else str(x))
+    with out.open("w") as stream:
+        json.dump({"tag": tag, "artifacts": a.artifacts, "clip": clip, "real_logs": real_logs, "log_names": names,
+                   "options": {**o, "waist_coupling": wc, "frames": a.frames, "lat": a.lat, "kps": a.kps, "mass": a.mass, "fric": a.fric,
+                               "vel": a.vel, "max_runs": a.max_runs, "p95_max": a.p95_max},
+                   "criteria": f"PASS = 0 knee joint-velocity aborts (50 Hz core check, > {KNEE_ABORT:.0f} rad/s) and p95 of the 1 kHz knee "
+                               f"peak <= {a.p95_max:.0f} rad/s", "summary": s, "per_log": per_log,
+                   "per_frame": {str(k): v for k, v in per_frame.items()}, "roll_range": rr,
+                   "roll_clipped_states": [[names[i], f] for i, f in states], "skipped": skipped, "elapsed_s": elapsed, "rows": rows},
+                  stream, indent=1, default=lambda x: x.item() if hasattr(x, "item") else str(x))
     for f, v in per_frame.items():
         print(f"  f0 {f}: knee aborts {v['knee_aborts']}/{v['runs']} p95 {v['knee_peak_p95']:.1f} tilt {v['tilt_aborts']}")
     extra = f" | roll range {rr} clipped states {len(states)}" + (f" | skipped {len(skipped)}" if skipped else "") + f" | {elapsed:.0f} s"

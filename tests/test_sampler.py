@@ -535,7 +535,7 @@ def test_clip_end_episode_logging_real_env():
 
         cmd._finalize_episodes = spy
         cmd.forced_frame[:] = last - 6
-        obs, _ = env.reset()
+        _obs, _ = env.reset()
         act = torch.zeros(8, env.action_manager.total_action_dim, device=env.device)
         for _ in range(12):
             env.step(act)
