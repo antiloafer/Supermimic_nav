@@ -22,7 +22,7 @@ training checkpoint (.pt) --export--> deploy_artifacts/<name>/{policy.onnx, depl
 
 - `ckpt_0116000` (`mode_machine = 5`, without `--lock-waist`) ran the following with the old flow (R1+A starts the motion directly), all completed with no abort: idle suspended in the air, idle with feet on the ground, and, with the rope slightly slack (`slack`), idle_loop_002, itching, shoulder_clap, walk_sideway, walk_forward (3 times).
 - The four-segment continuous "shanshenbu (闪身步)" motion `combo_c4_full_vc_b15f20` (about 46 s) of `e13i_0291000` ran to completion once on the onboard computer PC2 with the bridge runner at the `ground` stage (rope fully slack but still attached), with a maximum tilt error of 16.3°. In two other runs waist_roll exceeded 80 °C, the runner entered DAMP and the robot fell mid-motion; thermal protection was added for this reason (see [Thermal protection](#thermal-protection-bridge-runner)).
-- The spin / landing dance `shanshen_duosuomao_lean35kfs_pad2` (21.9 s, two fast spins and a one-foot landing) of `e24_0355000` (v1.1 Release) ran to completion twice in a row on PC2 with the bridge runner at the `ground` stage (rope attached), using the policy-standby flow below. All real attempts on this dance with 9 earlier checkpoints had failed (aborted, or did not start). The failures (gyro saturation in the spins, waist roll coupling and range, a knee "tuck" reflex after landing), the training changes, the safety margins, which sim gates predicted the result and the exact command are in [Real-robot result: lean35kfs](REAL_ROBOT_LEAN35KFS.md). It is one checkpoint run twice, without ablation.
+- The spin / landing dance `shanshen_duosuomao_lean35kfs_pad2` (21.9 s, two fast spins and a one-foot landing) of `e24_0355000` (upstream v1.1 Release) ran to completion twice in a row on PC2 with the bridge runner at the `ground` stage (rope attached), using the policy-standby flow below. (Full upstream case study is archived on `main` / tag `archive/full-history-20261217`.)
 - The policy-standby flow described below (R1+A → STANDBY_PRE → R1+X) has passed sim2sim and DDS end-to-end simulation tests, and was used in the `e24_0355000` real runs above. The earlier real-robot runs of `ckpt_0116000` used the old flow.
 
 **Model names**: the defaults of `--artifacts` / `--ckpt` / `CKPT=` in the scripts (`ckpt_0116000`, plus `ckpt_0100000` and `ckpt_0144000` used in the waist-lock part) are our early e11 policies and are **not** in the [GitHub Release](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real/releases). When using a Release model, every runner / sim2sim / e2e command must explicitly pass `--artifacts deploy_artifacts/<name>`, `--ckpt <name>` or `CKPT=<name>` (for example `e13i_0291000`), together with the matching `--clip`. The run-time-generated `deploy_logs/` and `deploy_artifacts/reports/` are not distributed with the repository.
@@ -43,13 +43,10 @@ training checkpoint (.pt) --export--> deploy_artifacts/<name>/{policy.onnx, depl
 | File | Purpose |
 |---|---|
 | `src/supermimic/deploy/core.py` | `DeployCore`: training-consistent observations, goals, action → joint targets, clamping and abort criteria. Depends only on numpy + onnxruntime; shared by sim2sim and the real robot |
-| `scripts/deploy/bridge/g1_runner_bridge.py` | **The recommended runner**: state machine, 50 Hz policy, safety checks, thermal protection, logging. Sends/receives DDS through the C++ `g1_bridge` |
-| Other files in `scripts/deploy/bridge/` | `g1_bridge.cpp` + `build.sh` (C++ DDS bridge), `g1_bridge_io.py`, the read-only check `ro_bridge_check.py`, unit tests `test_bridge.py`, end-to-end test `run_sim_e2e_bridge.sh` |
-| `scripts/deploy/g1_runner.py` | Pure-Python DDS runner, the predecessor of the bridge runner. Same state machine but **no thermal protection**; kept for reference |
-| `scripts/deploy/check_robot.py` | **Read-only** state monitor. Subscribes only to `rt/lowstate` and never creates an `rt/lowcmd` publisher. `--check-mode` performs one read-only MotionSwitcher query |
+| `scripts/deploy/bridge/g1_runner_bridge.py` | **The real-robot runner**: state machine, 50 Hz policy, safety checks, thermal protection, logging. Sends/receives DDS through the C++ `g1_bridge` |
+| Other files in `scripts/deploy/bridge/` | `g1_bridge.cpp` + `build.sh` (C++ DDS bridge, v2 64-slot optional foot-IMU ring), `g1_bridge_io.py`, the read-only check `ro_bridge_check.py`, unit tests `test_bridge.py`, end-to-end test `run_sim_e2e_bridge.sh` |
 | `scripts/deploy/g1_common.py` | Button bits, button debouncing, lowstate parsing, joint sign hints, read-only CheckMode, waist-lock clip whitelist |
-| `scripts/deploy/sim_g1_mujoco.py`, `run_sim_e2e.sh` | Headless unitree_mujoco simulation (elastic band toggle, button injection, per-step torque log) and end-to-end tests for the pure-Python runner. Testing only; refuses to run on domain 0 |
-| `scripts/deploy/bg_sync_server.py`, `make_source_bg.py` | Optional: when the runner is given `--sync-udp HOST:PORT`, plays the original dance video on screen in sync with the robot's current frame (background video sync) |
+| `scripts/deploy/sim_g1_mujoco.py` | Headless unitree_mujoco simulation (elastic band toggle, button injection, per-step torque log) for DDS end-to-end bridge tests. Testing only; refuses to run on domain 0 |
 | `deploy_artifacts/<ckpt>/` | `policy.onnx` + `deploy_config.json` (generated by `python -m supermimic.deploy.export`, or downloaded from the Release) |
 | `deploy_artifacts/clips/*.npz` | Per-clip goal tables (generated by `export --cmd clips`) |
 
@@ -80,7 +77,7 @@ unset PYTHONPATH
 
 **Why a bridge.** On PC2, pure-Python DDS send/receive + CRC (1 kHz `rt/lowstate`, 500 Hz `rt/lowcmd`) takes about 94% of the GIL time and starves the policy loop. We saw policy-loop overruns leading to DAMP, and a 23° tilt error during standby.
 
-So all `rt/lowstate` / `rt/lowcmd` traffic was moved into a C++ process `g1_bridge` (based on unitree_sdk2); the structure is shown in the flow diagram at the top of this document. Observations, policy, safety checks and the state machine are the same as in `g1_runner.py`. The bridge adds its own layer of protection: if any of the following happens, the bridge **itself** latches and publishes damping commands (kp 0, kd 3):
+So all `rt/lowstate` / `rt/lowcmd` traffic runs in the C++ process `g1_bridge` (based on unitree_sdk2); the structure is shown in the flow diagram at the top of this document. The bridge adds its own layer of protection: if any of the following happens, the bridge **itself** latches and publishes damping commands (kp 0, kd 3):
 
 - the runner has not sent a command for more than `--bridge-wd-ms` (100 ms);
 - the runner process disappears;
@@ -345,20 +342,20 @@ Notes:
 
 Every step requires: the hoist attached; one person holding the remote ready to press L2+B; one person at the deployment computer's **local** keyboard ready to Ctrl-C (on PC2, ready with `kill` in another ssh session); the surroundings cleared. **Only move to the next step after the current one passes.**
 
-The commands below are written for `g1_runner_bridge.py`. `g1_runner.py` takes the same arguments but has no thermal protection.
+The commands below use `g1_runner_bridge.py` and the read-only bridge monitor `ro_bridge_check.py` (the legacy pure-Python `g1_runner.py` and `check_robot.py` are archived on `main` / tag `archive/full-history-20261217`).
 
 **1. Before every session on the robot (every single time)**
 
 1. Check the battery level (in the Unitree App or on the remote); do not go on the robot with a low battery. The threshold is per the manual (**UNVERIFIED**).
-2. Check the network: `ping 192.168.123.161`; `python scripts/deploy/check_robot.py --iface <nic> --once` sees lowstate. On PC2, run `ro_bridge_check.py`.
+2. Check the network: `ping 192.168.123.161`; run `python scripts/deploy/bridge/ro_bridge_check.py --iface <nic> --secs 10` to confirm `rt/lowstate` and 0 foreign `rt/lowcmd` publishers.
 3. Hoist the robot with its feet off the ground.
 4. Do the L2+B button test from step 2 below.
 
 **2. Read-only check, enter debug mode, button test (suspended)**
 
-1. The robot is in Unitree's built-in damping or zero-torque state. **Open another terminal and keep the read-only monitor running:**
+1. The robot is in Unitree's built-in damping or zero-torque state. **Run the read-only bridge check:**
    ```bash
-   python scripts/deploy/check_robot.py --iface <nic> --domain 0 --check-mode
+   python scripts/deploy/bridge/ro_bridge_check.py --iface <nic> --secs 10
    ```
    Confirm each item:
    - `mode_machine` (should be 5) and `mode_pr`, and write them down;
@@ -508,12 +505,10 @@ Why `current` is the default:
 Operating advice (from real-robot experience):
 
 - **Start cool**: the maximum temperature at the start should be around 45 °C. Keep standby as short as possible, just long enough for the 10 s rise forecast and for the crew to set the rope.
-- The 21.9 s `shanshen_duosuomao_lean35kfs_pad2` runs of `e24_0355000` used `--thermal-stop-temp 78 --max-temp 90 --warn-temp 75` (higher than the defaults, **UNVERIFIED** against the motor ratings; the gap between thermal stop and DAMP is 12 °C instead of 15 °C). The hottest motor in POLICY reached only 55 °C, so none of them triggered. See [Real-robot result: lean35kfs](REAL_ROBOT_LEAN35KFS.md#deploying-it). For long motions such as the 46 s combo, keep the defaults.
+- The 21.9 s `shanshen_duosuomao_lean35kfs_pad2` runs of `e24_0355000` used `--thermal-stop-temp 78 --max-temp 90 --warn-temp 75` (higher than the defaults, **UNVERIFIED** against the motor ratings; the gap between thermal stop and DAMP is 12 °C instead of 15 °C). The hottest motor in POLICY reached only 55 °C, so none of them triggered. For long motions, keep the defaults.
 - Let the motors cool down fully between consecutive runs. After a fall, we observed the same standby heating rate become about 2.4× the original; check the mechanics (waist) before continuing.
 - Simulation tests: `run_sim_e2e_bridge.sh thermal` (inject 75 °C during POLICY → thermal stop → STANDBY_POST), `thermal_buttons`, `forecast_refuse`, `forecast_ok`.
-  - `thermal` / `forecast_*` use `deploy_artifacts/e13i_0291000` and `deploy_artifacts/clips/combo_c4_full_vc_b15f20.npz` by default. The latter must be concatenated and exported under this name as described in [Custom motions: CSV → training and deployment](CUSTOM_MOTIONS.md).
-  - From the repository root you can also use `CKPT=<directory name> CLIPS=$PWD/deploy_artifacts/clips/<clip>.npz` to specify a different model and clip.
-  - sim2sim gate for the thermal-stop pose: first generate test clips with `scripts/deploy/make_thermal_stop_clips.py`, then run `sim2sim.py --cmd g2`.
+  - Pass `CKPT=<directory name> CLIPS=$PWD/deploy_artifacts/clips/<clip>.npz` to specify a model and clip.
 
 ## G1 model, `ai` mode and debug mode
 
@@ -551,7 +546,7 @@ Operating advice (from real-robot experience):
 
 **Order for entering debug mode while hoisted** (all **UNVERIFIED**; go by the real readings):
 
-1. Hoist the robot, feet off the ground, nobody standing around, remote in hand. In another terminal, keep the read-only monitor `check_robot.py --iface <nic> --domain 0 --check-mode` running (add `--lock-waist` on a waist-locked robot).
+1. Hoist the robot, feet off the ground, nobody standing around, remote in hand. Run `ro_bridge_check.py --iface <nic> --secs 10` to monitor `rt/lowstate` and `rt/lowcmd`.
 2. Confirm the robot is in zero-torque state (the boot default; the joints can be moved by hand). If not, first press L2+B to enter damping. **Do not** press L2+up or R2+A, which make the built-in motion control stand up.
 3. Press **L2+R2** (hold L2 and tap R2, several times if necessary); the joints should become damped.
 4. Restart check_robot (`--check-mode` only queries once at startup). CheckMode should be `no motion mode active` (empty name); no other `rt/lowcmd` publisher within 1 s (you can use `ro_bridge_check.py`); write down mode_machine.
@@ -586,12 +581,12 @@ Applies only when the robot reports 6. For the full simulation evaluation, see t
 **Commands** (old flow: R1+A in HOLD starts the motion directly, clip ends → END_HOLD, both only while the hoist carries the robot; the stages are likewise loosened step by step starting from `air`):
 
 ```bash
-python scripts/deploy/g1_runner.py --iface <nic> --domain 0 --lock-waist --lock-waist-direct-start --stage air \
+python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --lock-waist --lock-waist-direct-start --stage air \
   --artifacts deploy_artifacts/ckpt_0144000 \
   --clip deploy_artifacts/clips/neutral_idle_loop_001__A081.npz \
   --log-dir deploy_logs/real
 # shoulder_clap after idle (END_HOLD after idle ends, the hoist must already carry the robot; after the blend press L2+up to go to the next clip)
-python scripts/deploy/g1_runner.py --iface <nic> --domain 0 --lock-waist --lock-waist-direct-start --stage feet \
+python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --lock-waist --lock-waist-direct-start --stage feet \
   --artifacts deploy_artifacts/ckpt_0144000 \
   --clip deploy_artifacts/clips/neutral_idle_loop_001__A081.npz deploy_artifacts/clips/shoulder_clap_004__A041_M.npz \
   --log-dir deploy_logs/real
@@ -619,8 +614,6 @@ Keys in the npz:
 A summary is printed automatically at the end of the run: one line per STANDBY_PRE / POLICY / STANDBY_POST segment (duration, tilt error max/mean, max|dq| max/p99, max|a|), with a final line giving the total time in each state. To re-print the summary:
 
 ```bash
-# logs from g1_runner.py
-python -c "import sys; sys.path.insert(0,'scripts/deploy'); import g1_runner as r; r.summarize('deploy_logs/real/run_XXXX.npz')"
 # logs from g1_runner_bridge.py (only reads the npz, does not start the bridge)
 python -c "import sys; sys.path[:0]=['scripts/deploy','scripts/deploy/bridge']; import g1_runner_bridge as r; r.summarize('deploy_logs/real/run_XXXX.npz')"
 ```
@@ -637,7 +630,6 @@ Check each item after every run:
 Usage:
 
 - Bridge runner: `bash scripts/deploy/bridge/run_sim_e2e_bridge.sh <test> [extra runner arguments]`
-- Pure-Python runner: `bash scripts/deploy/run_sim_e2e.sh <test>`
 
 Logs are in `deploy_logs/sim_e2e/<test>/`. The test environment is the official unitree_mujoco G1 29-DoF MJCF (domain 1, `lo`), physics step 0.002, default `STAGE=ground`. An elastic band is attached during PASSIVE/INTERP/HOLD/END_HOLD and removed once policy standby is entered. Available environment variables: `CKPT`, `CLIPS`, `STAGE`, `ARM_KD`, `LOCK=1` (waist lock), `LW_DIRECT=0`, `SIM_DT`, `E2E_NAME`, `G1_DEPLOY_HOME`.
 

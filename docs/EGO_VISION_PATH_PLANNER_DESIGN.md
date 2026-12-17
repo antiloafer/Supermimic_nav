@@ -1,6 +1,6 @@
 # 纯视觉 + 无速度参考轨迹规划器设计文档（Ego-Vision Path-Conditioned Footstep Planner v3.1 纯神经终态落脚点对齐版）
 
-> 离散落脚点与机载局部规划器基线见 [FOOTSTEP_PLANNER.md](FOOTSTEP_PLANNER.md)。v1.1 采样器架构见 [FOOTSTEP_PLANNER_TRAINING_DESIGN.md](FOOTSTEP_PLANNER_TRAINING_DESIGN.md)。
+> 离散落脚点与机载局部规划器基线见 [FOOTSTEP_PLANNER.md](FOOTSTEP_PLANNER.md)。
 
 > **文档状态**：**v3.1（极简无分层统一架构 + 纯神经终态落脚点对齐 + 5 cm 静态净空定稿版）**。在 v3.0 单一无分层纯神经规划器（`EgoPathFootstepPlanner`）基础上，v3.1 将**终态目标双脚落脚点对 `(p_L*, p_R*, ψ*)`** 确立为终点导航的唯一主目标：**取消“双脚中点距终点圆半径”门控、取消部署与训练端任何解析 `closing_snap` 并脚覆写（最后两步 100% 纯靠神经网络输出）、将静态 `DualESDF` 安全净空余量从 `1 cm` 统一提升至 `5 cm`**，并一次性补齐 Stage 1 示范清洗/链式终态损失、Stage 2 决策期摆动足弦净空、步中改脚空中摆速收缩盒及双脚足底势能/上靶 RL 奖励，实现从训练端到部署端的 100% 落脚点语义同构，同时保持 `17-D g_step`、`FootstepWalkPolicy`、`EGO_WEIGHT_SCHEMA = 2` 及 v1.1 `FootstepSamplerNet (K=4)` 100% 向后兼容。
 

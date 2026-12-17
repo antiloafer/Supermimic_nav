@@ -271,6 +271,137 @@ def _wrap_angle(a: torch.Tensor) -> torch.Tensor:
     return torch.atan2(torch.sin(a), torch.cos(a))
 
 
+def _projected_gravity_from_quat(q_wxyz: torch.Tensor) -> torch.Tensor:
+    """Gravity unit vector ``(0, 0, -1)`` in pelvis body frame (upright -> ``[0, 0, -1]``)."""
+    q = quat_normalize(q_wxyz)
+    w, x, y, z = q.unbind(-1)
+    gx = 2.0 * (w * y - x * z)
+    gy = -2.0 * (y * z + w * x)
+    gz = 2.0 * (x * x + y * y) - 1.0
+    return torch.stack([gx, gy, gz], dim=-1)
+
+
+def build_sampler_obs_state_torch(
+    *,
+    mode: torch.Tensor,
+    phi: torch.Tensor,
+    t1_dur: torch.Tensor,
+    p0_w: torch.Tensor,
+    p1_w: torch.Tensor,
+    psi1_w: torch.Tensor,
+    p_l: torch.Tensor,
+    psi_l: torch.Tensor,
+    p_r: torch.Tensor,
+    psi_r: torch.Tensor,
+    p_pel_loc: torch.Tensor,
+    q_pel_w: torch.Tensor,
+    v_pel_w: torch.Tensor,
+    ang_vel_b: torch.Tensor,
+    v_l: torch.Tensor | None = None,
+    v_r: torch.Tensor | None = None,
+    xi_contact: torch.Tensor | None = None,
+    use_contact_xi: bool = False,
+    stand_pelvis_z: float = G1_COM_HEIGHT,
+    use_target_dz: bool = True,
+) -> torch.Tensor:
+    """Build canonical 34-D (or 40-D with ``xi_contact``) ``FootstepSamplerNet`` ``obs_state`` in ``F_stance``.
+
+    Matches ``planner/footstep_sampler_np.py`` & ``data/step_outcome_buffer.py``:
+      - ``MODE_LEFT_SWING``: Right sole is ``F_stance``; Left sole is swing.
+      - ``MODE_RIGHT_SWING`` / ``MODE_DS_STOP``: Left sole is ``F_stance``; Right sole is stored in
+        ``sw_pose`` (``[6:11]``) and ``active_u1`` (``[14:19]``).
+      - ``proj_grav`` (``[28:31]``) is ``[0, 0, -1]`` when upright.
+    """
+    dev = p_l.device
+    dtype = torch.float32
+    mode_l = mode.to(device=dev, dtype=torch.long)
+    is_l_sw = mode_l == MODE_LEFT_SWING
+    is_ds = mode_l == MODE_DS_STOP
+    e_mode = F.one_hot(mode_l.clamp(0, 2), num_classes=3).to(dtype=dtype)
+
+    phi_f = phi.to(device=dev, dtype=dtype)
+    t1_f = t1_dur.to(device=dev, dtype=dtype)
+    phi_eff = torch.where(is_ds, torch.ones_like(phi_f), phi_f.clamp(0.0, 1.0))
+    t_rem = torch.where(is_ds, torch.zeros_like(phi_f), (1.0 - phi_eff) * t1_f.clamp(min=STEP_T_MIN))
+    timing = torch.stack([torch.sin(math.pi * phi_eff), torch.cos(math.pi * phi_eff), t_rem], dim=-1)
+
+    p_l_f = p_l.to(device=dev, dtype=dtype)
+    psi_l_f = psi_l.to(device=dev, dtype=dtype)
+    p_r_f = p_r.to(device=dev, dtype=dtype)
+    psi_r_f = psi_r.to(device=dev, dtype=dtype)
+    v_l_f = torch.zeros_like(p_l_f) if v_l is None else v_l.to(device=dev, dtype=dtype)
+    v_r_f = torch.zeros_like(p_r_f) if v_r is None else v_r.to(device=dev, dtype=dtype)
+
+    p_st = torch.where(is_l_sw.unsqueeze(-1), p_r_f, p_l_f)
+    psi_st = torch.where(is_l_sw, psi_r_f, psi_l_f)
+    p_sw = torch.where(is_l_sw.unsqueeze(-1), p_l_f, p_r_f)
+    psi_sw = torch.where(is_l_sw, psi_l_f, psi_r_f)
+    v_sw = torch.where(is_l_sw.unsqueeze(-1), v_l_f, v_r_f)
+
+    c_st = torch.cos(psi_st)
+    s_st = torch.sin(psi_st)
+
+    p_sw_loc = _rot3d_inv(c_st, s_st, p_sw - p_st)
+    c_sw, s_sw = torch.cos(psi_sw), torch.sin(psi_sw)
+    sw_pose = torch.cat(
+        [
+            p_sw_loc,
+            (c_sw * c_st + s_sw * s_st).unsqueeze(-1),
+            (s_sw * c_st - c_sw * s_st).unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+    sw_vel = _rot3d_inv(c_st, s_st, v_sw)
+
+    p0_f = p0_w.to(device=dev, dtype=dtype)
+    p1_f = p1_w.to(device=dev, dtype=dtype)
+    psi1_f = psi1_w.to(device=dev, dtype=dtype)
+    dp1 = _rot3d_inv(c_st, s_st, p1_f - p_st)
+    if use_target_dz:
+        dp1 = torch.stack([dp1[..., 0], dp1[..., 1], p1_f[..., 2] - p0_f[..., 2]], dim=-1)
+    c1, s1 = torch.cos(psi1_f), torch.sin(psi1_f)
+    active_u1 = torch.cat(
+        [
+            dp1,
+            (c1 * c_st + s1 * s_st).unsqueeze(-1),
+            (s1 * c_st - c1 * s_st).unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+
+    p_pel_f = p_pel_loc.to(device=dev, dtype=dtype)
+    q_pel_f = q_pel_w.to(device=dev, dtype=dtype)
+    v_pel_f = v_pel_w.to(device=dev, dtype=dtype)
+    ang_b_f = ang_vel_b.to(device=dev, dtype=dtype)
+
+    p_pel_rel = _rot3d_inv(c_st, s_st, p_pel_f - p_st)
+    c_pel, s_pel, _ = _heading_cos_sin_from_quat(q_pel_f)
+    pel_pose = torch.cat(
+        [
+            p_pel_rel,
+            (c_pel * c_st + s_pel * s_st).unsqueeze(-1),
+            (s_pel * c_st - c_pel * s_st).unsqueeze(-1),
+        ],
+        dim=-1,
+    )
+    v_com_xy = _rot2d_inv(c_st, s_st, v_pel_f[..., 0:2])
+    omega_0 = math.sqrt(GRAVITY_ACCEL / max(float(stand_pelvis_z), 0.20))
+    xi_dcm_xy = p_pel_rel[..., 0:2] + v_com_xy / omega_0
+    proj_grav = _projected_gravity_from_quat(q_pel_f)
+
+    obs_34 = torch.cat(
+        [e_mode, timing, sw_pose, sw_vel, active_u1, pel_pose, v_com_xy, xi_dcm_xy, proj_grav, ang_b_f],
+        dim=-1,
+    )
+    if not use_contact_xi:
+        return obs_34
+    if xi_contact is None:
+        xi_c = torch.zeros((*obs_34.shape[:-1], 6), device=dev, dtype=dtype)
+    else:
+        xi_c = xi_contact.to(device=dev, dtype=dtype)
+    return torch.cat([obs_34, xi_c], dim=-1)
+
+
 def _reanchor_se2_pose(
     p_tgt: torch.Tensor,
     psi_tgt: torch.Tensor,
