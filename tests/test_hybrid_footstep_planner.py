@@ -1093,12 +1093,35 @@ def test_xi_contact_hat_graceful_neutral_fallback_and_34d_40d_compat() -> None:
     assert float(np.max(np.abs(out_nan.g_step - out_none.g_step))) == 0.0
 
     # 34-D (use_contact_xi=False) NumpyFootstepSampler works with both xi_contact_hat=None and explicit 6-D!
-    import torch
+    from supermimic.planner.footstep_sampler_np import NumpyFootstepSampler
 
-    from supermimic.policy.footstep_planner_net import FootstepSamplerNet, FootstepSamplerNetCfg
-
-    torch.manual_seed(11)
-    sampler_34d = FootstepSamplerNet(FootstepSamplerNetCfg(use_contact_xi=False)).eval().to_numpy()
+    s40 = p_none.sampler
+    assert s40 is not None
+    sampler_34d = NumpyFootstepSampler(
+        obs_mean=s40.obs_mean[:SAMPLER_OBS_STATE_DIM].copy(),
+        obs_std=s40.obs_std[:SAMPLER_OBS_STATE_DIM].copy(),
+        obs_enc_w=s40.obs_enc_w[:, :SAMPLER_OBS_STATE_DIM].copy(),
+        obs_enc_b=s40.obs_enc_b.copy(),
+        path_conv_w=s40.path_conv_w.copy(),
+        path_conv_b=s40.path_conv_b.copy(),
+        path_fc_w=s40.path_fc_w.copy(),
+        path_fc_b=s40.path_fc_b.copy(),
+        tube_fc1_w=s40.tube_fc1_w.copy(),
+        tube_fc1_b=s40.tube_fc1_b.copy(),
+        tube_fc2_w=s40.tube_fc2_w.copy(),
+        tube_fc2_b=s40.tube_fc2_b.copy(),
+        trunk_weights=[w.copy() for w in s40.trunk_weights],
+        trunk_biases=[b.copy() for b in s40.trunk_biases],
+        use_contact_xi=False,
+        num_waypoints=s40.num_waypoints,
+        num_obs_slots=s40.num_obs_slots,
+        horizon_steps=s40.horizon_steps,
+        num_modes=s40.num_modes,
+        activation=s40.activation,
+        log_std_min=s40.log_std_min,
+        log_std_max=s40.log_std_max,
+        quantize_duration_eval=s40.quantize_duration_eval,
+    )
     assert sampler_34d.use_contact_xi is False
     assert sampler_34d.obs_dim == SAMPLER_OBS_STATE_DIM == 34
 

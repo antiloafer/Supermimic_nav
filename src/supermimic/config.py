@@ -10,8 +10,6 @@ from pathlib import Path
 
 from supermimic.envs.mdp.rewards import TrackingRewardCfg
 from supermimic.imagination.policy_trainer import PolicyTrainerCfg
-from supermimic.imagination.sampler_rl_trainer import FootstepSamplerRLCfg
-from supermimic.policy.footstep_planner_net import FootstepSamplerNetCfg
 from supermimic.policy.nets import CriticCfg, PolicyCfg
 from supermimic.training.schedule import (
     FootstepCurriculumCfg,
@@ -233,8 +231,6 @@ class TrainConfig:
     world_model: WorldModelCfg = field(default_factory=WorldModelCfg)
     wm_trainer: WMTrainerCfg = field(default_factory=WMTrainerCfg)
     landability: LandabilityCfg = field(default_factory=LandabilityCfg)
-    footstep_sampler: FootstepSamplerNetCfg = field(default_factory=FootstepSamplerNetCfg)
-    footstep_sampler_rl: FootstepSamplerRLCfg = field(default_factory=FootstepSamplerRLCfg)
     policy: PolicyCfg = field(default_factory=PolicyCfg)
     critic: CriticCfg = field(default_factory=CriticCfg)
     policy_trainer: PolicyTrainerCfg = field(default_factory=PolicyTrainerCfg)
