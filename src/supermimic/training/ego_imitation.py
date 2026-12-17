@@ -46,7 +46,7 @@ from supermimic.planner.types import (
     wrap_to_pi_np,
 )
 from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet
-from supermimic.policy.footstep_planner_net import (
+from supermimic.policy.footstep_kinematics_torch import (
     physical_to_pretanh_torch,
     pretanh_to_physical_torch,
     split_raw_sampler_output_torch,

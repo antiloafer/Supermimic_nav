@@ -35,7 +35,7 @@ from supermimic.envs.ego_grid_torch import (
     slice_ref_path_5d_torch,
 )
 from supermimic.envs.ego_training_sensors import BatchedGpuCylinderSensors, CylinderSensors
-from supermimic.imagination.sampler_rl_trainer import (
+from supermimic.imagination.footstep_wm_backend import (
     snapshot_module_checksums,
     verify_module_unchanged,
 )
@@ -1096,22 +1096,18 @@ def test_collect_physics_gpu_zero_sync_and_frozen_assets() -> None:
     if not policy_ckpt.is_file() or not land_ckpt.is_file():
         pytest.skip("Frozen v3 policy or landability checkpoint missing")
 
-    scripts_train = str(REPO_ROOT / "scripts" / "train")
-    if scripts_train not in sys.path:
-        sys.path.insert(0, scripts_train)
-    from train_footstep_sampler_rl import (
-        _load_validated_landability_head,
+    from supermimic.imagination.footstep_wm_backend import (
+        WorldModelRolloutBackend,
         build_live_footstep_env,
         load_v3_models_from_checkpoint,
+        load_validated_landability_head,
     )
-
-    from supermimic.imagination.sampler_rl_trainer import WorldModelRolloutBackend
     from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
     from supermimic.training.ego_physical_rollout import collect_physics_gpu
 
     dev = "cuda"
     assets = load_v3_models_from_checkpoint(policy_ckpt, device=dev)
-    landability, _, _ = _load_validated_landability_head(
+    landability, _, _ = load_validated_landability_head(
         str(land_ckpt),
         no_landability=False,
         expected_policy_ckpt_sha=assets["policy_ckpt_sha"],
@@ -1480,10 +1476,8 @@ def test_geodesic_invalid_queries_and_boundary_neighbors():
 
 def test_rollout_isolates_nonfinite_and_finished_worlds(monkeypatch):
     """Inject independent failures before/after a terminal transition in a real Warp batch."""
+    from supermimic.imagination.footstep_wm_backend import build_live_footstep_env
     from supermimic.training import ego_physical_rollout as rollout
-
-    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts" / "train"))
-    from train_footstep_sampler_rl import build_live_footstep_env
 
     dev = _device()
     n = 7
@@ -1693,22 +1687,18 @@ def test_collect_physics_gpu_curriculum_and_prefetch_zero_sync() -> None:
     if not policy_ckpt.is_file() or not land_ckpt.is_file():
         pytest.skip("Frozen policy or landability checkpoint missing")
 
-    scripts_train = str(REPO_ROOT / "scripts" / "train")
-    if scripts_train not in sys.path:
-        sys.path.insert(0, scripts_train)
-    from train_footstep_sampler_rl import (
-        _load_validated_landability_head,
+    from supermimic.imagination.footstep_wm_backend import (
+        WorldModelRolloutBackend,
         build_live_footstep_env,
         load_v3_models_from_checkpoint,
+        load_validated_landability_head,
     )
-
-    from supermimic.imagination.sampler_rl_trainer import WorldModelRolloutBackend
     from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
     from supermimic.training.ego_physical_rollout import collect_physics_gpu
 
     dev = "cuda"
     assets = load_v3_models_from_checkpoint(policy_ckpt, device=dev)
-    landability, _, _ = _load_validated_landability_head(
+    landability, _, _ = load_validated_landability_head(
         str(land_ckpt),
         no_landability=False,
         expected_policy_ckpt_sha=assets["policy_ckpt_sha"],
@@ -1825,22 +1815,18 @@ def test_build_live_footstep_env_physics_dr_toggle_and_zero_sync() -> None:
     if not policy_ckpt.is_file() or not land_ckpt.is_file() or not deploy_cfg.is_file():
         pytest.skip("Frozen gen2_stable policy, deploy config, or landability checkpoint missing")
 
-    scripts_train = str(REPO_ROOT / "scripts" / "train")
-    if scripts_train not in sys.path:
-        sys.path.insert(0, scripts_train)
-    from train_footstep_sampler_rl import (
-        _load_validated_landability_head,
+    from supermimic.imagination.footstep_wm_backend import (
+        WorldModelRolloutBackend,
         build_live_footstep_env,
         load_v3_models_from_checkpoint,
+        load_validated_landability_head,
     )
-
-    from supermimic.imagination.sampler_rl_trainer import WorldModelRolloutBackend
     from supermimic.planner.footstep_sampler_np import physical_to_pretanh_np
     from supermimic.training.ego_physical_rollout import collect_physics_gpu
 
     dev = "cuda"
     assets = load_v3_models_from_checkpoint(policy_ckpt, device=dev)
-    landability, _, _ = _load_validated_landability_head(
+    landability, _, _ = load_validated_landability_head(
         str(land_ckpt),
         no_landability=False,
         expected_policy_ckpt_sha=assets["policy_ckpt_sha"],

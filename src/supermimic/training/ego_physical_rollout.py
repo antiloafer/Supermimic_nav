@@ -46,7 +46,7 @@ from supermimic.envs.footstep_sampler import (
 from supermimic.envs.mdp.terminations import FOOTSTEP_UNDESIRABLE_CONTACT_BODIES
 from supermimic.envs.sim_context import OMNI_XI_OFFSET, OMNI_XI_SCALE, SimContext
 from supermimic.envs.state_io import StateIO
-from supermimic.imagination.sampler_rl_trainer import Plan4Step, RolloutStartBatch
+from supermimic.imagination.footstep_wm_backend import Plan4Step, RolloutStartBatch
 from supermimic.kinematics.rotations import (
     quat_apply,
     quat_mul,
@@ -84,7 +84,7 @@ from supermimic.planner.types import (
     MODE_RIGHT_SWING,
     SOLE_CENTER_OFFSET,
 )
-from supermimic.policy.footstep_planner_net import (
+from supermimic.policy.footstep_kinematics_torch import (
     compute_swing_sign_schedule_torch,
     extract_landability_obs_core_torch,
     project_steps_kinematics_torch,

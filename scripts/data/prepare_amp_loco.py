@@ -32,9 +32,13 @@ import torch
 import tyro
 from scipy.ndimage import binary_erosion, minimum_filter1d
 
-from supermimic.data.motion_convert import load_csv, load_g1_model, resample_motion
+from supermimic.data.motion_convert import (
+    build_symmetric_stand_ref71,
+    load_csv,
+    load_g1_model,
+    resample_motion,
+)
 from supermimic.data.omni_mirror import mirror_compact_ref
-from supermimic.data.vel_synthesizer import build_symmetric_stand_ref71
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import quat_apply_inverse, quat_normalize
 from supermimic.policy.amp import AMP_FEAT_DIM, extract_amp_features

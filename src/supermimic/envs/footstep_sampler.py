@@ -33,8 +33,7 @@ import torch.nn.functional as F
 from mjlab.managers import CommandTerm, CommandTermCfg
 from mjlab.utils.lab_api.math import quat_apply, quat_from_euler_xyz, quat_mul, sample_uniform
 
-from supermimic.data.motion_convert import load_g1_model
-from supermimic.data.vel_synthesizer import build_symmetric_stand_ref71
+from supermimic.data.motion_convert import build_symmetric_stand_ref71, load_g1_model
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.kinematics.rotations import quat_normalize, safe_atan2
 from supermimic.planner.types import (

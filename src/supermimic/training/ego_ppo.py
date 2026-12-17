@@ -29,7 +29,7 @@ from supermimic.planner.footstep_sampler_np import (
     SAMPLER_NUM_MODES,
 )
 from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet
-from supermimic.policy.footstep_planner_net import split_raw_sampler_output_torch
+from supermimic.policy.footstep_kinematics_torch import split_raw_sampler_output_torch
 from supermimic.training.distributed import (
     allreduce_grads,
     nonfinite_flag,

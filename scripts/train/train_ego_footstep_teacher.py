@@ -216,7 +216,7 @@ def load_rl_checkpoint(
     fallback_bc_checkpoint: Path | None = None,
 ) -> dict[str, Any]:
     """Load a Stage 2 RL checkpoint restoring actor, critic, frozen ref_actor, optimizer, and scheduler."""
-    from supermimic.imagination.sampler_rl_trainer import freeze_module
+    from supermimic.imagination.footstep_wm_backend import freeze_module
     from supermimic.training.ego_ppo import EGO_PRIV_STATE_DIM, EgoAsymmetricCritic
 
     ckpt = torch.load(path, map_location=device, weights_only=True)
@@ -708,16 +708,14 @@ def run_rl(args: argparse.Namespace) -> None:
         sys.path.insert(0, script_dir)
 
     import torch.distributed as dist
-    from train_footstep_sampler_rl import (
-        _load_validated_landability_head,
-        build_live_footstep_env,
-        load_v3_models_from_checkpoint,
-    )
 
-    from supermimic.imagination.sampler_rl_trainer import (
+    from supermimic.imagination.footstep_wm_backend import (
         WorldModelRolloutBackend,
+        build_live_footstep_env,
         compute_file_sha256,
         freeze_module,
+        load_v3_models_from_checkpoint,
+        load_validated_landability_head,
         snapshot_module_checksums,
         verify_module_unchanged,
     )
@@ -922,7 +920,7 @@ def run_rl(args: argparse.Namespace) -> None:
             _submit_prefetch(start_update)
 
         assets = load_v3_models_from_checkpoint(args.policy, device=device)
-        landability, _, land_sha = _load_validated_landability_head(
+        landability, _, land_sha = load_validated_landability_head(
             str(args.landability),
             no_landability=False,
             expected_policy_ckpt_sha=assets["policy_ckpt_sha"],

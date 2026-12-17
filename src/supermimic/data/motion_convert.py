@@ -339,3 +339,44 @@ def convert_csv_to_npz(
         "output_frames": motion.num_frames,
         "duration_s": (motion.num_frames - 1) / output_fps,
     }
+
+
+def build_symmetric_stand_ref71(
+    default_joint_pos: np.ndarray | None = None,
+    model: mujoco.MjModel | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact grounded ``KNEES_BENT_KEYFRAME`` ``stand_ref_71 (71,)`` and ``default_joint_pos (29,)``."""
+    import re
+
+    if default_joint_pos is None:
+        from supermimic.deploy.export import constants_from_mjlab
+
+        default_joint_pos = constants_from_mjlab(list(G1_JOINT_NAMES))["default_joint_pos"]
+    q0 = np.asarray(default_joint_pos, dtype=np.float64).reshape(29)
+    m = model if model is not None else load_g1_model()
+    d = mujoco.MjData(m)
+    d.qpos[:] = 0.0
+    d.qpos[0:3] = [0.0, 0.0, 0.79]
+    d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+    d.qpos[7:36] = q0
+    mujoco.mj_forward(m, d)
+
+    foot_geoms = [
+        g
+        for g in range(m.ngeom)
+        if re.match(r"^(left|right)_foot[1-7]_collision$", mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_GEOM, g) or "")
+    ]
+    min_z = np.inf
+    for g in foot_geoms:
+        c = d.geom_xpos[g]
+        ax = d.geom_xmat[g].reshape(3, 3)[:, 2]
+        r, hl = m.geom_size[g, 0], m.geom_size[g, 1]
+        z_low = float(c[2] - hl * abs(ax[2]) - r)
+        min_z = min(min_z, z_low)
+    pelvis_z = 0.79 - (min_z if np.isfinite(min_z) else 0.03298)
+
+    stand_ref = np.zeros(71, dtype=np.float32)
+    stand_ref[2] = np.float32(pelvis_z)
+    stand_ref[3] = 1.0  # wxyz identity
+    stand_ref[7:36] = q0.astype(np.float32)
+    return stand_ref, q0.astype(np.float32)
