@@ -1,4 +1,4 @@
-"""Short-horizon actor–critic through the frozen world model (paper §3.3, Table A.5 + V1 omni-walk)."""
+"""Short-horizon actor–critic through the frozen world model (paper §3.3, Table A.5 + Footstep-Walk)."""
 
 from __future__ import annotations
 
@@ -54,14 +54,10 @@ class PolicyTrainerCfg:
     imu_gyro_limit: float = 8.727
     imu_accel_k_max: float = 0.5
     imu_init_tilt_deg: float = 8.0
-    # V1 omnidirectional walking extensions.
-    omni_walk: bool = False
+    # Discrete footstep_walk extensions.
+    footstep_walk: bool = False
     aux_contact_weight: float = 0.1
     split_mu_prob: float = 0.25
-    ema_vel_alpha: float = 0.08
-    # V2 free_walk & discrete footstep_walk extensions.
-    free_walk: bool = False
-    footstep_walk: bool = False
     stand_pelvis_z: float = 0.757
     push_dv_xy_max: float = 1.2
     push_dw_max: tuple[float, float, float] = (1.2, 1.2, 1.5)
@@ -69,10 +65,7 @@ class PolicyTrainerCfg:
     footstep_body_contact_min_height: float = 0.12
 
     def __post_init__(self) -> None:
-        n_modes = int(bool(self.omni_walk)) + int(bool(self.free_walk)) + int(bool(self.footstep_walk))
-        if n_modes > 1:
-            raise ValueError("PolicyTrainerCfg allows at most one of omni_walk, free_walk, footstep_walk")
-        if (self.omni_walk or self.free_walk or self.footstep_walk) and self.history == 10:
+        if self.footstep_walk and self.history == 10:
             self.history = 15
         if self.footstep_walk and self.horizon == 32:
             self.horizon = 36
@@ -127,7 +120,7 @@ class PolicyTrainer:
             self.guard = StabilityGuard(StabilityCfg(), next(policy.parameters()).device)
         self.goal_rollout_fn = goal_rollout_fn
         self.amp_disc = amp_disc
-        self.w_amp: float = 1.0 if ((cfg.free_walk or cfg.footstep_walk) and amp_disc is not None) else 0.0
+        self.w_amp: float = 1.0 if (cfg.footstep_walk and amp_disc is not None) else 0.0
         self.push_scale: float = 0.0
         self.imag_push_prob: float = 0.0
         self.step_scale: float = 1.0
@@ -148,9 +141,6 @@ class PolicyTrainer:
             wm,
             self.q0,
             compile_mode=cfg.compile,
-            omni_walk=cfg.omni_walk,
-            ema_alpha=cfg.ema_vel_alpha,
-            free_walk=cfg.free_walk,
             footstep_walk=cfg.footstep_walk,
             stand_pelvis_z=cfg.stand_pelvis_z,
             imag_reward_min=cfg.imag_reward_min,
@@ -257,12 +247,9 @@ class PolicyTrainer:
             stability=self.guard.cfg if self.guard else None,
             anchor_obs=cfg.anchor_obs,
             imu=imu,
-            omni_walk=cfg.omni_walk,
-            free_walk=cfg.free_walk,
             footstep_walk=cfg.footstep_walk,
             goal_rollout_fn=self.goal_rollout_fn,
             split_mu_prob=cfg.split_mu_prob,
-            ema_alpha=cfg.ema_vel_alpha,
             default_joint_pos=self.q0,
             stand_pelvis_z=cfg.stand_pelvis_z,
             amp_disc=self.amp_disc,
@@ -291,7 +278,7 @@ class PolicyTrainer:
         loss = -J / cfg.horizon
         aux_loss = None
         if (
-            not critic_only and (cfg.omni_walk or cfg.free_walk or cfg.footstep_walk)
+            not critic_only and cfg.footstep_walk
             and cfg.aux_contact_weight > 0.0 and ro.obs_hists is not None and ro.xi_norms is not None
         ):
             H, n, _ = ro.obs_hists.shape
@@ -313,7 +300,7 @@ class PolicyTrainer:
         step = copy.copy(self.step_fn)
         step.compile_mode = None
         step._cl_step_cache = {}
-        step._fn = step._step_footstep_walk
+        step._fn = step._step_footstep_walk if self.cfg.footstep_walk else step._step
         ro, _, _, _, _, loss, _ = self._actor_forward(start, xi_norm, imu, step, critic_only, diagnostic=True)
         grads = None if critic_only else torch.autograd.grad(loss, tuple(self.policy.parameters()), allow_unused=True)
         return {"rollout": ro, "loss": loss, "gradients": grads}

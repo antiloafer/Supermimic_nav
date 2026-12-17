@@ -16,10 +16,8 @@ Covers:
   5. 84-D privileged ``e_step_priv`` & non-zero terminal Twin Critic gradients ``grad_{s_H} V_psi`` wrt world
      foot XY/Z, yaw, CoM velocity, and phase-interpolated DCM Capture Point residual ``xi_dcm_xy - xi*(phi)``.
   6. ``FootstepWalkPolicy``, ``TrainConfig(footstep_walk=True)``, ``load_policy_from_checkpoint``,
-     ``warmstart_wm_from_mimic_ckpt`` (133->170 surgery), Tier-B ``warmstart_footstep_from_free_walk_ckpt``
-     (``FreeWalkPolicy`` 1414->1428 Layer-0 surgery + 170-D WM + ``AMPDiscriminator`` + real ``free_walk_v2``
-     checkpoint smoke test), and end-to-end CPU ``WorldModelTrainer`` + ``AMPTrainer`` + ``imagine(H=36)`` +
-     ``PolicyTrainer`` update with frozen ``AMPDiscriminator``.
+     ``warmstart_wm_from_mimic_ckpt`` (133->170 surgery), and end-to-end CPU ``WorldModelTrainer`` +
+     ``AMPTrainer`` + ``imagine(H=36)`` + ``PolicyTrainer`` update with frozen ``AMPDiscriminator``.
 """
 
 from __future__ import annotations
@@ -83,17 +81,13 @@ from supermimic.policy.nets import (
     Critic,
     CriticCfg,
     FootstepWalkPolicy,
-    FreeWalkPolicy,
     PolicyCfg,
-    warmstart_footstep_from_free_walk_ckpt,
     warmstart_wm_from_mimic_ckpt,
 )
 from supermimic.training.schedule import FootstepCurriculumCfg, footstep_walk_curriculum_at
 from supermimic.world_model.heads import (
     AnalyticHeads,
-    ReferenceFrame,
     analytic_observation,
-    flatten_history_term_major,
 )
 from supermimic.world_model.state_spec import StateSpecCfg
 from supermimic.world_model.wm_trainer import WMTrainerCfg, WorldModelTrainer
@@ -667,268 +661,6 @@ def test_footstep_policy_warmstart_and_cpu_imagination_trainer_e2e(tmp_path: Pat
     assert "imag_r/footstep_landing_xy" in m_pi and "imag_r/footstep_stance_slip" in m_pi
     for k, v0 in amp_before.items():
         assert torch.equal(amp_disc.state_dict()[k], v0), f"AMP disc param {k} mutated during PolicyTrainer.update!"
-
-
-# --------------------------------------------------------------------------- 6. Tier-B Free-Walk V2 Warm-Start
-
-
-def test_tier_b_warmstart_synthetic_parity_and_step1_bptt_grad(cpu_fk_and_heads):
-    fk, q0, _, _, heads = cpu_fk_and_heads
-    torch.manual_seed(123)
-
-    # 1. Config & Policy validation checks
-    with pytest.raises(ValueError, match="warmstart_free_ckpt and warmstart_wm_ckpt"):
-        TrainConfig(
-            footstep_walk=True,
-            warmstart_free_ckpt=Path("logs/free_v2.pt"),
-            warmstart_wm_ckpt=Path("logs/mimic.pt"),
-        )
-    with pytest.raises(ValueError, match="requires footstep_walk=True"):
-        TrainConfig(warmstart_free_ckpt=Path("logs/free_v2.pt"))
-    with pytest.raises(ValueError, match="requires footstep_walk=True"):
-        TrainConfig(free_walk=True, warmstart_free_ckpt=Path("logs/free_v2.pt"))
-    with pytest.raises(ValueError, match="footstep_walk == True"):
-        warmstart_footstep_from_free_walk_ckpt(FreeWalkPolicy(), None, {"policy": {}})
-
-    # Also verify shortened Tier-B Phase-1 curriculum boundary (0.15 * 60_000 = 9_000 steps)
-    tier_b_cur = FootstepCurriculumCfg(phase1_end=0.15)
-    assert footstep_walk_curriculum_at(8_999, 60_000, tier_b_cur).phase == 1
-    assert footstep_walk_curriculum_at(9_001, 60_000, tier_b_cur).phase == 2
-    assert footstep_walk_curriculum_at(36_000, 60_000, tier_b_cur).phase == 3
-
-    # 2. Construct randomized non-trivial FreeWalkPolicy + 170-D WorldModel + AMPDiscriminator
-    free_pol = FreeWalkPolicy()
-    wm_src = WorldModel(WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True)), heads, "cpu")
-    amp_src = AMPDiscriminator()
-    with torch.no_grad():
-        for p in free_pol.parameters():
-            p.normal_(0.0, 0.04)
-        free_pol.decoder.scale.fill_(0.27)
-        for p in wm_src.parameters():
-            p.normal_(0.0, 0.02)
-        for p in amp_src.parameters():
-            p.normal_(0.0, 0.05)
-    # Populate non-trivial spectral_norm _u/_v buffers via a train-mode forward pass
-    _ = amp_src.train()(torch.randn(8, AMP_FEAT_DIM), torch.randn(8, AMP_FEAT_DIM))
-    amp_src.eval()
-
-    ckpt = {
-        "policy": free_pol.state_dict(),
-        "wm": wm_src.state_dict(),
-        "amp": amp_src.state_dict(),
-    }
-
-    fs_pol = FootstepWalkPolicy()
-    wm_dst = WorldModel(WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True)), heads, "cpu")
-    amp_dst = AMPDiscriminator()
-    ws_info = warmstart_footstep_from_free_walk_ckpt(fs_pol, wm_dst, ckpt, amp_disc=amp_dst)
-
-    assert ws_info["policy_layers"] > 0
-    assert ws_info["wm_layers"] == len(wm_src.state_dict())
-    assert ws_info["amp_layers"] == len(amp_src.state_dict())
-
-    # Verify cmd_scale (17,) preserved while decoder.scale & Layer-0 surgery match exact specification
-    expected_cmd_scale = 1.0 / torch.tensor(FOOTSTEP_CMD_SCALE, dtype=torch.float32)
-    torch.testing.assert_close(fs_pol.cmd_scale, expected_cmd_scale, atol=0, rtol=0)
-    torch.testing.assert_close(fs_pol.decoder.scale, free_pol.decoder.scale, atol=0, rtol=0)
-    w0 = fs_pol.decoder.mlp.net[0].weight
-    assert w0.shape == (2048, 1428)
-    assert torch.equal(w0[:, :17], torch.zeros(2048, 17))
-    assert torch.equal(w0[:, 17:], free_pol.decoder.mlp.net[0].weight[:, 3:])
-
-    # 3. Step-0 output parity (< 1e-6) across random obs_hist and arbitrary non-zero 17-D g_step
-    obs_hist = torch.randn(32, 1395)
-    g_step_any = torch.randn(32, 17) * 2.5
-    with torch.no_grad():
-        fs_pol.eval()
-        free_pol.eval()
-        a_fs = fs_pol(obs_hist, g_step_any)
-        a_fw = free_pol(obs_hist, torch.zeros(32, 3))
-        z_fs = fs_pol.history_adapter(obs_hist * fs_pol.decoder.scale)
-        z_fw = free_pol.history_adapter(obs_hist * free_pol.decoder.scale)
-        xi_fs = fs_pol.predict_contact_xi(obs_hist)
-        xi_fw = free_pol.predict_contact_xi(obs_hist)
-        assert float((a_fs - a_fw).abs().max()) < 1e-6
-        assert float((z_fs - z_fw).abs().max()) < 1e-6
-        assert float((xi_fs - xi_fw).abs().max()) < 1e-6
-
-        # 170 -> 170 WorldModel parity (< 1e-6)
-        s_chk = _sample_states(q0, batch=12, seed=31)
-        a_chk = torch.randn(12, 29) * 0.1
-        pa_chk = torch.randn(12, 29) * 0.1
-        xi_41 = wm_src.spec.xi_offset[None].expand(12, -1).clone()
-        s_next_dst = wm_dst.eval().step(s_chk, a_chk, xi_41, prev_action=pa_chk)
-        s_next_src = wm_src.eval().step(s_chk, a_chk, xi_41, prev_action=pa_chk)
-        assert float((s_next_dst - s_next_src).abs().max()) < 1e-6
-        ref_chk = ReferenceFrame(
-            None,
-            None,
-            None,
-            None,
-            torch.tensor([[0.0, 0.0, 0.757]]).expand(12, 3),
-            torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(12, 4),
-        )
-        dhat_dst = wm_dst.termination_logits(s_chk, ref_chk)
-        dhat_src = wm_src.termination_logits(s_chk, ref_chk)
-        assert float((dhat_dst - dhat_src).abs().max()) < 1e-6
-
-        # AMPDiscriminator 1:1 parity (< 1e-6) + graceful skip on incompatible architecture
-        phi_t = torch.randn(16, AMP_FEAT_DIM)
-        phi_tp1 = torch.randn(16, AMP_FEAT_DIM)
-        assert float((amp_dst.eval()(phi_t, phi_tp1) - amp_src.eval()(phi_t, phi_tp1)).abs().max()) < 1e-6
-
-    amp_incompatible = AMPDiscriminator(AMPCfg(hidden=(64, 32)))
-    ws_skip = warmstart_footstep_from_free_walk_ckpt(FootstepWalkPolicy(), None, ckpt, amp_disc=amp_incompatible)
-    assert ws_skip["amp_layers"] == 0
-
-    # 4. Verify non-zero gradient & weight update into decoder.mlp.net[0].weight[:, :17] on the VERY FIRST BPTT step!
-    E, T = 4, 32
-    buf = ReplayBuffer(E, T, 71, 29, 41, device="cpu", footstep_walk=True)
-    ids = torch.arange(E)
-    s_cur = _sample_states(q0, batch=E, seed=77)
-    plan = init_plan_state_from_robot_state(s_cur, fk, step_scale=0.9, ds_prob=0.0)
-    xi_row = wm_dst.spec.xi_offset[None].expand(E, -1).clone()
-    for step_t in range(24):
-        a_clean = torch.randn(E, 29) * 0.05
-        buf.add(
-            ids,
-            s=s_cur,
-            a=a_clean,
-            a_exec=a_clean,
-            xi=xi_row,
-            r=torch.zeros(E),
-            done=torch.zeros(E),
-            frame=torch.full((E,), step_t, dtype=torch.long),
-            clip=torch.zeros(E, dtype=torch.long),
-            terminal=torch.zeros(E, dtype=torch.bool),
-            ep_start=torch.full((E,), step_t == 0, dtype=torch.bool),
-            ref_root_pos=torch.tensor([[0.0, 0.0, 0.757]]).expand(E, 3),
-            ref_root_quat=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(E, 4),
-            extra_state=plan,
-        )
-        with torch.no_grad():
-            s_cur = wm_dst.step(s_cur, a_clean, xi_row, prev_action=a_clean)
-
-    fs_pol.train()
-    start = buf.sample_starts(4, 15)
-    ro = imagine(
-        wm_dst,
-        fs_pol,
-        None,
-        start,
-        horizon=8,
-        obs_noise=False,
-        footstep_walk=True,
-        default_joint_pos=q0,
-        amp_disc=amp_dst,
-        w_amp=0.2,
-    )
-    fs_pol.zero_grad(set_to_none=True)
-    (-ro.rewards.sum()).backward()
-    g_cmd_cols = fs_pol.decoder.mlp.net[0].weight.grad[:, :17]
-    assert g_cmd_cols is not None and torch.isfinite(g_cmd_cols).all()
-    assert float(g_cmd_cols.abs().max()) > 1e-6, "expected non-zero step-1 BPTT gradient on w_new[:, :17]!"
-    fs_pol.zero_grad(set_to_none=True)
-
-    critic = Critic(CriticCfg(footstep_walk=True), pcfg=fs_pol.cfg)
-    pi_trainer = PolicyTrainer(
-        wm_dst,
-        fs_pol,
-        critic,
-        lib=None,
-        cfg=PolicyTrainerCfg(
-            footstep_walk=True,
-            horizon=12,
-            batch_size=4,
-            compile=None,
-            critic_epochs=1,
-            critic_minibatches=1,
-        ),
-        default_joint_pos=q0,
-        amp_disc=amp_dst,
-    )
-    m_pi = pi_trainer.update(buf)
-    assert all(np.isfinite(v) for v in m_pi.values()), m_pi
-    assert float(fs_pol.decoder.mlp.net[0].weight[:, :17].detach().abs().max().item()) > 1e-6, (
-        "decoder.mlp.net[0].weight[:, :17] remained zero after first PolicyTrainer.update!"
-    )
-
-
-_REAL_FREE_V2_CKPT = (
-    Path("logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt")
-    if Path("logs/free_walk_v2_alternate_2gpu/ckpt_latest.pt").exists()
-    else Path("logs/free_walk_v2_2gpu/ckpt_latest.pt")
-)
-
-
-@pytest.mark.skipif(not _REAL_FREE_V2_CKPT.exists(), reason="real free_walk_v2 checkpoint not found on disk")
-def test_tier_b_warmstart_real_free_walk_v2_ckpt_smoke(cpu_fk_and_heads):
-    fk, q0, _, _, heads = cpu_fk_and_heads
-    torch.manual_seed(2026)
-
-    ck = torch.load(_REAL_FREE_V2_CKPT, map_location="cpu", weights_only=False)
-    free_pol, _ = load_policy_from_checkpoint(_REAL_FREE_V2_CKPT, device="cpu")
-    assert free_pol.cfg.free_walk is True and free_pol.cfg.cmd_dim == 3
-
-    wm_ref = WorldModel(WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True)), heads, "cpu")
-    wm_ref.load_state_dict(ck["wm"])
-    amp_ref = AMPDiscriminator()
-    amp_ref.load_state_dict(ck["amp"])
-
-    fs_pol = FootstepWalkPolicy()
-    wm_dst = WorldModel(WorldModelCfg(omni_walk=True, state_spec=StateSpecCfg(omni_walk=True)), heads, "cpu")
-    amp_dst = AMPDiscriminator()
-    ws_info = warmstart_footstep_from_free_walk_ckpt(fs_pol, wm_dst, ck, amp_disc=amp_dst)
-
-    assert ws_info["policy_layers"] > 0
-    assert ws_info["wm_layers"] == len(ck["wm"])
-    assert ws_info["amp_layers"] == len(ck["amp"])
-
-    # Step-0 parity (< 1e-6) between real FreeWalkPolicy(obs, zeros(3)) and warm-started FootstepWalkPolicy(obs, g_step)
-    s_batch = _sample_states(q0, batch=32, seed=17)
-    plan = init_plan_state_from_robot_state(s_batch, fk, step_scale=1.0, ds_prob=0.25)
-    ht = rollout_footstep_horizon(s_batch, plan, horizon=1, dt=0.02, fk=fk, step_scale=1.0, retarget_prob=0.0)
-    g_step = build_footstep_goal_tensor(s_batch, ht.at(0), fk)
-    xi_41 = wm_ref.spec.xi_offset[None].expand(32, -1).clone()
-    obs_frames = torch.stack(
-        [
-            analytic_observation(_sample_states(q0, batch=32, seed=100 + h), torch.randn(32, 29) * 0.15, xi_41, q0)
-            for h in range(15)
-        ],
-        dim=0,
-    )
-    obs_hist = flatten_history_term_major(obs_frames)
-
-    with torch.no_grad():
-        fs_pol.eval()
-        free_pol.eval()
-        a_fs = fs_pol(obs_hist, g_step)
-        a_fw = free_pol(obs_hist, torch.zeros(32, 3))
-        z_fs = fs_pol.history_adapter(obs_hist * fs_pol.decoder.scale)
-        z_fw = free_pol.history_adapter(obs_hist * free_pol.decoder.scale)
-        xi_fs = fs_pol.predict_contact_xi(obs_hist)
-        xi_fw = free_pol.predict_contact_xi(obs_hist)
-        assert float((a_fs - a_fw).abs().max()) < 1e-6
-        assert float((z_fs - z_fw).abs().max()) < 1e-6
-        assert float((xi_fs - xi_fw).abs().max()) < 1e-6
-
-        a_chk = torch.randn(32, 29) * 0.1
-        s_next_dst = wm_dst.eval().step(s_batch, a_chk, xi_41, prev_action=a_chk)
-        s_next_ref = wm_ref.eval().step(s_batch, a_chk, xi_41, prev_action=a_chk)
-        assert float((s_next_dst - s_next_ref).abs().max()) < 1e-6
-        ref_chk = ReferenceFrame(
-            None,
-            None,
-            None,
-            None,
-            torch.tensor([[0.0, 0.0, 0.757]]).expand(32, 3),
-            torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(32, 4),
-        )
-        assert float((wm_dst.termination_logits(s_batch, ref_chk) - wm_ref.termination_logits(s_batch, ref_chk)).abs().max()) < 1e-6
-
-        phi_t = torch.randn(32, AMP_FEAT_DIM)
-        phi_tp1 = torch.randn(32, AMP_FEAT_DIM)
-        assert float((amp_dst.eval()(phi_t, phi_tp1) - amp_ref.eval()(phi_t, phi_tp1)).abs().max()) < 1e-6
 
 
 # --------------------------------------------------------------------------- 7. Single-FK ankle_poses parity & ImagStep
@@ -2677,7 +2409,6 @@ def test_roi3_roi4_roi5_caching_sync_free_reset_single_d2h_and_recorder_view(cpu
     rec = object.__new__(ReplayRecorder)
     rec._env = SimpleNamespace(command_manager=SimpleNamespace(get_term=lambda name: cmd))
     rec.command_name = "motion"
-    rec.free_walk = False
     rec._use_vel_ctx = True
     rec.prev_s = torch.zeros(n, 71)
     rec.prev_xi = torch.zeros(n, 41)
@@ -2723,13 +2454,11 @@ def test_m1_foot_ground_contact_tracker_sync_free_and_cfg_wiring(cpu_fk_and_head
     )
     from supermimic.envs.tracking_env_cfg import SuperMimicEnvCfgArgs, make_env_cfg
 
-    # make_env_cfg wires native ContactSensor + tracker for footstep/omni/free/rough even when DR is off,
+    # make_env_cfg wires native ContactSensor + tracker for footstep/rough even when DR is off,
     # while leaving legacy tracking untouched.
     for kw in (
         {"footstep_walk": True, "domain_randomization": False},
         {"footstep_walk": True, "domain_randomization": True},
-        {"free_walk": True, "domain_randomization": False},
-        {"omni_walk": True, "domain_randomization": False},
         {"rough_flat": True, "domain_randomization": False},
     ):
         ecfg = make_env_cfg(SuperMimicEnvCfgArgs(**kw))
@@ -3001,10 +2730,6 @@ def test_m8_footstep_push_dw_cap_and_zero_dv_disables_all_impulse():
         SuperMimicEnvCfgArgs(footstep_walk=True, free_push_enabled=True, free_push_dw=(0.2, 0.2, 0.3))
     )
     assert ecfg_low.events["random_velocity_impulse"].params["dw_max"] == pytest.approx((0.2, 0.2, 0.3))
-
-    # free_walk retains its original (1.2, 1.2, 1.5) angular push
-    ecfg_free = make_env_cfg(SuperMimicEnvCfgArgs(free_walk=True, free_push_enabled=True))
-    assert ecfg_free.events["random_velocity_impulse"].params["dw_max"] == pytest.approx((1.2, 1.2, 1.5))
 
     # footstep_push_dv_xy == 0.0 OR free_push_dv_xy <= 0.0 zeroes dw_max, disables event,
     # and matches TrainConfig.sync_footstep_push_cfg() (zero unmatched pure-angular impulses/replan).

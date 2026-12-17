@@ -12,39 +12,21 @@ Visual style mirrors ``scripts/render_video.py``:
 
 Supports discrete 17-D ``footstep_walk=True`` (scripted/custom/random stepping-stone sequences,
 with ground target ``u_1``/``u_2`` footprint overlays and optional live push; default training
-horizon is ``H = 36`` / 0.72 s), V2 ``free_walk=True`` (pure 3D velocity schedules, no synthesizer,
-optional live push), V1 ``omni_walk=True`` (velocity schedules), and legacy ``omni_walk=False``
-clip-mimic checkpoints (LAFAN1 / Bones-SEED clips), detected automatically from ``ckpt["config"]``.
+horizon is ``H = 36`` / 0.72 s) and clip-mimic checkpoints (LAFAN1 / Bones-SEED clips), detected
+automatically from ``ckpt["config"]``.
 
 Examples:
   # Footstep-walk: Real sim (solid) vs 36-step re-anchored 170-D World Model imagination (blue ghost)
   MUJOCO_GL=egl uv run python scripts/render_imagination.py \\
-      --ckpt logs/footstep_walk_v2_2gpu/ckpt_0060000.pt \\
-      --out logs/videos/footstep_walk_v2_wm --tag fs_v2_h36 --reanchor-steps 36 --seconds 8
+      --ckpt logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt \\
+      --out logs/videos/footstep_walk_wm --tag fs_h36 --reanchor-steps 36 --seconds 8
 
   # Footstep-walk: Pure World Model imagination (zero physics env, runs on GPU or --device cpu)
   MUJOCO_GL=egl uv run python scripts/render_imagination.py \\
-      --ckpt logs/footstep_walk_v2_2gpu/ckpt_0060000.pt \\
-      --mode pure --out logs/videos/footstep_walk_v2_wm_pure --tag fs_v2_pure --seconds 8
+      --ckpt logs/footstep_walk_gen2_stable_2gpu/ckpt_0060000.pt \\
+      --mode pure --out logs/videos/footstep_walk_wm_pure --tag fs_pure --seconds 8
 
-  # Omni-walk: Real sim (solid) vs continuous closed-loop World Model imagination (blue ghost)
-  MUJOCO_GL=egl uv run --offline python scripts/render_imagination.py \\
-      --ckpt deploy_artifacts/ckpts/omni_walk_v1_93k.pt \\
-      --out logs/videos/omni_walk_v1_93k_wm \\
-      --tag wm93k --seconds 8
-
-  # Omni-walk: 32-step re-anchored World Model imagination (exact training horizon)
-  MUJOCO_GL=egl uv run --offline python scripts/render_imagination.py \\
-      --ckpt deploy_artifacts/ckpts/omni_walk_v1_93k.pt \\
-      --out logs/videos/omni_walk_v1_93k_wm32 \\
-      --tag wm93k_h32 --reanchor-steps 32 --seconds 8
-
-  # Omni-walk: Pure World Model imagination (solid) vs synthesized reference (blue ghost), no physics env
-  MUJOCO_GL=egl uv run --offline python scripts/render_imagination.py \\
-      --ckpt deploy_artifacts/ckpts/omni_walk_v1_93k.pt \\
-      --mode pure --out logs/videos/omni_walk_v1_93k_wm_pure --tag wm93k_pure --seconds 8
-
-  # Legacy LAFAN1 clip mimic: Real sim (solid) vs World Model imagination (blue ghost)
+  # Clip mimic: Real sim (solid) vs World Model imagination (blue ghost)
   MUJOCO_GL=egl uv run --offline python scripts/render_imagination.py \\
       --ckpt logs/lafan1_paper_2gpu/ckpt_latest.pt \\
       --clips dance1_subject1 --out logs/videos/lafan1_wm --tag lafan_wm --seconds 10
@@ -67,24 +49,23 @@ import numpy as np
 import torch
 import tyro
 
-from supermimic.data.motion_convert import G1_JOINT_NAMES, g1_xml_path, load_g1_model
-from supermimic.data.vel_command_filter import VelCommandFilterTorch
-from supermimic.data.vel_synthesizer import (
-    VelocityMotionSynthesizerTorch,
-    build_omni_index,
+from supermimic.data.motion_convert import (
+    G1_JOINT_NAMES,
     build_symmetric_stand_ref71,
+    g1_xml_path,
+    load_g1_model,
 )
 from supermimic.deploy.export import constants_from_mjlab
 from supermimic.deploy.waist_coupling import env_args as coupling_args
 from supermimic.deploy.waist_coupling import resolve_coupling
-from supermimic.envs import SuperMimicEnvCfgArgs, make_default_omni_reward_cfg, make_env
+from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.lock_waist import LOCKED_JOINT_IDS, full_joint_constants
 from supermimic.envs.mdp.motion_library import MotionLibrary, discover_npz
 from supermimic.envs.sim_context import OMNI_XI_DIM, XI_DIM, SimContext
 from supermimic.envs.state_io import StateIO
 from supermimic.envs.tracking_env_cfg import ANCHOR_BODY, FOOT_GEOM_REGEX, ROOT_BODY, TRACKED_BODIES
 from supermimic.kinematics.g1_fk import G1Kinematics
-from supermimic.kinematics.rotations import projected_gravity, quat_apply, quat_apply_inverse
+from supermimic.kinematics.rotations import projected_gravity, quat_apply_inverse
 from supermimic.policy.nets import Policy, PolicyCfg
 from supermimic.world_model.heads import (
     AnalyticHeads,
@@ -104,44 +85,6 @@ SIM_DT = 1.0 / SIM_HZ
 
 def _to_tuples(d: dict) -> dict:
     return {k: (tuple(v) if isinstance(v, list) else v) for k, v in d.items()}
-
-
-def parse_cmd_vel_schedule(txt: str) -> list[tuple[float, float, float, float]]:
-    """Parse velocity schedule text: lines of ``vx vy wz`` (t=0) or ``t vx vy wz``."""
-    rows: list[tuple[float, float, float, float]] = []
-    for ln in txt.splitlines():
-        parts = ln.split("#")[0].strip().split()
-        if len(parts) == 3:
-            rows.append((0.0, float(parts[0]), float(parts[1]), float(parts[2])))
-        elif len(parts) >= 4:
-            rows.append((float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3])))
-    rows.sort(key=lambda r: r[0])
-    return rows
-
-
-def eval_cmd_vel_schedule(rows: list[tuple[float, float, float, float]], t: float) -> tuple[float, float, float]:
-    """Piecewise-constant lookup of ``(vx, vy, wz)`` at sim time ``t``."""
-    if not rows:
-        return 0.0, 0.0, 0.0
-    cur = rows[0][1:]
-    for rt, vx, vy, wz in rows:
-        if t >= rt:
-            cur = (vx, vy, wz)
-        else:
-            break
-    return cur
-
-
-def default_vel_schedules(duration_s: float) -> dict[str, list[tuple[float, float, float, float]]]:
-    """Standard 6-profile omnidirectional suite matching ``scripts/deploy/sim2sim.py --cmd vel``."""
-    return {
-        "standby": [(0.0, 0.0, 0.0, 0.0)],
-        "fwd": [(0.0, 0.80, 0.0, 0.0)],
-        "bwd": [(0.0, -0.50, 0.0, 0.0)],
-        "side_L": [(0.0, 0.0, 0.40, 0.0)],
-        "turn_L": [(0.0, 0.0, 0.0, 1.00)],
-        "compound": [(0.0, 0.70, 0.25, -0.60), (duration_s * 0.6, 0.0, 0.0, 0.0)],
-    }
 
 
 def _default_joint_constants(device: str, lock_waist: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
@@ -168,21 +111,11 @@ def load_world_model_and_policy(ckpt: Path, device: str) -> tuple[WorldModel, Po
     footstep_walk = bool(
         cfg.get("footstep_walk", False) or pol_cfg.get("footstep_walk", False) or env_cfg.get("footstep_walk", False)
     )
-    free_walk = (not footstep_walk) and bool(
-        cfg.get("free_walk", False) or pol_cfg.get("free_walk", False) or env_cfg.get("free_walk", False)
-    )
-    omni_walk = (not footstep_walk) and (not free_walk) and bool(
-        cfg.get("omni_walk", False) or pol_cfg.get("omni_walk", False) or env_cfg.get("omni_walk", False)
-    )
     lock_waist = bool(env_cfg.get("lock_waist", False))
 
     valid_pfields = {f.name for f in dataclasses.fields(PolicyCfg)}
     if "footstep_walk" in valid_pfields and footstep_walk and "footstep_walk" not in pol_cfg:
         pol_cfg["footstep_walk"] = True
-    if "free_walk" in valid_pfields and free_walk and "free_walk" not in pol_cfg:
-        pol_cfg["free_walk"] = True
-    if "omni_walk" in valid_pfields and omni_walk and "omni_walk" not in pol_cfg:
-        pol_cfg["omni_walk"] = True
     pcfg = PolicyCfg(**{k: v for k, v in _to_tuples(pol_cfg).items() if k in valid_pfields})
     policy = Policy(pcfg).to(device)
     policy.load_state_dict(ck["policy"])
@@ -194,7 +127,7 @@ def load_world_model_and_policy(ckpt: Path, device: str) -> tuple[WorldModel, Po
     wm_cfg = WorldModelCfg(**_to_tuples(wmc), state_spec=ss_cfg)
 
     q0_full, soft_full = _default_joint_constants(device, lock_waist=lock_waist)
-    elbow_cap = float(env_cfg.get("elbow_soft_upper", 1.30)) if (free_walk or footstep_walk) else None
+    elbow_cap = float(env_cfg.get("elbow_soft_upper", 1.30)) if footstep_walk else None
     if elbow_cap is not None:
         soft_full[18, 1] = min(float(soft_full[18, 1].item()), elbow_cap)
         soft_full[25, 1] = min(float(soft_full[25, 1].item()), elbow_cap)
@@ -205,14 +138,12 @@ def load_world_model_and_policy(ckpt: Path, device: str) -> tuple[WorldModel, Po
     wm.eval()
 
     obs_history = int(
-        pol_cfg.get("history", env_cfg.get("obs_history", 15 if (omni_walk or free_walk or footstep_walk) else 10))
+        pol_cfg.get("history", env_cfg.get("obs_history", 15 if footstep_walk else 10))
     )
     imag_horizon = int(cfg.get("policy_trainer", {}).get("horizon", 36 if footstep_walk else 32))
     meta = {
         "iteration": int(ck.get("iteration", -1)),
         "num_updates": int(ck.get("num_updates", -1)),
-        "omni_walk": omni_walk,
-        "free_walk": free_walk,
         "footstep_walk": footstep_walk,
         "imag_horizon": imag_horizon,
         "stand_pelvis_z": float(env_cfg.get("stand_pelvis_z", 0.757)),
@@ -260,20 +191,6 @@ def _apply_xi_overrides(xi: torch.Tensor, omni_walk: bool, mu_left: float | None
         elif mu_right is not None:
             out[:, 0] = float(mu_right)
     return out
-
-
-def _state_heading_vel(s: torch.Tensor) -> torch.Tensor:
-    """(N, 71) state -> (N, 3) ``[vx_h, vy_h, wz_w]``."""
-    q = s[..., 3:7]
-    v_w = s[..., 36:39]
-    w_b = s[..., 39:42]
-    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    yaw = torch.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
-    cy, sy = torch.cos(yaw), torch.sin(yaw)
-    vx_h = cy * v_w[..., 0] + sy * v_w[..., 1]
-    vy_h = -sy * v_w[..., 0] + cy * v_w[..., 1]
-    wz_w = quat_apply(q, w_b)[..., 2]
-    return torch.stack([vx_h, vy_h, wz_w], dim=-1)
 
 
 ELBOW_JOINT_IDS: tuple[int, int] = (
@@ -330,58 +247,6 @@ def _free_walk_wm_dhat(wm: WorldModel, s_imag: torch.Tensor, stand_z: float) -> 
     return torch.sigmoid(wm.termination_logits(s_imag, ref_cur))
 
 
-def _resolve_library_path(cfg: dict, library: Path | None) -> Path:
-    if library is not None:
-        if not library.exists():
-            raise FileNotFoundError(f"library path does not exist: {library}")
-        return library
-    cands: list[Path] = []
-    cfg_lib = cfg.get("data", {}).get("library")
-    if cfg_lib is not None:
-        cands.append(Path(cfg_lib))
-    cands.append(Path("data/library/loco_v1_compact.pt"))
-    for p in cands:
-        if p.exists():
-            return p
-    raise FileNotFoundError(f"Could not find omni_walk compact library; tried {[str(p) for p in cands]}. Pass --library.")
-
-
-def _load_synth_source(lib_path: Path, q0_full: torch.Tensor, device: str) -> tuple[torch.Tensor, dict]:
-    """Load ``(ref_71, index_dict)`` from either a compact ``.pt`` library or a deploy ``.npz`` table."""
-    if lib_path.suffix == ".npz":
-        d = dict(np.load(lib_path, allow_pickle=False))
-        return torch.as_tensor(d["ref_71"], dtype=torch.float16, device=device), d
-    lib = MotionLibrary([str(lib_path)], TRACKED_BODIES, q0_full, device=device, compact=True, store_dtype=torch.float16)
-    pack = torch.load(lib_path, map_location="cpu", weights_only=False)
-    if "bucket_table" in pack:
-        return lib._ref, pack
-    idx = build_omni_index(
-        lib._ref,
-        lib.clip_start.cpu().numpy(),
-        lib.clip_len.cpu().numpy(),
-        default_joint_pos=q0_full,
-    )
-    return lib._ref, idx
-
-
-def _resolve_schedules(
-    duration_s: float,
-    profiles: list[str] | None,
-    cmd_vel_file: Path | None,
-) -> dict[str, list[tuple[float, float, float, float]]]:
-    if cmd_vel_file is not None:
-        if not cmd_vel_file.exists():
-            raise FileNotFoundError(f"cmd_vel_file not found: {cmd_vel_file}")
-        return {cmd_vel_file.stem: parse_cmd_vel_schedule(cmd_vel_file.read_text())}
-    all_scheds = default_vel_schedules(duration_s)
-    if not profiles:
-        return all_scheds
-    unknown = [p for p in profiles if p not in all_scheds]
-    if unknown:
-        raise ValueError(f"Unknown profiles {unknown}; valid: {list(all_scheds)}")
-    return {p: all_scheds[p] for p in profiles}
-
-
 def _env_common_kwargs(cfg: dict, lock_waist: bool | None, lock_waist_refs: str | None) -> dict:
     env_cfg = cfg.get("env", {})
     lock = bool(env_cfg.get("lock_waist", False)) if lock_waist is None else bool(lock_waist)
@@ -395,687 +260,6 @@ def _env_common_kwargs(cfg: dict, lock_waist: bool | None, lock_waist_refs: str 
         kw["waist_roll_range"] = env_cfg["waist_roll_range"]
         kw["waist_roll_model_soft_limits"] = bool(env_cfg.get("waist_roll_model_soft_limits", False))
     return kw
-
-
-@torch.no_grad()
-def rollout_omni_compare(
-    wm: WorldModel,
-    policy: Policy,
-    cfg: dict,
-    meta: dict,
-    schedules: dict[str, list[tuple[float, float, float, float]]],
-    max_steps: int,
-    *,
-    library: Path,
-    action_mode: Literal["closed_loop", "open_loop"],
-    reanchor_steps: int,
-    rough_flat: bool,
-    mu_left: float | None,
-    mu_right: float | None,
-    device: str,
-    seed: int,
-    lock_waist: bool | None,
-    lock_waist_refs: str | None,
-    push_time_s: float | None = None,
-    push_speed: float = 1.0,
-    push_angle_deg: float = 90.0,
-) -> list[dict]:
-    push_spec = _parse_push_spec(push_time_s, push_speed, push_angle_deg)
-    names = list(schedules.keys())
-    sched_list = [schedules[k] for k in names]
-    n = len(names)
-    common_kw = _env_common_kwargs(cfg, lock_waist, lock_waist_refs)
-    args = SuperMimicEnvCfgArgs(
-        npz_files=[str(library)],
-        num_envs=n,
-        future_frames=meta["future_frames"],
-        obs_history=meta["obs_history"],
-        episode_length_s=1.0e5,
-        action_noise_std=0.0,
-        obs_noise=False,
-        reset_noise=False,
-        domain_randomization=False,
-        record_transitions=False,
-        compact_library=True,
-        omni_walk=True,
-        rough_flat=rough_flat,
-        max_roughness_m=float(cfg.get("env", {}).get("max_roughness_m", 0.008)),
-        seed=seed,
-        extra_command_kwargs={
-            "random_heading_reset": False,
-            "reset_z_offset": 0.009 if rough_flat else 0.0,
-        },
-        **common_kw,
-    )
-    locked_ids = LOCKED_JOINT_IDS if common_kw["lock_waist"] else ()
-    args.omni_reward_cfg = make_default_omni_reward_cfg(args, locked_ids)
-
-    env = make_env(args, device=device)
-    try:
-        robot = env.scene["robot"]
-        cmd = env.command_manager.get_term("motion")
-        # Always start cleanly from neutral standing at origin heading 0.
-        cmd.forced_cmd_raw = torch.zeros(n, 3, device=device)
-        obs, _ = env.reset()
-        sio = StateIO(env)
-        ctx = SimContext(env, FOOT_GEOM_REGEX, "torso_link", omni_walk=True)
-        q0_full, _ = full_joint_constants(robot)
-        origins = env.scene.env_origins
-
-        s_real = sio.read()
-        xi_real = ctx.read()
-        xi_wm = _apply_xi_overrides(xi_real, True, mu_left, mu_right)
-
-        H_obs = meta["obs_history"]
-        a_prev_real = torch.zeros(n, 29, device=device)
-        a_prev_imag = torch.zeros(n, 29, device=device)
-        o0_real = analytic_observation(s_real, a_prev_real, xi_real, q0_full)
-        o0_wm = analytic_observation(s_real, a_prev_imag, xi_wm, q0_full)
-        hist_real = [o0_real.clone() for _ in range(H_obs)]
-        hist_imag = [o0_wm.clone() for _ in range(H_obs)]
-        s_imag = s_real.clone()
-
-        active = torch.ones(n, dtype=torch.bool, device=device)
-        fail_step = torch.full((n,), -1, dtype=torch.long, device=device)
-        length = torch.zeros(n, dtype=torch.long, device=device)
-
-        rt0, rw0, re0 = _state_stability_metrics(wm, s_real)
-        it0, iw0, ie0 = _state_stability_metrics(wm, s_imag)
-        robot_q: list[torch.Tensor] = [s_real[:, :36].cpu()]
-        imag_q: list[torch.Tensor] = [s_imag[:, :36].cpu()]
-        ref_q: list[torch.Tensor] = [
-            torch.cat([cmd.root_pos_w - origins, cmd.root_quat_w, cmd.joint_pos], dim=-1).cpu()
-        ]
-        real_vel: list[torch.Tensor] = [_state_heading_vel(s_real).cpu()]
-        imag_vel: list[torch.Tensor] = [_state_heading_vel(s_imag).cpu()]
-        cmd_vel_log: list[torch.Tensor] = [cmd.cmd_vel.cpu()]
-        nse_log: list[torch.Tensor] = [torch.zeros(n)]
-        dhat_log: list[torch.Tensor] = [torch.zeros(n)]
-        real_tilt_log: list[torch.Tensor] = [rt0.cpu()]
-        real_wxy_log: list[torch.Tensor] = [rw0.cpu()]
-        real_elbow_log: list[torch.Tensor] = [re0.cpu()]
-        imag_tilt_log: list[torch.Tensor] = [it0.cpu()]
-        imag_wxy_log: list[torch.Tensor] = [iw0.cpu()]
-        imag_elbow_log: list[torch.Tensor] = [ie0.cpu()]
-        reanchor_steps_log: list[int] = []
-
-        for st in range(max_steps):
-            t_s = st * SIM_DT
-            c_rows = [eval_cmd_vel_schedule(sc, t_s) for sc in sched_list]
-            c_raw_t = torch.tensor(c_rows, dtype=torch.float32, device=device)
-            cmd.forced_cmd_raw = c_raw_t
-            cmd.cmd_raw[:] = c_raw_t
-
-            if reanchor_steps > 0 and st > 0 and (st % reanchor_steps == 0):
-                s_imag = s_real.clone()
-                hist_imag = [o.clone() for o in hist_real]
-                a_prev_imag = a_prev_real.clone()
-                reanchor_steps_log.append(st)
-
-            if push_spec is not None and st == push_spec[0]:
-                _, dv_x, dv_y, _ = push_spec
-                v_rw = robot.data.root_link_vel_w.clone()
-                v_rw[:, 0] += dv_x
-                v_rw[:, 1] += dv_y
-                robot.write_root_link_velocity_to_sim(v_rw)
-                s_imag = s_imag.clone()
-                s_imag[:, 36] += dv_x
-                s_imag[:, 37] += dv_y
-
-            g = obs["goal"]
-            ref_cur = ReferenceFrame(None, None, None, None, cmd.root_pos_w - origins, cmd.root_quat_w)
-            cmd_v_step = cmd.cmd_vel.clone()
-
-            a_real = policy(obs["policy"], g)
-            if action_mode == "closed_loop":
-                obs_imag_flat = flatten_history_term_major(torch.stack(hist_imag, 0))
-                a_imag = policy(obs_imag_flat, g)
-            else:
-                a_imag = a_real
-
-            s_imag = wm.step(s_imag, a_imag, xi_wm, prev_action=a_prev_imag)
-            dhat = torch.sigmoid(wm.termination_logits(s_imag, ref_cur))
-            o_imag = analytic_observation(s_imag, a_imag, xi_wm, q0_full)
-            hist_imag = hist_imag[1:] + [o_imag]
-            a_prev_imag = a_imag
-
-            obs, _rew, term, tout, _info = env.step(a_real)
-            done = (term | tout) & active
-            fail_step[term & active] = st + 1
-            length[active & ~done] = st + 1
-
-            s_real = sio.read()
-            o_real = analytic_observation(s_real, a_real, xi_real, q0_full)
-            hist_real = hist_real[1:] + [o_real]
-            a_prev_real = a_real
-
-            nse = wm.spec.normalized_sq_error(s_imag, s_real)
-            rt, rw, re = _state_stability_metrics(wm, s_real)
-            it, iw, ie = _state_stability_metrics(wm, s_imag)
-            robot_q.append(s_real[:, :36].cpu())
-            imag_q.append(s_imag[:, :36].cpu())
-            ref_q.append(torch.cat([cmd.root_pos_w - origins, cmd.root_quat_w, cmd.joint_pos], dim=-1).cpu())
-            real_vel.append(_state_heading_vel(s_real).cpu())
-            imag_vel.append(_state_heading_vel(s_imag).cpu())
-            cmd_vel_log.append(cmd_v_step.cpu())
-            nse_log.append(nse.cpu())
-            dhat_log.append(dhat.cpu())
-            real_tilt_log.append(rt.cpu())
-            real_wxy_log.append(rw.cpu())
-            real_elbow_log.append(re.cpu())
-            imag_tilt_log.append(it.cpu())
-            imag_wxy_log.append(iw.cpu())
-            imag_elbow_log.append(ie.cpu())
-
-            active &= ~done
-            if not active.any():
-                break
-
-        robot_q_t = torch.stack(robot_q, 1)
-        imag_q_t = torch.stack(imag_q, 1)
-        ref_q_t = torch.stack(ref_q, 1)
-        real_vel_t = torch.stack(real_vel, 1)
-        imag_vel_t = torch.stack(imag_vel, 1)
-        cmd_vel_t = torch.stack(cmd_vel_log, 1)
-        nse_t = torch.stack(nse_log, 1)
-        dhat_t = torch.stack(dhat_log, 1)
-        real_tilt_t = torch.stack(real_tilt_log, 1)
-        real_wxy_t = torch.stack(real_wxy_log, 1)
-        real_elbow_t = torch.stack(real_elbow_log, 1)
-        imag_tilt_t = torch.stack(imag_tilt_log, 1)
-        imag_wxy_t = torch.stack(imag_wxy_log, 1)
-        imag_elbow_t = torch.stack(imag_elbow_log, 1)
-
-        out = []
-        for i, name in enumerate(names):
-            L = int(length[i]) + 1
-            out.append(
-                {
-                    "name": name,
-                    "robot_q": robot_q_t[i, :L].numpy().astype(np.float64),
-                    "imag_q": imag_q_t[i, :L].numpy().astype(np.float64),
-                    "ref_q": ref_q_t[i, :L].numpy().astype(np.float64),
-                    "real_vel": real_vel_t[i, :L].numpy().astype(np.float64),
-                    "imag_vel": imag_vel_t[i, :L].numpy().astype(np.float64),
-                    "cmd_vel": cmd_vel_t[i, :L].numpy().astype(np.float64),
-                    "nse": nse_t[i, :L].numpy().astype(np.float64),
-                    "dhat": dhat_t[i, :L].numpy().astype(np.float64),
-                    "real_tilt_deg": real_tilt_t[i, :L].numpy().astype(np.float64),
-                    "real_torso_wxy_sq": real_wxy_t[i, :L].numpy().astype(np.float64),
-                    "real_elbow_max": real_elbow_t[i, :L].numpy().astype(np.float64),
-                    "imag_tilt_deg": imag_tilt_t[i, :L].numpy().astype(np.float64),
-                    "imag_torso_wxy_sq": imag_wxy_t[i, :L].numpy().astype(np.float64),
-                    "imag_elbow_max": imag_elbow_t[i, :L].numpy().astype(np.float64),
-                    "push": push_spec[3] if push_spec is not None else None,
-                    "real_fail_step": int(fail_step[i]),
-                    "reanchor_frames": reanchor_steps_log,
-                }
-            )
-        return out
-    finally:
-        env.close()
-
-
-@torch.no_grad()
-def rollout_omni_pure(
-    wm: WorldModel,
-    policy: Policy,
-    meta: dict,
-    schedules: dict[str, list[tuple[float, float, float, float]]],
-    max_steps: int,
-    *,
-    library: Path,
-    mu_left: float | None,
-    mu_right: float | None,
-    device: str,
-    push_time_s: float | None = None,
-    push_speed: float = 1.0,
-    push_angle_deg: float = 90.0,
-) -> list[dict]:
-    """Pure World Model imagination rollout for ``omni_walk=True`` (zero physics simulation)."""
-    push_spec = _parse_push_spec(push_time_s, push_speed, push_angle_deg)
-    names = list(schedules.keys())
-    sched_list = [schedules[k] for k in names]
-    n = len(names)
-    q0_full = meta["q0_full"]
-
-    ref_src, idx_dict = _load_synth_source(library, q0_full, device)
-    cmd_filter = VelCommandFilterTorch(n, device=device, dt=SIM_DT)
-    synth = VelocityMotionSynthesizerTorch(
-        ref_src,
-        idx_dict,
-        num_envs=n,
-        tracked_body_names=TRACKED_BODIES,
-        device=device,
-        future_frames=meta["future_frames"],
-        store_fp16=True,
-    )
-    zero_cmd = torch.zeros(n, 3, device=device)
-    cmd_filter.reset(c_raw=zero_cmd, init_to_target=False)
-    st_f = cmd_filter.get_state()
-    _, cc_init = cmd_filter.step_functional(st_f, zero_cmd, step_phase=False)
-    synth.reset(c_cmd=cc_init, anchor_yaw=torch.zeros(n, device=device), deterministic=True)
-    _, r71_init, _gk_init, goal = synth.step_functional(synth.get_state(), cc_init, deterministic=True)
-
-    # Convert ref_71 world-frame root angular vel [39:42] to body-frame for WM 71-D state.
-    s_imag = r71_init.clone()
-    s_imag[:, 39:42] = quat_apply_inverse(s_imag[:, 3:7], r71_init[:, 39:42])
-    if wm.spec.joint_mask is not None:
-        s_imag[:, 7:36] = s_imag[:, 7:36] * wm.spec.joint_mask
-        s_imag[:, 42:71] = s_imag[:, 42:71] * wm.spec.joint_mask
-
-    xi_wm = _apply_xi_overrides(_nominal_xi(n, True, device), True, mu_left, mu_right)
-    H_obs = meta["obs_history"]
-    a_prev = torch.zeros(n, 29, device=device)
-    o0 = analytic_observation(s_imag, a_prev, xi_wm, q0_full)
-    hist = [o0.clone() for _ in range(H_obs)]
-
-    it0, iw0, ie0 = _state_stability_metrics(wm, s_imag)
-    imag_q: list[torch.Tensor] = [s_imag[:, :36].cpu()]
-    ref_q: list[torch.Tensor] = [r71_init[:, :36].cpu()]
-    imag_vel: list[torch.Tensor] = [_state_heading_vel(s_imag).cpu()]
-    cmd_vel_log: list[torch.Tensor] = [cc_init[:, 0:3].cpu()]
-    dhat_log: list[torch.Tensor] = [torch.zeros(n)]
-    imag_tilt_log: list[torch.Tensor] = [it0.cpu()]
-    imag_wxy_log: list[torch.Tensor] = [iw0.cpu()]
-    imag_elbow_log: list[torch.Tensor] = [ie0.cpu()]
-    r71_cur = r71_init
-    cc_cur = cc_init
-
-    for st in range(max_steps):
-        t_s = st * SIM_DT
-        c_rows = [eval_cmd_vel_schedule(sc, t_s) for sc in sched_list]
-        c_raw_t = torch.tensor(c_rows, dtype=torch.float32, device=device)
-
-        if push_spec is not None and st == push_spec[0]:
-            _, dv_x, dv_y, _ = push_spec
-            s_imag = s_imag.clone()
-            s_imag[:, 36] += dv_x
-            s_imag[:, 37] += dv_y
-
-        ref_cur = ReferenceFrame(None, None, None, None, r71_cur[:, 0:3], r71_cur[:, 3:7])
-        cmd_v_step = cc_cur[:, 0:3].clone()
-
-        obs_flat = flatten_history_term_major(torch.stack(hist, 0))
-        a_imag = policy(obs_flat, goal)
-        s_imag = wm.step(s_imag, a_imag, xi_wm, prev_action=a_prev)
-        dhat = torch.sigmoid(wm.termination_logits(s_imag, ref_cur))
-        o_imag = analytic_observation(s_imag, a_imag, xi_wm, q0_full)
-        hist = hist[1:] + [o_imag]
-        a_prev = a_imag
-
-        cc_cur = cmd_filter.step(c_raw_t, step_phase=True)
-        r71_cur, _gk, goal = synth.step(cc_cur, deterministic=True)
-
-        it, iw, ie = _state_stability_metrics(wm, s_imag)
-        imag_q.append(s_imag[:, :36].cpu())
-        ref_q.append(r71_cur[:, :36].cpu())
-        imag_vel.append(_state_heading_vel(s_imag).cpu())
-        cmd_vel_log.append(cmd_v_step.cpu())
-        dhat_log.append(dhat.cpu())
-        imag_tilt_log.append(it.cpu())
-        imag_wxy_log.append(iw.cpu())
-        imag_elbow_log.append(ie.cpu())
-
-    imag_q_t = torch.stack(imag_q, 1)
-    ref_q_t = torch.stack(ref_q, 1)
-    imag_vel_t = torch.stack(imag_vel, 1)
-    cmd_vel_t = torch.stack(cmd_vel_log, 1)
-    dhat_t = torch.stack(dhat_log, 1)
-    imag_tilt_t = torch.stack(imag_tilt_log, 1)
-    imag_wxy_t = torch.stack(imag_wxy_log, 1)
-    imag_elbow_t = torch.stack(imag_elbow_log, 1)
-
-    out = []
-    for i, name in enumerate(names):
-        out.append(
-            {
-                "name": name,
-                "robot_q": None,
-                "imag_q": imag_q_t[i].numpy().astype(np.float64),
-                "ref_q": ref_q_t[i].numpy().astype(np.float64),
-                "real_vel": None,
-                "imag_vel": imag_vel_t[i].numpy().astype(np.float64),
-                "cmd_vel": cmd_vel_t[i].numpy().astype(np.float64),
-                "nse": None,
-                "dhat": dhat_t[i].numpy().astype(np.float64),
-                "real_tilt_deg": None,
-                "real_torso_wxy_sq": None,
-                "real_elbow_max": None,
-                "imag_tilt_deg": imag_tilt_t[i].numpy().astype(np.float64),
-                "imag_torso_wxy_sq": imag_wxy_t[i].numpy().astype(np.float64),
-                "imag_elbow_max": imag_elbow_t[i].numpy().astype(np.float64),
-                "push": push_spec[3] if push_spec is not None else None,
-                "real_fail_step": -1,
-                "reanchor_frames": [],
-            }
-        )
-    return out
-
-
-@torch.no_grad()
-def rollout_free_compare(
-    wm: WorldModel,
-    policy: Policy,
-    cfg: dict,
-    meta: dict,
-    schedules: dict[str, list[tuple[float, float, float, float]]],
-    max_steps: int,
-    *,
-    action_mode: Literal["closed_loop", "open_loop"],
-    reanchor_steps: int,
-    rough_flat: bool,
-    mu_left: float | None,
-    mu_right: float | None,
-    device: str,
-    seed: int,
-    lock_waist: bool | None,
-    lock_waist_refs: str | None,
-    push_time_s: float | None = None,
-    push_speed: float = 1.0,
-    push_angle_deg: float = 90.0,
-) -> list[dict]:
-    """Real sim vs closed/open-loop 170-D WM imagination for ``free_walk=True`` (raw 3D cmd, NO Synthesizer)."""
-    from supermimic.envs import make_default_free_walk_reward_cfg
-
-    push_spec = _parse_push_spec(push_time_s, push_speed, push_angle_deg)
-    names = list(schedules.keys())
-    sched_list = [schedules[k] for k in names]
-    n = len(names)
-    env_cfg = cfg.get("env", {})
-    common_kw = _env_common_kwargs(cfg, lock_waist, lock_waist_refs)
-    stand_z = float(meta.get("stand_pelvis_z", env_cfg.get("stand_pelvis_z", 0.757)))
-    args = SuperMimicEnvCfgArgs(
-        npz_files=[],
-        num_envs=n,
-        future_frames=meta["future_frames"],
-        obs_history=meta["obs_history"],
-        episode_length_s=1.0e5,
-        action_noise_std=0.0,
-        obs_noise=False,
-        reset_noise=False,
-        domain_randomization=False,
-        record_transitions=False,
-        free_walk=True,
-        free_push_enabled=False,
-        rough_flat=rough_flat,
-        max_roughness_m=float(env_cfg.get("max_roughness_m", 0.008)),
-        elbow_soft_upper=float(env_cfg.get("elbow_soft_upper", 1.30)),
-        stand_pelvis_z=stand_z,
-        seed=seed,
-        extra_command_kwargs={
-            "random_heading_reset": False,
-            "reset_z_offset": 0.009 if rough_flat else 0.0,
-        },
-        **common_kw,
-    )
-    locked_ids = LOCKED_JOINT_IDS if common_kw["lock_waist"] else ()
-    args.free_walk_reward_cfg = make_default_free_walk_reward_cfg(args, locked_ids)
-
-    env = make_env(args, device=device)
-    try:
-        robot = env.scene["robot"]
-        cmd = env.command_manager.get_term("motion")
-        cmd.forced_cmd_raw = torch.zeros(n, 3, device=device)
-        obs, _ = env.reset()
-        sio = StateIO(env)
-        ctx = SimContext(env, FOOT_GEOM_REGEX, "torso_link", omni_walk=True)
-        q0_full, _ = full_joint_constants(robot)
-
-        s_real = sio.read()
-        xi_real = ctx.read()
-        xi_wm = _apply_xi_overrides(xi_real, True, mu_left, mu_right)
-
-        H_obs = meta["obs_history"]
-        a_prev_real = torch.zeros(n, 29, device=device)
-        a_prev_imag = torch.zeros(n, 29, device=device)
-        o0_real = analytic_observation(s_real, a_prev_real, xi_real, q0_full)
-        o0_wm = analytic_observation(s_real, a_prev_imag, xi_wm, q0_full)
-        hist_real = [o0_real.clone() for _ in range(H_obs)]
-        hist_imag = [o0_wm.clone() for _ in range(H_obs)]
-        s_imag = s_real.clone()
-
-        active = torch.ones(n, dtype=torch.bool, device=device)
-        fail_step = torch.full((n,), -1, dtype=torch.long, device=device)
-        length = torch.zeros(n, dtype=torch.long, device=device)
-
-        rt0, rw0, re0 = _state_stability_metrics(wm, s_real)
-        it0, iw0, ie0 = _state_stability_metrics(wm, s_imag)
-        robot_q: list[torch.Tensor] = [s_real[:, :36].cpu()]
-        imag_q: list[torch.Tensor] = [s_imag[:, :36].cpu()]
-        real_vel: list[torch.Tensor] = [_state_heading_vel(s_real).cpu()]
-        imag_vel: list[torch.Tensor] = [_state_heading_vel(s_imag).cpu()]
-        cmd_vel_log: list[torch.Tensor] = [torch.zeros(n, 3)]
-        nse_log: list[torch.Tensor] = [torch.zeros(n)]
-        dhat_log: list[torch.Tensor] = [torch.zeros(n)]
-        real_tilt_log: list[torch.Tensor] = [rt0.cpu()]
-        real_wxy_log: list[torch.Tensor] = [rw0.cpu()]
-        real_elbow_log: list[torch.Tensor] = [re0.cpu()]
-        imag_tilt_log: list[torch.Tensor] = [it0.cpu()]
-        imag_wxy_log: list[torch.Tensor] = [iw0.cpu()]
-        imag_elbow_log: list[torch.Tensor] = [ie0.cpu()]
-        reanchor_steps_log: list[int] = []
-
-        for st in range(max_steps):
-            t_s = st * SIM_DT
-            c_rows = [eval_cmd_vel_schedule(sc, t_s) for sc in sched_list]
-            c_raw_t = torch.tensor(c_rows, dtype=torch.float32, device=device)
-            cmd.forced_cmd_raw = c_raw_t
-            if hasattr(cmd, "cmd_raw"):
-                cmd.cmd_raw[:] = c_raw_t
-
-            if reanchor_steps > 0 and st > 0 and (st % reanchor_steps == 0):
-                s_imag = s_real.clone()
-                hist_imag = [o.clone() for o in hist_real]
-                a_prev_imag = a_prev_real.clone()
-                reanchor_steps_log.append(st)
-
-            if push_spec is not None and st == push_spec[0]:
-                _, dv_x, dv_y, _ = push_spec
-                v_rw = robot.data.root_link_vel_w.clone()
-                v_rw[:, 0] += dv_x
-                v_rw[:, 1] += dv_y
-                robot.write_root_link_velocity_to_sim(v_rw)
-                s_imag = s_imag.clone()
-                s_imag[:, 36] += dv_x
-                s_imag[:, 37] += dv_y
-
-            g = c_raw_t
-            a_real = policy(obs["policy"], g)
-            if action_mode == "closed_loop":
-                obs_imag_flat = flatten_history_term_major(torch.stack(hist_imag, 0))
-                a_imag = policy(obs_imag_flat, g)
-            else:
-                a_imag = a_real
-
-            s_imag = wm.step(s_imag, a_imag, xi_wm, prev_action=a_prev_imag)
-            dhat = _free_walk_wm_dhat(wm, s_imag, stand_z)
-            o_imag = analytic_observation(s_imag, a_imag, xi_wm, q0_full)
-            hist_imag = hist_imag[1:] + [o_imag]
-            a_prev_imag = a_imag
-
-            obs, _rew, term, tout, _info = env.step(a_real)
-            done = (term | tout) & active
-            fail_step[term & active] = st + 1
-            length[active & ~done] = st + 1
-
-            s_real = sio.read()
-            o_real = analytic_observation(s_real, a_real, xi_real, q0_full)
-            hist_real = hist_real[1:] + [o_real]
-            a_prev_real = a_real
-
-            nse = wm.spec.normalized_sq_error(s_imag, s_real)
-            rt, rw, re = _state_stability_metrics(wm, s_real)
-            it, iw, ie = _state_stability_metrics(wm, s_imag)
-            robot_q.append(s_real[:, :36].cpu())
-            imag_q.append(s_imag[:, :36].cpu())
-            real_vel.append(_state_heading_vel(s_real).cpu())
-            imag_vel.append(_state_heading_vel(s_imag).cpu())
-            cmd_vel_log.append(c_raw_t.cpu())
-            nse_log.append(nse.cpu())
-            dhat_log.append(dhat.cpu())
-            real_tilt_log.append(rt.cpu())
-            real_wxy_log.append(rw.cpu())
-            real_elbow_log.append(re.cpu())
-            imag_tilt_log.append(it.cpu())
-            imag_wxy_log.append(iw.cpu())
-            imag_elbow_log.append(ie.cpu())
-
-            active &= ~done
-            if not active.any():
-                break
-
-        robot_q_t = torch.stack(robot_q, 1)
-        imag_q_t = torch.stack(imag_q, 1)
-        real_vel_t = torch.stack(real_vel, 1)
-        imag_vel_t = torch.stack(imag_vel, 1)
-        cmd_vel_t = torch.stack(cmd_vel_log, 1)
-        nse_t = torch.stack(nse_log, 1)
-        dhat_t = torch.stack(dhat_log, 1)
-        real_tilt_t = torch.stack(real_tilt_log, 1)
-        real_wxy_t = torch.stack(real_wxy_log, 1)
-        real_elbow_t = torch.stack(real_elbow_log, 1)
-        imag_tilt_t = torch.stack(imag_tilt_log, 1)
-        imag_wxy_t = torch.stack(imag_wxy_log, 1)
-        imag_elbow_t = torch.stack(imag_elbow_log, 1)
-
-        out = []
-        for i, name in enumerate(names):
-            L = int(length[i]) + 1
-            out.append(
-                {
-                    "name": name,
-                    "robot_q": robot_q_t[i, :L].numpy().astype(np.float64),
-                    "imag_q": imag_q_t[i, :L].numpy().astype(np.float64),
-                    "ref_q": None,
-                    "real_vel": real_vel_t[i, :L].numpy().astype(np.float64),
-                    "imag_vel": imag_vel_t[i, :L].numpy().astype(np.float64),
-                    "cmd_vel": cmd_vel_t[i, :L].numpy().astype(np.float64),
-                    "nse": nse_t[i, :L].numpy().astype(np.float64),
-                    "dhat": dhat_t[i, :L].numpy().astype(np.float64),
-                    "real_tilt_deg": real_tilt_t[i, :L].numpy().astype(np.float64),
-                    "real_torso_wxy_sq": real_wxy_t[i, :L].numpy().astype(np.float64),
-                    "real_elbow_max": real_elbow_t[i, :L].numpy().astype(np.float64),
-                    "imag_tilt_deg": imag_tilt_t[i, :L].numpy().astype(np.float64),
-                    "imag_torso_wxy_sq": imag_wxy_t[i, :L].numpy().astype(np.float64),
-                    "imag_elbow_max": imag_elbow_t[i, :L].numpy().astype(np.float64),
-                    "push": push_spec[3] if push_spec is not None else None,
-                    "real_fail_step": int(fail_step[i]),
-                    "reanchor_frames": reanchor_steps_log,
-                }
-            )
-        return out
-    finally:
-        env.close()
-
-
-@torch.no_grad()
-def rollout_free_pure(
-    wm: WorldModel,
-    policy: Policy,
-    meta: dict,
-    schedules: dict[str, list[tuple[float, float, float, float]]],
-    max_steps: int,
-    *,
-    mu_left: float | None,
-    mu_right: float | None,
-    device: str,
-    push_time_s: float | None = None,
-    push_speed: float = 1.0,
-    push_angle_deg: float = 90.0,
-) -> list[dict]:
-    """Pure 170-D World Model imagination rollout for ``free_walk=True`` (grounded stand pose, NO physics env, NO Synthesizer)."""
-    push_spec = _parse_push_spec(push_time_s, push_speed, push_angle_deg)
-    names = list(schedules.keys())
-    sched_list = [schedules[k] for k in names]
-    n = len(names)
-    q0_full = meta["q0_full"]
-
-    stand_ref_71, _ = build_symmetric_stand_ref71(q0_full.detach().cpu().numpy())
-    stand_z = float(meta.get("stand_pelvis_z", float(stand_ref_71[2])))
-    s0 = torch.as_tensor(stand_ref_71, dtype=torch.float32, device=device)
-    s0[2] = stand_z
-    s_imag = s0[None, :].repeat(n, 1).clone()
-    if wm.spec.joint_mask is not None:
-        s_imag[:, 7:36] = s_imag[:, 7:36] * wm.spec.joint_mask
-        s_imag[:, 42:71] = s_imag[:, 42:71] * wm.spec.joint_mask
-
-    xi_wm = _apply_xi_overrides(_nominal_xi(n, True, device), True, mu_left, mu_right)
-    H_obs = meta["obs_history"]
-    a_prev = torch.zeros(n, 29, device=device)
-    o0 = analytic_observation(s_imag, a_prev, xi_wm, q0_full)
-    hist = [o0.clone() for _ in range(H_obs)]
-
-    it0, iw0, ie0 = _state_stability_metrics(wm, s_imag)
-    imag_q: list[torch.Tensor] = [s_imag[:, :36].cpu()]
-    imag_vel: list[torch.Tensor] = [_state_heading_vel(s_imag).cpu()]
-    cmd_vel_log: list[torch.Tensor] = [torch.zeros(n, 3)]
-    dhat_log: list[torch.Tensor] = [torch.zeros(n)]
-    imag_tilt_log: list[torch.Tensor] = [it0.cpu()]
-    imag_wxy_log: list[torch.Tensor] = [iw0.cpu()]
-    imag_elbow_log: list[torch.Tensor] = [ie0.cpu()]
-
-    for st in range(max_steps):
-        t_s = st * SIM_DT
-        c_rows = [eval_cmd_vel_schedule(sc, t_s) for sc in sched_list]
-        c_raw_t = torch.tensor(c_rows, dtype=torch.float32, device=device)
-
-        if push_spec is not None and st == push_spec[0]:
-            _, dv_x, dv_y, _ = push_spec
-            s_imag = s_imag.clone()
-            s_imag[:, 36] += dv_x
-            s_imag[:, 37] += dv_y
-
-        obs_flat = flatten_history_term_major(torch.stack(hist, 0))
-        a_imag = policy(obs_flat, c_raw_t)
-        s_imag = wm.step(s_imag, a_imag, xi_wm, prev_action=a_prev)
-        dhat = _free_walk_wm_dhat(wm, s_imag, stand_z)
-        o_imag = analytic_observation(s_imag, a_imag, xi_wm, q0_full)
-        hist = hist[1:] + [o_imag]
-        a_prev = a_imag
-
-        it, iw, ie = _state_stability_metrics(wm, s_imag)
-        imag_q.append(s_imag[:, :36].cpu())
-        imag_vel.append(_state_heading_vel(s_imag).cpu())
-        cmd_vel_log.append(c_raw_t.cpu())
-        dhat_log.append(dhat.cpu())
-        imag_tilt_log.append(it.cpu())
-        imag_wxy_log.append(iw.cpu())
-        imag_elbow_log.append(ie.cpu())
-
-    imag_q_t = torch.stack(imag_q, 1)
-    imag_vel_t = torch.stack(imag_vel, 1)
-    cmd_vel_t = torch.stack(cmd_vel_log, 1)
-    dhat_t = torch.stack(dhat_log, 1)
-    imag_tilt_t = torch.stack(imag_tilt_log, 1)
-    imag_wxy_t = torch.stack(imag_wxy_log, 1)
-    imag_elbow_t = torch.stack(imag_elbow_log, 1)
-
-    out = []
-    for i, name in enumerate(names):
-        out.append(
-            {
-                "name": name,
-                "robot_q": None,
-                "imag_q": imag_q_t[i].numpy().astype(np.float64),
-                "ref_q": None,
-                "real_vel": None,
-                "imag_vel": imag_vel_t[i].numpy().astype(np.float64),
-                "cmd_vel": cmd_vel_t[i].numpy().astype(np.float64),
-                "nse": None,
-                "dhat": dhat_t[i].numpy().astype(np.float64),
-                "real_tilt_deg": None,
-                "real_torso_wxy_sq": None,
-                "real_elbow_max": None,
-                "imag_tilt_deg": imag_tilt_t[i].numpy().astype(np.float64),
-                "imag_torso_wxy_sq": imag_wxy_t[i].numpy().astype(np.float64),
-                "imag_elbow_max": imag_elbow_t[i].numpy().astype(np.float64),
-                "push": push_spec[3] if push_spec is not None else None,
-                "real_fail_step": -1,
-                "reanchor_frames": [],
-            }
-        )
-    return out
 
 
 # ------------------------------------------------------------------ Footstep-Walk (17-D g_step) Profiles & Rollouts
@@ -2528,8 +1712,6 @@ def _summarize_item(
         "tag": tag,
         "ckpt": str(ckpt),
         "iteration": meta["iteration"],
-        "omni_walk": meta["omni_walk"],
-        "free_walk": bool(meta.get("free_walk", False)),
         "footstep_walk": bool(meta.get("footstep_walk", False)),
         "mode": mode,
         "action_mode": action_mode if mode == "compare" else "closed_loop",
@@ -2681,12 +1863,10 @@ def main(
     reanchor_steps: int = 0,
     seconds: float = 8.0,
     profiles: list[str] | None = None,
-    cmd_vel_file: Path | None = None,
     footstep_file: Path | None = None,
     footstep_step_scale: float = 1.0,
     clips: list[str] | None = None,
     npz_dir: Path = Path("data/npz/lafan1"),
-    library: Path | None = None,
     show_ref: bool | None = None,
     rough_flat: bool = False,
     mu_left: float | None = None,
@@ -2716,7 +1896,7 @@ def main(
 
     max_steps = max(1, round(seconds * SIM_HZ))
     wm, policy, cfg, meta = load_world_model_and_policy(ckpt, device)
-    use_ref = (mode == "pure" and not meta["free_walk"] and not meta["footstep_walk"]) if show_ref is None else bool(show_ref)
+    use_ref = (mode == "pure" and not meta["footstep_walk"]) if show_ref is None else bool(show_ref)
 
     if meta["footstep_walk"]:
         fs_profiles = _resolve_footstep_profiles(seconds, profiles, footstep_file)
@@ -2754,83 +1934,6 @@ def main(
                 device=device,
                 seed=seed,
                 step_scale=footstep_step_scale,
-                push_time_s=push_time_s,
-                push_speed=push_speed,
-                push_angle_deg=push_angle_deg,
-            )
-    elif meta["free_walk"]:
-        schedules = _resolve_schedules(seconds, profiles, cmd_vel_file)
-        if mode == "compare":
-            items = rollout_free_compare(
-                wm,
-                policy,
-                cfg,
-                meta,
-                schedules,
-                max_steps,
-                action_mode=action_mode,
-                reanchor_steps=reanchor_steps,
-                rough_flat=rough_flat,
-                mu_left=mu_left,
-                mu_right=mu_right,
-                device=device,
-                seed=seed,
-                lock_waist=lock_waist,
-                lock_waist_refs=lock_waist_refs,
-                push_time_s=push_time_s,
-                push_speed=push_speed,
-                push_angle_deg=push_angle_deg,
-            )
-        else:
-            items = rollout_free_pure(
-                wm,
-                policy,
-                meta,
-                schedules,
-                max_steps,
-                mu_left=mu_left,
-                mu_right=mu_right,
-                device=device,
-                push_time_s=push_time_s,
-                push_speed=push_speed,
-                push_angle_deg=push_angle_deg,
-            )
-    elif meta["omni_walk"]:
-        lib_path = _resolve_library_path(cfg, library)
-        schedules = _resolve_schedules(seconds, profiles, cmd_vel_file)
-        if mode == "compare":
-            items = rollout_omni_compare(
-                wm,
-                policy,
-                cfg,
-                meta,
-                schedules,
-                max_steps,
-                library=lib_path,
-                action_mode=action_mode,
-                reanchor_steps=reanchor_steps,
-                rough_flat=rough_flat,
-                mu_left=mu_left,
-                mu_right=mu_right,
-                device=device,
-                seed=seed,
-                lock_waist=lock_waist,
-                lock_waist_refs=lock_waist_refs,
-                push_time_s=push_time_s,
-                push_speed=push_speed,
-                push_angle_deg=push_angle_deg,
-            )
-        else:
-            items = rollout_omni_pure(
-                wm,
-                policy,
-                meta,
-                schedules,
-                max_steps,
-                library=lib_path,
-                mu_left=mu_left,
-                mu_right=mu_right,
-                device=device,
                 push_time_s=push_time_s,
                 push_speed=push_speed,
                 push_angle_deg=push_angle_deg,

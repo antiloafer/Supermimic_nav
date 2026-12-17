@@ -144,7 +144,6 @@ def _make_stub_recorder(buf: ReplayBuffer, num_envs: int):
     rec.action_name = "joint_pos"
     rec.enabled = True
     rec.omni_walk = True
-    rec.free_walk = False
     rec.footstep_walk = True
     rec._use_vel_ctx = True
     rec.prev_s = torch.zeros(num_envs, 71)
@@ -644,8 +643,8 @@ def test_footstep_policy_17d_onnx_export_parity(tmp_path: Path):
     torch.save({"iteration": 1, "policy": pol.state_dict(), "config": dataclasses.asdict(tcfg)}, ckpt_path)
 
     out_root = tmp_path / "artifacts"
-    deploy_export.config(ckpts=(str(ckpt_path),), device="cpu", out_root=out_root, deploy_table=None)
-    deploy_export.onnx(ckpts=(str(ckpt_path),), out_root=out_root, deploy_table=None, allow_reference_fallback=True)
+    deploy_export.config(ckpts=(str(ckpt_path),), device="cpu", out_root=out_root)
+    deploy_export.onnx(ckpts=(str(ckpt_path),), out_root=out_root, allow_reference_fallback=True)
     tag = deploy_export.ckpt_tag(str(ckpt_path))
     bundle_dir = out_root / tag
 
@@ -1254,9 +1253,8 @@ def test_m2_m3_resume_without_config_json_amp_preservation_and_launcher(tmp_path
     from supermimic.config import AMPCfg, EnvCfg
     from supermimic.training.loop import _load_prior_resume_config
 
-    # M3: CLI default consistency (footstep_walk defaults AMP OFF; free_walk / AMPCfg keep AMP ON).
+    # M3: CLI default consistency (footstep_walk defaults AMP OFF; AMPCfg keeps default library path).
     assert AMPCfg().amp_library == Path("data/library/amp_loco_v2.pt")
-    assert TrainConfig(free_walk=True).amp.amp_library == Path("data/library/amp_loco_v2.pt")
     assert TrainConfig(footstep_walk=True).amp.amp_library is None
 
     # M2 + M3: Checkpoint-only resume (no sibling config.json!) restores enable_push + push_dw_max + amp_library.

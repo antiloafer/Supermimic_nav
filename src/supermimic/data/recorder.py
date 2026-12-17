@@ -31,7 +31,6 @@ from supermimic.data.step_outcome_buffer import (
     compute_step_feasible,
     sole_kinematics_from_ankles,
 )
-from supermimic.envs.mdp.rewards import TrackingRewardCfg
 from supermimic.envs.sim_context import XI_DIM, SimContext
 from supermimic.envs.state_io import STATE_DIM, StateIO
 from supermimic.planner.types import G1_GRAVITY, G1_OMEGA_0, G1_RETARGET_PHI_MAX
@@ -53,9 +52,8 @@ class ReplayRecorder(RecorderTerm):
         super().__init__(cfg, env)
         p = cfg.params
         self.omni_walk = bool(p.get("omni_walk", False))
-        self.free_walk = bool(p.get("free_walk", False))
         self.footstep_walk = bool(p.get("footstep_walk", False))
-        self._use_vel_ctx = self.omni_walk or self.free_walk or self.footstep_walk
+        self._use_vel_ctx = self.omni_walk or self.footstep_walk
         self.state_io = StateIO(env)
         ctx_kw = {"omni_walk": True} if (self._use_vel_ctx and "omni_walk" in _SIM_CTX_PARAMS) else {}
         self.ctx = SimContext(env, p["foot_geom_regex"], p.get("com_body_name", "torso_link"), **ctx_kw)
@@ -71,9 +69,7 @@ class ReplayRecorder(RecorderTerm):
             xi_dim,
             env.device,
             omni_walk=self.omni_walk,
-            free_walk=self.free_walk,
             footstep_walk=self.footstep_walk,
-            support_lag_steps=p.get("support_lag_steps", TrackingRewardCfg.free_support_lag_steps),
         )
         self.prev_s = torch.zeros(n, STATE_DIM, device=env.device)
         self.prev_xi = torch.zeros(n, xi_dim, device=env.device)
@@ -81,8 +77,6 @@ class ReplayRecorder(RecorderTerm):
         self.prev_clip = torch.zeros(n, dtype=torch.long, device=env.device)
         self.ep_start = torch.ones(n, dtype=torch.bool, device=env.device)
         self.prev_contacts: torch.Tensor | None = None
-        if self.free_walk:
-            self.prev_support_diff = torch.zeros(n, device=env.device)
         if self._use_vel_ctx:
             self.prev_ema_vel_err = torch.zeros(n, 3, device=env.device)
             self.prev_cmd_raw = torch.zeros(n, 3, device=env.device)
@@ -321,20 +315,11 @@ class ReplayRecorder(RecorderTerm):
                 prev_c = torch.zeros(self.prev_s.shape[0], fc.shape[-1], dtype=self.prev_s.dtype, device=self.prev_s.device)
                 self.prev_contacts = prev_c
             prev_c[ids] = fc[ids].to(device=prev_c.device, dtype=prev_c.dtype)
-        if self.free_walk:
-            # Store the support measured by RewardManager for this reached state.
-            # The command may already have been resampled by the post-step hook.
-            tracker = getattr(self._env, "_sm_free_walk_reward_tracker", None)
-            self.prev_support_diff[ids] = tracker.support_diff[ids] if tracker is not None else 0.0
         if self._use_vel_ctx:
             ema = getattr(cmd, "ema_vel_err", None)
             if ema is not None:
                 self.prev_ema_vel_err[ids] = ema[ids]
-            c_raw = (
-                getattr(cmd, "cmd_vel", getattr(cmd, "cmd_raw", None))
-                if self.free_walk
-                else getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
-            )
+            c_raw = getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
             if c_raw is not None:
                 self.prev_cmd_raw[ids] = c_raw[ids]
             c_cmd = getattr(cmd, "c_cmd", None)
@@ -425,7 +410,6 @@ class ReplayRecorder(RecorderTerm):
             terminal=torch.zeros_like(done, dtype=torch.bool),
             ep_start=self.ep_start[ids],
             pushed=pushed,
-            support_diff=self.prev_support_diff[ids] if self.free_walk else None,
             contacts=contacts,
             **omni_kw,
         )
@@ -466,8 +450,6 @@ class ReplayRecorder(RecorderTerm):
         fr, cl = self._read_cmd_frame_clip(env_ids)
         omni_term_kw = {}
         extra_term: dict[str, torch.Tensor] | None = None
-        if self.free_walk:
-            omni_term_kw["support_diff"] = env._sm_free_walk_reward_tracker.support_diff[env_ids]
         if self._use_vel_ctx:
             ema = getattr(cmd, "ema_vel_err", None)
             prev_ema = getattr(self, "prev_ema_vel_err", None)
@@ -475,11 +457,7 @@ class ReplayRecorder(RecorderTerm):
                 omni_term_kw["ema_vel_err"] = ema[env_ids]
             elif prev_ema is not None:
                 omni_term_kw["ema_vel_err"] = prev_ema[env_ids]
-            c_raw = (
-                getattr(cmd, "cmd_vel", getattr(cmd, "cmd_raw", None))
-                if self.free_walk
-                else getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
-            )
+            c_raw = getattr(cmd, "cmd_raw", getattr(cmd, "cmd_vel", None))
             prev_c_raw = getattr(self, "prev_cmd_raw", None)
             if c_raw is not None:
                 omni_term_kw["cmd_raw"] = c_raw[env_ids]

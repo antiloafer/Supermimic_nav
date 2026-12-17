@@ -284,7 +284,6 @@ def test_render_imagination_footstep_pure_e2e(tmp_path: Path) -> None:
 
     _wm, _policy, _cfg, meta = ri.load_world_model_and_policy(ckpt_path, "cpu")
     assert meta["footstep_walk"] is True
-    assert meta["free_walk"] is False and meta["omni_walk"] is False
     assert meta["obs_history"] == 15
     assert meta["imag_horizon"] == 36
     assert meta["elbow_soft_upper"] is not None
@@ -308,8 +307,6 @@ def test_render_imagination_footstep_pure_e2e(tmp_path: Path) -> None:
     assert len(summaries) == 3
     for s in summaries:
         assert s["footstep_walk"] is True
-        assert s["free_walk"] is False
-        assert s["omni_walk"] is False
         assert "cyan_box" in s["legend"]
         assert len(s["fs_mode"]) == s["num_frames"]
         assert len(s["target_u1_w"]) == s["num_frames"]

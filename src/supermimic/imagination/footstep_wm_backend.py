@@ -789,8 +789,6 @@ def load_v3_models_from_checkpoint(
     lock_waist = bool(env_cfg.get("lock_waist", False))
 
     pol_cfg_raw["footstep_walk"] = True
-    pol_cfg_raw["omni_walk"] = False
-    pol_cfg_raw["free_walk"] = False
     pol_cfg_raw.setdefault("history", obs_history)
     pol_cfg_raw.setdefault("goal_dim", 17)
     pol_cfg_raw.setdefault("cmd_dim", 17)
@@ -809,8 +807,6 @@ def load_v3_models_from_checkpoint(
     if isinstance(tc_sd, Mapping):
         cri_cfg_raw = dict(cfg.get("critic", {})) if isinstance(cfg.get("critic"), Mapping) else {}
         cri_cfg_raw.setdefault("footstep_walk", True)
-        cri_cfg_raw.setdefault("omni_walk", False)
-        cri_cfg_raw.setdefault("free_walk", False)
         if not any(str(k).startswith("mlp2.") for k in tc_sd):
             cri_cfg_raw["twin"] = False
         valid_cfields = {f.name for f in dataclasses.fields(CriticCfg)}

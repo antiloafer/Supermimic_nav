@@ -405,7 +405,7 @@ def test_legacy_resume(iteration, g1_cpu_bundle):
     )
     trainer.amp_trainer = trainer.amp_disc = None
     trainer.load(path)
-    assert cfg.stability.enabled and cfg.gen2_mixed_cmd.enabled and trainer.iteration == iteration
+    assert cfg.stability.enabled and trainer.iteration == iteration
     StabilityGuard(cfg.stability, "cpu").check("resume", trainer._training_state())
 
 

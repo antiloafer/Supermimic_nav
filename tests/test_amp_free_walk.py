@@ -1,4 +1,4 @@
-"""Comprehensive unit & smoke tests for Lower-Body AMP (Omni-Walk V2 ``free_walk``)."""
+"""Comprehensive unit & smoke tests for optional Lower-Body AMP."""
 
 from __future__ import annotations
 
@@ -25,9 +25,12 @@ from scripts.data.prepare_amp_loco import (
     select_bones_loco_csvs,
     select_lafan_loco_npzs,
 )
-from supermimic.data.motion_convert import G1_JOINT_NAMES, load_g1_model
+from supermimic.data.motion_convert import (
+    G1_JOINT_NAMES,
+    build_symmetric_stand_ref71,
+    load_g1_model,
+)
 from supermimic.data.replay_buffer import ReplayBuffer
-from supermimic.data.vel_synthesizer import build_symmetric_stand_ref71
 from supermimic.kinematics.rotations import (
     heading_quat,
     projected_gravity,

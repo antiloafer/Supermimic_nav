@@ -6,9 +6,9 @@ Runs in the training venv (torch + mjlab).  Subcommands:
   config   deploy_artifacts/<ckpt>/deploy_config.json from the training robot model, cross-checked
            against a live 2-env training env (compiled MjModel, GPU model, action term scale/offset)
   clips    deploy_artifacts/clips/<name>.npz fp32 goal tables (+ reference root/joint state)
-  onnx     deploy_artifacts/<ckpt>/policy.onnx (standard [1,930],[1,680], omni_walk IR 9 [1,1395],[1,692],
-           free_walk IR 9 [1,1395],[1,3], or footstep_walk IR 9 [1,1395],[1,17] -> [1,29]), verified against
-           torch (<1e-5 for omni/free/footstep_walk) with onnxruntime (or onnx ReferenceEvaluator fallback)
+  onnx     deploy_artifacts/<ckpt>/policy.onnx (clip mimic [1,930],[1,680] or footstep_walk
+           IR 9 [1,1395],[1,17] -> [1,29]), verified against torch (<1e-5 for footstep_walk) with
+           onnxruntime (or onnx ReferenceEvaluator fallback)
   mjcf     deploy_artifacts/models/g1_train_scene.xml (+ assets/) of the training scene
   all      everything above
 """
@@ -31,7 +31,6 @@ ART = Path("deploy_artifacts")
 NPZ_DIR = Path("data/npz/bones_seed")
 LAFAN_NPZ_DIR = Path("data/npz/lafan1")
 COMPACT_LIB = Path("data/library/bones_seed_compact.pt")
-DEFAULT_DEPLOY_TABLE = ART / "loco_v1_deploy_table.npz"
 CKPTS = ("logs/e11/ckpt_0100000.pt", "logs/e11/ckpt_0116000.pt")
 SAFE_CLIPS = (
     "neutral_idle_loop_001__A081",
@@ -107,22 +106,6 @@ def _is_footstep_walk_ckpt_cfg(pcfg: dict) -> bool:
     )
 
 
-def _is_free_walk_ckpt_cfg(pcfg: dict) -> bool:
-    if _is_footstep_walk_ckpt_cfg(pcfg):
-        return False
-    return bool(
-        pcfg.get("free_walk", False)
-        or pcfg.get("policy", {}).get("free_walk", False)
-        or pcfg.get("env", {}).get("free_walk", False)
-    )
-
-
-def _uses_omni_walk_config(pcfg: dict) -> bool:
-    if _is_footstep_walk_ckpt_cfg(pcfg) or _is_free_walk_ckpt_cfg(pcfg):
-        return False
-    return bool(pcfg.get("omni_walk", False) or pcfg.get("policy", {}).get("omni_walk", False) or pcfg.get("env", {}).get("omni_walk", False))
-
-
 # ---------------------------------------------------------------------------------------------- freeze
 
 
@@ -172,7 +155,6 @@ def _small_env(
     training_like: bool,
     future_frames: int = 10,
     anchor_obs: bool = False,
-    free_walk: bool = False,
     footstep_walk: bool = False,
 ):
     from supermimic.envs import SuperMimicEnvCfgArgs, make_env
@@ -180,8 +162,6 @@ def _small_env(
     extra: dict = {}
     if footstep_walk:
         extra["footstep_walk"] = True
-    elif free_walk:
-        extra["free_walk"] = True
     if training_like:
         args = SuperMimicEnvCfgArgs(npz_files=npz, num_envs=num_envs, record_transitions=False, future_frames=future_frames, anchor_obs=anchor_obs, **extra)
     else:
@@ -246,7 +226,6 @@ def _write_ckpt_deploy_configs(
     base_cfg: dict,
     ckpts: tuple[str, ...],
     out_root: Path,
-    deploy_table: Path | None,
 ) -> dict:
     last_cfg = base_cfg
     for ck in ckpts:
@@ -263,36 +242,10 @@ def _write_ckpt_deploy_configs(
                 gdim = int(pcfg.get("policy", {}).get("goal_dim", 17))
                 elbow_cap = float(pcfg.get("env", {}).get("elbow_soft_upper", 1.30))
                 cfg["footstep_walk"] = True
-                cfg["free_walk"] = False
-                cfg["omni_walk"] = False
                 cfg["obs_history"] = hist
                 cfg["obs_dim"] = 93 * hist
                 cfg["goal_dim"] = gdim
                 cfg["elbow_soft_upper"] = elbow_cap
-            elif _is_free_walk_ckpt_cfg(pcfg):
-                hist = int(pcfg.get("policy", {}).get("history", 15))
-                gdim = int(pcfg.get("policy", {}).get("goal_dim", 3))
-                elbow_cap = float(pcfg.get("env", {}).get("elbow_soft_upper", 1.30))
-                cfg["footstep_walk"] = False
-                cfg["free_walk"] = True
-                cfg["omni_walk"] = False
-                cfg["obs_history"] = hist
-                cfg["obs_dim"] = 93 * hist
-                cfg["goal_dim"] = gdim
-                cfg["elbow_soft_upper"] = elbow_cap
-            elif _uses_omni_walk_config(pcfg):
-                hist = int(pcfg.get("policy", {}).get("history", 15))
-                gdim = int(pcfg.get("policy", {}).get("goal_dim", 692))
-                cfg["footstep_walk"] = False
-                cfg["omni_walk"] = True
-                cfg["obs_history"] = hist
-                cfg["obs_dim"] = 93 * hist
-                cfg["goal_dim"] = gdim
-                if deploy_table is not None and Path(deploy_table).exists():
-                    dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
-                    if Path(deploy_table).resolve() != dst_tbl.resolve():
-                        shutil.copy2(deploy_table, dst_tbl)
-                    cfg["deploy_table"] = "loco_v1_deploy_table.npz"
         out = bundle_dir / "deploy_config.json"
         out.write_text(json.dumps(cfg, indent=1))
         print(f"  wrote {out}")
@@ -306,17 +259,16 @@ def config(
     clip: str = SAFE_CLIPS[0],
     lock_waist: bool = False,
     out_root: Path = ART,
-    deploy_table: Path | None = DEFAULT_DEPLOY_TABLE,
 ) -> dict:
-    """Dump deploy_config.json for each checkpoint (robot constants + omni_walk / free_walk / footstep_walk metadata)."""
+    """Dump deploy_config.json for each checkpoint (robot constants + footstep_walk metadata)."""
     if str(device).startswith("cpu") or not torch.cuda.is_available():
         base_cfg = _base_config_cpu(lock_waist=lock_waist)
         print_table(base_cfg)
-        return _write_ckpt_deploy_configs(base_cfg, ckpts, out_root, deploy_table)
+        return _write_ckpt_deploy_configs(base_cfg, ckpts, out_root)
 
     sample_npz = _resolve_sample_npz(clip)
-    use_free_env = not Path(sample_npz).exists()
-    env = _small_env([] if use_free_env else [sample_npz], 2, device, training_like=True, free_walk=use_free_env)
+    use_footstep_env = not Path(sample_npz).exists()
+    env = _small_env([] if use_footstep_env else [sample_npz], 2, device, training_like=True, footstep_walk=use_footstep_env)
     try:
         robot = env.scene["robot"]
         m = env.sim.mj_model
@@ -365,7 +317,7 @@ def config(
 
         mid, half = 0.5 * (mj_range[:, 0] + mj_range[:, 1]), 0.5 * (mj_range[:, 1] - mj_range[:, 0])
         soft_up_expected = mid + soft_factor * half
-        if use_free_env:
+        if use_footstep_env:
             for jname in ("left_elbow_joint", "right_elbow_joint"):
                 if jname in names:
                     soft_up_expected[names.index(jname)] = 1.30
@@ -394,7 +346,7 @@ def config(
         print(f"  control_dt {env.step_dt} (sim dt {m.opt.timestep} x decimation {env.cfg.decimation}), soft factor {soft_factor}")
         print_table(base_cfg)
 
-        return _write_ckpt_deploy_configs(base_cfg, ckpts, out_root, deploy_table)
+        return _write_ckpt_deploy_configs(base_cfg, ckpts, out_root)
     finally:
         env.close()
 
@@ -544,7 +496,6 @@ def onnx(
     n_random: int = 256,
     clips_dir: Path = ART / "clips",
     out_root: Path = ART,
-    deploy_table: Path | None = DEFAULT_DEPLOY_TABLE,
     allow_reference_fallback: bool = False,
 ) -> dict:
     import onnx as onnx_lib
@@ -557,13 +508,10 @@ def onnx(
         src = src if src.exists() else Path(ck)
         policy, pcfg = load_policy_from_checkpoint(src, "cpu")
         is_footstep = _is_footstep_walk_ckpt_cfg(pcfg)
-        is_free = (not is_footstep) and _is_free_walk_ckpt_cfg(pcfg)
-        use_omni_walk = (not is_footstep) and (not is_free) and _uses_omni_walk_config(pcfg)
-        is_loco_cmd = use_omni_walk or is_free or is_footstep
-        if not (is_free or is_footstep):
+        if not is_footstep:
             assert not pcfg["env"].get("anchor_obs", False) and pcfg["env"].get("future_frames", 10) == 10, pcfg["env"]
-        default_hist = 15 if is_loco_cmd else 10
-        default_goal = 17 if is_footstep else (3 if is_free else (692 if use_omni_walk else 680))
+        default_hist = 15 if is_footstep else 10
+        default_goal = 17 if is_footstep else 680
         obs_dim = 93 * int(pcfg["policy"].get("history", default_hist))
         goal_dim = int(pcfg["policy"].get("goal_dim", default_goal))
 
@@ -576,7 +524,7 @@ def onnx(
             prog = torch.onnx.export(model, ex, dynamo=True, input_names=["obs", "goal"], output_names=["action"], opset_version=opset, external_data=False)
         prog.save(str(out), external_data=False)
         m = onnx_lib.load(str(out))
-        if is_loco_cmd and m.ir_version > 9:
+        if is_footstep and m.ir_version > 9:
             shutil.copy2(out, bundle_dir / "policy_ir10.onnx")
             m.ir_version = 9
             onnx_lib.save(m, str(out))
@@ -587,20 +535,16 @@ def onnx(
         ins, outs = io(m.graph.input), io(m.graph.output)
         assert ins == [("obs", [1, obs_dim], 1), ("goal", [1, goal_dim], 1)] and outs == [("action", [1, 29], 1)], (ins, outs)
         assert not any(t.data_location == onnx_lib.TensorProto.EXTERNAL for t in m.graph.initializer), "external data"
-        if is_loco_cmd:
-            assert m.ir_version <= 9, f"expected ONNX IR <= 9 for omni/free/footstep_walk, got {m.ir_version}"
+        if is_footstep:
+            assert m.ir_version <= 9, f"expected ONNX IR <= 9 for footstep_walk, got {m.ir_version}"
             assert not any("aux_contact" in t.name for t in m.graph.initializer), "aux_contact_head leaked into ONNX graph"
-        if use_omni_walk and deploy_table is not None and Path(deploy_table).exists():
-            dst_tbl = bundle_dir / "loco_v1_deploy_table.npz"
-            if Path(deploy_table).resolve() != dst_tbl.resolve():
-                shutil.copy2(deploy_table, dst_tbl)
 
         sess, backend_name = _make_onnx_session(out, allow_reference_fallback=allow_reference_fallback)
         g = torch.Generator().manual_seed(0)
         rnd_o = torch.randn(n_random, obs_dim, generator=g) * 0.5
         rnd_g = torch.randn(n_random, goal_dim, generator=g) * 0.5
         test_pairs: list[tuple[str, np.ndarray, np.ndarray]] = [("random", rnd_o.numpy(), rnd_g.numpy())]
-        if not is_loco_cmd:
+        if not is_footstep:
             clip_paths = [clips_dir / f"{c}.npz" for c in TEST_CLIPS if (clips_dir / f"{c}.npz").exists()]
             cfg_path = bundle_dir / "deploy_config.json"
             if clip_paths and cfg_path.exists():
@@ -613,7 +557,7 @@ def onnx(
             got = np.concatenate([sess.run(["action"], {"obs": O[i : i + 1], "goal": G[i : i + 1]})[0] for i in range(len(O))])
             d = float(np.abs(got - ref).max())
             stats[tag] = {"n": len(O), "max_abs_diff": d, "max_abs_action": float(np.abs(ref).max()), "backend": backend_name}
-        tol = 1e-5 if is_loco_cmd else 1e-4
+        tol = 1e-5 if is_footstep else 1e-4
         for tag, st in stats.items():
             assert st["max_abs_diff"] < tol, (tag, tol, st)
         res[ckpt_tag(ck)] = {
@@ -621,8 +565,6 @@ def onnx(
             "bytes": out.stat().st_size,
             "ir_version": int(m.ir_version),
             "opset": opset,
-            "omni_walk": use_omni_walk,
-            "free_walk": is_free,
             "footstep_walk": is_footstep,
             "inputs": ins,
             "outputs": outs,
@@ -640,7 +582,9 @@ def mjcf(out_dir: Path = ART / "models", device: str = "cuda:0", foot_friction: 
 
     import mujoco
 
-    env = _small_env([_resolve_sample_npz(SAFE_CLIPS[0])], 1, device, training_like=False)
+    sample_npz = _resolve_sample_npz(SAFE_CLIPS[0])
+    use_footstep_env = not Path(sample_npz).exists()
+    env = _small_env([] if use_footstep_env else [sample_npz], 1, device, training_like=False, footstep_walk=use_footstep_env)
     from mjlab.utils.spec import export_spec
 
     try:
@@ -716,7 +660,6 @@ class Args:
     lock_waist: bool = False
     npz_dir: Path = NPZ_DIR
     out_root: Path = ART
-    deploy_table: Path | None = DEFAULT_DEPLOY_TABLE
     allow_reference_fallback: bool = False
 
 
@@ -726,11 +669,11 @@ def main(a: Args) -> None:
     if run("freeze"):
         print("== freeze"); freeze(a.ckpts, out=a.out_root / "ckpts")
     if run("config"):
-        print("== config"); rep["config"] = config(a.ckpts, a.device, lock_waist=a.lock_waist, out_root=a.out_root, deploy_table=a.deploy_table)
+        print("== config"); rep["config"] = config(a.ckpts, a.device, lock_waist=a.lock_waist, out_root=a.out_root)
     if run("clips"):
         print("== clips"); clips(a.clip_names, out=a.out_root / ("clips_lockwaist" if a.lock_waist else "clips"), lock_waist=a.lock_waist, npz_dir=a.npz_dir)
     if run("onnx"):
-        print("== onnx"); rep["onnx"] = onnx(a.ckpts, clips_dir=a.out_root / ("clips_lockwaist" if a.lock_waist else "clips"), out_root=a.out_root, deploy_table=a.deploy_table, allow_reference_fallback=a.allow_reference_fallback)
+        print("== onnx"); rep["onnx"] = onnx(a.ckpts, clips_dir=a.out_root / ("clips_lockwaist" if a.lock_waist else "clips"), out_root=a.out_root, allow_reference_fallback=a.allow_reference_fallback)
     if run("mjcf"):
         print("== mjcf"); rep["mjcf"] = mjcf(out_dir=a.out_root / "models", device=a.device, foot_friction=a.foot_friction)
     if a.report is not None:

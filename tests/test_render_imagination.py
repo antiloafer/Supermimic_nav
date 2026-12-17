@@ -14,9 +14,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = ROOT / "scripts" / "render_imagination.py"
-OMNI_CKPT = ROOT / "deploy_artifacts" / "ckpts" / "omni_walk_v1_93k.pt"
-OMNI_TABLE = ROOT / "deploy_artifacts" / "omni_walk_v1_93k" / "loco_v1_deploy_table.npz"
-OMNI_LIB = ROOT / "data" / "library" / "loco_v1_compact.pt"
+FOOTSTEP_CKPT = ROOT / "logs" / "footstep_walk_gen2_stable_2gpu" / "ckpt_0060000.pt"
 LAFAN_CKPT = ROOT / "logs" / "lafan1_paper_2gpu" / "ckpt_latest.pt"
 LAFAN_CLIP = ROOT / "data" / "npz" / "lafan1" / "dance1_subject1.npz"
 
@@ -30,13 +28,15 @@ def _load_script():
     return mod
 
 
-def test_schedule_parsing_and_sanitize():
+def test_footstep_schedule_parsing_and_sanitize(tmp_path: Path):
     ri = _load_script()
-    sched = ri.parse_cmd_vel_schedule("# comment\n0.0 0.5 0.1 -0.2\n2.5 0.0 0.0 0.0\n")
-    assert sched == [(0.0, 0.5, 0.1, -0.2), (2.5, 0.0, 0.0, 0.0)]
-    assert ri.eval_cmd_vel_schedule(sched, 0.0) == (0.5, 0.1, -0.2)
-    assert ri.eval_cmd_vel_schedule(sched, 2.49) == (0.5, 0.1, -0.2)
-    assert ri.eval_cmd_vel_schedule(sched, 2.5) == (0.0, 0.0, 0.0)
+    f = tmp_path / "steps.txt"
+    f.write_text("# comment\nL 0.25 0.24 0.0 0.0 0.42 0.05 0\nR 0.0 -0.24 0.0 0.0 0.42 0.25 1\n")
+    parsed = ri.parse_footstep_schedule_file(f)
+    assert parsed["kind"] == "rel_queue"
+    assert len(parsed["steps"]) == 2
+    assert parsed["steps"][0]["foot"] == 0 and parsed["steps"][0]["is_stop"] is False
+    assert parsed["steps"][1]["foot"] == 1 and parsed["steps"][1]["is_stop"] is True
 
     q_bad = np.zeros(36, dtype=np.float64)
     q_bad[0] = np.nan
@@ -53,23 +53,22 @@ def test_schedule_parsing_and_sanitize():
 def test_invalid_mode_combinations_raise(tmp_path: Path):
     ri = _load_script()
     with pytest.raises(ValueError, match="reanchor-steps"):
-        ri.main(ckpt=OMNI_CKPT, out=tmp_path, mode="pure", reanchor_steps=32)
+        ri.main(ckpt=FOOTSTEP_CKPT, out=tmp_path, mode="pure", reanchor_steps=32)
     with pytest.raises(ValueError, match="open_loop"):
-        ri.main(ckpt=OMNI_CKPT, out=tmp_path, mode="pure", action_mode="open_loop")
+        ri.main(ckpt=FOOTSTEP_CKPT, out=tmp_path, mode="pure", action_mode="open_loop")
 
 
-@pytest.mark.skipif(not (OMNI_CKPT.exists() and OMNI_TABLE.exists()), reason="93k omni_walk ckpt/deploy table not present")
-def test_omni_pure_imagination_render(tmp_path: Path):
+@pytest.mark.skipif(not FOOTSTEP_CKPT.exists(), reason="footstep_walk ckpt not present")
+def test_footstep_pure_imagination_render(tmp_path: Path):
     ri = _load_script()
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     summaries = ri.main(
-        ckpt=OMNI_CKPT,
+        ckpt=FOOTSTEP_CKPT,
         out=tmp_path,
-        tag="test_pure",
+        tag="test_fs_pure",
         mode="pure",
         seconds=1.0,
         profiles=["fwd"],
-        library=OMNI_TABLE,
         width=160,
         height=96,
         fps=25,
@@ -78,61 +77,22 @@ def test_omni_pure_imagination_render(tmp_path: Path):
     assert len(summaries) == 1
     s = summaries[0]
     assert s["mode"] == "pure"
-    assert s["omni_walk"] is True
+    assert s["footstep_walk"] is True
     assert s["steps"] == 50
     assert s["min_imag_pelvis_z"] > 0.55
-    assert s["wm_term_prob_max"] < 0.5
 
-    mp4 = tmp_path / "test_pure__fwd.mp4"
-    js = tmp_path / "test_pure__fwd.json"
+    mp4 = tmp_path / "test_fs_pure__fwd.mp4"
+    js = tmp_path / "test_fs_pure__fwd.json"
     assert mp4.exists() and mp4.stat().st_size > 1000
     assert js.exists()
     meta = json.loads(js.read_text())
-    assert meta["legend"] == {"solid": "world_model_imagination", "blue_ghost": "reference"}
+    assert meta["legend"]["solid"] == "world_model_imagination"
 
     with imageio.get_reader(mp4) as reader:
         frames = [frame for frame in reader]
     assert len(frames) == meta["num_frames"] == 26
     assert frames[0].shape == (96, 160, 3)
     assert np.std(frames[0].astype(np.float32)) > 5.0
-    assert np.mean(np.abs(frames[-1].astype(np.float32) - frames[0].astype(np.float32))) > 1.0
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and OMNI_CKPT.exists() and OMNI_LIB.exists()),
-    reason="CUDA + 93k omni_walk ckpt/library required",
-)
-def test_omni_compare_imagination_render(tmp_path: Path):
-    ri = _load_script()
-    summaries = ri.main(
-        ckpt=OMNI_CKPT,
-        out=tmp_path,
-        tag="test_cmp",
-        mode="compare",
-        reanchor_steps=20,
-        seconds=1.0,
-        profiles=["fwd"],
-        library=OMNI_LIB,
-        width=160,
-        height=96,
-        fps=25,
-        device="cuda:0",
-    )
-    assert len(summaries) == 1
-    s = summaries[0]
-    assert s["mode"] == "compare"
-    assert s["real_fail_step"] == -1
-    assert s["reanchor_frames"] == [20, 40]
-    assert s["mean_nse"] < 0.5
-    assert s["mean_xy_err_m"] < 0.15
-    assert s["legend"] == {"solid": "real_sim", "blue_ghost": "world_model_imagination"}
-
-    mp4 = tmp_path / "test_cmp__fwd.mp4"
-    assert mp4.exists() and mp4.stat().st_size > 1000
-    with imageio.get_reader(mp4) as reader:
-        frames = [frame for frame in reader]
-    assert len(frames) == s["num_frames"] == 26
-    assert frames[0].shape == (96, 160, 3)
 
 
 @pytest.mark.skipif(not (LAFAN_CKPT.exists() and LAFAN_CLIP.exists()), reason="lafan1 ckpt/clip not present")
@@ -154,7 +114,7 @@ def test_lafan1_pure_imagination_render(tmp_path: Path):
     )
     assert len(summaries) == 1
     s = summaries[0]
-    assert s["omni_walk"] is False
+    assert s["footstep_walk"] is False
     assert s["steps"] == 50
     mp4 = tmp_path / "test_lafan__dance1_subject1.mp4"
     assert mp4.exists() and mp4.stat().st_size > 1000

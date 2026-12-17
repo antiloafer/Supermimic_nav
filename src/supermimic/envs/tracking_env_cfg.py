@@ -1,17 +1,14 @@
-"""SuperMimic tracking & V1 omnidirectional locomotion environment on mjlab.
+"""SuperMimic tracking & discrete Footstep-Walk environment on mjlab.
 
-Default (``omni_walk=False``):
-  * Exact paper / ``lean35kfs`` tracking environment (10-frame history, plane terrain, 33-D SimContext).
+Default (``footstep_walk=False``):
+  * Clip-mimic tracking environment (10-frame history, plane terrain, 33-D SimContext).
 
-Omnidirectional walking mode (``omni_walk=True``):
+Discrete Footstep-Walk mode (``footstep_walk=True``):
   * 15-frame proprioceptive history (``obs_history=15`` -> 1395-D term-major, zero privileged leaks);
   * Foot collision capsules upgraded to ``condim=6`` with elliptic friction cones (``impratio=5.0``),
     paired with ``SpatialFootTribology`` (uniform + tile grid + split-mu), ``foot_contact_impedance``,
-    ``foot_micro_geometry_dr``, and optional ``build_flat_roughness_terrain_cfg`` (``+-8 mm`` heightfields
-    & tile seams with ``+9 mm`` reset Z-clearance, ``nconmax=80, njmax=384, ccd_iterations=50``);
-  * Reconciled differentiable velocity/drift/slip/clearance/safety reward suite matching ``AnalyticHeads``;
-  * Clean command-term hook automatically wiring ``OmniVelocityMotionCommandCfg`` when ``vel_commands.py``
-    is present, with graceful fallback to ``MultiClipMotionCommandCfg`` for standalone env tests.
+    ``foot_micro_geometry_dr``, and optional ``build_flat_roughness_terrain_cfg``;
+  * 23 smooth differentiable footstep rewards matching ``AnalyticHeads`` and 41-D ``SimContext``.
 """
 
 from __future__ import annotations
@@ -44,7 +41,6 @@ from supermimic.envs.mdp import observations as sm_obs
 from supermimic.envs.mdp import rewards as sm_rew
 from supermimic.envs.mdp import terminations as sm_term
 from supermimic.envs.mdp.commands import MultiClipMotionCommandCfg
-from supermimic.envs.mdp.free_vel_commands import FreeVelocityCommandCfg
 from supermimic.envs.rough_tribology import (
     FEET_GROUND_CONTACT_SENSOR_NAME,
     FootGroundContactTracker,
@@ -103,7 +99,7 @@ class SuperMimicEnvCfgArgs:
     num_envs: int = 4096
     future_frames: int = 10
     history_length: int = 10
-    obs_history: int = 10  # V1 omni_walk configurable history (auto-upgrades to 15 when omni_walk=True if left at 10)
+    obs_history: int = 10  # configurable history (auto-upgrades to 15 when footstep_walk=True if left at 10)
     episode_length_s: float = 10.0
     action_noise_std: float = 0.1
     obs_noise: bool = True
@@ -155,27 +151,19 @@ class SuperMimicEnvCfgArgs:
     waist_roll_model_soft_limits: bool = False
     dr_waist_roll_damping: tuple[float, float] | None = None
     dr_waist_roll_friction: tuple[float, float] | None = None
-    # V1 Omnidirectional Agile Walking & flat-ground surface roughness flags (all default False -> 100% backward compatible):
-    omni_walk: bool = False
+    # Flat-ground surface roughness & safety reward flags (default False -> clip-mimic compatible):
     rough_flat: bool = False
     max_roughness_m: float = 0.008
     joint_torque_weight: float = 0.0
     joint_vel_hinge_weight: float = 0.0
     joint_vel_hinge_thr: float = 12.0
     unitree_hip_roll_effort: bool = False
-    omni_reward_cfg: sm_rew.TrackingRewardCfg | None = None
-    # V2 Free-Walk mode (default off -> 100% backward compatible with legacy & V1 omni_walk):
-    free_walk: bool = False
-    free_walk_reward_cfg: sm_rew.TrackingRewardCfg | None = None
-    free_flight_weight: float = sm_rew.TrackingRewardCfg.w_free_flight
-    free_alternate_support_weight: float = sm_rew.TrackingRewardCfg.w_free_alternate_support
-    free_support_lag_steps: int = sm_rew.TrackingRewardCfg.free_support_lag_steps
     free_push_enabled: bool = True
     free_push_dv_xy: float = 1.2
     free_push_dw: tuple[float, float, float] = (1.2, 1.2, 1.5)
     elbow_soft_upper: float = 1.30
     stand_pelvis_z: float = 0.757
-    # Discrete Footstep-Walk mode (default off -> 100% backward compatible):
+    # Discrete Footstep-Walk mode (default off -> clip-mimic compatible):
     footstep_walk: bool = False
     footstep_walk_reward_cfg: sm_rew.TrackingRewardCfg | None = None
     footstep_push_dv_xy: float = 0.45
@@ -193,7 +181,7 @@ def _resolve_obs_history(a: SuperMimicEnvCfgArgs) -> int:
         return int(a.obs_history)
     if a.history_length != 10:
         return int(a.history_length)
-    return 15 if (a.omni_walk or a.free_walk or a.footstep_walk) else 10
+    return 15 if a.footstep_walk else 10
 
 
 def _build_footstep_command_cfg(
@@ -229,38 +217,13 @@ def _build_footstep_command_cfg(
     return FootstepWalkCommandCfg(**base_kwargs)  # type: ignore[arg-type]
 
 
-def _build_free_command_cfg(
+def _build_clip_command_cfg(
     a: SuperMimicEnvCfgArgs,
     pose_range: dict,
     vel_range: dict,
     locked_ids: tuple[int, ...],
-) -> FreeVelocityCommandCfg:
-    """Build ``FreeVelocityCommandCfg`` for Omni-Walk V2 (no motion library / synthesizer)."""
-    base_kwargs = {
-        "entity_name": "robot",
-        "anchor_body_name": ANCHOR_BODY,
-        "root_body_name": ROOT_BODY,
-        "body_names": TRACKED_BODIES,
-        "pose_range": pose_range if a.reset_noise else {},
-        "velocity_range": vel_range if a.reset_noise else {},
-        "joint_position_range": (-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
-        "stand_pelvis_z": float(a.stand_pelvis_z),
-        "locked_joint_ids": locked_ids,
-    }
-    valid_names = {f.name for f in dataclasses.fields(FreeVelocityCommandCfg)}
-    for k, v in a.extra_command_kwargs.items():
-        if k in valid_names:
-            base_kwargs[k] = v
-    return FreeVelocityCommandCfg(**base_kwargs)  # type: ignore[arg-type]
-
-
-def _build_omni_command_cfg(
-    a: SuperMimicEnvCfgArgs,
-    pose_range: dict,
-    vel_range: dict,
-    locked_ids: tuple[int, ...],
-):
-    """Build ``OmniVelocityMotionCommandCfg`` from ``vel_commands.py`` if present, else fallback cleanly."""
+) -> MultiClipMotionCommandCfg:
+    """Build ``MultiClipMotionCommandCfg`` for Clip Mimic tracking mode."""
     common_kwargs = dict(
         npz_files=[str(f) for f in a.npz_files],
         anchor_body_name=ANCHOR_BODY,
@@ -279,108 +242,7 @@ def _build_omni_command_cfg(
         debug_vis=a.debug_vis,
         **a.extra_command_kwargs,
     )
-    if not a.omni_walk:
-        return MultiClipMotionCommandCfg(**common_kwargs)  # type: ignore[arg-type]
-
-    try:
-        from supermimic.envs.mdp.vel_commands import OmniVelocityMotionCommandCfg  # type: ignore[import-not-found]
-    except ImportError:
-        return MultiClipMotionCommandCfg(**common_kwargs)  # type: ignore[arg-type]
-
-    valid_names = {f.name for f in dataclasses.fields(OmniVelocityMotionCommandCfg)}
-    filtered = {k: v for k, v in common_kwargs.items() if k in valid_names}
-    if "max_step_reward" in valid_names and "max_step_reward" not in a.extra_command_kwargs:
-        rcfg = a.omni_reward_cfg or make_default_omni_reward_cfg(a, locked_ids)
-        filtered["max_step_reward"] = rcfg.max_step_reward
-    for k, v in a.extra_command_kwargs.items():
-        if k in valid_names:
-            filtered[k] = v
-    return OmniVelocityMotionCommandCfg(**filtered)
-
-
-def make_default_omni_reward_cfg(
-    a: SuperMimicEnvCfgArgs,
-    locked_ids: tuple[int, ...] = (),
-) -> sm_rew.TrackingRewardCfg:
-    """Default reconciled V1 omnidirectional walking reward configuration."""
-    leg_ids, leg_thrs = sm_rew.leg_joint_vel_hinge_spec(vel_frac=0.70, knee_cap=a.joint_vel_hinge_thr)
-    return sm_rew.TrackingRewardCfg(
-        omni_walk=True,
-        w_body_pos=0.6,
-        w_body_ori=0.5,
-        w_body_lin_vel=0.4,
-        w_body_ang_vel=0.3,
-        w_root_pos=0.0,
-        w_root_ori=0.0,
-        w_action_rate=-0.12,
-        w_action_acc=-0.05,
-        w_joint_limit=a.joint_limit_weight,
-        locked_action_ids=locked_ids,
-        w_locked_action=a.locked_action_weight if a.lock_waist else 0.0,
-        w_tilt_hinge=a.tilt_hinge_weight if a.tilt_hinge_weight != 0.0 else -15.0,
-        tilt_hinge_knee=a.tilt_hinge_knee,
-        w_joint_torque=a.joint_torque_weight if a.joint_torque_weight != 0.0 else -0.02,
-        w_joint_vel_hinge=a.joint_vel_hinge_weight if a.joint_vel_hinge_weight != 0.0 else -0.05,
-        joint_vel_hinge_ids=leg_ids,
-        joint_vel_hinge_thr=a.joint_vel_hinge_thr,
-        joint_vel_hinge_thrs=leg_thrs,
-        w_yaw_rate_hinge=0.0,
-        w_omni_lin_vel=1.0,
-        w_omni_ang_vel=1.0,
-        w_omni_vel_win=-2.5,
-        w_omni_upright=1.0,
-        w_omni_slip=-0.5,
-        w_omni_clear=-12.0,
-        w_omni_stand=-0.8,
-        w_yaw_err_hinge=-0.15,
-        yaw_err_hinge_thr=0.60,
-        w_gyro_sat_hinge=-0.10,
-        gyro_sat_thr=a.yaw_rate_hinge_thr if a.yaw_rate_hinge_thr > 0 else 7.5,
-    )
-
-
-def make_default_free_walk_reward_cfg(
-    a: SuperMimicEnvCfgArgs,
-    locked_ids: tuple[int, ...] = (),
-) -> sm_rew.TrackingRewardCfg:
-    """Default Omni-Walk V2 (``free_walk``) reward configuration (Section 4)."""
-    leg_ids, leg_thrs = sm_rew.leg_joint_vel_hinge_spec(vel_frac=0.70, knee_cap=a.joint_vel_hinge_thr)
-    return sm_rew.TrackingRewardCfg(
-        free_walk=True,
-        omni_walk=False,
-        stand_pelvis_z=float(a.stand_pelvis_z),
-        w_free_lin_vel=1.0,
-        w_free_ang_vel=1.0,
-        w_free_vel_win=-2.0,
-        w_free_stand=-1.0,
-        w_world_upright=1.0,
-        w_torso_ang_vel_xy=-0.35,
-        w_waist_posture=-0.8,
-        w_tilt_hinge=a.tilt_hinge_weight if a.tilt_hinge_weight != 0.0 else -20.0,
-        tilt_hinge_knee=a.tilt_hinge_knee,
-        w_elbow_hyperext=-8.0,
-        elbow_cap_rad=float(a.elbow_soft_upper),
-        w_arm_posture=-0.6,
-        w_free_slip=-0.6,
-        w_free_clear=-12.0,
-        w_free_flight=a.free_flight_weight,
-        w_free_alternate_support=a.free_alternate_support_weight,
-        free_support_lag_steps=a.free_support_lag_steps,
-        w_base_z_vel=-0.5,
-        w_leg_sym_reg=-0.15,
-        w_joint_limit=a.joint_limit_weight,
-        w_action_rate=-0.12,
-        w_action_acc=-0.05,
-        w_joint_torque=a.joint_torque_weight if a.joint_torque_weight != 0.0 else -0.02,
-        w_joint_vel_hinge=a.joint_vel_hinge_weight if a.joint_vel_hinge_weight != 0.0 else -0.05,
-        joint_vel_hinge_ids=leg_ids,
-        joint_vel_hinge_thr=a.joint_vel_hinge_thr,
-        joint_vel_hinge_thrs=leg_thrs,
-        w_gyro_sat_hinge=-0.10,
-        gyro_sat_thr=a.yaw_rate_hinge_thr if a.yaw_rate_hinge_thr > 0 else 7.5,
-        locked_action_ids=locked_ids,
-        w_locked_action=a.locked_action_weight if a.lock_waist else 0.0,
-    )
+    return MultiClipMotionCommandCfg(**common_kwargs)  # type: ignore[arg-type]
 
 
 def make_default_footstep_walk_reward_cfg(
@@ -391,8 +253,6 @@ def make_default_footstep_walk_reward_cfg(
     leg_ids, leg_thrs = sm_rew.leg_joint_vel_hinge_spec(vel_frac=0.70, knee_cap=a.joint_vel_hinge_thr)
     return sm_rew.TrackingRewardCfg(
         footstep_walk=True,
-        free_walk=False,
-        omni_walk=False,
         stand_pelvis_z=float(a.stand_pelvis_z),
         w_footstep_xy=1.5,
         w_footstep_zyaw=1.5,
@@ -430,8 +290,6 @@ def make_default_footstep_walk_reward_cfg(
 
 
 def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
-    if int(bool(a.omni_walk)) + int(bool(a.free_walk)) + int(bool(a.footstep_walk)) > 1:
-        raise ValueError("SuperMimicEnvCfgArgs allows at most one of omni_walk, free_walk, footstep_walk")
     # ---------------------------------------------------------------- observations
     hist_len = _resolve_obs_history(a)
     noise = (lambda lo, hi: Unoise(n_min=lo, n_max=hi)) if a.obs_noise else (lambda lo, hi: None)
@@ -484,7 +342,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                         "anchor_pos": ObservationTermCfg(func=track_mdp.motion_anchor_pos_b, params={"command_name": "motion"}, noise=noise(-0.25, 0.25)),
                         "anchor_ori": ObservationTermCfg(func=track_mdp.motion_anchor_ori_b, params={"command_name": "motion"}, noise=noise(-0.05, 0.05)),
                     }
-                    if (a.anchor_obs and not a.free_walk and not a.footstep_walk)
+                    if (a.anchor_obs and not a.footstep_walk)
                     else {}
                 ),
             },
@@ -513,16 +371,12 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
         "motion": (
             _build_footstep_command_cfg(a, pose_range, vel_range, locked_ids)
             if a.footstep_walk
-            else (
-                _build_free_command_cfg(a, pose_range, vel_range, locked_ids)
-                if a.free_walk
-                else _build_omni_command_cfg(a, pose_range, vel_range, locked_ids)
-            )
+            else _build_clip_command_cfg(a, pose_range, vel_range, locked_ids)
         ),
     }
 
-    # ---------------------------------------------------------------- events (plan D8 + V1/V2 roughness/tribology)
-    use_omni_trib = bool(a.omni_walk or a.free_walk or a.footstep_walk or a.rough_flat)
+    # ---------------------------------------------------------------- events (plan D8 + roughness/tribology)
+    use_omni_trib = bool(a.footstep_walk or a.rough_flat)
     events: dict[str, EventTermCfg] = {}
     if a.domain_randomization:
         events["base_com"] = EventTermCfg(
@@ -640,30 +494,6 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             },
         )
 
-    if a.omni_walk:
-        events["omni_reward_tracker_reset"] = EventTermCfg(
-            mode="reset",
-            func=sm_rew.reset_omni_reward_tracker,
-            params={},
-        )
-
-    if a.free_walk:
-        events["free_walk_reward_tracker_reset"] = EventTermCfg(
-            mode="reset",
-            func=sm_rew.reset_free_walk_reward_tracker,
-            params={},
-        )
-        if a.free_push_enabled:
-            events["random_velocity_impulse"] = EventTermCfg(
-                mode="step",
-                func=sm_ev.RandomVelocityImpulse,
-                params={
-                    "dv_xy_max": float(a.free_push_dv_xy),
-                    "dw_max": tuple(float(x) for x in a.free_push_dw),
-                    "entity_name": "robot",
-                },
-            )
-
     if a.footstep_walk:
         events["footstep_walk_reward_tracker_reset"] = EventTermCfg(
             mode="reset",
@@ -728,22 +558,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             )
             for tname in fs_terms
         }
-    elif a.free_walk:
-        rcfg = a.free_walk_reward_cfg or make_default_free_walk_reward_cfg(a, locked_ids)
-        rewards = {
-            tname: RewardTermCfg(
-                func=sm_rew.free_walk_reward_term_unscaled,
-                weight=1.0,
-                params={
-                    "term_name": tname,
-                    "command_name": "motion",
-                    "reward_cfg": rcfg,
-                    "tracked_bodies": TRACKED_BODIES,
-                },
-            )
-            for tname in sm_rew.FREE_WALK_REWARD_NAMES
-        }
-    elif not a.omni_walk:
+    else:
         rewards = {
             "motion_global_root_pos": RewardTermCfg(func=track_mdp.motion_global_anchor_position_error_exp, weight=0.5, params={"command_name": "motion", "std": 0.3}),
             "motion_global_root_ori": RewardTermCfg(func=track_mdp.motion_global_anchor_orientation_error_exp, weight=0.5, params={"command_name": "motion", "std": 0.4}),
@@ -760,43 +575,6 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             rewards["yaw_rate_hinge"] = RewardTermCfg(func=sm_rew.yaw_rate_hinge, weight=-abs(a.yaw_rate_hinge_weight), params={"thr": a.yaw_rate_hinge_thr})
         if a.lock_waist and a.locked_action_weight != 0.0:
             rewards["locked_action_l2"] = RewardTermCfg(func=sm_rew.locked_action_l2, weight=a.locked_action_weight, params={"action_ids": locked_ids})
-    else:
-        rcfg = a.omni_reward_cfg or make_default_omni_reward_cfg(a, locked_ids)
-        omni_terms = (
-            "omni_lin_vel",
-            "omni_ang_vel",
-            "omni_vel_win",
-            "omni_upright",
-            "motion_body_pos",
-            "motion_body_ori",
-            "motion_body_lin_vel",
-            "motion_body_ang_vel",
-            "omni_slip",
-            "omni_clear",
-            "omni_stand",
-            "action_rate_l2",
-            "action_acc_l2",
-            "joint_limit",
-            "tilt_hinge",
-            "joint_torque",
-            "joint_vel_hinge",
-            "yaw_err_hinge",
-            "gyro_sat_hinge",
-            *(("locked_action_l2",) if (a.lock_waist and a.locked_action_weight != 0.0) else ()),
-        )
-        rewards = {
-            tname: RewardTermCfg(
-                func=sm_rew.omni_reward_term_unscaled,
-                weight=1.0,
-                params={
-                    "term_name": tname,
-                    "command_name": "motion",
-                    "reward_cfg": rcfg,
-                    "tracked_bodies": TRACKED_BODIES,
-                },
-            )
-            for tname in omni_terms
-        }
 
     # ---------------------------------------------------------------- terminations
     tilt_thr = (
@@ -807,7 +585,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     terminations = {
         "time_out": TerminationTermCfg(func=base_mdp.time_out, time_out=True),
         "clip_end": TerminationTermCfg(
-            func=_safe_clip_end if (a.omni_walk or a.free_walk or a.footstep_walk) else sm_term.clip_end,
+            func=_safe_clip_end if a.footstep_walk else sm_term.clip_end,
             params={"command_name": "motion"},
             time_out=True,
         ),
@@ -841,10 +619,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
                 "capacity": a.replay_capacity,
                 "foot_geom_regex": FOOT_GEOM_REGEX,
                 "com_body_name": "torso_link",
-                "omni_walk": a.omni_walk,
-                "free_walk": a.free_walk,
                 "footstep_walk": a.footstep_walk,
-                **({"support_lag_steps": rcfg.free_support_lag_steps} if a.free_walk else {}),
             }
         )
 
@@ -980,6 +755,6 @@ def make_env(a: SuperMimicEnvCfgArgs, device: str = "cuda:0") -> ManagerBasedRlE
     env = ManagerBasedRlEnv(make_env_cfg(a), device=device)
     if a.waist_roll_range is not None and not a.waist_roll_model_soft_limits:
         keep_nominal_waist_roll_soft_limits(env)
-    if a.free_walk or a.footstep_walk:
+    if a.footstep_walk:
         apply_elbow_soft_upper_limit(env, a.elbow_soft_upper)
     return env
