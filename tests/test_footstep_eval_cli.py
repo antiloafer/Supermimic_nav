@@ -179,8 +179,8 @@ def test_sim2sim_footstep_gate_e2e_and_record_parity(tmp_path: Path, monkeypatch
 
     ckpt_path = _make_tiny_footstep_ckpt(tmp_path / "tiny_fs.pt")
     out_root = tmp_path / "artifacts"
-    deploy_export.config(ckpts=(str(ckpt_path),), device="cpu", out_root=out_root, deploy_table=None)
-    deploy_export.onnx(ckpts=(str(ckpt_path),), out_root=out_root, deploy_table=None, allow_reference_fallback=True)
+    deploy_export.config(ckpts=(str(ckpt_path),), device="cpu", out_root=out_root)
+    deploy_export.onnx(ckpts=(str(ckpt_path),), out_root=out_root, allow_reference_fallback=True)
     tag = deploy_export.ckpt_tag(str(ckpt_path))
 
     # Non-footstep bundle rejection
@@ -188,8 +188,7 @@ def test_sim2sim_footstep_gate_e2e_and_record_parity(tmp_path: Path, monkeypatch
     bad_dir.mkdir(parents=True, exist_ok=True)
     bad_cfg = json.loads((out_root / tag / "deploy_config.json").read_text())
     bad_cfg["footstep_walk"] = False
-    bad_cfg["free_walk"] = True
-    bad_cfg["goal_dim"] = 3
+    bad_cfg["goal_dim"] = 680
     (bad_dir / "deploy_config.json").write_text(json.dumps(bad_cfg))
 
     monkeypatch.setattr(sim2sim, "ART", out_root)

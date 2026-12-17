@@ -1,4 +1,4 @@
-"""Shared helpers for the G1 29-DoF real-robot tools (check_robot.py, g1_runner.py, g1_runner_bridge.py, sim_g1_mujoco.py).
+"""Shared helpers for the G1 29-DoF real-robot tools (g1_runner_bridge.py, sim_g1_mujoco.py).
 
 Runs in the deploy venv (python3.10 on the deploy PC, python3.8 on the robot's onboard computer; set up under
 $G1_DEPLOY_HOME, default ~/workspace/g1_deploy, activated by $G1_DEPLOY_HOME/env.sh): numpy + unitree_sdk2py (+ mujoco, optional).
@@ -20,12 +20,9 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from supermimic.deploy.core import VelCommandFilterDeploy, project_feasible_vel_np  # noqa: F401
-
 NUM_JOINTS = 29
 NUM_MOTORS_HG = 35
 DEFAULT_ARTIFACTS = REPO / "deploy_artifacts" / "ckpt_0116000"
-DEFAULT_VEL_TABLE = REPO / "deploy_artifacts" / "loco_v1_deploy_table.npz"
 DEFAULT_MJCF = REPO / "deploy_artifacts" / "models" / "g1_train_scene.xml"
 
 # ---------------------------------------------------------------------------------------------- waist-locked G1
@@ -137,38 +134,6 @@ def sticks_from_cmd_vel(
     lx = inv_dz(-vy, vy_max)
     rx = inv_dz(-wz, wz_max)
     return lx, rx, ly
-
-
-def sticks_neutral(axes_or_wr, deadzone: float = STICK_DEADZONE_DEFAULT) -> tuple[bool, float]:
-    """Return ``(is_neutral, max_abs_deflection)`` for the ``R1+X`` neutral-stick start gate."""
-    ax = axes_or_wr if isinstance(axes_or_wr, dict) else remote_axes(axes_or_wr)
-    m = max(abs(ax["lx"]), abs(ax["ly"]), abs(ax["rx"]), abs(ax["ry"]))
-    return m < deadzone, float(m)
-
-
-def _apply_deadzone(u: float, dz: float) -> float:
-    if abs(u) <= dz:
-        return 0.0
-    return math.copysign((abs(u) - dz) / max(1.0 - dz, 1e-6), u)
-
-
-def raw_vel_from_sticks(
-    axes_or_wr,
-    deadzone: float = STICK_DEADZONE_DEFAULT,
-    vx_pos: float = 1.40,
-    vx_neg: float = 0.80,
-    vy_max: float = 0.60,
-    wz_max: float = 1.60,
-) -> np.ndarray:
-    """Map Unitree remote sticks ``(ly -> +vx, -lx -> +vy, -rx -> +wz)`` with deadzone and ``Pi_F`` projection."""
-    ax = axes_or_wr if isinstance(axes_or_wr, dict) else remote_axes(axes_or_wr)
-    uy = _apply_deadzone(ax["ly"], deadzone)
-    ux = _apply_deadzone(-ax["lx"], deadzone)
-    uw = _apply_deadzone(-ax["rx"], deadzone)
-    vx = uy * (vx_pos if uy >= 0.0 else vx_neg)
-    vy = ux * vy_max
-    wz = uw * wz_max
-    return project_feasible_vel_np(np.array([vx, vy, wz], dtype=np.float64))
 
 
 def pressed(keys: int) -> list[str]:

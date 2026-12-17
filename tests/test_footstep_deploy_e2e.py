@@ -191,7 +191,7 @@ src = FootstepGoalSource(cfg)
 src.set_manipulation_goal(np.array([0.85, 0.0]), 0.0)
 core = DeployCore(cfg, lambda o, g: np.zeros(29), src, SafetyCfg(max_tilt_err=1.0, max_vel_frac=10.0))
 sr = core.step(np.zeros(29), np.zeros(29), np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]))
-assert sr.g_step is not None and sr.g_step.shape == (17,) and sr.cmd_vel is None
+assert sr.g_step is not None and sr.g_step.shape == (17,)
 assert sr.abort is None
 for mod in ("torch", "mjlab", "mujoco"):
     assert sys.modules.get(mod) is None
@@ -409,15 +409,12 @@ def test_footstep_walk_onnx_export_and_deploy_core_parity(tmp_path: Path) -> Non
         ckpts=(str(ckpt_path),),
         device="cpu",
         out_root=out_dir,
-        deploy_table=None,
     )
     tag = deploy_export.ckpt_tag(str(ckpt_path))
     cfg_path = out_dir / tag / "deploy_config.json"
     assert cfg_path.exists()
     raw_cfg = json.loads(cfg_path.read_text())
     assert raw_cfg["footstep_walk"] is True
-    assert raw_cfg["free_walk"] is False
-    assert raw_cfg["omni_walk"] is False
     assert raw_cfg["obs_history"] == 15
     assert raw_cfg["obs_dim"] == 1395
     assert raw_cfg["goal_dim"] == 17
@@ -426,15 +423,12 @@ def test_footstep_walk_onnx_export_and_deploy_core_parity(tmp_path: Path) -> Non
     onnx_res = deploy_export.onnx(
         ckpts=(str(ckpt_path),),
         out_root=out_dir,
-        deploy_table=None,
         allow_reference_fallback=True,
     )
     info = onnx_res[tag]
     onnx_path = Path(info["path"])
     assert onnx_path.exists()
     assert info["footstep_walk"] is True
-    assert info["free_walk"] is False
-    assert info["omni_walk"] is False
     assert info["ir_version"] <= 9
     assert info["inputs"] == [("obs", [1, 1395], 1), ("goal", [1, 17], 1)]
     assert info["outputs"] == [("action", [1, 29], 1)]
@@ -451,7 +445,6 @@ def test_footstep_walk_onnx_export_and_deploy_core_parity(tmp_path: Path) -> Non
     # Step-by-step parity: DeployCore + FootstepGoalSource + OnnxPolicy vs PyTorch FootstepWalkPolicy
     dcfg = DeployConfig.load(cfg_path)
     assert dcfg.footstep_walk is True
-    assert not dcfg.free_walk and not dcfg.omni_walk
     assert dcfg.obs_history == OMNI_HISTORY == 15
     assert dcfg.goal_dim == FOOTSTEP_GOAL_DIM == 17
 
@@ -466,7 +459,6 @@ def test_footstep_walk_onnx_export_and_deploy_core_parity(tmp_path: Path) -> Non
     nosafe = SafetyCfg(clamp_soft_limits=False, clamp_torque=False, max_tilt_err=1.2, max_vel_frac=10.0)
     core = DeployCore(dcfg, wrapped_pol, src, nosafe)
     assert core.is_footstep_mode is True
-    assert core.is_vel_mode is False
 
     # Build a 45-step trajectory exercising L-swing, R-swing, and DS-stop with evolving joint & IMU states
     script_g_steps: list[np.ndarray] = []
@@ -524,7 +516,6 @@ def test_footstep_walk_onnx_export_and_deploy_core_parity(tmp_path: Path) -> Non
 
         sr = core.step(q, dq, gyro, quat, advance=True, g_step=g_in)
         assert sr.abort is None
-        assert sr.cmd_vel is None
         assert sr.g_step is not None and sr.g_step.shape == (17,)
 
         # Reference PyTorch observation & action
@@ -990,8 +981,8 @@ def test_closed_loop_dynamic_obstacle_dorsal_imu_slip_e2e(tmp_path: Path) -> Non
     torch.save({"iteration": 1, "policy": policy.state_dict(), "config": dataclasses.asdict(tcfg)}, ckpt_path)
 
     out_dir = tmp_path / "bundle_e2e"
-    deploy_export.config(ckpts=(str(ckpt_path),), device="cpu", out_root=out_dir, deploy_table=None)
-    onnx_res = deploy_export.onnx(ckpts=(str(ckpt_path),), out_root=out_dir, deploy_table=None, allow_reference_fallback=True)
+    deploy_export.config(ckpts=(str(ckpt_path),), device="cpu", out_root=out_dir)
+    onnx_res = deploy_export.onnx(ckpts=(str(ckpt_path),), out_root=out_dir, allow_reference_fallback=True)
     tag = deploy_export.ckpt_tag(str(ckpt_path))
 
     dcfg = DeployConfig.load(out_dir / tag / "deploy_config.json")
