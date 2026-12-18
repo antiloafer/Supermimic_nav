@@ -957,6 +957,8 @@ def run_rl(args: argparse.Namespace) -> None:
             ent_coef_continuous=float(args.ent_coef_continuous),
             w_kl_bc=cur_w_kl_bc,
             kl_bc_target=args.kl_bc_target,
+            terminal_kl_boost=args.terminal_kl_boost,
+            terminal_kl_radius_m=args.terminal_kl_radius_m,
             target_kl=args.target_kl,
         )
 
@@ -1512,6 +1514,8 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--min-lr-ratio", type=float, default=0.20)
     rl.add_argument("--w-kl-bc", type=float, default=0.015)
     rl.add_argument("--kl-bc-target", type=_optional_float, default=0.45)
+    rl.add_argument("--terminal-kl-boost", type=float, default=6.0)
+    rl.add_argument("--terminal-kl-radius-m", type=float, default=0.75)
     rl.add_argument("--ent-coef-discrete", type=float, default=0.005)
     rl.add_argument("--ent-coef-continuous", type=float, default=0.001)
     rl.add_argument("--target-kl", type=_optional_float, default=0.05)
@@ -1549,7 +1553,11 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if hasattr(args, "save_every") and args.save_every < 0:
         parser.error("--save-every must be >= 0")
-    for name in ("lr", "lr_critic"):
+    if args.stage == "rl" and (
+        not math.isfinite(args.terminal_kl_boost) or args.terminal_kl_boost < 1.0
+    ):
+        parser.error("--terminal-kl-boost must be finite and >= 1")
+    for name in ("lr", "lr_critic", "terminal_kl_radius_m"):
         if hasattr(args, name):
             val = getattr(args, name)
             if not math.isfinite(val) or val <= 0:

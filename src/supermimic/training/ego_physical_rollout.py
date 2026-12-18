@@ -778,9 +778,14 @@ def _foot_errors(positions, angles, slots, goal_yaw):
     return xy, yaw, hit
 
 
-def _goal_reached_and_bonus(mode, terminal, xy, hit):
+def _goal_reached_and_bonus(mode, terminal, xy, hit, *, remaining_steps=None, step_credit=0.0):
     reached = terminal & (mode == MODE_DS_STOP) & hit.all(-1)
-    return reached, (3.0 + 3.0 * (1 - xy.amax(-1) / _STOP_XY).clamp(0, 1)) * reached
+    worst = xy.amax(-1)
+    bonus = 3.0 + 3.0 * (1 - worst / _STOP_XY).clamp(0, 1)
+    if remaining_steps is not None:
+        # Prepay the undiscounted upper bound on future per-step feasibility rewards.
+        bonus = bonus + 4.0 * torch.exp(-35.0 * worst) + step_credit * remaining_steps.clamp_min(0)
+    return reached, bonus * reached
 
 
 def _potential(remaining, xy, yaw, terminal):
@@ -791,8 +796,23 @@ def _potential(remaining, xy, yaw, terminal):
     return torch.lerp(remaining, feet, t.square() * (3 - 2 * t) * terminal)
 
 
-def _terminal_plan(stance, heading, positions, angles, feet, slots, goal_yaw, visible, proposals):
-    """Score adjacent pairs in the world frame, including (support, first landing)."""
+def _near_goal_weight(distance):
+    t = ((1.0 - distance) / 0.6).clamp(0.0, 1.0)
+    return t.square() * (3 - 2 * t)
+
+
+def _progress_reward(delta_psi, xy, terminal, dt):
+    weight = _near_goal_weight(xy.mean(-1)) * terminal
+    # Charge the full regression near the goal. A fast overshoot followed by a
+    # slow return must not earn more than the initial loss.
+    return 4.5 * (delta_psi.clamp(0.0, 0.75 * dt) + weight * delta_psi.clamp_max(0.0))
+
+
+def _terminal_plan(
+    stance, heading, positions, angles, feet, slots, goal_yaw, visible, proposals,
+    *, best_scores=None,
+):
+    """Score adjacent pairs, optionally updating per-world shaping and confirmation maxima."""
     ids = torch.cat((1 - feet[:, :1], feet), 1)
     targets = slots.gather(1, ids[..., None].expand(-1, -1, 2))
     xy, yaw, hit = _foot_errors(
@@ -804,9 +824,24 @@ def _terminal_plan(stance, heading, positions, angles, feet, slots, goal_yaw, vi
     # The first on-target pair ends the queue, independently of sampled stop logits.
     stops = ((paired.long().cumsum(-1) > 0) & visible[:, None]).to(proposals.dtype)
     error = 0.5 * xy + 0.25 * yaw
-    best = (error[:, :-1] + error[:, 1:]).amin(-1)
-    confirmation = (proposals * torch.where(paired, 0.20, -0.05)).sum(-1)
-    return stops, visible * (torch.exp(-6.0 * best) + confirmation)
+    pair_err = error[:, :-1] + error[:, 1:]
+    # Both front pairs contain u1. Ignore the unexecuted u2 once u1 closes the queue.
+    front = torch.where(paired[:, 0], pair_err[:, 0], pair_err[:, :2].mean(-1))
+    # Keep a small front weight even at long range so a perfect forecast in
+    # the tail cannot exhaust the score budget before approaching the goal.
+    front_weight = 0.1 + 0.8 * _near_goal_weight(xy[:, 0])
+    cost = torch.lerp(pair_err.amin(-1), front, front_weight)
+    proposed = proposals > 0.5
+    confirmation = 0.20 * (proposed & paired).sum(-1)
+    premature = 0.05 * (proposed & ~paired).sum(-1)
+    scores = torch.stack((torch.exp(-6.0 * cost), confirmation), -1)
+    if best_scores is not None:
+        # Bound positive credit by 1 + 0.20*K even if the same tail keeps
+        # predicting a stop. Every premature proposal still incurs its penalty.
+        improved = torch.where(visible[:, None], torch.maximum(scores, best_scores), best_scores)
+        scores = improved - best_scores
+        best_scores.copy_(improved)
+    return stops, visible * (scores.sum(-1) - premature)
 
 
 def _retarget_u1(dx, dy, dyaw, sign, swing_local, dt_rem, triggered):
@@ -1255,6 +1290,11 @@ def collect_physics_gpu(
         torch.stack((p_l0, p_r0), 1), torch.stack((psi_l0, psi_r0), 1), target_slots, path_psi_end
     )
     potential = _potential(geo_remaining, foot_xy, foot_yaw, is_terminal)
+    init_pair_err = foot_xy.mean(-1) + 0.25 * foot_yaw.sum(-1)
+    best_plan_scores = torch.stack((torch.exp(-6.0 * init_pair_err), zeros_b), -1)
+    step_credit = (max(0.0, w_landability) if landability is not None else 0.0) + (
+        max(0.0, w_wm) if world is not None else 0.0
+    )
     _ = fk_sole_centers_and_yaw(state, ankle_poses=(pos_l0, quat_l0, pos_r0, quat_r0))
     _warm_targets = FootstepStepTargets(
         mode=torch.full((batch,), MODE_DS_STOP, device=device, dtype=torch.long),
@@ -1828,10 +1868,11 @@ def collect_physics_gpu(
                 new_queue_dur = torch.stack(dur_list, dim=1)
                 new_queue_foot = torch.stack(foot_list, dim=1)
 
+                term_visible = is_terminal & (local_ref_path[:, -1, 4] > 0.5)
                 stops_eff, r_terminal_plan = _terminal_plan(
                     plan_st_pos, plan_st_yaw, new_queue_pos, new_queue_yaw, new_queue_foot,
-                    target_slots, path_psi_end, is_terminal & (local_ref_path[:, -1, 4] > 0.5),
-                    act_stops,
+                    target_slots, path_psi_end, term_visible & need_plan, act_stops,
+                    best_scores=best_plan_scores,
                 )
 
                 # Soft penalty for raw unprojected kinematic overshoot (anti-crossover / ellipsoid)
@@ -1953,6 +1994,11 @@ def collect_physics_gpu(
                 else:
                     r_wm = zeros_b
 
+                # One positive feasibility payment per remaining step. Replans and
+                # the final touchdown's unused next plan can still incur penalties.
+                extra_plan = term_visible & (mid_step_trigger | (step_count >= steps_i))
+                r_land = torch.where(extra_plan, r_land.clamp_max(0.0), r_land)
+                r_wm = torch.where(extra_plan, r_wm.clamp_max(0.0), r_wm)
                 dec_shaping = r_clr_plan + r_kin_over + r_land + r_wm + r_terminal_plan
                 bad_tick |= need_plan & ~(
                     _finite_rows(priv_state)
@@ -2170,9 +2216,10 @@ def collect_physics_gpu(
             leg_clr = torch.minimum(foot_clr, swing_arc_clr)
             g_clr = (torch.minimum(leg_clr, body_clr) / 0.25).clamp(0.0, 1.0)
             goal_reached, r_goal_bonus = _goal_reached_and_bonus(
-                mode, is_terminal & ~env_done, foot_xy, feet_hit
+                mode, is_terminal & ~env_done, foot_xy, feet_hit,
+                remaining_steps=steps_i - step_count, step_credit=step_credit,
             )
-            r_progress = 4.5 * delta_psi.clamp(0.0, 0.75 * dt) * (~env_done).float()
+            r_progress = _progress_reward(delta_psi, foot_xy, is_terminal, dt) * (~env_done)
             r_track = -0.30 * dt * g_clr * (~is_terminal | (s_end - projected_s > 1.5)) * (1.0 - e_lat / 0.6).clamp_min(0.0) * (1.0 - e_psi.cos())
             stalled = (delta_psi < 0.08 * dt) & ~goal_reached & (tick >= warmup_ticks)
             r_hesitation = -0.20 * dt * stalled.float()

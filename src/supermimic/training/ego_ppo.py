@@ -178,6 +178,8 @@ class EgoPPOConfig:
     log_std_min: float = SAMPLER_DEFAULT_LOG_STD_MIN
     log_std_max: float = SAMPLER_DEFAULT_LOG_STD_MAX
     tanh_eps: float = 1.0e-6
+    terminal_kl_boost: float = 6.0
+    terminal_kl_radius_m: float = 0.75
 
     def __post_init__(self) -> None:
         self.epochs = int(self.epochs)
@@ -190,7 +192,9 @@ class EgoPPOConfig:
             val = float(getattr(self, name))
             if not (math.isfinite(val) and 0.0 <= val <= 1.0):
                 raise ValueError(f"{name} must be in [0, 1], got {val}.")
-        for name in ("clip_eps", "huber_beta", "grad_clip"):
+        if not (math.isfinite(self.terminal_kl_boost) and self.terminal_kl_boost >= 1.0):
+            raise ValueError("terminal_kl_boost must be finite and >= 1.0")
+        for name in ("clip_eps", "huber_beta", "grad_clip", "terminal_kl_radius_m"):
             val = float(getattr(self, name))
             if not (math.isfinite(val) and val > 0.0):
                 raise ValueError(f"{name} must be finite and > 0, got {val}.")
@@ -923,6 +927,19 @@ def _rollout_recurrent_sequence(
     )
 
 
+def _terminal_kl_multiplier(ref_path, step_delta, first_swing_mask, first_foot, cfg):
+    """Smoothly strengthen the continuous BC anchor in the actor's chosen stance frame."""
+    end = ref_path[..., -1, :]
+    use_right = first_swing_mask & (first_foot == 1)
+    # The rotation in shift_ref_path_torch preserves the translated endpoint norm.
+    xy = end[..., :2]
+    distance = torch.where(use_right[..., None], xy - step_delta[..., :2], xy).norm(dim=-1)
+    radius = cfg.terminal_kl_radius_m
+    inner = 0.30 if radius > 0.30 else 0.5 * radius
+    t = ((radius - distance) / (radius - inner)).clamp(0.0, 1.0)
+    return 1.0 + (cfg.terminal_kl_boost - 1.0) * t.square() * (3 - 2 * t) * (end[..., 4] > 0.5)
+
+
 def ppo_update_batched(
     model: EgoFootstepSamplerNet,
     critic: EgoAsymmetricCritic,
@@ -982,6 +999,9 @@ def ppo_update_batched(
             raise RuntimeError("Rollout batch contains no valid Teacher decisions")
 
     with torch.no_grad():
+        kl_mult = _terminal_kl_multiplier(
+            local_ref_path, step_delta, first_swing_mask, first_foot, use_cfg
+        )
         advantages, returns = compute_masked_gae(
             rewards,
             old_value,
@@ -1036,6 +1056,7 @@ def ppo_update_batched(
         "entropy_discrete": 0.0,
         "entropy_continuous": 0.0,
         "kl_bc": 0.0,
+        "kl_bc_weighted": 0.0,
         "approx_kl": 0.0,
         "clip_frac": 0.0,
         "mean_ratio": 0.0,
@@ -1152,6 +1173,9 @@ def ppo_update_batched(
             ent_disc_sum = torch.where(mb_valid, eval_out["entropy_discrete"], zeros_mb).sum()
             ent_cont_sum = torch.where(mb_valid, eval_out["entropy_continuous"], zeros_mb).sum()
             kl_bc_sum = torch.where(mb_valid, eval_out["kl_bc"], zeros_mb).sum()
+            # Keep the adaptive controller on raw global KL, including all discrete heads.
+            weighted = eval_out["kl_bc"] + (kl_mult[:, mb_idx] - 1.0) * eval_out["kl_cont"]
+            weighted_sum = torch.where(mb_valid, weighted, zeros_mb).sum()
 
             policy_loss = pg_sum / loss_denom
             value_loss = val_sum / loss_denom
@@ -1167,7 +1191,7 @@ def ppo_update_batched(
                 - use_cfg.ent_coef_continuous * ent_cont
             )
             if ref_actor is not None and cur_w_kl_bc > 0.0:
-                loss = loss + cur_w_kl_bc * kl_bc_mean
+                loss = loss + cur_w_kl_bc * (weighted_sum / loss_denom)
 
             if ws > 1:
                 loss_bad = (~torch.isfinite(loss.detach())).to(device=device, dtype=torch.int64)
@@ -1210,7 +1234,7 @@ def ppo_update_batched(
                         - use_cfg.ent_coef_continuous * ent_cont_sum.detach()
                     )
                     if ref_actor is not None and cur_w_kl_bc > 0.0:
-                        loss_sum_det = loss_sum_det + cur_w_kl_bc * kl_bc_sum.detach()
+                        loss_sum_det = loss_sum_det + cur_w_kl_bc * weighted_sum.detach()
                     mb_stats = torch.stack(
                         (
                             loss_sum_det,
@@ -1222,6 +1246,7 @@ def ppo_update_batched(
                             approx_kl_sum,
                             clip_sum,
                             ratio_sum,
+                            weighted_sum.detach(),
                         )
                     ).to(dtype=torch.float64)
                     reduce_tensor(mb_stats, op=dist.ReduceOp.SUM)
@@ -1236,6 +1261,7 @@ def ppo_update_batched(
                     approx_kl_val = float(mb_means[6])
                     clip_frac_val = float(mb_means[7])
                     mean_ratio_val = float(mb_means[8])
+                    weighted_val = float(mb_means[9])
                 else:
                     inv_denom = 1.0 / loss_denom
                     loss_val = float(loss.detach().item())
@@ -1245,6 +1271,7 @@ def ppo_update_batched(
                     ent_cont_val = float(ent_cont.detach().item())
                     entropy_val = float(entropy.detach().item())
                     kl_bc_val = float(kl_bc_mean.detach().item())
+                    weighted_val = float((weighted_sum * inv_denom).item())
                     approx_kl_val = float((approx_kl_sum * inv_denom).item())
                     clip_frac_val = float((clip_sum * inv_denom).item())
                     mean_ratio_val = float((ratio_sum * inv_denom).item())
@@ -1256,6 +1283,7 @@ def ppo_update_batched(
             acc["entropy_discrete"] += ent_disc_val
             acc["entropy_continuous"] += ent_cont_val
             acc["kl_bc"] += kl_bc_val
+            acc["kl_bc_weighted"] += weighted_val
             acc["approx_kl"] += approx_kl_val
             acc["clip_frac"] += clip_frac_val
             acc["mean_ratio"] += mean_ratio_val

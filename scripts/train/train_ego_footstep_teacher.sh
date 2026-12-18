@@ -59,6 +59,8 @@ RL_LR_SCHEDULE=${RL_LR_SCHEDULE:-cosine}
 RL_MIN_LR_RATIO=${RL_MIN_LR_RATIO:-0.20}
 RL_W_KL_BC=${RL_W_KL_BC:-0.015}
 RL_KL_BC_TARGET=${RL_KL_BC_TARGET:-0.45}
+RL_TERMINAL_KL_BOOST=${RL_TERMINAL_KL_BOOST:-6.0}
+RL_TERMINAL_KL_RADIUS_M=${RL_TERMINAL_KL_RADIUS_M:-0.75}
 RL_ENT_COEF_DISCRETE=${RL_ENT_COEF_DISCRETE:-0.005}
 RL_ENT_COEF_CONTINUOUS=${RL_ENT_COEF_CONTINUOUS:-0.001}
 RL_TARGET_KL=${RL_TARGET_KL:-0.05}
@@ -274,6 +276,8 @@ if [ "$SKIP_RL" != "1" ]; then
     --min-lr-ratio "$RL_MIN_LR_RATIO"
     --w-kl-bc "$RL_W_KL_BC"
     --kl-bc-target "$RL_KL_BC_TARGET"
+    --terminal-kl-boost "$RL_TERMINAL_KL_BOOST"
+    --terminal-kl-radius-m "$RL_TERMINAL_KL_RADIUS_M"
     --ent-coef-discrete "$RL_ENT_COEF_DISCRETE"
     --ent-coef-continuous "$RL_ENT_COEF_CONTINUOUS"
     --target-kl "$RL_TARGET_KL"

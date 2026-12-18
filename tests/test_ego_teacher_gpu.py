@@ -1175,6 +1175,7 @@ def test_collect_physics_gpu_zero_sync_and_frozen_assets() -> None:
     assert batch.executed_stops.shape == batch.stops.shape
     assert not batch.executed_stops[batch.local_ref_path[..., -1, 4] < 0.5].any()
     assert math.isfinite(report["reward_components"]["terminal_plan"])
+    assert report["reward_components"]["terminal_plan"] <= 1 + 0.20 * EGO_HORIZON + 1e-6
     assert "goal_approach" not in report["reward_components"]
     assert report["total_touchdowns"] > 0
     assert report["total_decisions"] > 0
@@ -2122,6 +2123,8 @@ def test_teacher_step_budgets(monkeypatch, tmp_path):
     assert parser.parse_args(args).steps == 32
     assert parser.parse_args(args).kl_bc_target == pytest.approx(0.45)
     assert parser.parse_args(args).w_kl_bc == pytest.approx(0.015)
+    assert parser.parse_args(args).terminal_kl_boost == 6.0
+    assert parser.parse_args(args).terminal_kl_radius_m == 0.75
     assert signature(collect_physics_gpu).parameters["steps"].default == 32
     for steps in (4, 14, 24, 32):
         assert parser.parse_args([*args, "--steps", str(steps)]).steps == steps
@@ -2337,3 +2340,148 @@ def test_geometry_gated_ppo_replays_raw_stop_actions():
     # A premature sampled stop cannot suppress the first landing or any scored tail step.
     assert raw.grad[0, 3:51].reshape(6, 4, 2)[..., 1].abs().sum(1).min() > 0
     assert raw.grad[0, 147:153].abs().min() > 0
+
+
+def test_terminal_plan_credit_and_precise_stop_dominate_hover():
+    from supermimic.planner.types import MODE_DS_STOP
+    from supermimic.training.ego_physical_rollout import (
+        _goal_reached_and_bonus,
+        _terminal_plan,
+        _terminal_slots,
+    )
+
+    dev = _device()
+    z = torch.zeros(3, device=dev)
+    slots = _terminal_slots(z[:, None].expand(-1, 2), z)
+    stance = slots[:, 1].clone()
+    feet = torch.arange(EGO_HORIZON, device=dev)[None].expand(3, -1) % 2
+    poses = slots.repeat(1, EGO_HORIZON // 2, 1)
+    angles = torch.zeros_like(poses[..., 0])
+    proposals = torch.zeros_like(angles)
+    visible = torch.ones_like(z, dtype=torch.bool)
+    # Direct hit, overshoot followed by perfect future pairs, and stationary 8 cm miss.
+    poses[1, 0, 0] = 0.08
+    poses[2, :, 0] = stance[2, 0] = 0.08
+    history = torch.zeros_like(slots[:, 0])
+
+    def plan(mask):
+        return _terminal_plan(
+            stance, z, poses, angles, feet, slots, z, mask, proposals, best_scores=history
+        )[1]
+
+    torch.testing.assert_close(plan(~visible), z)
+    first = plan(visible)
+    assert first[0] == 1 and first[1] < 0.85 and first[2] > 0
+    torch.testing.assert_close(plan(visible), z)
+    proposals[:, 0] = 1
+    torch.testing.assert_close(plan(visible), z.new_tensor([0.20, -0.05, -0.05]))
+    torch.testing.assert_close(plan(visible), z.new_tensor([0.0, -0.05, -0.05]))
+    proposals.zero_()
+    poses[1, 0, 0] = 0.16
+    torch.testing.assert_close(plan(visible), z)
+    poses[1, 0, 0] = 0.08
+    torch.testing.assert_close(plan(visible), z)
+    # An accurate tail cannot use up the entire budget from a distant stance.
+    history.zero_()
+    stance[0, 0] = 1.2
+    stance[1, 0] = 0.08
+    poses[1, 0, 0] = 0
+    poses[1, 1, 0] = 0.08
+    distant, missed_u2, _ = plan(visible)
+    assert distant < 1 and missed_u2 < 1
+    stance[0, 0] = poses[1, 1, 0] = 0
+    improved = plan(visible)
+    assert improved[0] > 0 and improved[1] > 0
+
+    # Compare every possible completion step against a hover collecting maximum
+    # landability, the entire shaping budget and even all K stop confirmations.
+    remaining = torch.arange(32, device=dev)[:, None].expand(-1, 3).reshape(-1)
+    xy = z.new_tensor([0.01, 0.02, 0.055]).repeat(32)[:, None].expand(-1, 2)
+    _, bonus = _goal_reached_and_bonus(
+        torch.full_like(remaining, MODE_DS_STOP), torch.ones_like(remaining, dtype=torch.bool),
+        xy, torch.ones_like(xy, dtype=torch.bool), remaining_steps=remaining, step_credit=0.10,
+    )
+    bonus = bonus.view(32, 3)
+    hover = 0.10 * remaining.view(32, 3)[:, 0] + 1 + 0.20 * EGO_HORIZON
+    assert (bonus[:, 1] > hover + 4).all()
+    assert (bonus[:, 0] > bonus[:, 2] + 4).all()
+    torch.testing.assert_close(bonus[-1] - bonus[0], z + 3.1)
+
+
+def test_terminal_progress_charges_overshoot_without_penalizing_cruise():
+    from supermimic.training.ego_physical_rollout import _progress_reward
+
+    dev = _device()
+    xy = torch.tensor([0.08, 0.4, 0.7, 1.0, 1.1, 0.08], device=dev)[:, None].expand(-1, 2)
+    terminal = torch.arange(6, device=dev) < 5
+    delta = torch.full_like(xy[:, 0], -0.03)
+    loss = _progress_reward(delta, xy, terminal, 0.02)
+    torch.testing.assert_close(loss, delta * 4.5 * delta.new_tensor([1, 1, 0.5, 0, 0, 0]))
+    gain = _progress_reward(-delta, xy, terminal, 0.02)
+    torch.testing.assert_close(gain, torch.full_like(delta, 4.5 * 0.015))
+    assert loss[0] + 2 * gain[0] <= 0
+
+
+def test_terminal_kl_gate_uses_selected_stance():
+    from supermimic.training.ego_ppo import _terminal_kl_multiplier
+
+    for key, value in (
+        ("terminal_kl_boost", 0.99),
+        ("terminal_kl_radius_m", 0),
+        ("terminal_kl_boost", math.inf),
+        ("terminal_kl_radius_m", math.nan),
+    ):
+        with pytest.raises(ValueError, match=key):
+            EgoPPOConfig(**{key: value})
+    path = torch.zeros(1, 6, 12, 5)
+    path[..., -1, 4] = 1
+    path[0, -1, -1, 4] = 0
+    path[..., -1, 0] = torch.tensor([0.3, 0.525, 0.75, 0.5, 0.5, 0.1])
+    delta = torch.tensor([0.25, 0.0, 0.7]).expand(1, 6, 3)
+    fs = torch.tensor([[False, False, False, True, True, True]])
+    foot = torch.tensor([[1, 1, 1, 1, 0, 1]])
+    mult = _terminal_kl_multiplier(path, delta, fs, foot, EgoPPOConfig())
+    torch.testing.assert_close(mult[0, :4], torch.tensor([6.0, 3.5, 1.0, 6.0]))
+    assert 1 < mult[0, 4] < 6 and mult[0, 5] == 1
+
+
+def test_terminal_kl_actor_gradient_and_unweighted_controller():
+    dev = _device()
+    model = EgoFootstepSamplerNet(obs_dim=40).to(dev)
+    with torch.no_grad():
+        model.head_out.weight.zero_()
+        model.head_out.bias.zero_()
+    ref = copy.deepcopy(model).eval().requires_grad_(False)
+    critic = EgoAsymmetricCritic().to(dev)
+    batch = _make_synthetic_rollout_batch(model, critic, device=dev)
+    # Zero advantages and entropy isolate the actor's KL gradient.
+    batch.rewards.zero_()
+    batch.old_value.zero_()
+    batch.bootstrap_value.zero_()
+    batch.u1_locked_mask.zero_()
+    batch.executed_stops = torch.zeros_like(batch.stops)  # Physical geometry-gated replay.
+    batch.step_delta.zero_()
+    batch.local_ref_path[..., -1, 4] = 1
+    opt = torch.optim.SGD([*model.parameters(), *critic.parameters()], lr=0)
+    cfg = EgoPPOConfig(
+        epochs=1, num_minibatches=1, ent_coef_discrete=0, ent_coef_continuous=0,
+        value_loss_coef=0, w_kl_bc=0.15, target_kl=None,
+    )
+
+    def update(distance):
+        batch.local_ref_path[..., -1, 0] = distance
+        metrics = ppo_update_batched(model, critic, opt, batch, ref_actor=ref, cfg=cfg)
+        return metrics, model.head_out.bias.grad[3].item()
+
+    equal, _ = update(0.15)
+    assert equal["kl_bc"] == equal["kl_bc_weighted"] == 0
+    with torch.no_grad():
+        model.head_out.bias[3:147].view(3, EGO_HORIZON, 4, 2)[:, 0, 0, 0] = 0.6
+    far, grad_far = update(2.0)
+    near, grad_near = update(0.15)
+    assert grad_far > 0 and grad_near == pytest.approx(6 * grad_far)
+    for metrics in (near, far):
+        assert metrics["kl_bc"] == pytest.approx(0.18)
+        assert metrics["w_kl_bc"] == pytest.approx(0.10)
+    assert near["kl_bc_weighted"] == pytest.approx(1.08)
+    assert far["kl_bc_weighted"] == pytest.approx(0.18)
