@@ -30,6 +30,23 @@ class DualESDF:
     resolution: float = 0.07
     margin: float = 0.05
 
+    def __post_init__(self) -> None:
+        fm = np.ascontiguousarray(self.foot_m)
+        bm = np.ascontiguousarray(self.body_m)
+        nx, ny = fm.shape
+        object.__setattr__(self, "_foot_mv", memoryview(fm))
+        object.__setattr__(self, "_body_mv", memoryview(bm))
+        object.__setattr__(self, "_nx1", nx - 1.0)
+        object.__setattr__(self, "_ny1", ny - 1.0)
+        object.__setattr__(self, "_nx2", nx - 2)
+        object.__setattr__(self, "_ny2", ny - 2)
+        object.__setattr__(self, "_nx_hi", nx - 0.5)
+        object.__setattr__(self, "_ny_hi", ny - 0.5)
+        object.__setattr__(self, "_inv_res", 1.0 / self.resolution)
+        object.__setattr__(self, "_ox", float(self.origin[0]))
+        object.__setattr__(self, "_oy", float(self.origin[1]))
+        object.__setattr__(self, "_yaw_cache", [None, 1.0, 0.0])
+
     def sample(
         self, xy: np.ndarray, stance_xy: np.ndarray, stance_yaw: float, *, body: bool
     ) -> tuple[float, np.ndarray]:
@@ -39,12 +56,46 @@ class DualESDF:
 
     def sample_xy(self, x, y, stance_xy, yaw, body):
         """Scalar version of the query, including the world gradient in metres."""
-        c, s = math.cos(yaw), math.sin(yaw)
-        x, y = float(x) - float(stance_xy[0]), float(y) - float(stance_xy[1])
-        u = (c * x + s * y - self.origin[0]) / self.resolution - 0.5
-        v = (c * y - s * x - self.origin[1]) / self.resolution - 0.5
-        d, gx, gy = _sample(memoryview(self.body_m if body else self.foot_m), u, v)
-        return d, (c * gx - s * gy) / self.resolution, (s * gx + c * gy) / self.resolution
+        yc = self._yaw_cache
+        if yc[0] != yaw:
+            c, s = math.cos(yaw), math.sin(yaw)
+            yc[0], yc[1], yc[2] = yaw, c, s
+        else:
+            c, s = yc[1], yc[2]
+        dx0 = float(x) - float(stance_xy[0])
+        dy0 = float(y) - float(stance_xy[1])
+        inv_res = self._inv_res
+        u = (c * dx0 + s * dy0 - self._ox) * inv_res - 0.5
+        v = (c * dy0 - s * dx0 - self._oy) * inv_res - 0.5
+        if u < -0.5 or u >= self._nx_hi or v < -0.5 or v >= self._ny_hi:
+            return 1.0, 0.0, 0.0
+        if u < 0.0:
+            u = 0.0
+        elif u > self._nx1:
+            u = self._nx1
+        if v < 0.0:
+            v = 0.0
+        elif v > self._ny1:
+            v = self._ny1
+        i = min(int(u), self._nx2)
+        j = min(int(v), self._ny2)
+        fu = u - i
+        fv = v - j
+        fld = self._body_mv if body else self._foot_mv
+        a = fld[i, j]
+        b = fld[i + 1, j]
+        cc = fld[i, j + 1]
+        d = fld[i + 1, j + 1]
+        gx0 = b - a
+        gy0 = cc - a
+        cross = d - cc - gx0
+        gx = gx0 + fv * cross
+        gy = gy0 + fu * cross
+        return (
+            a + fu * gx0 + fv * (gy0 + fu * cross),
+            (c * gx - s * gy) * inv_res,
+            (s * gx + c * gy) * inv_res,
+        )
 
     def clearance(self, points: np.ndarray, stance_xy: np.ndarray, stance_yaw: float) -> float:
         minimum = 1.0

@@ -47,9 +47,13 @@ from supermimic.kinematics.ego_sensor_geometry import (
 )
 from supermimic.planner.ego_esdf import DualESDF
 from supermimic.planner.ego_grid import (
+    EGO_GRID_CHANNELS,
     EGO_GRID_NX,
     EGO_GRID_NY,
     EGO_GRID_RES_M,
+    EGO_GRID_X_MIN,
+    EGO_GRID_Y_MIN,
+    EGO_VEL_NORM_MPS,
     LocalEgoGridBuilder,
     compute_esdf_2d_np,
 )
@@ -68,6 +72,7 @@ from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet, export_ego
 from supermimic.training.ego_imitation import collect_demonstrations, imitation_loss
 from supermimic.training.ego_physical_rollout import (
     LayoutPrefetcher,
+    _dynamic_clearance,
     _physical_clearances,
     interpolate_curriculum_ranges,
     query_geodesic_torch,
@@ -172,7 +177,7 @@ def test_imitation_loss_augmentations_non_mutating() -> None:
     ref_orig = local_ref.clone()
 
     data = {
-        "local_grid": torch.rand((t_len, bsz, 4, 64, 64), device=dev),
+        "local_grid": torch.rand((t_len, bsz, EGO_GRID_CHANNELS, 64, 64), device=dev),
         "obs_state": obs,
         "local_ref_path": local_ref,
         "step_delta": torch.zeros((t_len, bsz, 3), device=dev),
@@ -269,7 +274,10 @@ def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
     rng = np.random.default_rng(77)
     dev = _device()
     bsz = 6
-    grids_np = rng.random((bsz, 4, EGO_GRID_NX, EGO_GRID_NY)).astype(np.float32)
+    grids_np = rng.random((bsz, EGO_GRID_CHANNELS, EGO_GRID_NX, EGO_GRID_NY)).astype(np.float32)
+    grids_np[:, 4:6] = rng.uniform(-1.0, 1.0, (bsz, 2, EGO_GRID_NX, EGO_GRID_NY)).astype(
+        np.float32
+    )
     angles_np = rng.uniform(-math.pi, math.pi, (bsz, EGO_PATH_NUM_WAYPOINTS))
     refs_np = np.stack(
         [
@@ -614,7 +622,7 @@ def test_batched_gpu_cylinder_sensors_zero_sync_cuda() -> None:
     finally:
         torch.cuda.set_sync_debug_mode("default")
 
-    assert grid.shape == (bsz, 4, EGO_GRID_NX, EGO_GRID_NY)
+    assert grid.shape == (bsz, EGO_GRID_CHANNELS, EGO_GRID_NX, EGO_GRID_NY)
     assert esdf_low.shape == (bsz, EGO_GRID_NX, EGO_GRID_NY)
     assert esdf_body.shape == (bsz, EGO_GRID_NX, EGO_GRID_NY)
     assert torch.isfinite(grid).all()
@@ -676,7 +684,7 @@ def _make_synthetic_rollout_batch(
     gen.manual_seed(seed)
     obs_dim = model.obs_dim
 
-    local_grid = torch.rand((t_len, bsz, 4, 64, 64), device=device, generator=gen)
+    local_grid = torch.rand((t_len, bsz, EGO_GRID_CHANNELS, 64, 64), device=device, generator=gen)
     obs_state = torch.randn((t_len, bsz, obs_dim), device=device, generator=gen) * 0.2
     local_ref_path = torch.zeros(
         (t_len, bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM), device=device
@@ -889,7 +897,7 @@ def test_encode_ego_features_matches_forward_step() -> None:
     torch.manual_seed(111)
     model = EgoFootstepSamplerNet(obs_dim=40).to(dev).eval()
     t_len, bsz = 3, 4
-    local_grid = torch.rand((t_len, bsz, 4, 64, 64), device=dev)
+    local_grid = torch.rand((t_len, bsz, EGO_GRID_CHANNELS, 64, 64), device=dev)
     obs_state = torch.randn((t_len, bsz, 40), device=dev) * 0.2
     local_ref_path = torch.zeros((t_len, bsz, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM), device=dev)
     local_ref_path[..., 0] = torch.linspace(0.0, 2.5, EGO_PATH_NUM_WAYPOINTS, device=dev)
@@ -2485,3 +2493,131 @@ def test_terminal_kl_actor_gradient_and_unweighted_controller():
         assert metrics["w_kl_bc"] == pytest.approx(0.10)
     assert near["kl_bc_weighted"] == pytest.approx(1.08)
     assert far["kl_bc_weighted"] == pytest.approx(0.18)
+
+
+def test_batched_gpu_velocity_channels_zero_sync_dr_and_roll() -> None:
+    """Verify GPU 6-ch velocity synthesis: 0.20 s lock delay, zero CUDA sync, DR, and stance roll rotation."""
+    dev = _device()
+    bsz = 2
+    dt = 0.02
+    vx_w, vy_w = 0.60, -0.48
+    # Column 0 moves with |v| > 0.08; Column 1 is static (vx=vy=0). Height 1.35 m is hit by Mid-360.
+    cols_t0 = torch.tensor(
+        [
+            [[1.10, -0.05, 0.20, 1.35, vx_w, vy_w], [1.20, 0.65, 0.18, 1.35, 0.0, 0.0]],
+            [[1.10, -0.05, 0.20, 1.35, vx_w, vy_w], [1.20, 0.65, 0.18, 1.35, 0.0, 0.0]],
+        ],
+        device=dev,
+        dtype=torch.float32,
+    )
+    gpu_clean = BatchedGpuCylinderSensors(bsz, dev, seed=19, degradation=False, dt=dt)
+    gpu_dr = BatchedGpuCylinderSensors(bsz, dev, seed=23, degradation=True, dt=dt)
+
+    s_yaw = torch.tensor([0.0, 0.35], device=dev, dtype=torch.float32)
+    s_pos = torch.zeros((bsz, 3), device=dev, dtype=torch.float32)
+    t_pos = torch.tensor([[0.0, 0.0, 1.15], [0.0, 0.0, 1.15]], device=dev, dtype=torch.float32)
+    t_rot_0 = torch.as_tensor(rpy_extrinsic_xyz_to_mat(0.0, 0.0, 0.0), device=dev)
+    t_rot_1 = torch.as_tensor(rpy_extrinsic_xyz_to_mat(0.0, 0.0, 0.35), device=dev)
+    t_rot = torch.stack([t_rot_0, t_rot_1], dim=0).to(dtype=torch.float32)
+
+    rot_grid = BatchedTorchEgoGrid(bsz, dev)
+    dyaw = torch.tensor([0.40, -0.55], device=dev, dtype=torch.float32)
+    zero_dxy = torch.zeros((bsz, 2), device=dev, dtype=torch.float32)
+
+    if dev.type == "cuda":
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        for tick in range(16):
+            t_now = tick * dt
+            cols = cols_t0.clone()
+            cols[..., 0] = cols_t0[..., 0] + cols_t0[..., 4] * t_now
+            cols[..., 1] = cols_t0[..., 1] + cols_t0[..., 5] * t_now
+            gpu_clean.update(
+                cols, t_now, dt, (t_pos, t_rot), (t_pos, t_rot), s_pos, s_yaw, tick=tick
+            )
+            gpu_dr.update(cols, t_now, dt, (t_pos, t_rot), (t_pos, t_rot), s_pos, s_yaw, tick=tick)
+            if tick == 4:
+                early_vel = gpu_clean.get_local_grid()[:, 4:6].clone()
+        grid_clean = gpu_clean.get_local_grid().clone()
+        grid_dr = gpu_dr.get_local_grid().clone()
+
+        # Pure GPU BatchedTorchEgoGrid stance-switch vector rotation check (also zero-sync).
+        rot_grid.l_low.fill_(2.0)
+        rot_grid.vis_conf.fill_(1.0)
+        rot_grid.vel_x.fill_(0.5)
+        rot_grid.vel_y.fill_(-0.25)
+        rot_grid._occ_dirty = True
+        rot_grid._esdf_dirty = True
+        rot_grid._vel_dirty = True
+        rot_grid.roll_on_stance_switch_torch(zero_dxy, dyaw)
+        rotated = rot_grid.get_local_grid()
+    finally:
+        if dev.type == "cuda":
+            torch.cuda.set_sync_debug_mode("default")
+
+    # Lock delay: ticks 0..4 (t <= 0.08 s < 0.20 s) emit strictly 0 velocity.
+    torch.testing.assert_close(early_vel, torch.zeros_like(early_vel), atol=0.0, rtol=0.0)
+
+    # After >= 0.20 s visible accumulation, clean moving column cells emit exact R_z(-s_yaw)*v/1.20.
+    grid_np = grid_clean.cpu().numpy()
+    assert grid_np.shape == (bsz, 6, EGO_GRID_NX, EGO_GRID_NY)
+    for b in range(bsz):
+        nz = (np.abs(grid_np[b, 4]) > 1e-6) | (np.abs(grid_np[b, 5]) > 1e-6)
+        assert np.any(nz), f"env {b}: expected nonzero velocity cells after 0.30 s"
+        yaw_b = float(s_yaw[b].item())
+        c, s = math.cos(yaw_b), math.sin(yaw_b)
+        exp_vx = (c * vx_w + s * vy_w) / EGO_VEL_NORM_MPS
+        exp_vy = (-s * vx_w + c * vy_w) / EGO_VEL_NORM_MPS
+        np.testing.assert_allclose(grid_np[b, 4, nz], exp_vx, atol=1e-5)
+        np.testing.assert_allclose(grid_np[b, 5, nz], exp_vy, atol=1e-5)
+        # Static column near world (+1.20, +0.65) stays strictly zero in [4, 5].
+        st_x_td = c * 1.20 + s * 0.65
+        st_y_td = -s * 1.20 + c * 0.65
+        st_x = round((st_x_td - EGO_GRID_X_MIN) / EGO_GRID_RES_M - 0.5)
+        st_y = round((st_y_td - EGO_GRID_Y_MIN) / EGO_GRID_RES_M - 0.5)
+        assert grid_np[b, 4, st_x, st_y] == 0.0 and grid_np[b, 5, st_x, st_y] == 0.0
+
+    # roll_on_stance_switch_torch applies R_z(-dyaw) onto [4, 5] interior cells cleanly.
+    rot_np = rotated.cpu().numpy()
+    for b, angle in enumerate((0.40, -0.55)):
+        c, s = math.cos(angle), math.sin(angle)
+        np.testing.assert_allclose(rot_np[b, 4, 24:40, 24:40], c * 0.5 + s * (-0.25), atol=1e-5)
+        np.testing.assert_allclose(rot_np[b, 5, 24:40, 24:40], -s * 0.5 + c * (-0.25), atol=1e-5)
+
+    dr_np = grid_dr.cpu().numpy()
+    assert np.all(np.isfinite(dr_np)) and np.max(np.abs(dr_np[:, 4:6])) <= 1.0 + 1e-6
+
+
+def test_dynamic_clearance_continuous_cpa_and_swing_recurrence() -> None:
+    """Verify _dynamic_clearance catches mid-step crossing CPA and steps from stance_xy on step k=1."""
+    from supermimic.training.ego_physical_rollout import _PLAN_DS_S
+
+    dev = _device()
+    stance = torch.tensor([[0.0, -0.12, 0.0], [0.0, -0.12, 0.0]], device=dev)
+    swing = torch.tensor([[0.0, 0.12, 0.0], [0.0, 0.12, 0.0]], device=dev)
+    queue = torch.tensor(
+        [
+            [[0.40, 0.12, 0.0], [0.40, -0.12, 0.0]],
+            [[0.36, 0.12, 0.0], [0.40, -0.12, 0.0]],
+        ],
+        device=dev,
+    )
+    duration = torch.full((2, 2), 0.40, device=dev)
+    stops = torch.zeros((2, 2), device=dev)
+    lengths = torch.full((2,), 2, device=dev, dtype=torch.long)
+    phi = torch.zeros((2,), device=dev)
+
+    # Env 0: low obstacle crosses k=0 swing midpoint (0.20, 0.12) at t=0.20 s (clear at t=0 and t=0.40).
+    # Env 1: k=0 swing clears cleanly; obstacle hits k=1 true swing midpoint (0.20, -0.12) at t=0.60+_PLAN_DS_S
+    #        (whereas buggy midpoint (u1+u2)/2=(0.38, 0.0) would be > 0.40 m away!).
+    t1_mid = 0.40 + float(_PLAN_DS_S) + 0.20
+    cols = torch.tensor(
+        [
+            [[0.20, -0.38, 0.10, 0.18, 0.0, 2.50]],
+            [[0.20, -0.12 - 1.00 * t1_mid, 0.10, 0.18, 0.0, 1.00]],
+        ],
+        device=dev,
+    )
+    clr = _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, cols)
+    expected = -(0.10 + 0.08 + 0.05)
+    torch.testing.assert_close(clr, torch.full((2,), expected, device=dev), atol=1e-4, rtol=0.0)

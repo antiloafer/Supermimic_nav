@@ -102,9 +102,17 @@ _ERF_FN = np.vectorize(math.erf, otypes=[np.float64])
 
 def _sigmoid_np(x: np.ndarray) -> np.ndarray:
     """Overflow-safe float32 logistic sigmoid without RuntimeWarnings."""
-    x32 = np.asarray(x, dtype=np.float32)
-    z = np.clip(x32, np.float32(-88.0), np.float32(88.0))
-    return (np.float32(1.0) / (np.float32(1.0) + np.exp(-z))).astype(np.float32, copy=False)
+    x32 = x if isinstance(x, np.ndarray) and x.dtype == np.float32 else np.asarray(x, dtype=np.float32)
+    if x32.ndim == 0:
+        zc = max(-88.0, min(88.0, float(x32)))
+        return np.asarray(1.0 / (1.0 + math.exp(-zc)), dtype=np.float32)
+    t = np.maximum(x32, np.float32(-88.0))
+    np.minimum(t, np.float32(88.0), out=t)
+    np.negative(t, out=t)
+    np.exp(t, out=t)
+    t += np.float32(1.0)
+    np.reciprocal(t, out=t)
+    return t
 
 
 def _softplus_np(

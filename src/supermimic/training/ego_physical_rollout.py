@@ -53,6 +53,7 @@ from supermimic.kinematics.rotations import (
     quat_normalize,
     safe_atan2,
 )
+from supermimic.planner.ego_grid import EGO_GRID_CHANNELS
 from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
     EGO_HORIZON,
@@ -935,6 +936,24 @@ def _build_priv_state_torch(
     return priv
 
 
+def _cpa_gap_torch(
+    q0: torch.Tensor,
+    q1: torch.Tensor,
+    ox_t0: torch.Tensor,
+    vel: torch.Tensor,
+    dt: torch.Tensor,
+    s_min: torch.Tensor,
+) -> torch.Tensor:
+    """Vectorized closed-form continuous-time closest point of approach over ``[s_min, dt]``."""
+    inv_dt = 1.0 / dt.clamp_min(1e-6)
+    rv = (q1 - q0).unsqueeze(-2) * inv_dt[..., None, None] - vel
+    r0 = q0.unsqueeze(-2) - ox_t0
+    s = (-(r0 * rv).sum(dim=-1) / (rv.square().sum(dim=-1) + 1e-9)).clamp(
+        min=s_min.unsqueeze(-1), max=dt.unsqueeze(-1)
+    )
+    return (r0 + rv * s.unsqueeze(-1)).norm(dim=-1)
+
+
 def _plan_dual_envelope_penalty_torch(
     plan_st_pos: torch.Tensor,
     plan_st_yaw: torch.Tensor,
@@ -965,20 +984,21 @@ def _plan_dual_envelope_penalty_torch(
     dt_steps = torch.cat((dt_0.unsqueeze(-1), dt_rest), dim=-1)  # (B, 6)
     t_land = dt_steps.cumsum(dim=-1)  # (B, 6)
 
-    # Foot targets and body midpoints
+    # Foot targets, body midpoints, and swing origins (k=0 live swing, k=1 plan_st_pos, k>=2 foot[k-2])
     p_foot = new_queue_pos[:, :, :2]  # (B, 6, 2)
     p_prev = torch.cat((plan_st_pos[:, None, :2], p_foot[:, :-1, :]), dim=1)  # (B, 6, 2)
     p_body = 0.5 * (p_prev + p_foot)  # (B, 6, 2)
+    swing_from = torch.cat((p_swing[:, None, :2], plan_st_pos[:, None, :2], p_foot[:, :-2, :]), dim=1)
+    b0 = 0.5 * (p_prev + swing_from)
 
-    # Query landing and both swing chord samples together. The first chord
-    # starts at the live swing sole. Later chords start at the preceding target.
-    swing_from = torch.cat((p_swing[:, None, :2], p_foot[:, :-1]), 1)
     duration = torch.cat((dt_0[:, None], new_queue_dur[:, 1:]), 1)
+    t_start = t_land - duration
     samples = torch.cat((p_foot, torch.lerp(swing_from, p_foot, 0.5),
                          torch.lerp(swing_from, p_foot, 0.75)), 1)
     times = torch.cat((t_land, t_land - 0.5 * duration, t_land - 0.25 * duration), 1)
     active = columns[:, None, :, 2] > 0
     tall = active & (columns[:, None, :, 3] > G1_LOW_OBS_HEIGHT_MAX)
+    moving = active & (columns[:, None, :, 4:6].square().sum(-1) > 0.08**2)
     c_g, s_g = grid_st_yaw.cos()[:, None], grid_st_yaw.sin()[:, None]
 
     def distance(points, times, body):
@@ -990,20 +1010,38 @@ def _plan_dual_envelope_penalty_torch(
         return torch.minimum(exact, observed) - _PLAN_MARGIN
 
     landing, arc50, arc75 = distance(samples, times, False).chunk(3, dim=1)
-    trunk = distance(p_body, t_land, True)
+    col_start = columns[:, None, :, :2] + columns[:, None, :, 4:6] * t_start[:, :, None, None]
+    col_vel = columns[:, None, :, 4:6]
+    col_r = columns[:, None, :, 2]
+    trunk_cpa = (
+        (_cpa_gap_torch(b0, p_body, col_start, col_vel, duration, 0.15 * duration) - col_r)
+        .masked_fill(~(moving & tall), 1e6)
+        .amin(-1)
+        - _PLAN_MARGIN
+    )
+    swing_cpa = (
+        (_cpa_gap_torch(swing_from, p_foot, col_start, col_vel, duration, 0.25 * duration) - col_r)
+        .masked_fill(~moving, 1e6)
+        .amin(-1)
+        - _PLAN_MARGIN
+    )
+    trunk = torch.minimum(distance(p_body, t_land, True), trunk_cpa)
+    arc_clr = torch.minimum(torch.minimum(arc50, arc75), swing_cpa)
     step_pen = (
         (G1_FOOT_COLLISION_RADIUS - landing).clamp_min(0)
         + (G1_UPPER_BODY_RADIUS - trunk).clamp_min(0)
-        + (0.08 - torch.minimum(arc50, arc75)).clamp_min(0)
+        + (0.08 - arc_clr).clamp_min(0)
     )
     viol_bonus = 0.15 * (step_pen > 0.0).float()
     return ((step_pen + viol_bonus) * horizon_weights.unsqueeze(0) * step_eval.float()).sum(dim=-1)
 
 
 def _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, columns):
-    """Two near-field landing, trunk and swing envelopes at their respective times."""
+    """Two near-field landing, continuous-time trunk/swing CPA envelopes with 5 cm safety margin."""
     xy, r, h, vel = columns[..., :2], columns[..., 2], columns[..., 3], columns[..., 4:6]
     moving = (r > 0) & (vel.square().sum(-1) > 0.08**2)
+    stance_xy = stance[:, :2]
+    swing_xy = swing[:, :2]
     result = torch.full_like(phi, 10.0)
     elapsed = torch.zeros_like(phi)
     for k in range(2):
@@ -1012,21 +1050,33 @@ def _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, colu
         if k:
             valid = valid & (stops[:, :1] < 0.5)
         dt = duration[:, k] if k else ((1 - phi) * duration[:, k]).clamp_min(0.02)
-        for pt, frac, radius, mask in (
-            (end, 1.0, G1_FOOT_COLLISION_RADIUS, valid),
-            (
-                0.5 * (end + stance[:, :2]),
-                1.0,
-                G1_UPPER_BODY_RADIUS,
-                valid & (h > G1_LOW_OBS_HEIGHT_MAX),
-            ),
-            (torch.lerp(swing[:, :2], end, 0.50), 0.50, 0.08, valid),
-            (torch.lerp(swing[:, :2], end, 0.75), 0.75, 0.08, valid),
-        ):
-            centers = xy + vel * (elapsed + frac * dt)[:, None, None]
-            gap = (pt[:, None] - centers).norm(dim=-1) - r - radius
-            result = torch.minimum(result, gap.masked_fill(~mask, 10.0).amin(-1))
-        swing = stance = end
+        on_xy = xy + vel * elapsed[:, None, None]
+
+        centers_end = on_xy + vel * dt[:, None, None]
+        gap_foot = (
+            (end[:, None] - centers_end).norm(dim=-1)
+            - r
+            - G1_FOOT_COLLISION_RADIUS
+            - _PLAN_MARGIN
+        )
+        result = torch.minimum(result, gap_foot.masked_fill(~valid, 10.0).amin(-1))
+
+        b0 = 0.5 * (stance_xy + swing_xy)
+        b1 = 0.5 * (end + stance_xy)
+        gap_trunk = (
+            _cpa_gap_torch(b0, b1, on_xy, vel, dt, 0.15 * dt)
+            - r
+            - G1_UPPER_BODY_RADIUS
+            - _PLAN_MARGIN
+        )
+        result = torch.minimum(
+            result, gap_trunk.masked_fill(~(valid & (h > G1_LOW_OBS_HEIGHT_MAX)), 10.0).amin(-1)
+        )
+
+        gap_sw = _cpa_gap_torch(swing_xy, end, on_xy, vel, dt, 0.25 * dt) - r - 0.08 - _PLAN_MARGIN
+        result = torch.minimum(result, gap_sw.masked_fill(~valid, 10.0).amin(-1))
+
+        swing_xy, stance_xy = stance_xy, end
         elapsed = elapsed + dt + _PLAN_DS_S
     return result
 
@@ -1367,7 +1417,9 @@ def collect_physics_gpu(
     components = {k: torch.zeros((batch,), device=device, dtype=torch.float32) for k in comp_keys}
 
     # ---- 3. Preallocated compact (T_max, B) GPU rollout buffers ----
-    buf_local_grid = torch.zeros((t_cap, batch, 4, 64, 64), device=device, dtype=torch.float32)
+    buf_local_grid = torch.zeros(
+        (t_cap, batch, EGO_GRID_CHANNELS, 64, 64), device=device, dtype=torch.float32
+    )
     buf_obs_state = torch.zeros((t_cap, batch, obs_dim), device=device, dtype=torch.float32)
     buf_local_ref_path = torch.zeros(
         (t_cap, batch, EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM),

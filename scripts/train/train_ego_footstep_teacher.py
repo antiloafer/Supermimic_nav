@@ -126,10 +126,15 @@ def save_teacher(model: EgoFootstepSamplerNet, path: Path, *, stage: str, **extr
     temporary.replace(path)
 
 
-def load_teacher(path: Path, device: str) -> tuple[EgoFootstepSamplerNet, dict[str, Any]]:
+def load_teacher(
+    path: Path, device: str, *, warmstart: bool = False
+) -> tuple[EgoFootstepSamplerNet, dict[str, Any]]:
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     model = EgoFootstepSamplerNet(int(checkpoint["obs_dim"])).to(device)
-    model.load_state_dict(checkpoint["teacher"])
+    if warmstart:
+        model.load_state_dict_warmstart(checkpoint["teacher"])
+    else:
+        model.load_state_dict(checkpoint["teacher"])
     return model, checkpoint
 
 
@@ -825,7 +830,9 @@ def run_rl(args: argparse.Namespace) -> None:
         else:
             if bc_checkpoint_path is None:
                 raise ValueError("Stage 2 RL requires --checkpoint (Stage 1 BC) or --resume")
-            model, checkpoint = load_teacher(bc_checkpoint_path, device)
+            model, checkpoint = load_teacher(
+                bc_checkpoint_path, device, warmstart=bool(getattr(args, "warmstart", False))
+            )
             if checkpoint.get("stage") != "bc":
                 raise ValueError(
                     f"Stage 2 expects a Stage 1 BC checkpoint, got stage={checkpoint.get('stage')!r}"
@@ -1493,6 +1500,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     rl = commands.add_parser("rl", parents=[common])
     rl.add_argument("--checkpoint", type=Path, default=None)
+    rl.add_argument("--warmstart", action="store_true")
     rl.add_argument("--resume", type=Path, default=None)
     rl.add_argument("--policy", type=Path, default=V3_CHECKPOINT)
     rl.add_argument("--landability", type=Path, default=LANDABILITY)
@@ -1537,6 +1545,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--sync-debug", action=argparse.BooleanOptionalAction, default=False)
 
     export = commands.add_parser("export", parents=[common])
+    export.add_argument("--warmstart", action="store_true")
     source = export.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path)
     source.add_argument("--behavior-fixture", action="store_true")
@@ -1665,7 +1674,9 @@ def main(argv: list[str] | None = None) -> None:
         model = (
             _behavior_fixture()
             if args.behavior_fixture
-            else load_teacher(args.checkpoint, args.device)[0]
+            else load_teacher(
+                args.checkpoint, args.device, warmstart=bool(getattr(args, "warmstart", False))
+            )[0]
         )
         report = export_ego_teacher(model, args.out)
         write_report(args.out / "export.json", report)

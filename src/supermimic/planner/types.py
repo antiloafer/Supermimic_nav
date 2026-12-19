@@ -636,14 +636,30 @@ class FootstepTarget:
     t_end: float = 0.42
 
     def __post_init__(self) -> None:
-        self.foot = parse_foot(self.foot)
-        self.pos = _as_3d_pos(self.pos).reshape(3).astype(np.float64)
-        self.yaw = float(wrap_to_pi_np(self.yaw))
-        self.step_duration = float(self.step_duration)
-        self.ds_duration = float(self.ds_duration)
-        self.is_stop = bool(self.is_stop)
-        self.t_start = float(self.t_start)
-        self.t_end = float(self.t_end)
+        f = self.foot
+        if type(f) is not int or f not in (0, 1):
+            self.foot = parse_foot(f)
+        p = self.pos
+        if isinstance(p, np.ndarray) and p.dtype == np.float64 and p.shape == (3,):
+            self.pos = p.copy()
+        else:
+            self.pos = _as_3d_pos(p).reshape(3).astype(np.float64)
+        y = self.yaw
+        if type(y) is float:
+            if y > math.pi or y < -math.pi:
+                self.yaw = math.atan2(math.sin(y), math.cos(y))
+        else:
+            self.yaw = float(wrap_to_pi_np(y))
+        if type(self.step_duration) is not float:
+            self.step_duration = float(self.step_duration)
+        if type(self.ds_duration) is not float:
+            self.ds_duration = float(self.ds_duration)
+        if type(self.is_stop) is not bool:
+            self.is_stop = bool(self.is_stop)
+        if type(self.t_start) is not float:
+            self.t_start = float(self.t_start)
+        if type(self.t_end) is not float:
+            self.t_end = float(self.t_end)
 
     @property
     def xy(self) -> np.ndarray:
@@ -656,7 +672,7 @@ class FootstepTarget:
     def copy(self) -> FootstepTarget:
         return FootstepTarget(
             foot=self.foot,
-            pos=self.pos.copy(),
+            pos=self.pos,
             yaw=self.yaw,
             step_duration=self.step_duration,
             ds_duration=self.ds_duration,

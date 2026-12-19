@@ -4,12 +4,15 @@ Strictly zero ``torch``, ``mjlab``, ``mujoco``, or ``scipy`` dependencies for on
 PC2 (Orin NX) execution (``docs/EGO_VISION_FOOTSTEP_PLANNER_V2_DESIGN.md`` §3.1, §3.3, §3.4, §4.3.2).
 
 Key contracts:
-  * ``local_grid`` shape ``(4, 64, 64)`` float32 at ``resolution = 0.07 m/cell`` covering
+  * ``local_grid`` shape ``(6, 64, 64)`` float32 at ``resolution = 0.07 m/cell`` covering
     ``x in [-1.00, +3.48] m`` (``+X`` forward) and ``y in [-2.24, +2.24] m`` (``+Y`` left)
     pinned to touchdown stance frame ``F_stance_td`` intra-step and warped **once** per
     footstep upon ``StanceEstimate.stance_switched``.
-  * Channels: ``[occ_low, occ_body, esdf_norm, vis_conf]`` with internal non-negative
-    evidence ``L_low, L_body in [0.0, 4.0]`` and ``occ = tanh(L / 2)`` (``occ > 0.50 <=> L > ln(3)``).
+  * Channels: ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]`` with internal
+    non-negative evidence ``L_low, L_body in [0.0, 4.0]``, ``occ = tanh(L / 2)``
+    (``occ > 0.50 <=> L > ln(3)``), and normalized moving-obstacle velocities
+    ``vx_norm, vy_norm = clip(v_td / EGO_VEL_NORM_MPS, -1, 1)`` (strictly ``0.0`` in
+    static obstacles and free space).
   * Lightweight near-field ground-plane tilt compensation + distance-adaptive clearance
     ``z_ground_clear(r) = 0.045 + 0.015 * r``, ``0.22 m`` low/body height split, height-band-gated
     3D ray-clearing, and ``vis_conf < 0.15`` stale-cell eviction.
@@ -26,7 +29,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 import numpy as np
@@ -40,7 +43,8 @@ from supermimic.planner.types import (
 # Locked BEV Grid Constants (§3.3)
 # ---------------------------------------------------------------------------
 
-EGO_GRID_CHANNELS: int = 4
+EGO_GRID_CHANNELS: int = 6
+EGO_VEL_NORM_MPS: float = 1.20
 EGO_GRID_NX: int = 64
 EGO_GRID_NY: int = 64
 EGO_GRID_RES_M: float = 0.07
@@ -282,10 +286,17 @@ def _finish_esdf_i16(d2_ext: np.ndarray, occ: np.ndarray, res_use: float) -> np.
     ids = np.flatnonzero(occ)
     if ids.size <= 256:
         neighbors, d2 = _neighbor_table(*occ.shape)
-        nearest = occ.ravel()[neighbors[ids]].argmin(axis=1)
-        # Index zero is the occupied cell itself. It wins only if no neighbor is free.
-        if nearest.all():
-            esdf.ravel()[ids] = -_get_res_sqrt_lut(res_use)[d2[nearest]]
+        occ_r = occ.ravel()
+        esdf_r = esdf.ravel()
+        esdf_r[ids] = -np.float32(res_use)
+        deep_mask = occ_r[neighbors[ids, 1:5]].all(axis=1)
+        if bool(deep_mask.any()):
+            deep_ids = ids[deep_mask]
+            nearest = occ_r[neighbors[deep_ids]].argmin(axis=1)
+            if nearest.all():
+                esdf_r[deep_ids] = -_get_res_sqrt_lut(res_use)[d2[nearest]]
+                return esdf
+        else:
             return esdf
     interior = edt_2d_np(occ, sampling=res_use)
     esdf[occ] = -interior[occ]
@@ -386,8 +397,8 @@ class LocalEgoGridCfg:
 
     # Bounded-radius BEV clustering & height assignment (§4.3.2)
     occ_binary_thresh: float = 0.50
-    r_compact_max_m: float = 0.32
-    aspect_wall_min: float = 1.80
+    r_compact_max_m: float = 0.42
+    aspect_wall_min: float = 2.50
     r_split_max_m: float = 0.20
     r_cluster_min_m: float = 0.08
     low_obs_cluster_height: float = 0.18   # strictly < G1_LOW_OBS_HEIGHT_MAX = 0.20 m
@@ -401,9 +412,12 @@ class LocalEgoGridCfg:
     vel_min_dynamic_mps: float = 0.08
     vel_max_dynamic_mps: float = 1.20
     vel_min_match_streak: int = 2
+    vel_min_net_disp_m: float = 0.08
+    vel_min_net_speed_mps: float = 0.16
     sigma_v_static: float = 0.02
     sigma_v_dynamic: float = 0.06
     track_stale_timeout_s: float = 0.35
+    scan_active_timeout_s: float = 0.25
 
     def __post_init__(self) -> None:
         assert self.low_obs_cluster_height < G1_LOW_OBS_HEIGHT_MAX
@@ -427,6 +441,10 @@ class _CentroidTrack:
     height: float
     last_t: float
     match_streak: int = 0
+    move_streak: int = 0
+    confirmed_moving: bool = False
+    history_cells: list[np.ndarray] = field(default_factory=list)
+    pos_hist: list[tuple[float, float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -483,10 +501,21 @@ class LocalEgoGridBuilder:
         self._buf_free_low: np.ndarray = np.zeros((nx, ny), dtype=bool)
         self._buf_free_body: np.ndarray = np.zeros((nx, ny), dtype=bool)
         self._buf_obs_vis: np.ndarray = np.zeros((nx, ny), dtype=bool)
+        self._buf_roll_mov: np.ndarray = np.empty((nx, ny), dtype=bool)
+        self._buf_az_r2: np.ndarray = np.empty((nx, ny), dtype=np.float32)
+        self._buf_az_ang: np.ndarray = np.empty((nx, ny), dtype=np.float32)
+        self._buf_az_bins: np.ndarray = np.empty((nx, ny), dtype=np.int32)
+        self._buf_az_tmp: np.ndarray = np.empty((nx, ny), dtype=np.float32)
+        self._buf_az_b1: np.ndarray = np.empty((nx, ny), dtype=bool)
+        self._buf_az_b2: np.ndarray = np.empty((nx, ny), dtype=bool)
 
-        self._l_low: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
-        self._l_body: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
-        self._vis_conf: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
+        self._grid_layers: np.ndarray = np.zeros((5, nx, ny), dtype=np.float32)
+        self._buf_grid_layers: np.ndarray = np.empty((5, nx, ny), dtype=np.float32)
+        self._l_low: np.ndarray = self._grid_layers[0]
+        self._l_body: np.ndarray = self._grid_layers[1]
+        self._vis_conf: np.ndarray = self._grid_layers[2]
+        self._vel_x: np.ndarray = self._grid_layers[3]
+        self._vel_y: np.ndarray = self._grid_layers[4]
         self._occ_low: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
         self._occ_body: np.ndarray = np.zeros((nx, ny), dtype=np.float32)
         self._esdf_low_union_m: np.ndarray = np.ones((nx, ny), dtype=np.float32)
@@ -497,12 +526,22 @@ class LocalEgoGridBuilder:
         self._occ_dirty: bool = False
         self._esdf_dirty: bool = False
         self._esdf_body_dirty: bool = False
+        self._vel_dirty: bool = False
         self._grid_epoch: int = 0
         self._moving_epoch: int = 0
         self._static_esdf_cache: tuple[int, int, float, np.ndarray, np.ndarray] | None = None
 
         # 10 Hz velocity tracker state (in F_stance_td)
         self._moving_cells = np.zeros_like(self._vis_conf, dtype=bool)
+        self._scan_layers: np.ndarray = np.zeros((4, nx, ny), dtype=bool)
+        self._buf_scan_layers: np.ndarray = np.empty((4, nx, ny), dtype=bool)
+        self._scan_mid360_low: np.ndarray = self._scan_layers[0]
+        self._scan_mid360_body: np.ndarray = self._scan_layers[1]
+        self._scan_d435_low: np.ndarray = self._scan_layers[2]
+        self._scan_d435_body: np.ndarray = self._scan_layers[3]
+        self._scan_mid360_age_s: float = math.inf
+        self._scan_d435_age_s: float = math.inf
+        self._newly_confirmed_history_cells: list[np.ndarray] = []
         self._tracks: list[_CentroidTrack] = []
         self._next_track_id: int = 1
         self._last_track_time: float | None = None
@@ -513,9 +552,7 @@ class LocalEgoGridBuilder:
 
     def reset(self) -> None:
         """Clear all occupancy evidence, visibility confidence, ESDFs, and velocity tracks."""
-        self._l_low.fill(0.0)
-        self._l_body.fill(0.0)
-        self._vis_conf.fill(0.0)
+        self._grid_layers.fill(0.0)
         self._occ_low.fill(0.0)
         self._occ_body.fill(0.0)
         self._esdf_low_union_m.fill(1.0)
@@ -525,10 +562,15 @@ class LocalEgoGridBuilder:
         self._occ_dirty = False
         self._esdf_dirty = False
         self._esdf_body_dirty = False
+        self._vel_dirty = False
         self._grid_epoch += 1
         self._moving_epoch += 1
         self._static_esdf_cache = None
         self._moving_cells.fill(False)
+        self._scan_layers.fill(False)
+        self._scan_mid360_age_s = math.inf
+        self._scan_d435_age_s = math.inf
+        self._newly_confirmed_history_cells.clear()
         self._tracks.clear()
         self._next_track_id = 1
         self._last_track_time = None
@@ -661,7 +703,41 @@ class LocalEgoGridBuilder:
         np.maximum(self._esdf_low_union_m, np.float32(-0.5), out=self._local_grid[2])
         np.minimum(self._local_grid[2], _F32_ONE, out=self._local_grid[2])
         self._local_grid[3] = self._vis_conf
+        self._sync_vel_channels(occ_union_v)
         self._esdf_dirty = False
+
+    def _sync_vel_channels(self, occ_union_v: np.ndarray | None = None) -> None:
+        """Synchronize channels 4..5 (``vx_norm, vy_norm``) onto occupied observed cells."""
+        if not (bool(self._moving_cells.any()) or bool(self._vel_x.any()) or bool(self._vel_y.any())):
+            self._local_grid[4].fill(_F32_ZERO)
+            self._local_grid[5].fill(_F32_ZERO)
+            self._vel_dirty = False
+            return
+        if occ_union_v is None:
+            thr = np.float32(self.cfg.occ_binary_thresh)
+            vis_ok = self._vis_conf > _F32_ZERO
+            occ_union_v = ((self._occ_low > thr) | (self._occ_body > thr)) & vis_ok
+        np.multiply(self._vel_x, occ_union_v, out=self._local_grid[4])
+        np.multiply(self._vel_y, occ_union_v, out=self._local_grid[5])
+        t_key = self._moving_prediction_key()
+        if t_key != -1.0 and self._cached_dyn_tubes:
+            half_cell = 0.5 * float(self.cfg.resolution)
+            max_dt = float(self.cfg.vel_track_period_s)
+            inv_norm = 1.0 / EGO_VEL_NORM_MPS
+            for tb in self._cached_dyn_tubes:
+                dt_p = min(max(0.0, t_key - float(tb.t0)), max_dt)
+                px_p = np.float32(float(tb.pos_xy[0]) + float(tb.vel_xy[0]) * dt_p)
+                py_p = np.float32(float(tb.pos_xy[1]) + float(tb.vel_xy[1]) * dt_p)
+                r_pad = np.float32(float(tb.radius) + half_cell)
+                dx_m = self._cell_x_1d - px_p
+                dy_m = self._cell_y_1d - py_p
+                in_tb = (((dx_m * dx_m)[:, None] + (dy_m * dy_m)[None, :]) <= (r_pad * r_pad)) & occ_union_v
+                if bool(in_tb.any()):
+                    vx_n = np.float32(max(-1.0, min(1.0, float(tb.vel_xy[0]) * inv_norm)))
+                    vy_n = np.float32(max(-1.0, min(1.0, float(tb.vel_xy[1]) * inv_norm)))
+                    self._local_grid[4][in_tb] = vx_n
+                    self._local_grid[5][in_tb] = vy_n
+        self._vel_dirty = False
 
     def _sync_body_esdf(self) -> None:
         """Ensure both ``_esdf_low_union_m`` and ``_esdf_body_m`` are up to date."""
@@ -722,8 +798,10 @@ class LocalEgoGridBuilder:
 
     @property
     def local_grid(self) -> np.ndarray:
-        """Return ``(4, 64, 64) float32`` ``[occ_low, occ_body, esdf_norm, vis_conf]``."""
+        """Return ``(6, 64, 64) float32`` ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]``."""
         self._sync_grid_esdf()
+        if self._vel_dirty:
+            self._sync_vel_channels()
         return self._local_grid
 
     def replace_evidence(self, low: np.ndarray, body: np.ndarray, confidence: np.ndarray) -> None:
@@ -734,11 +812,26 @@ class LocalEgoGridBuilder:
         self._occ_dirty = True
         self._esdf_dirty = True
         self._esdf_body_dirty = True
+        self._vel_dirty = True
         self._grid_epoch += 1
         self._static_esdf_cache = None
 
+    def record_scan_foreground(
+        self, sensor: str, low_mask: np.ndarray, body_mask: np.ndarray
+    ) -> None:
+        """Record instantaneous single-frame foreground masks from an external scan backend."""
+        stype = sensor.strip().lower()
+        if stype in ("mid360", "lidar"):
+            self._scan_mid360_low[:] = low_mask
+            self._scan_mid360_body[:] = body_mask
+            self._scan_mid360_age_s = 0.0
+        else:
+            self._scan_d435_low[:] = low_mask
+            self._scan_d435_body[:] = body_mask
+            self._scan_d435_age_s = 0.0
+
     def get_local_grid(self) -> np.ndarray:
-        """Return ``(4, 64, 64) float32`` ``[occ_low, occ_body, esdf_norm, vis_conf]``."""
+        """Return ``(6, 64, 64) float32`` ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]``."""
         return self.local_grid
 
     def get_dual_esdf_m(self) -> tuple[np.ndarray, np.ndarray]:
@@ -772,16 +865,27 @@ class LocalEgoGridBuilder:
             self._l_low[stale] = 0.0
             self._l_body[stale] = 0.0
             self._vis_conf[stale] = 0.0
+            self._vel_x[stale] = 0.0
+            self._vel_y[stale] = 0.0
         zero_vis = self._vis_conf <= 0.0
-        if bool(np.any((self._l_low > 0.0) & zero_vis)) or bool(np.any((self._l_body > 0.0) & zero_vis)):
+        if bool(
+            np.any(
+                ((self._l_low > 0.0) | (self._l_body > 0.0) | (self._vel_x != 0.0) | (self._vel_y != 0.0))
+                & zero_vis
+            )
+        ):
             self._l_low[zero_vis] = 0.0
             self._l_body[zero_vis] = 0.0
+            self._vel_x[zero_vis] = 0.0
+            self._vel_y[zero_vis] = 0.0
 
     def decay(self, dt: float) -> None:
         """Exponentially decay visibility confidence (``tau_mem = 1.5 s``) and evict ``vis_conf < 0.15``."""
         dt_f = float(dt)
         if dt_f <= 0.0:
             return
+        self._scan_mid360_age_s += dt_f
+        self._scan_d435_age_s += dt_f
         factor = np.float32(math.exp(-dt_f / max(float(self.cfg.tau_mem), 1e-3)))
         self._vis_conf *= factor
         stale = (self._vis_conf > _F32_ZERO) & (self._vis_conf < np.float32(self.cfg.stale_vis_thresh))
@@ -789,9 +893,12 @@ class LocalEgoGridBuilder:
             self._l_low[stale] = _F32_ZERO
             self._l_body[stale] = _F32_ZERO
             self._vis_conf[stale] = _F32_ZERO
+            self._vel_x[stale] = _F32_ZERO
+            self._vel_y[stale] = _F32_ZERO
         self._occ_dirty = True
         self._esdf_dirty = True
         self._esdf_body_dirty = True
+        self._vel_dirty = True
         self._grid_epoch += 1
         self._static_esdf_cache = None
 
@@ -828,41 +935,89 @@ class LocalEgoGridBuilder:
 
         nx, ny = int(self.cfg.nx), int(self.cfg.ny)
         valid = (ix_old >= 0) & (ix_old < nx) & (iy_old >= 0) & (iy_old < ny)
+        src_safe = np.where(valid, ix_old * ny + iy_old, 0)
 
-        new_l_low = np.zeros_like(self._l_low)
-        new_l_body = np.zeros_like(self._l_body)
-        new_vis = np.zeros_like(self._vis_conf)
-        new_moving = np.zeros_like(self._moving_cells)
+        np.take(self._grid_layers.reshape(5, -1), src_safe, axis=1, out=self._buf_grid_layers)
+        self._buf_grid_layers *= valid
+        self._grid_layers, self._buf_grid_layers = self._buf_grid_layers, self._grid_layers
+        self._l_low = self._grid_layers[0]
+        self._l_body = self._grid_layers[1]
+        self._vis_conf = self._grid_layers[2]
+        self._vel_x = self._grid_layers[3]
+        self._vel_y = self._grid_layers[4]
 
-        vx_idx = ix_old[valid]
-        vy_idx = iy_old[valid]
-        new_l_low[valid] = self._l_low[vx_idx, vy_idx]
-        new_l_body[valid] = self._l_body[vx_idx, vy_idx]
-        new_vis[valid] = self._vis_conf[vx_idx, vy_idx]
-        if bool(np.any(self._moving_cells)):
-            new_moving[valid] = self._moving_cells[vx_idx, vy_idx]
-
-        self._l_low = new_l_low
-        self._l_body = new_l_body
-        self._vis_conf = new_vis
         self._evict_stale_cells()
-        new_moving &= self._vis_conf > np.float32(0.0)
-        self._moving_cells = new_moving
+        has_vel = (self._vel_x != _F32_ZERO) | (self._vel_y != _F32_ZERO)
+        if bool(has_vel.any()):
+            vx_v = self._vel_x[has_vel]
+            vy_v = self._vel_y[has_vel]
+            c_f, s_f = np.float32(c), np.float32(s)
+            self._vel_x[has_vel] = c_f * vx_v + s_f * vy_v
+            self._vel_y[has_vel] = -s_f * vx_v + c_f * vy_v
+        if bool(self._moving_cells.any()):
+            np.take(self._moving_cells, src_safe, out=self._buf_roll_mov)
+            self._buf_roll_mov &= valid
+            self._buf_roll_mov &= self._vis_conf > np.float32(0.0)
+            self._moving_cells, self._buf_roll_mov = self._buf_roll_mov, self._moving_cells
+
+        timeout = float(self.cfg.scan_active_timeout_s)
+        if (self._scan_mid360_age_s <= timeout or self._scan_d435_age_s <= timeout) and bool(self._scan_layers.any()):
+            np.take(self._scan_layers.reshape(4, -1), src_safe, axis=1, out=self._buf_scan_layers)
+            self._buf_scan_layers &= valid
+            self._scan_layers, self._buf_scan_layers = self._buf_scan_layers, self._scan_layers
+            self._scan_mid360_low = self._scan_layers[0]
+            self._scan_mid360_body = self._scan_layers[1]
+            self._scan_d435_low = self._scan_layers[2]
+            self._scan_d435_body = self._scan_layers[3]
+        self._newly_confirmed_history_cells.clear()
         self._occ_dirty = True
         self._esdf_dirty = True
         self._esdf_body_dirty = True
+        self._vel_dirty = True
         self._grid_epoch += 1
         self._moving_epoch += 1
         self._static_esdf_cache = None
 
         # Transform active 10 Hz velocity-tracker tracks into NEW F_stance_td:
         # p_new = R_z(-dpsi) @ (p_old - dxy), v_new = R_z(-dpsi) @ v_old
+        all_hc: list[np.ndarray] = []
+        owners: list[tuple[_CentroidTrack, int]] = []
         for tr in self._tracks:
-            px_r = float(tr.pos_xy[0]) - dx
-            py_r = float(tr.pos_xy[1]) - dy
-            tr.pos_xy = np.array([c * px_r + s * py_r, -s * px_r + c * py_r], dtype=np.float64)
-            vx_o, vy_o = float(tr.vel_xy[0]), float(tr.vel_xy[1])
-            tr.vel_xy = np.array([c * vx_o + s * vy_o, -s * vx_o + c * vy_o], dtype=np.float64)
+            px_r, py_r = tr.pos_xy.tolist()
+            px_r -= dx
+            py_r -= dy
+            tr.pos_xy[0] = c * px_r + s * py_r
+            tr.pos_xy[1] = -s * px_r + c * py_r
+            vx_o, vy_o = tr.vel_xy.tolist()
+            tr.vel_xy[0] = c * vx_o + s * vy_o
+            tr.vel_xy[1] = -s * vx_o + c * vy_o
+            if tr.pos_hist:
+                tr.pos_hist = [
+                    (ti, c * (pxi - dx) + s * (pyi - dy), -s * (pxi - dx) + c * (pyi - dy))
+                    for ti, pxi, pyi in tr.pos_hist
+                ]
+            if tr.history_cells:
+                for arr in tr.history_cells:
+                    if arr.size:
+                        all_hc.append(arr)
+                        owners.append((tr, int(arr.shape[0])))
+                tr.history_cells.clear()
+        if all_hc:
+            cat = all_hc[0] if len(all_hc) == 1 else np.concatenate(all_hc, axis=0)
+            hx = self._cell_x_1d[cat[:, 0]] - np.float32(dx)
+            hy = self._cell_y_1d[cat[:, 1]] - np.float32(dy)
+            c_f, s_f = np.float32(c), np.float32(s)
+            xmin_f, ymin_f = np.float32(self.cfg.x_min), np.float32(self.cfg.y_min)
+            nix = np.floor((c_f * hx + s_f * hy - xmin_f) * inv_res).astype(np.int32)
+            niy = np.floor((-s_f * hx + c_f * hy - ymin_f) * inv_res).astype(np.int32)
+            ok = (nix >= 0) & (nix < nx) & (niy >= 0) & (niy < ny)
+            warped = np.column_stack((nix, niy))
+            off = 0
+            for tr, cnt in owners:
+                sl = ok[off : off + cnt]
+                if bool(sl.any()):
+                    tr.history_cells.append(warped[off : off + cnt][sl])
+                off += cnt
 
         # Transform cached 10 Hz dynamic obstacle tubes into NEW F_stance_td as well
         if self._cached_dyn_tubes:
@@ -1162,22 +1317,38 @@ class LocalEgoGridBuilder:
         # Cell-centric 2.5D polar lookup using squared range (no per-cell sqrt, zero blind stripes!).
         cdx_1d = self._cell_x_1d - ox
         cdy_1d = self._cell_y_1d - oy
-        cr_sq = (cdx_1d * cdx_1d)[:, None] + (cdy_1d * cdy_1d)[None, :]
-        caz = np.arctan2(cdy_1d[None, :], cdx_1d[:, None])
+        cr_sq = self._buf_az_r2
+        caz = self._buf_az_ang
+        cbins = self._buf_az_bins
+        buf_tmp = self._buf_az_tmp
+        buf_b1 = self._buf_az_b1
+        buf_b2 = self._buf_az_b2
+        np.add((cdx_1d * cdx_1d)[:, None], (cdy_1d * cdy_1d)[None, :], out=cr_sq)
+        np.arctan2(cdy_1d[None, :], cdx_1d[:, None], out=caz)
         caz += _F32_PI
         caz *= inv_sector
-        cbins = caz.astype(np.int32)
+        np.copyto(cbins, caz, casting="unsafe")
         np.minimum(cbins, max_bin, out=cbins)
 
         if has_any_low:
-            free_low_mask |= (cr_sq >= (low_lo * low_lo)[cbins]) & (cr_sq < (low_hi * low_hi)[cbins])
+            np.take(low_lo * low_lo, cbins, out=buf_tmp)
+            np.greater_equal(cr_sq, buf_tmp, out=buf_b1)
+            np.take(low_hi * low_hi, cbins, out=buf_tmp)
+            np.less(cr_sq, buf_tmp, out=buf_b2)
+            buf_b1 &= buf_b2
+            free_low_mask |= buf_b1
         if has_any_body:
             if fast_body_lo:
-                np.less(cr_sq, (body_hi * body_hi)[cbins], out=free_body_mask)
-                free_body_mask &= cr_sq >= _F32_D_MIN_STEP_SQ
+                np.take(body_hi * body_hi, cbins, out=buf_tmp)
+                np.less(cr_sq, buf_tmp, out=free_body_mask)
+                np.greater_equal(cr_sq, _F32_D_MIN_STEP_SQ, out=buf_b1)
+                free_body_mask &= buf_b1
             else:
-                np.less(cr_sq, (body_hi * body_hi)[cbins], out=free_body_mask)
-                free_body_mask &= cr_sq >= (body_lo * body_lo)[cbins]
+                np.take(body_hi * body_hi, cbins, out=buf_tmp)
+                np.less(cr_sq, buf_tmp, out=free_body_mask)
+                np.take(body_lo * body_lo, cbins, out=buf_tmp)
+                np.greater_equal(cr_sq, buf_tmp, out=buf_b1)
+                free_body_mask &= buf_b1
 
     def ingest_sensor_scan(
         self,
@@ -1230,7 +1401,8 @@ class LocalEgoGridBuilder:
         is_mid360 = stype in ("mid360", "lidar")
 
         n_in = pts.shape[0]
-        if valid_mask is None and bool(np.isfinite(pts).all()):
+        all_finite = bool(np.isfinite(pts).all())
+        if all_finite and valid_mask is None:
             n_valid = n_in
             pts_v = pts
             hits = (
@@ -1239,9 +1411,12 @@ class LocalEgoGridBuilder:
                 else np.asarray(hit_mask, dtype=bool).reshape(n_in)
             )
         else:
-            finite_ok = np.all(np.isfinite(pts), axis=1)
-            if valid_mask is not None:
-                finite_ok &= np.asarray(valid_mask, dtype=bool).reshape(n_in)
+            if all_finite:
+                finite_ok = np.asarray(valid_mask, dtype=bool).reshape(n_in)
+            else:
+                finite_ok = np.all(np.isfinite(pts), axis=1)
+                if valid_mask is not None:
+                    finite_ok = finite_ok & np.asarray(valid_mask, dtype=bool).reshape(n_in)
             n_valid = int(np.count_nonzero(finite_ok))
             if n_valid == 0:
                 return
@@ -1515,6 +1690,22 @@ class LocalEgoGridBuilder:
         if obs_vis_mask.any():
             self._vis_conf[obs_vis_mask] = _F32_ONE
 
+        # Atomic per-sensor instantaneous single-frame foreground overwrite (no cross-frame accumulation)
+        if is_mid360:
+            scan_low_buf = self._scan_mid360_low
+            scan_body_buf = self._scan_mid360_body
+            self._scan_mid360_age_s = 0.0
+        else:
+            scan_low_buf = self._scan_d435_low
+            scan_body_buf = self._scan_d435_body
+            self._scan_d435_age_s = 0.0
+        scan_low_buf.fill(False)
+        if low_u is not None:
+            scan_low_buf.reshape(-1)[low_u] = True
+        scan_body_buf.fill(False)
+        if body_u is not None:
+            scan_body_buf.reshape(-1)[body_u] = True
+
         self._occ_dirty = True
         self._esdf_dirty = True
         self._esdf_body_dirty = True
@@ -1749,6 +1940,7 @@ class LocalEgoGridBuilder:
     ) -> dict[int, tuple[np.ndarray, float, int]]:
         """Run fixed 10 Hz 1-to-1 centroid velocity tracker on non-split compact clusters (§4.3.2(3))."""
         cfg = self.cfg
+        self._newly_confirmed_history_cells.clear()
         # Prune expired tracks
         if self._tracks:
             self._tracks = [
@@ -1795,7 +1987,7 @@ class LocalEgoGridBuilder:
                     used_tr.add(t_idx)
                     tr = self._tracks[t_idx]
                     spd = float(math.hypot(float(tr.vel_xy[0]), float(tr.vel_xy[1])))
-                    if tr.match_streak >= cfg.vel_min_match_streak and spd > cfg.vel_min_dynamic_mps:
+                    if tr.confirmed_moving and spd > cfg.vel_min_dynamic_mps:
                         v_out = tr.vel_xy.copy()
                         if spd > cfg.vel_max_dynamic_mps:
                             v_out *= cfg.vel_max_dynamic_mps / spd
@@ -1823,6 +2015,11 @@ class LocalEgoGridBuilder:
                         height=seg.height,
                         last_t=float(t_now),
                         match_streak=0,
+                        confirmed_moving=False,
+                        history_cells=(
+                            [seg.cells.copy()] if (seg.cells is not None and seg.cells.size > 0) else []
+                        ),
+                        pos_hist=[(float(t_now), float(seg.pos_xy[0]), float(seg.pos_xy[1]))],
                     )
                 )
                 seg_to_vel[s_idx] = (np.zeros(2, dtype=np.float64), cfg.sigma_v_static, tid)
@@ -1869,6 +2066,16 @@ class LocalEgoGridBuilder:
             tr = self._tracks[t_idx]
             dt_tr = max(1e-3, float(t_now - tr.last_t))
             v_meas = (seg.pos_xy - tr.pos_xy) / dt_tr
+            v_meas_spd = math.hypot(float(v_meas[0]), float(v_meas[1]))
+            if v_meas_spd >= 0.10:
+                if tr.move_streak == 0 or (
+                    float(tr.vel_xy[0]) * float(v_meas[0]) + float(tr.vel_xy[1]) * float(v_meas[1]) > 0.0
+                ):
+                    tr.move_streak += 1
+                else:
+                    tr.move_streak = 1
+            else:
+                tr.move_streak = 0
             if tr.match_streak == 0:
                 tr.vel_xy = v_meas.copy()
             else:
@@ -1878,13 +2085,49 @@ class LocalEgoGridBuilder:
             tr.height = seg.height
             tr.last_t = float(t_now)
             tr.match_streak += 1
+            tr.pos_hist.append((float(t_now), float(seg.pos_xy[0]), float(seg.pos_xy[1])))
+            if len(tr.pos_hist) > 6:
+                del tr.pos_hist[:-6]
 
             spd = float(math.hypot(float(tr.vel_xy[0]), float(tr.vel_xy[1])))
+            is_moving = False
             if tr.match_streak >= cfg.vel_min_match_streak and spd > cfg.vel_min_dynamic_mps:
+                t0_h, p0_x, p0_y = tr.pos_hist[0]
+                dt_w = float(t_now) - t0_h
+                dx_n = float(seg.pos_xy[0]) - p0_x
+                dy_n = float(seg.pos_xy[1]) - p0_y
+                d_net = math.hypot(dx_n, dy_n)
+                v_net = d_net / max(dt_w, 1e-3)
+                align = (float(tr.vel_xy[0]) * dx_n + float(tr.vel_xy[1]) * dy_n) / max(1e-9, spd * d_net)
+                if tr.confirmed_moving:
+                    if d_net >= 0.055 and v_net >= 0.12 and align > 0.35:
+                        is_moving = True
+                elif (
+                    tr.move_streak >= 2
+                    and d_net >= cfg.vel_min_net_disp_m
+                    and v_net >= cfg.vel_min_net_speed_mps
+                    and align > 0.6
+                ):
+                    is_moving = True
+
+            if is_moving:
                 if spd > cfg.vel_max_dynamic_mps:
                     tr.vel_xy *= cfg.vel_max_dynamic_mps / spd
+                if not tr.confirmed_moving:
+                    tr.confirmed_moving = True
+                    if tr.history_cells:
+                        self._newly_confirmed_history_cells.extend(tr.history_cells)
+                        tr.history_cells.clear()
                 seg_to_vel[s_idx] = (tr.vel_xy.copy(), cfg.sigma_v_dynamic, tr.track_id)
             else:
+                tr.confirmed_moving = False
+                if tr.move_streak >= 1 and tr.match_streak <= 5:
+                    if seg.cells is not None and seg.cells.size > 0:
+                        tr.history_cells.append(seg.cells.copy())
+                        if len(tr.history_cells) > 5:
+                            del tr.history_cells[:-5]
+                else:
+                    tr.history_cells.clear()
                 seg_to_vel[s_idx] = (np.zeros(2, dtype=np.float64), cfg.sigma_v_static, tr.track_id)
 
         # Spawn fresh tracks for unmatched compact segments
@@ -1902,6 +2145,11 @@ class LocalEgoGridBuilder:
                     height=seg.height,
                     last_t=float(t_now),
                     match_streak=0,
+                    confirmed_moving=False,
+                    history_cells=(
+                        [seg.cells.copy()] if (seg.cells is not None and seg.cells.size > 0) else []
+                    ),
+                    pos_hist=[(float(t_now), float(seg.pos_xy[0]), float(seg.pos_xy[1]))],
                 )
             )
             seg_to_vel[s_idx] = (np.zeros(2, dtype=np.float64), cfg.sigma_v_static, tid)
@@ -1930,6 +2178,9 @@ class LocalEgoGridBuilder:
         self._last_dyn_track_time = None
         self._last_dyn_query_time = None
         self._moving_cells.fill(False)
+        self._vel_x.fill(_F32_ZERO)
+        self._vel_y.fill(_F32_ZERO)
+        self._vel_dirty = True
         self._moving_epoch += 1
         self._static_esdf_cache = None
         all_segments = self.extract_cluster_segments()
@@ -1940,10 +2191,13 @@ class LocalEgoGridBuilder:
         compact_indices = [i for i, seg in enumerate(all_segments) if not seg.is_split_segment]
         compact_segs = [all_segments[i] for i in compact_indices]
         vel_map = self._update_velocity_tracks_10hz(compact_segs, float(t_now))
+        self._newly_confirmed_history_cells.clear()
         compact_pos_to_local = {orig_i: loc_i for loc_i, orig_i in enumerate(compact_indices)}
 
         tubes: list[DynamicObstacleTube] = []
         split_id_base = 10000
+        v_min_dyn = float(self.cfg.vel_min_dynamic_mps)
+        inv_norm = 1.0 / EGO_VEL_NORM_MPS
         for idx_seg, seg in enumerate(all_segments):
             if seg.is_split_segment:
                 # Split wall/box segments strictly forbid velocity estimation (zero ghost creep!)
@@ -1955,8 +2209,11 @@ class LocalEgoGridBuilder:
                 vel_xy, sigma_v, obs_id = vel_map.get(
                     c_loc, (np.zeros(2, dtype=np.float64), float(self.cfg.sigma_v_static), idx_seg + 1)
                 )
-            if seg.cells is not None and np.linalg.norm(vel_xy) > 0.08:
-                self._moving_cells[tuple(seg.cells.T)] = True
+            if seg.cells is not None and math.hypot(float(vel_xy[0]), float(vel_xy[1])) > v_min_dyn:
+                ix_c, iy_c = seg.cells[:, 0], seg.cells[:, 1]
+                self._moving_cells[ix_c, iy_c] = True
+                self._vel_x[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[0]) * inv_norm)))
+                self._vel_y[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[1]) * inv_norm)))
             tubes.append(
                 DynamicObstacleTube(
                     pos_xy=seg.pos_xy.copy(),
@@ -1970,14 +2227,27 @@ class LocalEgoGridBuilder:
             )
         return tubes
 
+    def _clear_vacated_cells(self, vacated: np.ndarray) -> None:
+        """Close vacated dynamic-obstacle trail cells in the static evidence layer."""
+        cleared = ((self._l_low > _F32_ZERO) | (self._l_body > _F32_ZERO)) & vacated
+        if bool(cleared.any()):
+            self._l_low[cleared] = _F32_ZERO
+            self._l_body[cleared] = _F32_ZERO
+            self._occ_dirty = True
+            self._esdf_dirty = True
+            self._esdf_body_dirty = True
+            self._grid_epoch += 1
+            self._static_esdf_cache = None
+
     def extract_dynamic_obstacle_tubes(self, *, t_now: float = 0.0) -> list[DynamicObstacleTube]:
         """10 Hz lightweight dynamic foreground tracker returning ONLY moving obstacle tubes.
 
         On intermediate frames (``0 <= t_now - _last_dyn_track_time < vel_track_period_s``),
         returns cached tubes in O(1) (``< 0.01 ms``). On 10 Hz ticks, extracts compact
-        8-connected foreground clusters (immediately skipping walls/boxes without recursive
-        PCA bisection), updates ``_update_velocity_tracks_10hz`` and ``_moving_cells``, and
-        emits only confirmed moving tubes (``|v| > cfg.vel_min_dynamic_mps``).
+        8-connected instantaneous foreground clusters (skipping walls/boxes without recursive
+        PCA bisection), updates ``_update_velocity_tracks_10hz`` and ``_moving_cells``,
+        clears vacated cells from the static memory layer, and emits only confirmed moving
+        tubes (``|v| > cfg.vel_min_dynamic_mps``).
         """
         t_f = float(t_now)
         cfg = self.cfg
@@ -1986,11 +2256,17 @@ class LocalEgoGridBuilder:
             and 0.0 <= (t_f - self._last_dyn_track_time) < (cfg.vel_track_period_s - 1e-6)
         ):
             self._last_dyn_query_time = t_f
+            if self._cached_dyn_tubes:
+                self._vel_dirty = True
             return list(self._cached_dyn_tubes)
 
         self._last_dyn_track_time = t_f
         self._last_dyn_query_time = t_f
+        prev_moving = self._moving_cells.copy()
         self._moving_cells.fill(False)
+        self._vel_x.fill(_F32_ZERO)
+        self._vel_y.fill(_F32_ZERO)
+        self._vel_dirty = True
         self._moving_epoch += 1
         self._static_esdf_cache = None
         self._sync_occ()
@@ -2000,12 +2276,33 @@ class LocalEgoGridBuilder:
         occ_low_bin = (self._occ_low > thr) & vis_ok
         occ_body_bin = (self._occ_body > thr) & vis_ok
         occ_union = occ_low_bin | occ_body_bin
-        if not bool(np.any(occ_union)):
+
+        timeout = float(cfg.scan_active_timeout_s)
+        mid_ok = self._scan_mid360_age_s <= timeout
+        d435_ok = self._scan_d435_age_s <= timeout
+        if mid_ok and d435_ok:
+            scan_low = self._scan_mid360_low | self._scan_d435_low
+            scan_body = self._scan_mid360_body | self._scan_d435_body
+        elif mid_ok:
+            scan_low = self._scan_mid360_low
+            scan_body = self._scan_mid360_body
+        elif d435_ok:
+            scan_low = self._scan_d435_low
+            scan_body = self._scan_d435_body
+        else:
+            scan_low = None
+            scan_body = None
+        scan_occ = ((scan_low | scan_body) & occ_union) if (scan_low is not None and scan_body is not None) else None
+
+        if scan_occ is None or not bool(np.any(scan_occ)):
             self._update_velocity_tracks_10hz([], t_f)
             self._cached_dyn_tubes = []
+            if bool(prev_moving.any()):
+                self._clear_vacated_cells(prev_moving)
             return []
 
-        comps = self._connected_components_8(occ_union)
+        scan_body_bin = scan_body & occ_body_bin  # type: ignore[operator]
+        comps = self._connected_components_8(scan_occ)
         res = float(cfg.resolution)
         half_cell = 0.5 * res
         max_span_m = 2.0 * float(cfg.r_compact_max_m) + res
@@ -2016,23 +2313,7 @@ class LocalEgoGridBuilder:
         compact_segs: list[ClusterSegment] = []
         for comp_ij in comps:
             n_comp = int(comp_ij.shape[0])
-            if n_comp == 1:
-                i0 = int(comp_ij[0, 0])
-                j0 = int(comp_ij[0, 1])
-                h_1 = cfg.body_obs_cluster_height if bool(occ_body_bin[i0, j0]) else cfg.low_obs_cluster_height
-                compact_segs.append(
-                    ClusterSegment(
-                        pos_xy=np.array(
-                            [float(self._cell_x_1d[i0]), float(self._cell_y_1d[j0])],
-                            dtype=np.float64,
-                        ),
-                        radius=float(cfg.r_cluster_min_m),
-                        height=float(h_1),
-                        is_split_segment=False,
-                        num_cells=1,
-                        cells=comp_ij.copy(),
-                    )
-                )
+            if n_comp < 2:
                 continue
 
             # Immediate O(1) static wall/box rejection by cell count & bbox span (zero PCA bisection!).
@@ -2072,7 +2353,7 @@ class LocalEgoGridBuilder:
 
             h_val = (
                 cfg.body_obs_cluster_height
-                if bool(np.any(occ_body_bin[ix_col, iy_col]))
+                if bool(np.any(scan_body_bin[ix_col, iy_col]))
                 else cfg.low_obs_cluster_height
             )
             rad = float(np.clip(r_circum, cfg.r_cluster_min_m, cfg.r_compact_max_m))
@@ -2090,6 +2371,7 @@ class LocalEgoGridBuilder:
         vel_map = self._update_velocity_tracks_10hz(compact_segs, t_f)
         dyn_tubes: list[DynamicObstacleTube] = []
         v_min_dyn = float(cfg.vel_min_dynamic_mps)
+        inv_norm = 1.0 / EGO_VEL_NORM_MPS
         for s_idx, seg in enumerate(compact_segs):
             v_entry = vel_map.get(s_idx)
             if v_entry is None:
@@ -2098,7 +2380,10 @@ class LocalEgoGridBuilder:
             if math.hypot(float(vel_xy[0]), float(vel_xy[1])) <= v_min_dyn:
                 continue
             if seg.cells is not None:
-                self._moving_cells[seg.cells[:, 0], seg.cells[:, 1]] = True
+                ix_c, iy_c = seg.cells[:, 0], seg.cells[:, 1]
+                self._moving_cells[ix_c, iy_c] = True
+                self._vel_x[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[0]) * inv_norm)))
+                self._vel_y[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[1]) * inv_norm)))
             dyn_tubes.append(
                 DynamicObstacleTube(
                     pos_xy=seg.pos_xy.copy(),
@@ -2110,6 +2395,17 @@ class LocalEgoGridBuilder:
                     obs_id=int(obs_id),
                 )
             )
+
+        vacated = prev_moving
+        if self._newly_confirmed_history_cells:
+            for hc in self._newly_confirmed_history_cells:
+                vacated[hc[:, 0], hc[:, 1]] = True
+            self._newly_confirmed_history_cells.clear()
+        if bool(vacated.any()):
+            vacated &= ~scan_occ
+            if bool(vacated.any()):
+                self._clear_vacated_cells(vacated)
+
         self._cached_dyn_tubes = dyn_tubes
         return list(self._cached_dyn_tubes)
 
@@ -2180,7 +2476,7 @@ def extract_bounded_obstacle_tubes(
     t_now: float = 0.0,
     cfg: LocalEgoGridCfg | None = None,
 ) -> list[DynamicObstacleTube]:
-    """Extract bounded-radius :class:`DynamicObstacleTube` list in ``F_stance_td`` from a builder or ``(4, 64, 64)`` grid."""
+    """Extract bounded-radius :class:`DynamicObstacleTube` list in ``F_stance_td`` from a builder or ``(6, 64, 64)`` grid."""
     if isinstance(grid_or_builder, LocalEgoGridBuilder):
         return grid_or_builder.extract_bounded_obstacle_tubes(t_now=t_now)
 
@@ -2189,16 +2485,17 @@ def extract_bounded_obstacle_tubes(
     if arr.ndim == 3 and arr.shape[0] >= 2:
         occ_l = np.clip(arr[0], 0.0, 0.999)
         occ_b = np.clip(arr[1], 0.0, 0.999)
-        builder._l_low = (2.0 * np.arctanh(occ_l)).astype(np.float32)
-        builder._l_body = (2.0 * np.arctanh(occ_b)).astype(np.float32)
+        builder._l_low[:] = (2.0 * np.arctanh(occ_l)).astype(np.float32)
+        builder._l_body[:] = (2.0 * np.arctanh(occ_b)).astype(np.float32)
         if arr.shape[0] >= 4:
-            builder._vis_conf = np.clip(arr[3], 0.0, 1.0).astype(np.float32)
+            builder._vis_conf[:] = np.clip(arr[3], 0.0, 1.0).astype(np.float32)
         else:
-            builder._vis_conf = np.where((occ_l > 0.0) | (occ_b > 0.0), 1.0, 0.5).astype(np.float32)
+            builder._vis_conf[:] = np.where((occ_l > 0.0) | (occ_b > 0.0), 1.0, 0.5).astype(np.float32)
         builder._occ_dirty = True
         builder._esdf_dirty = True
+        builder._vel_dirty = True
         return builder.extract_bounded_obstacle_tubes(t_now=t_now)
-    raise ValueError(f"Expected LocalEgoGridBuilder or (4, Nx, Ny) grid, got shape {arr.shape}.")
+    raise ValueError(f"Expected LocalEgoGridBuilder or ({EGO_GRID_CHANNELS}, Nx, Ny) grid, got shape {arr.shape}.")
 
 
 __all__ = [
@@ -2210,6 +2507,7 @@ __all__ = [
     "EGO_GRID_X_MIN",
     "EGO_GRID_Y_MAX",
     "EGO_GRID_Y_MIN",
+    "EGO_VEL_NORM_MPS",
     "ClusterSegment",
     "LocalEgoGridBuilder",
     "LocalEgoGridCfg",

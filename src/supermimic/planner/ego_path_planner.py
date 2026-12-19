@@ -9,17 +9,10 @@ from time import perf_counter
 
 import numpy as np
 
+from . import ego_sampler_np as es
+from . import path_utils as pu
 from . import types as ft
 from .ego_esdf import DualESDF
-from .ego_sampler_np import (
-    EGO_HIDDEN_DIM,
-    EGO_PATH_LOOKAHEAD_M,
-    NumpyEgoFootstepSampler,
-    PlanKStep,
-    decode_ego_output,
-    shift_ego_grid,
-    shift_ref_path_np,
-)
 from .footstep_sampler_np import extract_landability_obs_core_np
 from .landability_np import (
     NumpyLandabilityHead,
@@ -27,29 +20,7 @@ from .landability_np import (
     contact_or_zeros_np,
     rotate_xy_np,
 )
-from .path_utils import (
-    SE2Path,
-    cache_se2_knots,
-    local_trajectory_to_se2_path_np,
-    project_se2_cursor_np,
-    resample_ref_path_5d_np,
-    terminal_foot_pair_np,
-    terminal_pose_path,
-)
-from .types import (
-    FOOT_LEFT,
-    FOOT_RIGHT,
-    G1_NOMINAL_STANCE_WIDTH,
-    MODE_DS_STOP,
-    MODE_LEFT_SWING,
-    MODE_RIGHT_SWING,
-    FootstepPlan,
-    FootstepTarget,
-    clamp_u1_local_np,
-    local_to_world_pose_np,
-    world_to_local_pose_np,
-    wrap_to_pi_np,
-)
+from .types import FootstepPlan, FootstepTarget
 
 _TIERS = ("sampler_qp", "astar_qp", "capture_stop", "ds_stop", "closing_snap", "cached_qp", "hold_step")
 _STAND = np.array([-0.312, 0.0, 0.0, 0.669, -0.363, 0.0] * 2, dtype=np.float32)
@@ -129,6 +100,17 @@ def _midpoint(left, a, right, b):
     return (left[:2] + right[:2]) * 0.5, a + 0.5 * math.remainder(b - a, math.tau)
 
 
+def _cpa_gap(q0_x, q0_y, q1_x, q1_y, ox, oy, vx, vy, dt, s_min):
+    """Closed-form continuous-time closest point of approach over [s_min, dt]."""
+    inv_dt = 1.0 / max(1e-6, dt)
+    rvx, rvy = (q1_x - q0_x) * inv_dt - vx, (q1_y - q0_y) * inv_dt - vy
+    rx, ry = q0_x - ox, q0_y - oy
+    s = -(rx * rvx + ry * rvy) / (rvx * rvx + rvy * rvy + 1e-9)
+    s = min(dt, max(s_min, s))
+    dx, dy = rx + rvx * s, ry + rvy * s
+    return math.hypot(dx, dy), s, dx, dy
+
+
 class EgoPathFootstepPlanner:
     accepts_hybrid_state = True
 
@@ -149,7 +131,7 @@ class EgoPathFootstepPlanner:
         head = None
         if str(landability_npz).strip().lower() not in ("", "none"):
             head = NumpyLandabilityHead.load_npz(landability_npz)
-        return cls(NumpyEgoFootstepSampler.load_npz(teacher_npz), landability=head, cfg=cfg, **cfg_overrides)
+        return cls(es.NumpyEgoFootstepSampler.load_npz(teacher_npz), landability=head, cfg=cfg, **cfg_overrides)
 
     @property
     def path(self):
@@ -233,8 +215,8 @@ class EgoPathFootstepPlanner:
         self._last_phi = 0.0
         self._stop_committed = self._in_ds_stop = self._path_dirty = False
         self._last_dyn_time, self._dyn_gap = -math.inf, 10.0
-        self._hidden = np.zeros(EGO_HIDDEN_DIM, np.float32)
-        self._grid = np.zeros((4, 64, 64), np.float32)
+        self._hidden = np.zeros(es.EGO_HIDDEN_DIM, np.float32)
+        self._grid = np.zeros((es.EGO_GRID_CHANNELS, 64, 64), np.float32)
         self._grid[2] = 1.0
         self._esdf, self._manual = None, False
         self.teacher_trace.clear()
@@ -258,7 +240,7 @@ class EgoPathFootstepPlanner:
     def _aligned(self, cursor, locked=None):
         if self.path is None:
             return True
-        if not self._path_is_terminal or self.path.s_end - cursor > EGO_PATH_LOOKAHEAD_M:
+        if not self._path_is_terminal or self.path.s_end - cursor > es.EGO_PATH_LOOKAHEAD_M:
             return False
         feet = list(self._last_feet)
         if locked:
@@ -273,14 +255,14 @@ class EgoPathFootstepPlanner:
         return landed or (compact and (velocity is None or math.hypot(*velocity[:2]) <= 0.36))
 
     def set_path(self, path, *, s_cursor=None, reset_state=True,
-                 terminal_stance_width=G1_NOMINAL_STANCE_WIDTH, is_terminal=True):
-        if not isinstance(path, SE2Path):
+                 terminal_stance_width=ft.G1_NOMINAL_STANCE_WIDTH, is_terminal=True):
+        if not isinstance(path, pu.SE2Path):
             arr = np.asarray(path)
-            path = (SE2Path.from_array(arr) if arr.ndim == 2 and arr.shape[1] >= 4
-                    else local_trajectory_to_se2_path_np(arr, np.zeros(2), 0.0))
-        self._path, self._knots = path, cache_se2_knots(path)
+            path = (pu.SE2Path.from_array(arr) if arr.ndim == 2 and arr.shape[1] >= 4
+                    else pu.local_trajectory_to_se2_path_np(arr, np.zeros(2), 0.0))
+        self._path, self._knots = path, pu.cache_se2_knots(path)
         self._path_is_terminal = bool(is_terminal)
-        self._terminal_pair = terminal_foot_pair_np(path, terminal_stance_width)
+        self._terminal_pair = pu.terminal_foot_pair_np(path, terminal_stance_width)
         self._path_expire_t = self._teacher_start = None
         if reset_state:
             self.reset_runtime_state()
@@ -296,7 +278,7 @@ class EgoPathFootstepPlanner:
                              estimator=None, t_now=None, is_terminal=False, stop_req=False, timeout_s=2.0):
         now = t_obs if t_now is None else t_now
         if stop_req and self._last_pose is not None:
-            return self.set_path(terminal_pose_path(*self._last_pose), reset_state=False)
+            return self.set_path(pu.terminal_pose_path(*self._last_pose), reset_state=False)
         if estimator is not None:
             pos, yaw, ok = estimator.lookup_base_pose(now if stop_req else t_obs, t_now=t_now)
             if not ok:
@@ -305,8 +287,8 @@ class EgoPathFootstepPlanner:
             pos = np.zeros(2) if base_pos_odom is None else np.asarray(base_pos_odom)[:2]
             yaw = 0.0 if base_yaw_odom is None else base_yaw_odom
         if stop_req:
-            return self.set_path(terminal_pose_path(pos, yaw), reset_state=False)
-        path = local_trajectory_to_se2_path_np(waypoints, pos, yaw)
+            return self.set_path(pu.terminal_pose_path(pos, yaw), reset_state=False)
+        path = pu.local_trajectory_to_se2_path_np(waypoints, pos, yaw)
         self.set_path(path, s_cursor=0.0, reset_state=False, is_terminal=is_terminal)
         self._path_expire_t = now + timeout_s
         return path
@@ -352,16 +334,16 @@ class EgoPathFootstepPlanner:
     def _update_pose(self, pose, now):
         self._last_pose = pose
         if self._path_expire_t is not None and now > self._path_expire_t:
-            self.set_path(terminal_pose_path(*pose), reset_state=False)
+            self.set_path(pu.terminal_pose_path(*pose), reset_state=False)
 
     def _project(self, pose):
         if self.path is None:
             return 0.0, 0.0, 0.0
-        return project_se2_cursor_np(self._knots, *pose, self.path_s_cursor, self.cfg.cursor_search_ahead_m)
+        return pu.project_se2_cursor_np(self._knots, *pose, self.path_s_cursor, self.cfg.cursor_search_ahead_m)
 
     def _reference(self, p, yaw, cursor):
-        return resample_ref_path_5d_np(self.path, p, yaw, s_cursor=cursor,
-                                      is_terminal=self._path_is_terminal, knots=self._knots)
+        return pu.resample_ref_path_5d_np(self.path, p, yaw, s_cursor=cursor,
+                                         is_terminal=self._path_is_terminal, knots=self._knots)
 
     def _jump(self, ref):
         a, b = self._committed_ref[:6], ref[:6]
@@ -378,27 +360,38 @@ class EgoPathFootstepPlanner:
             return 10.0, 0.0, 0.0
         x, y = float(step.pos[0]), float(step.pos[1])
         sx, sy = float(swing[0]), float(swing[1])
+        stx, sty = float(stance[0]), float(stance[1])
+        b0x, b0y = (stx + sx) * 0.5, (sty + sy) * 0.5
+        b1x, b1y = (x + stx) * 0.5, (y + sty) * 0.5
         best = 10.0, 0.0, 0.0
-        margin = 0.0 if dynamic_only else self.cfg.obs_safety_margin_m
-        for qx, qy, t, r, trunk in (
-            (x, y, 1.0, ft.G1_FOOT_COLLISION_RADIUS, False),
-            ((x + float(stance[0])) * 0.5, (y + float(stance[1])) * 0.5, 1.0, ft.G1_UPPER_BODY_RADIUS, True),
-            ((x + sx) * 0.5, (y + sy) * 0.5, 0.5, 0.08, False),
-            (0.75 * x + 0.25 * sx, 0.75 * y + 0.25 * sy, 0.75, 0.08, False),
-        ):
-            if esdf is not None:
+        if esdf is not None:
+            for qx, qy, r, trunk in (
+                (x, y, ft.G1_FOOT_COLLISION_RADIUS, False),
+                (b1x, b1y, ft.G1_UPPER_BODY_RADIUS, True),
+                ((x + sx) * 0.5, (y + sy) * 0.5, 0.08, False),
+                (0.75 * x + 0.25 * sx, 0.75 * y + 0.25 * sy, 0.08, False),
+            ):
                 d, gx, gy = esdf.sample_xy(qx, qy, frame.pos, frame.yaw, trunk)
                 gap = d - r - esdf.margin
                 if gap < best[0]:
                     best = gap, gx, gy
-            for ox, oy, vx, vy, radius, sigma, t0, tall in moving:
-                if trunk and not tall:
-                    continue
-                dt = max(0.0, now + t * duration - t0)
-                dx, dy = qx - ox - dt * vx, qy - oy - dt * vy
-                gap = math.hypot(dx, dy) - radius - sigma * dt - r - margin
+        margin = self.cfg.obs_safety_margin_m
+        for ox, oy, vx, vy, radius, sigma, t0, tall in moving:
+            age0 = max(0.0, now - t0)
+            onx, ony = ox + age0 * vx, oy + age0 * vy
+            dx, dy = x - onx - duration * vx, y - ony - duration * vy
+            gap = math.hypot(dx, dy) - radius - sigma * (age0 + duration) - ft.G1_FOOT_COLLISION_RADIUS - margin
+            if gap < best[0]:
+                best = gap, dx, dy
+            if tall:
+                d, s, dx, dy = _cpa_gap(b0x, b0y, b1x, b1y, onx, ony, vx, vy, duration, 0.15 * duration)
+                gap = d - radius - sigma * (age0 + s) - ft.G1_UPPER_BODY_RADIUS - margin
                 if gap < best[0]:
                     best = gap, dx, dy
+            d, s, dx, dy = _cpa_gap(sx, sy, x, y, onx, ony, vx, vy, duration, 0.25 * duration)
+            gap = d - radius - sigma * (age0 + s) - 0.08 - margin
+            if gap < best[0]:
+                best = gap, dx, dy
         return best
 
     def _clearance(self, frame, swing, steps, now, phi, locked=False, dynamic_only=False):
@@ -415,7 +408,7 @@ class EgoPathFootstepPlanner:
             if step.is_stop:
                 break
             now += dt + step.ds_duration
-            swing = stance = step.pos
+            swing, stance = stance, step.pos
         return gap
 
     def _guard(self, frame, swing, steps, phi, locked):
@@ -431,8 +424,8 @@ class EgoPathFootstepPlanner:
                     scale = min(1.0, radius / max(1e-9, math.hypot(dx, dy)))
                     x, y = swing[0] + dx * scale, swing[1] + dy * scale
                 u = np.array([*rotate_xy_np(x - stance.pos[0], y - stance.pos[1], stance.yaw), 0.0])
-                pos, yaw = clamp_u1_local_np(step.foot, u, step.yaw - stance.yaw)
-                step.pos, step.yaw = local_to_world_pose_np(pos, yaw, stance.pos, stance.yaw)
+                pos, yaw = ft.clamp_u1_local_np(step.foot, u, step.yaw - stance.yaw)
+                step.pos, step.yaw = ft.local_to_world_pose_np(pos, yaw, stance.pos, stance.yaw)
                 return self._envelope(stance.pos, swing, step, frame, i, step.t_start, dt)
             if i or not locked:
                 gap, gx, gy = adjust(*step.pos[:2])
@@ -450,7 +443,7 @@ class EgoPathFootstepPlanner:
                         if gap > best[0]:
                             best = gap, step.pos, step.yaw
                     _, step.pos, step.yaw = best
-            swing, stance = step.pos, step
+            swing, stance = stance.pos, step
 
     def _observe(self, mode, stance, swing, yaw, xi, phi, duration, state, active=None, active_yaw=None):
         p, a = stance.pos, stance.yaw
@@ -461,10 +454,10 @@ class EgoPathFootstepPlanner:
         obs[6:11] = (*rotate_xy_np(*(swing[:2] - p[:2]), a), swing[2] - p[2], math.cos(delta), math.sin(delta))
         if state["swing_vel_local"] is not None:
             obs[11:14] = state["swing_vel_local"]
-        if mode == MODE_DS_STOP:
+        if mode == ft.MODE_DS_STOP:
             obs[14:19] = obs[6:11]
         elif active is None:
-            obs[15], obs[17] = (1 - 2 * mode) * G1_NOMINAL_STANCE_WIDTH, 1.0
+            obs[15], obs[17] = (1 - 2 * mode) * ft.G1_NOMINAL_STANCE_WIDTH, 1.0
         else:
             obs[14:17] = _pos3(active)
             if active_yaw is None and len(active) >= 5:
@@ -494,16 +487,16 @@ class EgoPathFootstepPlanner:
         start = perf_counter()
         if startup:
             raw, h = self.teacher.forward_raw(
-                np.stack((self._grid, shift_ego_grid(self._grid, delta))), np.stack((obs, obs)),
-                np.stack((ref, shift_ref_path_np(ref, delta))), np.stack((np.zeros_like(delta), delta)),
-                np.zeros((2, 28), np.float32), np.broadcast_to(self._hidden, (2, EGO_HIDDEN_DIM)))
+                np.stack((self._grid, es.shift_ego_grid(self._grid, delta))), np.stack((obs, obs)),
+                np.stack((ref, es.shift_ref_path_np(ref, delta))), np.stack((np.zeros_like(delta), delta)),
+                np.zeros((2, 28), np.float32), np.broadcast_to(self._hidden, (2, es.EGO_HIDDEN_DIM)))
             left = bool(raw[0, -1] >= 0.0)
             raw, self._hidden = raw[int(left)], h[int(left)].copy()
         else:
             left = None
             raw, self._hidden = self.teacher.forward_raw(self._grid, obs, ref, delta, history, self._hidden)
         # Disable decoder post-stop padding. Geometry gates the unmodified neural sequence.
-        decoded = decode_ego_output(raw, obs, phi=phi, active_t1=duration, active_stop1=0.0,
+        decoded = es.decode_ego_output(raw, obs, phi=phi, active_t1=duration, active_stop1=0.0,
             first_swing_is_left=left, quantize_duration=self.cfg.quantize_duration,
             stop_threshold=math.inf, enforce_u1_lock=locked)
         return decoded, extract_landability_obs_core_np(obs[:34]), (perf_counter() - start) * 1e3, left
@@ -536,15 +529,15 @@ class EgoPathFootstepPlanner:
         self._update_pose(pose, t_now)
         cursor, _, _ = self._project(pose)
         if self._aligned(cursor) and self._settled(v_com_local if v_com_local is not None else com_vel_xy):
-            return MODE_DS_STOP
+            return ft.MODE_DS_STOP
         self._pull()
-        stance = FootstepTarget(FOOT_LEFT, left, psi_left)
+        stance = FootstepTarget(ft.FOOT_LEFT, left, psi_left)
         xi = _dcm(xi_dcm, com_pos_xy, com_vel_xy, pose[0], self.cfg.omega_0)
-        obs = self._observe(MODE_DS_STOP, stance, right, psi_right, xi, 1.0, 0.0, locals())
-        delta = np.array([*obs[6:8], wrap_to_pi_np(psi_right - psi_left)], np.float32)
+        obs = self._observe(ft.MODE_DS_STOP, stance, right, psi_right, xi, 1.0, 0.0, locals())
+        delta = np.array([*obs[6:8], ft.wrap_to_pi_np(psi_right - psi_left)], np.float32)
         ref = self._reference(left, psi_left, cursor)
         self._teacher_start = self._infer(obs, ref, delta, None, 0.0, 0.0, True)
-        return MODE_LEFT_SWING if self._teacher_start[3] else MODE_RIGHT_SWING
+        return ft.MODE_LEFT_SWING if self._teacher_start[3] else ft.MODE_RIGHT_SWING
 
     def _chain(self, frame, rows, now, phi, locked, duration):
         steps = []
@@ -570,7 +563,7 @@ class EgoPathFootstepPlanner:
         t = duration or 0.34
         dx, dy = rotate_xy_np(*(xi - frame.pos[:2]), frame.yaw)
         factor = math.exp(self.cfg.omega_0 * max(0.02, t * (1 - phi)))
-        width = (1 - 2 * frame.foot) * G1_NOMINAL_STANCE_WIDTH
+        width = (1 - 2 * frame.foot) * ft.G1_NOMINAL_STANCE_WIDTH
         rows = [(factor * dx, factor * dy, 1.0, 0.0, t, False), (0.0, width, 1.0, 0.0, 0.36, False)]
         return self._chain(frame, rows, now, phi, locked, duration)
 
@@ -619,7 +612,7 @@ class EgoPathFootstepPlanner:
         pose = _midpoint(left, psi_left, right, psi_right)
         self._last_feet = ((left, psi_left), (right, psi_right))
         self._update_pose(pose, t_now)
-        same = (old is not None and old.mode == mode != MODE_DS_STOP and phi > 0.0
+        same = (old is not None and old.mode == mode != ft.MODE_DS_STOP and phi > 0.0
                 and phi >= self._last_phi - 0.25 and step_id in (None, self._step_id))
         reason = "force" if force_replan else "new_step"
         if same and (self._stop_committed or not force_replan):
@@ -632,7 +625,7 @@ class EgoPathFootstepPlanner:
                 self._path_dirty = False
             if (not trigger and not self._stop_committed and self._moving and phi < self.cfg.phi_retarget_max
                     and not old.steps[0].is_stop and t_now - self._last_dyn_time >= 0.08 - 1e-9):
-                sw = p_swing_est if p_swing_est is not None else (left if mode == MODE_LEFT_SWING else right)
+                sw = p_swing_est if p_swing_est is not None else (left if mode == ft.MODE_LEFT_SWING else right)
                 gap = self._clearance(old.stance_foot, sw, old.steps, t_now, phi, dynamic_only=True)
                 if gap < 0 and (self._dyn_gap >= 0 or gap < self._dyn_gap - 0.03):
                     trigger, self._last_dyn_time = "dyn_intrusion", t_now
@@ -643,28 +636,28 @@ class EgoPathFootstepPlanner:
         cursor, lat, err = self._project(pose)
         self._path_s_cursor = cursor
         xi = _dcm(xi_dcm, com_pos_xy, com_vel_xy, pose[0], self.cfg.omega_0)
-        reached = (mode == MODE_DS_STOP or phi <= 0.08) and self._aligned(cursor) and self._settled(
+        reached = (mode == ft.MODE_DS_STOP or phi <= 0.08) and self._aligned(cursor) and self._settled(
             v_com_local if v_com_local is not None else com_vel_xy)
         diag = EgoPathPlanDiagnostics("ds_stop", None, None, (0.0,) * 3, (True,) * 3, path_s=cursor,
             path_progress=self.path_progress, path_lat_err=lat, path_yaw_err=err)
-        if mode == MODE_DS_STOP and self.path is not None and not reached:
+        if mode == ft.MODE_DS_STOP and self.path is not None and not reached:
             mode = self.choose_initial_swing_mode(left, psi_left, right, psi_right, xi_dcm=xi, t_now=t_now,
                 com_pos_xy=com_pos_xy, com_vel_xy=com_vel_xy, pelvis_pos_local=pelvis_pos_local,
                 pelvis_yaw_local=pelvis_yaw_local, v_com_local=v_com_local, swing_vel_local=swing_vel_local,
                 proj_grav_b=proj_grav_b, ang_vel_b=ang_vel_b, xi_contact_hat=xi_contact_hat)
             phi = 0.0
-        if mode == MODE_DS_STOP or reached:
+        if mode == ft.MODE_DS_STOP or reached:
             self._stop_committed = True
             self._plan = self._teacher_start = None
             self._in_ds_stop, diag.u1_locked = True, True
-            l = FootstepTarget(FOOT_LEFT, left, psi_left, 0.0, self.cfg.ds_dwell_stop_s, True)
-            r = FootstepTarget(FOOT_RIGHT, right, psi_right, 0.0, self.cfg.ds_dwell_stop_s, True)
-            plan = FootstepPlan(MODE_DS_STOP, l, [r, l.copy()], 1.0, 0.0, xi, xi[None], mid_swing_frozen=True)
+            l = FootstepTarget(ft.FOOT_LEFT, left, psi_left, 0.0, self.cfg.ds_dwell_stop_s, True)
+            r = FootstepTarget(ft.FOOT_RIGHT, right, psi_right, 0.0, self.cfg.ds_dwell_stop_s, True)
+            plan = FootstepPlan(ft.MODE_DS_STOP, l, [r, l.copy()], 1.0, 0.0, xi, xi[None], mid_swing_frozen=True)
             plan.g_step = plan.to_g_step(ds_canonical_u2=ds_canonical_u2)
             return self._record(plan, diag, start)
 
         self._in_ds_stop = self._path_dirty = False
-        ps, a, sw, b = (right, psi_right, left, psi_left) if mode == MODE_LEFT_SWING else (left, psi_left, right, psi_right)
+        ps, a, sw, b = (right, psi_right, left, psi_left) if mode == ft.MODE_LEFT_SWING else (left, psi_left, right, psi_right)
         frame = FootstepTarget(1 - mode, ps, a, 0.0, self.cfg.ds_dwell_default_s)
         swing = sw if p_swing_est is None else _pos3(p_swing_est)
         ref = self._reference(ps, a, cursor)
@@ -679,16 +672,16 @@ class EgoPathFootstepPlanner:
                 ang = active_u1_yaw
                 if ang is None and len(active_u1_local) >= 5:
                     ang = math.atan2(active_u1_local[4], active_u1_local[3])
-                pos, yaw = local_to_world_pose_np(_pos3(active_u1_local), ang or 0.0, ps, a)
+                pos, yaw = ft.local_to_world_pose_np(_pos3(active_u1_local), ang or 0.0, ps, a)
                 locked = FootstepTarget(mode, pos, yaw, min(0.55, max(0.30, active_t1_dur or 0.42)), is_stop=bool(active_stop_1))
         diag.replanned, diag.u1_locked = True, locked is not None
         prev = old.steps[1:] if old and old.mode != mode else (old.steps if old else [])
-        if startup is None or startup[3] != (mode == MODE_LEFT_SWING):
+        if startup is None or startup[3] != (mode == ft.MODE_LEFT_SWING):
             if same and (locked or active_u1_local is None):
-                active_u1_local, active_u1_yaw = world_to_local_pose_np(old.steps[0].pos, old.steps[0].yaw, ps, a)
+                active_u1_local, active_u1_yaw = ft.world_to_local_pose_np(old.steps[0].pos, old.steps[0].yaw, ps, a)
             t1 = duration or active_t1_dur or 0.42
             obs = self._observe(mode, frame, swing, b, xi, phi, t1, locals(), active_u1_local, active_u1_yaw)
-            hist = PlanKStep(tuple(prev)).encode_history(ps, a, mode)
+            hist = es.PlanKStep(tuple(prev)).encode_history(ps, a, mode)
             delta = np.zeros(3, np.float32) if same or teacher_step_delta is None else np.asarray(teacher_step_delta, np.float32)
             startup = self._infer(obs, ref, delta, hist, phi, t1, locked=locked is not None)
         dec, core, diag.sampler_ms, first_left = startup
@@ -727,6 +720,7 @@ class EgoPathFootstepPlanner:
             self._gate(frame, steps, diag.qp_feasible and terminal, locked)
         self._stop_committed = steps[0].is_stop
         self._dyn_gap = self._clearance(frame, swing, steps, t_now, phi, dynamic_only=True)
+        self._last_dyn_time = t_now
         plan = FootstepPlan(mode, frame, steps, phi, (1 - phi) * steps[0].step_duration, xi, np.stack((xi, xi)),
             qp_feasible=diag.qp_feasible, used_capture_stop=not diag.qp_feasible,
             mid_swing_frozen=diag.u1_locked, anchor_source="se2_path" if self.path else "direct")

@@ -119,7 +119,7 @@ import supermimic.deploy.stance_estimator
 
 b = eg.LocalEgoGridBuilder()
 g = b.get_local_grid()
-assert g.shape == (4, 64, 64)
+assert g.shape == (6, 64, 64)
 
 forbidden = ("torch", "mjlab", "mujoco", "scipy.ndimage")
 leaked = [
@@ -168,7 +168,7 @@ sys.modules["supermimic.planner.ego_grid"] = mod_e
 spec_e.loader.exec_module(mod_e)
 
 b = mod_e.LocalEgoGridBuilder()
-assert b.get_local_grid().shape == (4, 64, 64)
+assert b.get_local_grid().shape == (6, 64, 64)
 """
     p_ego = subprocess.run(
         [sys.executable, "-c", code_ego_zero_scipy],
@@ -1284,7 +1284,7 @@ def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
     assert row_m3["ds_converged"] is True
     assert row_m3["ego_completed"] is True
 
-    teacher_best = REPO_ROOT / "logs" / "ego_teacher_v2_path_v1" / "teacher_best.npz"
+    teacher_best = REPO_ROOT / "logs" / "ego_teacher_v4_vel6ch" / "teacher_best.npz"
     gen2_ckpt = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "policy.onnx"
     land_gen2 = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_np.npz"
     if teacher_best.exists() and gen2_ckpt.exists() and land_gen2.exists():
@@ -1350,7 +1350,7 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     pl_esdf = HybridFootstepPlanner(teacher=_PivotTeacher(), cfg=HybridPlannerCfg(step_triggered_hold=True))
     pl_esdf.set_path(_make_straight_path(length_m=3.0))
     occ_esdf = DualESDF(np.full((64, 64), -0.5), np.full((64, 64), -0.5))
-    pl_esdf.set_teacher_perception(np.zeros((4, 64, 64), dtype=np.float32), occ_esdf)
+    pl_esdf.set_teacher_perception(np.zeros((6, 64, 64), dtype=np.float32), occ_esdf)
     ref_fwd = [
         FootstepTarget(FOOT_LEFT, np.array([0.22, 0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
         FootstepTarget(FOOT_RIGHT, np.array([0.44, -0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),

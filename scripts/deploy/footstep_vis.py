@@ -27,6 +27,12 @@ from supermimic.deploy.stance_estimator import (
     g1_leg_fk_np,
     g1_leg_jacobian_np,
 )
+from supermimic.planner.ego_grid import (
+    EGO_GRID_X_MAX,
+    EGO_GRID_X_MIN,
+    EGO_GRID_Y_MAX,
+    EGO_GRID_Y_MIN,
+)
 from supermimic.planner.types import (
     G1_LOW_OBS_HEIGHT_MAX,
     DynamicObstacleTube,
@@ -62,6 +68,7 @@ class FootstepVisConfig:
     ghosts: str = "wm_horizon"  # "wm_horizon" | "wm_compare" | "future" | "plan_ik" | "off"
     hud: str = "full"  # "full" | "minimal" | "none"
     camera: str = "follow_3q"  # "follow_3q" | "fixed"
+    occluded_alpha: float = 0.22
     world_model_npz: Path | None = None
     wm_steps: tuple[int, int] = (18, 36)  # +0.36s, +0.72s @ 50 Hz
     wm_every: int = 1
@@ -355,8 +362,23 @@ def qpos36_to_model_qpos(
     return out
 
 
+def camera_world_pos(cam: mujoco.MjvCamera) -> np.ndarray:
+    """Compute the mono/cyclops world position of a MuJoCo ``mjCAMERA_FREE`` camera."""
+    az = math.radians(float(cam.azimuth))
+    el = math.radians(float(cam.elevation))
+    ce = math.cos(el)
+    se = math.sin(el)
+    # MuJoCo free camera looks along +[cos(el)*cos(az), cos(el)*sin(az), sin(el)]
+    fwd = np.array([ce * math.cos(az), ce * math.sin(az), se], dtype=np.float64)
+    return np.asarray(cam.lookat, dtype=np.float64) - float(cam.distance) * fwd
+
+
 class SmartFollowCamera:
-    """Smooth 3/4 tracking camera with automatic ``mj_ray`` obstacle occlusion guard."""
+    """Smooth 3/4 tracking camera with fixed elevation and distance.
+
+    Line-of-sight occlusion is handled by ``ObstacleOcclusionFader`` rather than
+    tilting or zooming the camera.
+    """
 
     def __init__(
         self,
@@ -381,25 +403,13 @@ class SmartFollowCamera:
         self.cam.distance = float(distance)
         self._look: np.ndarray | None = None
         self._yaw_smooth: float | None = None
-        self._elev_smooth: float = float(elevation)
-        self._dist_smooth: float = float(distance)
-        self._geomgroup = np.array([0, 0, 0, 0, 1, 0], dtype=np.uint8)
-        self._geomid_out = np.zeros(1, dtype=np.int32)
 
     @staticmethod
     def _wrap_deg(a: float) -> float:
         return (a + 180.0) % 360.0 - 180.0
 
-    def _cam_pos_from_angles(self, lookat: np.ndarray, az_deg: float, el_deg: float, dist: float) -> np.ndarray:
-        az = math.radians(az_deg)
-        el = math.radians(el_deg)
-        ce = math.cos(el)
-        se = math.sin(el)
-        # MuJoCo free camera looks along +[cos(el)*cos(az), cos(el)*sin(az), sin(el)]
-        fwd = np.array([ce * math.cos(az), ce * math.sin(az), se], dtype=np.float64)
-        return lookat - dist * fwd
-
     def update(self, data: mujoco.MjData, pelvis_pos: np.ndarray, pelvis_yaw: float) -> mujoco.MjvCamera:
+        del data
         if self._yaw_smooth is None:
             self._yaw_smooth = float(pelvis_yaw)
         else:
@@ -419,36 +429,230 @@ class SmartFollowCamera:
         else:
             self.cam.azimuth = self.fixed_azimuth_deg
 
-        # Occlusion guard: test ray from lookat to camera against group=4 architectural obstacles
-        desired_el = self.base_elevation
-        desired_dist = self.base_distance
-        for el_try in (self.base_elevation, -24.0, -32.0, -40.0):
-            cam_pos = self._cam_pos_from_angles(self._look, self.cam.azimuth, el_try, self.base_distance)
-            ray_vec = cam_pos - self._look
-            ray_norm = float(np.linalg.norm(ray_vec))
-            if ray_norm > 1e-6:
-                ray_dir = ray_vec / ray_norm
-                hit_d = mujoco.mj_ray(
-                    self.model,
-                    data,
-                    self._look,
-                    ray_dir,
-                    self._geomgroup,
-                    1,
-                    -1,
-                    self._geomid_out,
-                )
-                if hit_d < 0.0 or hit_d >= ray_norm * 0.90:
-                    desired_el = el_try
-                    break
-                desired_el = el_try
-                desired_dist = max(2.4, min(self.base_distance, float(hit_d) * 0.85))
-
-        self._elev_smooth = 0.85 * self._elev_smooth + 0.15 * desired_el
-        self._dist_smooth = 0.85 * self._dist_smooth + 0.15 * desired_dist
-        self.cam.elevation = self._elev_smooth
-        self.cam.distance = self._dist_smooth
+        self.cam.elevation = self.base_elevation
+        self.cam.distance = self.base_distance
         return self.cam
+
+
+_OCCLUSION_BODY_NAMES: tuple[str, ...] = (
+    "pelvis",
+    "torso_link",
+    "left_shoulder_pitch_link",
+    "right_shoulder_pitch_link",
+    "left_knee_link",
+    "right_knee_link",
+    "left_ankle_roll_link",
+    "right_ankle_roll_link",
+)
+# Local offsets in torso_link frame covering chest center, head center, and head top (g1_29dof.xml).
+_TORSO_ENVELOPE_OFFSETS_M = np.array(
+    [
+        [0.0, 0.0, 0.14],
+        [0.0, 0.0, 0.37],
+        [0.0, 0.0, 0.48],
+    ],
+    dtype=np.float64,
+)
+
+
+def _segment_hits_cylinder_local(
+    a: np.ndarray,
+    v: np.ndarray,
+    radius: float,
+    half_height: float,
+    t_max: float,
+) -> np.ndarray:
+    """Exact intersection of segments ``a + t*v`` (``t in [0, t_max]``) with local Z-aligned cylinder.
+
+    ``a`` and ``v`` have shape ``(N, 3)``; returns boolean mask ``(N,)``.
+    """
+    vz = v[:, 2]
+    az = a[:, 2]
+    nz_vz = np.abs(vz) > 1e-12
+    safe_vz = np.where(nz_vz, vz, 1.0)
+    tz0 = (-half_height - az) / safe_vz
+    tz1 = (half_height - az) / safe_vz
+    t0 = np.where(nz_vz, np.maximum(0.0, np.minimum(tz0, tz1)), 0.0)
+    t1 = np.where(nz_vz, np.minimum(t_max, np.maximum(tz0, tz1)), np.where(np.abs(az) <= half_height, t_max, -1.0))
+    ok = t0 <= t1
+
+    ax, ay = a[:, 0], a[:, 1]
+    vx, vy = v[:, 0], v[:, 1]
+    a2 = vx * vx + vy * vy
+    nz_a2 = a2 > 1e-12
+    safe_a2 = np.where(nz_a2, a2, 1.0)
+    t_star = np.where(nz_a2, -(ax * vx + ay * vy) / safe_a2, t0)
+    t_star = np.clip(t_star, t0, np.maximum(t0, t1))
+    px = ax + t_star * vx
+    py = ay + t_star * vy
+    return ok & ((px * px + py * py) <= radius * radius)
+
+
+def _segment_hits_box_local(
+    a: np.ndarray,
+    v: np.ndarray,
+    half_extents: np.ndarray,
+    t_max: float,
+) -> np.ndarray:
+    """Exact slab intersection of segments ``a + t*v`` (``t in [0, t_max]``) with local AABB.
+
+    ``a`` and ``v`` have shape ``(N, 3)``; returns boolean mask ``(N,)``.
+    """
+    t0 = np.zeros(a.shape[0], dtype=np.float64)
+    t1 = np.full(a.shape[0], t_max, dtype=np.float64)
+    for k in range(3):
+        hk = float(half_extents[k])
+        ak = a[:, k]
+        vk = v[:, k]
+        nz = np.abs(vk) > 1e-12
+        safe_v = np.where(nz, vk, 1.0)
+        ta = (-hk - ak) / safe_v
+        tb = (hk - ak) / safe_v
+        t0 = np.where(nz, np.maximum(t0, np.minimum(ta, tb)), t0)
+        t1 = np.where(nz, np.minimum(t1, np.maximum(ta, tb)), np.where(np.abs(ak) <= hk, t1, -1.0))
+    return t0 <= t1
+
+
+class ObstacleOcclusionFader:
+    """Fade ``ego_obs_*`` geoms that occlude the robot body from the camera on ``m_vis`` only."""
+
+    def __init__(
+        self,
+        model_vis: mujoco.MjModel,
+        *,
+        occluded_alpha: float = 0.22,
+        tau_fade_out_s: float = 0.045,
+        tau_fade_in_s: float = 0.14,
+        pad_xy_m: float = 0.04,
+        pad_z_m: float = 0.02,
+        t_max: float = 0.995,
+    ) -> None:
+        self.model = model_vis
+        self.occluded_alpha = float(np.clip(occluded_alpha, 0.0, 1.0))
+        self.tau_fade_out_s = max(1e-4, float(tau_fade_out_s))
+        self.tau_fade_in_s = max(1e-4, float(tau_fade_in_s))
+        self.pad_xy_m = max(0.0, float(pad_xy_m))
+        self.pad_z_m = max(0.0, float(pad_z_m))
+        self.t_max = float(t_max)
+
+        obs_ids: list[int] = []
+        for gid in range(int(model_vis.ngeom)):
+            gname = (mujoco.mj_id2name(model_vis, mujoco.mjtObj.mjOBJ_GEOM, gid) or "").split("/")[-1]
+            if gname.startswith("ego_obs_"):
+                obs_ids.append(gid)
+        self.obs_geom_ids = np.asarray(obs_ids, dtype=np.int32)
+        self._base_alpha = np.asarray(
+            [float(model_vis.geom_rgba[gid, 3]) for gid in obs_ids],
+            dtype=np.float64,
+        )
+        self._cur_alpha = self._base_alpha.copy()
+        self._geom_types = np.asarray([int(model_vis.geom_type[gid]) for gid in obs_ids], dtype=np.int32)
+        self._geom_sizes = np.asarray([model_vis.geom_size[gid].copy() for gid in obs_ids], dtype=np.float64).reshape(-1, 3)
+
+        self._body_ids: list[int] = []
+        for bname in _OCCLUSION_BODY_NAMES:
+            bid = int(mujoco.mj_name2id(model_vis, mujoco.mjtObj.mjOBJ_BODY, bname))
+            if bid >= 0:
+                self._body_ids.append(bid)
+        self._torso_body_id = int(mujoco.mj_name2id(model_vis, mujoco.mjtObj.mjOBJ_BODY, "torso_link"))
+        self._last_time_s: float | None = None
+        self.occluding_geom_ids: set[int] = set()
+
+    def reset(self) -> None:
+        self._cur_alpha[:] = self._base_alpha
+        for gid, a0 in zip(self.obs_geom_ids, self._base_alpha, strict=True):
+            self.model.geom_rgba[int(gid), 3] = float(a0)
+        self._last_time_s = None
+        self.occluding_geom_ids.clear()
+
+    def _robot_envelope_points(self, data_vis: mujoco.MjData, cam: mujoco.MjvCamera) -> np.ndarray:
+        pts = [np.asarray(data_vis.xpos[bid], dtype=np.float64) for bid in self._body_ids]
+        if self._torso_body_id >= 0:
+            t_pos = np.asarray(data_vis.xpos[self._torso_body_id], dtype=np.float64)
+            t_rot = np.asarray(data_vis.xmat[self._torso_body_id], dtype=np.float64).reshape(3, 3)
+            for off in _TORSO_ENVELOPE_OFFSETS_M:
+                pts.append(t_pos + t_rot @ off)
+        if not pts:
+            return np.asarray(cam.lookat, dtype=np.float64).reshape(1, 3)
+        return np.stack(pts, axis=0)
+
+    def update(
+        self,
+        data_vis: mujoco.MjData,
+        cam: mujoco.MjvCamera,
+        *,
+        sim_time: float | None = None,
+    ) -> set[int]:
+        if self.obs_geom_ids.size == 0:
+            self.occluding_geom_ids.clear()
+            return self.occluding_geom_ids
+
+        cam_pos = camera_world_pos(cam)
+        tgt_pts = self._robot_envelope_points(data_vis, cam)
+        d_world = tgt_pts - cam_pos[None, :]  # (K, 3)
+
+        occluded_now: set[int] = set()
+        cyl_t = int(mujoco.mjtGeom.mjGEOM_CYLINDER)
+        box_t = int(mujoco.mjtGeom.mjGEOM_BOX)
+        for idx, gid_i in enumerate(self.obs_geom_ids):
+            gid = int(gid_i)
+            c = np.asarray(data_vis.geom_xpos[gid], dtype=np.float64)
+            rot = np.asarray(data_vis.geom_xmat[gid], dtype=np.float64).reshape(3, 3)
+            a_loc = (cam_pos - c) @ rot  # (3,)
+            a_rep = np.broadcast_to(a_loc, (tgt_pts.shape[0], 3))
+            v_loc = d_world @ rot  # (K, 3)
+            gtype = int(self._geom_types[idx])
+            sz = self._geom_sizes[idx]
+            if gtype == cyl_t:
+                hit = _segment_hits_cylinder_local(
+                    a_rep,
+                    v_loc,
+                    radius=float(sz[0]) + self.pad_xy_m,
+                    half_height=float(sz[1]) + self.pad_z_m,
+                    t_max=self.t_max,
+                )
+            elif gtype == box_t:
+                he = np.array([sz[0] + self.pad_xy_m, sz[1] + self.pad_xy_m, sz[2] + self.pad_z_m], dtype=np.float64)
+                hit = _segment_hits_box_local(a_rep, v_loc, he, t_max=self.t_max)
+            else:
+                # Bounding-sphere fallback for non-cylinder/non-box obstacle geoms
+                rad = float(np.max(sz)) + self.pad_xy_m
+                vv = np.sum(v_loc * v_loc, axis=1)
+                safe_vv = np.where(vv > 1e-12, vv, 1.0)
+                t_s = np.clip(-np.sum(a_rep * v_loc, axis=1) / safe_vv, 0.0, self.t_max)
+                closest = a_rep + t_s[:, None] * v_loc
+                hit = np.sum(closest * closest, axis=1) <= rad * rad
+            if bool(np.any(hit)):
+                occluded_now.add(gid)
+
+        t_now = float(data_vis.time if sim_time is None else sim_time)
+        if self._last_time_s is None:
+            dt = None
+        else:
+            dt = max(1e-3, t_now - self._last_time_s) if t_now > self._last_time_s else 0.04
+        self._last_time_s = t_now
+
+        k_out = 1.0 if dt is None else (1.0 - math.exp(-dt / self.tau_fade_out_s))
+        k_in = 1.0 if dt is None else (1.0 - math.exp(-dt / self.tau_fade_in_s))
+
+        for idx, gid_i in enumerate(self.obs_geom_ids):
+            gid = int(gid_i)
+            base_a = float(self._base_alpha[idx])
+            if gid in occluded_now:
+                target_a = min(base_a, self.occluded_alpha)
+                cur_a = float(self._cur_alpha[idx])
+                next_a = cur_a + k_out * (target_a - cur_a)
+            else:
+                target_a = base_a
+                cur_a = float(self._cur_alpha[idx])
+                next_a = cur_a + k_in * (target_a - cur_a)
+            if abs(next_a - base_a) < 0.005:
+                next_a = base_a
+            self._cur_alpha[idx] = next_a
+            self.model.geom_rgba[gid, 3] = float(next_a)
+
+        self.occluding_geom_ids = occluded_now
+        return self.occluding_geom_ids
 
 
 @dataclass
@@ -711,6 +915,7 @@ def add_studio_segment(
     *,
     z_offset: float = 0.0025,
     half_width: float = 0.0055,
+    half_height: float = 0.0015,
 ) -> None:
     if scn.ngeom >= scn.maxgeom:
         return
@@ -723,7 +928,7 @@ def add_studio_segment(
     c, s = math.cos(ang), math.sin(ang)
     rot = np.array([c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     mid = np.array([0.5 * (float(pa[0]) + float(pb[0])), 0.5 * (float(pa[1]) + float(pb[1])), float(z_offset)], dtype=np.float64)
-    sz = np.array([0.5 * seg_len, float(half_width), 0.0015], dtype=np.float64)
+    sz = np.array([0.5 * seg_len, float(half_width), float(half_height)], dtype=np.float64)
     g = scn.geoms[scn.ngeom]
     mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_BOX, sz, mid, rot, np.asarray(rgba, dtype=np.float32))
     g.category = mujoco.mjtCatBit.mjCAT_DECOR
@@ -1024,32 +1229,93 @@ def _subsample_raycast_points(pts_w: np.ndarray | None, max_points: int = 180) -
     return np.concatenate(parts, axis=0)
 
 
-def _draw_sensor_fov_overlay(
+def _draw_bev_window_overlay(
     scn: mujoco.MjvScene,
-    pelvis_xy_yaw: tuple[float, float, float] | None,
+    frame_xy_yaw: tuple[float, float, float] | None,
     *,
-    fov_deg: float = 42.0,
-    range_m: float = 3.2,
-    rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.26),
+    x_min: float = EGO_GRID_X_MIN,
+    x_max: float = EGO_GRID_X_MAX,
+    y_min: float = EGO_GRID_Y_MIN,
+    y_max: float = EGO_GRID_Y_MAX,
+    border_rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.42),
+    front_rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.60),
+    grid_rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.14),
+    n_div: int = 8,
 ) -> None:
-    if pelvis_xy_yaw is None:
+    """Draw the exact ``4.48 x 4.48 m`` BEV window anchored at ``F_stance_td`` with macro grid lines."""
+    if frame_xy_yaw is None:
         return
-    px, py, pyaw = float(pelvis_xy_yaw[0]), float(pelvis_xy_yaw[1]), float(pelvis_xy_yaw[2])
-    half_rad = math.radians(fov_deg)
-    a0 = pyaw - half_rad
-    a1 = pyaw + half_rad
-    p_orig = (px, py)
-    p_left = (px + range_m * math.cos(a1), py + range_m * math.sin(a1))
-    p_right = (px + range_m * math.cos(a0), py + range_m * math.sin(a0))
-    add_studio_segment(scn, p_orig, p_left, rgba, z_offset=0.0020, half_width=0.0035)
-    add_studio_segment(scn, p_orig, p_right, rgba, z_offset=0.0020, half_width=0.0035)
-    n_arc = 14
-    prev = p_right
-    for k in range(1, n_arc + 1):
-        ang = a0 + (a1 - a0) * (k / n_arc)
-        cur = (px + range_m * math.cos(ang), py + range_m * math.sin(ang))
-        add_studio_segment(scn, prev, cur, rgba, z_offset=0.0020, half_width=0.0040)
-        prev = cur
+    ox, oy, oyaw = float(frame_xy_yaw[0]), float(frame_xy_yaw[1]), float(frame_xy_yaw[2])
+    c, s = math.cos(oyaw), math.sin(oyaw)
+
+    def _to_world(lx: float, ly: float) -> tuple[float, float]:
+        return (ox + c * lx - s * ly, oy + s * lx + c * ly)
+
+    # Interior 8x8 macro grid (each cell = 8x8 raw 0.07 m BEV cells = 0.56 m)
+    if n_div >= 2:
+        for k in range(1, int(n_div)):
+            frac = k / float(n_div)
+            lx = x_min + frac * (x_max - x_min)
+            ly = y_min + frac * (y_max - y_min)
+            add_studio_segment(
+                scn,
+                _to_world(lx, y_min),
+                _to_world(lx, y_max),
+                grid_rgba,
+                z_offset=0.0016,
+                half_width=0.0026,
+                half_height=0.0008,
+            )
+            add_studio_segment(
+                scn,
+                _to_world(x_min, ly),
+                _to_world(x_max, ly),
+                grid_rgba,
+                z_offset=0.0016,
+                half_width=0.0026,
+                half_height=0.0008,
+            )
+
+    # Outer rectangular window border (pad ends by half_width for clean mitered corners)
+    hw_b = 0.0060
+    hw_f = 0.0085
+    add_studio_segment(
+        scn,
+        _to_world(x_min, y_min - hw_b),
+        _to_world(x_min, y_max + hw_b),
+        border_rgba,
+        z_offset=0.0019,
+        half_width=hw_b,
+        half_height=0.0010,
+    )
+    add_studio_segment(
+        scn,
+        _to_world(x_min - hw_b, y_min),
+        _to_world(x_max + hw_f, y_min),
+        border_rgba,
+        z_offset=0.0019,
+        half_width=hw_b,
+        half_height=0.0010,
+    )
+    add_studio_segment(
+        scn,
+        _to_world(x_min - hw_b, y_max),
+        _to_world(x_max + hw_f, y_max),
+        border_rgba,
+        z_offset=0.0019,
+        half_width=hw_b,
+        half_height=0.0010,
+    )
+    # Slightly stronger +X forward edge for heading legibility
+    add_studio_segment(
+        scn,
+        _to_world(x_max, y_min - hw_b),
+        _to_world(x_max, y_max + hw_b),
+        front_rgba,
+        z_offset=0.0020,
+        half_width=hw_f,
+        half_height=0.0010,
+    )
 
 
 def _obstacle_surface_points(
@@ -1127,6 +1393,7 @@ def decorate_studio_scene(
     raycast_style: str = "contours",
     sensor_origin_w: np.ndarray | None = None,
     pelvis_xy_yaw: tuple[float, float, float] | None = None,
+    bev_frame_xy_yaw: tuple[float, float, float] | None = None,
     local_tubes: Sequence[DynamicObstacleTube] = (),
 ) -> None:
     """Populate clean minimalist architectural 3D overlays onto ``scn``."""
@@ -1205,7 +1472,12 @@ def decorate_studio_scene(
         ident = np.eye(3, dtype=np.float64).reshape(-1)
         style_rc = str(raycast_style).strip().lower()
         if style_rc in ("contours", "rays", "fov"):
-            _draw_sensor_fov_overlay(scn, pelvis_xy_yaw)
+            bev_anchor = (
+                bev_frame_xy_yaw
+                if bev_frame_xy_yaw is not None
+                else (float(p_st_now[0]), float(p_st_now[1]), float(psi_st_now))
+            )
+            _draw_bev_window_overlay(scn, bev_anchor)
 
         if style_rc == "contours":
             o_xy = None if pelvis_xy_yaw is None else (float(pelvis_xy_yaw[0]), float(pelvis_xy_yaw[1]))
@@ -1348,6 +1620,10 @@ class FootstepStudioSession:
             mode=vis_cfg.camera,
             distance=3.85,
             elevation=-13.0,
+        )
+        self.occlusion_fader = ObstacleOcclusionFader(
+            self.m_vis,
+            occluded_alpha=vis_cfg.occluded_alpha,
         )
         self.compositor = HolographicGhostCompositor(
             self.m_vis,
@@ -1552,6 +1828,7 @@ class FootstepStudioSession:
         pq = frame_pkt["qpos36"][3:7]
         pelvis_yaw = math.atan2(2.0 * (pq[0] * pq[3] + pq[1] * pq[2]), 1.0 - 2.0 * (pq[2] * pq[2] + pq[3] * pq[3]))
         cam = self.camera.update(self.d_vis, pelvis_pos, pelvis_yaw)
+        self.occlusion_fader.update(self.d_vis, cam, sim_time=frame_pkt["sim_time"])
         self._update_studio_lights(self.camera.cam.lookat)
 
         def _dec(scn: mujoco.MjvScene) -> None:
@@ -1589,6 +1866,7 @@ class FootstepStudioSession:
                     dtype=np.float64,
                 ),
                 pelvis_xy_yaw=(float(pelvis_pos[0]), float(pelvis_pos[1]), float(pelvis_yaw)),
+                bev_frame_xy_yaw=frame_pkt.get("bev_frame_xy_yaw"),
                 local_tubes=frame_pkt.get("local_tubes") or (),
             )
 
@@ -1674,6 +1952,7 @@ class FootstepStudioSession:
                 "psi_td_odom": float(pkt.get("psi_td_odom", 0.0)),
                 "p_left_odom": None if pkt.get("p_left_odom") is None else np.asarray(pkt["p_left_odom"], dtype=np.float32),
                 "p_right_odom": None if pkt.get("p_right_odom") is None else np.asarray(pkt["p_right_odom"], dtype=np.float32),
+                "bev_frame_xy_yaw": None if pkt.get("bev_frame_xy_yaw") is None else np.asarray(pkt["bev_frame_xy_yaw"], dtype=np.float32),
                 "planned_steps_odom": list(pkt.get("planned_steps_odom") or ()),
                 "local_tubes": list(pkt.get("local_tubes") or ()),
                 "mid360_hits": None if pkt.get("mid360_hits_w") is None else _subsample_raycast_points(pkt["mid360_hits_w"], max_points=180).astype(np.float16),
@@ -1777,6 +2056,8 @@ class FootstepStudioSession:
             save_kw["se2_path_xy"] = self.se2_path_xy
         if self.ego_corridor_xy is not None:
             save_kw["ego_corridor_xy"] = self.ego_corridor_xy
+        if all(r["bev_frame_xy_yaw"] is not None for r in recs):
+            save_kw["bev_frame_xy_yaw"] = np.stack([r["bev_frame_xy_yaw"] for r in recs], axis=0)
         if recs[0]["mocap_pos"] is not None:
             save_kw["mocap_pos"] = np.stack([r["mocap_pos"] for r in recs], axis=0)
             save_kw["mocap_quat"] = np.stack([r["mocap_quat"] for r in recs], axis=0)
@@ -1810,9 +2091,11 @@ __all__ = [
     "FootstepVisConfig",
     "GhostPoseSpec",
     "HolographicGhostCompositor",
+    "ObstacleOcclusionFader",
     "SmartFollowCamera",
     "StudioHudRenderer",
     "build_studio_models",
+    "camera_world_pos",
     "decorate_studio_scene",
     "format_profile_title",
     "qpos36_to_model_qpos",

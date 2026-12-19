@@ -47,6 +47,7 @@ from supermimic.planner.dcm_dcbf_qp import (
 )
 from supermimic.planner.ego_esdf import DualESDF
 from supermimic.planner.ego_sampler_np import (
+    EGO_GRID_CHANNELS,
     EGO_HIDDEN_DIM,
     EGO_PATH_LOOKAHEAD_M,
     EGO_PATH_NUM_WAYPOINTS,
@@ -824,7 +825,7 @@ class HybridFootstepPlanner:
         if teacher is not None:
             self.cfg.step_triggered_hold = True
         self._teacher_hidden = np.zeros(EGO_HIDDEN_DIM, dtype=np.float32)
-        self._teacher_grid = np.zeros((4, 64, 64), dtype=np.float32)
+        self._teacher_grid = np.zeros((EGO_GRID_CHANNELS, 64, 64), dtype=np.float32)
         self._teacher_grid[2] = 1.0
         self._teacher_esdf: DualESDF | None = None
         self._teacher_start: tuple[DecodedSamplerOutput, np.ndarray, float] | None = None
@@ -1281,7 +1282,7 @@ class HybridFootstepPlanner:
         self._in_ds_stop = False
         self._obstacles_dirty = False
         self._teacher_hidden.fill(0)
-        self._teacher_grid = np.zeros((4, 64, 64), dtype=np.float32)
+        self._teacher_grid = np.zeros((EGO_GRID_CHANNELS, 64, 64), dtype=np.float32)
         self._teacher_grid[2] = 1.0
         self._teacher_esdf = None
         self._teacher_start = None

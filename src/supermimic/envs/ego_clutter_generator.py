@@ -92,20 +92,23 @@ def _scatter(rng, path, density):
     count = min(N_CYLINDERS, round(density * np.prod(FIELD_MAX - FIELD_MIN)))
     n = 0
 
-    def add(p, r, fixed=False):
+    def add(p, r, fixed=False, vel=None):
         nonlocal n
         if n == count or np.any(p < FIELD_MIN + r) or np.any(p > FIELD_MAX - r):
-            return
+            return False
         if np.min(np.linalg.norm(path.xy[[0, -1]] - p, axis=1)) < r + 0.85:
-            return
+            return False
         if np.any(np.linalg.norm(cols[:n, :2] - p, axis=1) < r + cols[:n, 2] + 0.85):
-            return
+            return False
         h = rng.uniform(0.12, 0.20) if rng.random() < 0.30 else rng.uniform(0.30, 1.80)
         cols[n, :4] = (*p, r, h)
-        if not fixed and rng.random() < 0.16:
+        if vel is not None:
+            cols[n, 4:] = vel
+        elif not fixed and rng.random() < 0.16:
             a = rng.uniform(-math.pi, math.pi)
             cols[n, 4:] = rng.uniform(0.15, 0.65) * np.array([math.cos(a), math.sin(a)])
         n += 1
+        return True
 
     if path.s_end >= 3.5 and rng.random() < min(0.85, 2.5 * density):
         idx = int(np.searchsorted(path.s, rng.uniform(1.6, min(3.7, path.s_end - 1.3))))
@@ -120,6 +123,42 @@ def _scatter(rng, path, density):
         if rng.random() < 0.65:
             for side in (-1, 1):
                 add(path.xy[idx] + spacing * (1.35 * side * lateral - 0.55 * along), r, True)
+
+    if count > 0 and path.s_end >= 2.2 and rng.random() < 0.35:
+        n_corr = int(rng.integers(1, 3))
+        for j in range(n_corr):
+            s_hi = max(1.25, min(path.s_end - 0.9, 5.5))
+            s_lo = min(1.2, 0.5 * s_hi)
+            s_target = rng.uniform(s_lo, s_hi) if j == 0 else rng.uniform(max(s_lo, 0.5 * s_hi), s_hi)
+            idx = int(np.clip(np.searchsorted(path.s, s_target), 1, len(path.xy) - 2))
+            p_cross = path.xy[idx]
+            tangent = path.xy[idx + 1] - path.xy[idx - 1]
+            t_norm = float(np.linalg.norm(tangent))
+            if t_norm > 1e-6:
+                along = tangent / t_norm
+            else:
+                along = np.array([math.cos(float(path.psi[idx])), math.sin(float(path.psi[idx]))])
+            lateral = np.array([-along[1], along[0]])
+            speed = rng.uniform(0.20, 0.58)
+            r_dyn = rng.uniform(0.10, 0.26)
+            if rng.random() < 0.65:
+                side = float(rng.choice((-1.0, 1.0)))
+                ang_j = rng.uniform(-0.25, 0.25)
+                base_dir = -side * lateral
+                c_j, s_j = math.cos(ang_j), math.sin(ang_j)
+                v_dir = np.array([c_j * base_dir[0] - s_j * base_dir[1], s_j * base_dir[0] + c_j * base_dir[1]])
+                lead_hi = max(0.95, min(3.2, speed * max(2.0, s_target / 0.45)))
+                lead_d = rng.uniform(0.95, lead_hi)
+                p0 = p_cross - lead_d * v_dir + rng.uniform(-0.25, 0.25) * along
+            else:
+                ang_j = rng.uniform(-0.30, 0.30)
+                c_j, s_j = math.cos(ang_j), math.sin(ang_j)
+                v_dir = np.array([-(c_j * along[0] - s_j * along[1]), -(s_j * along[0] + c_j * along[1])])
+                lead_hi = max(1.4, min(3.8, speed * max(2.2, s_target / 0.40)))
+                lead_d = rng.uniform(1.4, lead_hi)
+                p0 = p_cross - lead_d * v_dir + rng.uniform(-0.35, 0.35) * lateral
+            add(p0, r_dyn, vel=speed * v_dir)
+
     for p in rng.uniform(FIELD_MIN, FIELD_MAX, (600, 2)):
         if n >= count:
             break

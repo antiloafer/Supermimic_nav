@@ -46,6 +46,7 @@ import sim_sensors as ss
 from footstep_vis import (
     GhostPoseSpec,
     HolographicGhostCompositor,
+    ObstacleOcclusionFader,
     SmartFollowCamera,
     StudioHudRenderer,
     build_studio_models,
@@ -532,7 +533,7 @@ def main() -> None:
         "--vis-raycast-style",
         choices=("contours", "rays", "fov", "dots"),
         default="contours",
-        help="3D perception style ('contours'=obstacle surface micro-points+FOV, 'rays'=head laser rays, 'fov'=clean floor FOV+rings, 'dots'=raw point cloud)",
+        help="3D perception style ('contours'=obstacle surface micro-points+BEV window, 'rays'=head laser rays+BEV window, 'fov'=BEV window+rings, 'dots'=raw point cloud)",
     )
     args = ap.parse_args()
 
@@ -578,6 +579,7 @@ def main() -> None:
     spot_lid = int(mujoco.mj_name2id(m_vis, mujoco.mjtObj.mjOBJ_LIGHT, "studio_overhead_spot"))
     d_vis = mujoco.MjData(m_vis)
     cam_ctl = SmartFollowCamera(m_vis, mode=args.camera)
+    occ_fader = ObstacleOcclusionFader(m_vis)
     comp = HolographicGhostCompositor(m_vis, m_ghost, width=args.width, height=args.height)
     title_str = args.title or meta.get("title") or format_profile_title(meta.get("profile_name", "Footstep"))
     hud = StudioHudRenderer(hud_mode=args.hud, title=title_str)
@@ -623,6 +625,7 @@ def main() -> None:
     obj_m = None if meta.get("obj_marker") is None else (np.array(meta["obj_marker"][:2]), float(meta["obj_marker"][2]))
     dyn_obs = [ob for ob in ego_obs if ob.is_dynamic]
     has_grid = "grid" in vis
+    has_bev_frame = "bev_frame_xy_yaw" in vis
     has_mocap = "mocap_pos" in vis and m_vis.nmocap > 0
     has_m360 = bool(args.vis_raycast) and ("mid360_hits" in vis and "mid360_hits_len" in vis)
     has_d435 = bool(args.vis_raycast) and ("d435_hits" in vis and "d435_hits_len" in vis)
@@ -653,6 +656,7 @@ def main() -> None:
             pq = q36[3:7]
             pyaw = math.atan2(2.0 * (pq[0] * pq[3] + pq[1] * pq[2]), 1.0 - 2.0 * (pq[2] * pq[2] + pq[3] * pq[3]))
             cam = cam_ctl.update(d_vis, q36[:3], pyaw)
+            occ_fader.update(d_vis, cam, sim_time=float(vis["sim_time"][fi]))
             update_studio_lights(m_vis, cam_ctl.cam.lookat, key_light_id=key_lid, spot_light_id=spot_lid)
 
             ghosts: list[GhostPoseSpec] = []
@@ -741,6 +745,15 @@ def main() -> None:
                     dtype=np.float64,
                 ),
                 pelvis_xy_yaw=(float(q36[0]), float(q36[1]), float(pyaw)),
+                bev_frame_xy_yaw=(
+                    (
+                        float(vis["bev_frame_xy_yaw"][fi, 0]),
+                        float(vis["bev_frame_xy_yaw"][fi, 1]),
+                        float(vis["bev_frame_xy_yaw"][fi, 2]),
+                    )
+                    if has_bev_frame
+                    else None
+                ),
                 local_tubes=tb_l,
             )
 

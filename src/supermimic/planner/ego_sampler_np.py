@@ -10,6 +10,7 @@ from typing import Protocol
 
 import numpy as np
 
+from supermimic.planner.ego_grid import EGO_GRID_CHANNELS
 from supermimic.planner.footstep_sampler_np import (
     _PROJ_SAFETY_EPS,
     SAMPLER_CONT_HALF,
@@ -60,14 +61,14 @@ EGO_INPUT_NAMES = (
     "h_prev",
 )
 EGO_OUTPUT_NAMES = ("raw_output", "h_next")
-EGO_WEIGHT_SCHEMA = 2
+EGO_WEIGHT_SCHEMA = 3
 
 
 def ego_input_shapes(obs_dim: int) -> tuple[tuple[int, ...], ...]:
     if obs_dim not in (34, 40):
         raise ValueError("Teacher obs_dim must be 34 or 40")
     return (
-        (4, 64, 64),
+        (EGO_GRID_CHANNELS, 64, 64),
         (obs_dim,),
         (EGO_PATH_NUM_WAYPOINTS, EGO_PATH_WAYPOINT_DIM),
         (3,),
@@ -853,7 +854,9 @@ class NumpyEgoFootstepSampler:
         layout.update(
             {
                 f"convs.{i}": (b, a, 3, 3)
-                for i, (a, b) in enumerate(zip((5, 16, 32, 48), (16, 32, 48, 64), strict=True))
+                for i, (a, b) in enumerate(
+                    zip((EGO_GRID_CHANNELS + 1, 16, 32, 48), (16, 32, 48, 64), strict=True)
+                )
             }
         )
         shapes = {f"{key}.weight": shape for key, shape in layout.items()}
@@ -917,7 +920,12 @@ class NumpyEgoFootstepSampler:
         self._bn_b_col: np.ndarray = self.weights["bottleneck.bias"][:, None]
         self._pad_nchw: tuple[np.ndarray, ...] = tuple(
             np.zeros((c, h + 2, w + 2), dtype=np.float32)
-            for h, w, c in ((64, 64, 5), (32, 32, 16), (16, 16, 32), (8, 8, 48))
+            for h, w, c in (
+                (64, 64, EGO_GRID_CHANNELS + 1),
+                (32, 32, 16),
+                (16, 16, 32),
+                (8, 8, 48),
+            )
         )
         # Keep stride-two 3x3 views into the padded inputs. One copy per layer
         # materializes the C-contiguous im2col matrix for the cached GEMM weights.
@@ -955,11 +963,11 @@ class NumpyEgoFootstepSampler:
         h_prev: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         p0 = self._pad_nchw[0]
-        p0[:4, 1:-1, 1:-1] = grid
-        p0[4, 1:-1, 1:-1].fill(_F32_ZERO)
+        p0[:EGO_GRID_CHANNELS, 1:-1, 1:-1] = grid
+        p0[EGO_GRID_CHANNELS, 1:-1, 1:-1].fill(_F32_ZERO)
         _splat_single_default_grid(
             local_ref_path[:, :2],
-            p0[4, 1:-1, 1:-1],
+            p0[EGO_GRID_CHANNELS, 1:-1, 1:-1],
             EGO_PATH_HEATMAP_SIGMA_M,
             _DEFAULT_SIGMA_PAD,
             _DEFAULT_INV_2S2,
@@ -1041,9 +1049,9 @@ class NumpyEgoFootstepSampler:
         grid, obs, local_ref_path, delta, prev, h_prev = arrays
         path_heat = splat_ref_path_heatmap_np(local_ref_path, cell_xy=self._cell_xy)
         # Batched NHWC 3x3 stride-2 convs with cached C-contiguous weights.
-        cur = np.empty((batch, 64, 64, 5), dtype=np.float32)
-        cur[:, :, :, :4] = grid.transpose(0, 2, 3, 1)
-        cur[:, :, :, 4] = path_heat[:, 0]
+        cur = np.empty((batch, 64, 64, EGO_GRID_CHANNELS + 1), dtype=np.float32)
+        cur[:, :, :, :EGO_GRID_CHANNELS] = grid.transpose(0, 2, 3, 1)
+        cur[:, :, :, EGO_GRID_CHANNELS] = path_heat[:, 0]
         for i in range(4):
             _, h_in, w_in, ci = cur.shape
             ho, wo = h_in // 2, w_in // 2
@@ -1128,8 +1136,16 @@ def shift_ego_grid(grid: np.ndarray, delta: np.ndarray) -> np.ndarray:
     j = np.floor((delta[1] + s * x + c * y + 2.24) / 0.07).astype(int)
     valid = (i >= 0) & (i < 64) & (j >= 0) & (j < 64)
     shifted = np.zeros_like(grid)
-    shifted[2] = 1.0
+    if grid.shape[0] > 2:
+        shifted[2] = 1.0
     shifted[:, valid] = grid[:, i[valid], j[valid]]
+    if grid.shape[0] >= 6:
+        vx = shifted[4, valid]
+        vy = shifted[5, valid]
+        c_f = np.asarray(c, dtype=shifted.dtype)
+        s_f = np.asarray(s, dtype=shifted.dtype)
+        shifted[4, valid] = c_f * vx + s_f * vy
+        shifted[5, valid] = -s_f * vx + c_f * vy
     return shifted
 
 

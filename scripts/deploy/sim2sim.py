@@ -5471,6 +5471,15 @@ def _footstep_run_trial(job: dict) -> dict:
                         )
                         est_pip = src.last_estimate
                         steps_pip = list(step_plan_obj.steps) if (step_plan_obj is not None and step_plan_obj.steps) else []
+                        bev_frame_xy_yaw = (
+                            (
+                                float(odom_to_world_ref[2][0]),
+                                float(odom_to_world_ref[2][1]),
+                                float(odom_to_world_ref[3]),
+                            )
+                            if odom_to_world_ref is not None
+                            else (float(p_st_now[0]), float(p_st_now[1]), float(psi_st_now))
+                        )
                         frame_pkt = {
                             "sim_time": float(rob.d.time),
                             "qpos_mj": rob.d.qpos.copy(),
@@ -5508,6 +5517,7 @@ def _footstep_run_trial(job: dict) -> dict:
                             "psi_td_odom": float(src.estimator.stance_yaw_odom) if grid_builder is not None else 0.0,
                             "p_left_odom": est_pip.left_sole_pos_odom if est_pip is not None else None,
                             "p_right_odom": est_pip.right_sole_pos_odom if est_pip is not None else None,
+                            "bev_frame_xy_yaw": bev_frame_xy_yaw,
                             "planned_steps_odom": steps_pip,
                         }
                         studio_session.step_and_write(writer, frame_pkt)
@@ -7107,7 +7117,7 @@ def main() -> None:
     ap.add_argument("--vis-hud", choices=("full", "minimal", "none"), default="full",
                     help="--cmd footstep --vis-style studio: 2D overlay mode ('full', 'minimal', 'none')")
     ap.add_argument("--vis-camera", choices=("follow_3q", "fixed"), default="follow_3q",
-                    help="--cmd footstep --vis-style studio: camera tracking mode ('follow_3q' with occlusion guard or 'fixed')")
+                    help="--cmd footstep --vis-style studio: camera tracking mode ('follow_3q' or 'fixed'; occluding obstacles fade transparent)")
     ap.add_argument("--vis-world-model-npz", type=Path, default=None,
                     help="--cmd footstep --vis-ghosts wm_*: path to exported world_model.npz (auto-discovers deploy_artifacts/<ckpt>/world_model.npz)")
     ap.add_argument("--vis-wm-every", type=int, default=1,
@@ -7142,7 +7152,7 @@ def main() -> None:
         "--vis-raycast-style",
         choices=("contours", "rays", "fov", "dots"),
         default="contours",
-        help="--cmd footstep --vis-style studio: 3D perception display style ('contours'=obstacle surface points+FOV, 'rays'=head laser rays, 'fov'=ground FOV+cluster rings, 'dots'=raw full point cloud)",
+        help="--cmd footstep --vis-style studio: 3D perception display style ('contours'=obstacle surface points+BEV window, 'rays'=head laser rays+BEV window, 'fov'=BEV window+cluster rings, 'dots'=raw full point cloud)",
     )
     ap.add_argument("--footstep-file", type=Path, default=None,
                     help="--cmd footstep: custom scenario file (.json or text lines 'L|R dx dy dz dpsi T_1 [T_DS [stop]]')")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from supermimic.planner.ego_grid import EGO_GRID_CHANNELS
 from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
     EGO_INPUT_NAMES,
@@ -60,7 +62,7 @@ class EgoFootstepSamplerNet(nn.Module):
         self.path_splat = PathHeatmapSplat()
         self.convs = nn.ModuleList(
             nn.Conv2d(a, b, 3, stride=2, padding=1)
-            for a, b in zip((5, 16, 32, 48), (16, 32, 48, 64), strict=True)
+            for a, b in zip((EGO_GRID_CHANNELS + 1, 16, 32, 48), (16, 32, 48, 64), strict=True)
         )
         self.register_buffer(
             "grid_coordinates", torch.from_numpy(grid_coordinates()), persistent=False
@@ -121,6 +123,41 @@ class EgoFootstepSamplerNet(nn.Module):
                 if not key.startswith("blind_occ.")
             },
         )
+
+    def load_state_dict_warmstart(
+        self, state_dict: Mapping[str, torch.Tensor], *, strict: bool = True
+    ) -> None:
+        """Load weights with optional 5->7 zero-initialized ``convs.0.weight`` expansion.
+
+        Maps legacy 5-channel ``[occ_low, occ_body, esdf_norm, vis_conf, path_heat]`` onto the
+        7-channel ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm, path_heat]`` layout
+        (velocity channels ``[4:6]`` zero-initialized), preserving exact outputs at zero velocity.
+        """
+        expanded = dict(state_dict)
+        w0 = expanded.get("convs.0.weight")
+        target_in = self.convs[0].weight.shape[1]
+        if w0 is not None and w0.ndim == 4 and w0.shape[1] == 5 and target_in == 7:
+            w_new = w0.new_zeros((w0.shape[0], target_in, w0.shape[2], w0.shape[3]))
+            w_new[:, :4] = w0[:, :4]
+            w_new[:, 6] = w0[:, 4]
+            expanded["convs.0.weight"] = w_new
+        self.load_state_dict(expanded, strict=strict)
+
+
+def warmstart_ego_teacher_from_npz(
+    path: str | Path, *, device: str | torch.device = "cpu"
+) -> EgoFootstepSamplerNet:
+    """Load a schema-2 or schema-3 ``.npz`` Teacher into the 6-channel PyTorch model."""
+    with np.load(path, allow_pickle=False) as data:
+        obs_dim = int(data["obs_dim"])
+        weights = {
+            key: torch.from_numpy(np.array(data[key], dtype=np.float32, copy=True))
+            for key in data.files
+            if key not in ("version", "obs_dim")
+        }
+    model = EgoFootstepSamplerNet(obs_dim).to(device)
+    model.load_state_dict_warmstart(weights, strict=False)
+    return model
 
 
 def export_ego_teacher(
