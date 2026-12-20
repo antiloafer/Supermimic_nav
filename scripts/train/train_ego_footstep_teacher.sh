@@ -67,6 +67,22 @@ RL_TARGET_KL=${RL_TARGET_KL:-0.05}
 RL_W_WM=${RL_W_WM:-0.0}
 RL_W_LANDABILITY=${RL_W_LANDABILITY:-0.10}
 RL_W_CLEARANCE=${RL_W_CLEARANCE:-1.5}
+RL_W_CONTACT=${RL_W_CONTACT:-0.8}
+RL_W_FALL=${RL_W_FALL:-2.0}
+RL_W_CLR_PHYS_BODY=${RL_W_CLR_PHYS_BODY:-1.0}
+RL_W_CLR_PHYS_LEG=${RL_W_CLR_PHYS_LEG:-1.5}
+RL_CLR_PHYS_LEG_THRESH_M=${RL_CLR_PHYS_LEG_THRESH_M:-0.08}
+RL_PLAN_FOOT_BUFFER_M=${RL_PLAN_FOOT_BUFFER_M:-0.0}
+RL_PLAN_FRONT_EMPHASIS=${RL_PLAN_FRONT_EMPHASIS:-0}
+RL_PLAN_RATE_NORMALIZE=${RL_PLAN_RATE_NORMALIZE:-0}
+RL_PROGRESS_SPEED_CAP_MPS=${RL_PROGRESS_SPEED_CAP_MPS:-0.75}
+RL_W_NEAR_OBS_STRIDE=${RL_W_NEAR_OBS_STRIDE:-0.0}
+RL_P1_DYN_TRIGGER=${RL_P1_DYN_TRIGGER:-0}
+RL_LOW_FRAC=${RL_LOW_FRAC:-0.30}
+RL_DYN_FRAC=${RL_DYN_FRAC:-0.16}
+RL_CORRIDOR_DYN_PROB=${RL_CORRIDOR_DYN_PROB:-0.35}
+RL_PATH_LOW_PILLAR_PROB=${RL_PATH_LOW_PILLAR_PROB:-0.0}
+RL_ACTOR_WARMUP_UPDATES=${RL_ACTOR_WARMUP_UPDATES:-0}
 RL_SAVE_EVERY=${RL_SAVE_EVERY:-25}
 RL_DENSITY_START_MIN=${RL_DENSITY_START_MIN:-0.08}
 RL_DENSITY_START_MAX=${RL_DENSITY_START_MAX:-0.30}
@@ -79,6 +95,7 @@ RL_PHYSICS_DR=${RL_PHYSICS_DR:-1}
 RL_TENSORBOARD=${RL_TENSORBOARD:-0}
 RL_SYNC_DEBUG=${RL_SYNC_DEBUG:-0}
 RESUME_CKPT=${RESUME_CKPT:-}
+FINETUNE_FROM=${FINETUNE_FROM:-}
 SKIP_RL=${SKIP_RL:-0}
 
 OVERWRITE=${OVERWRITE:-0}
@@ -113,6 +130,9 @@ detect_available_gpus() {
 [ -f "$DEPLOY_CONFIG" ] || { echo "[train_ego_teacher] missing DEPLOY_CONFIG: $DEPLOY_CONFIG" >&2; exit 1; }
 if [ -n "$RESUME_CKPT" ]; then
   [ -f "$RESUME_CKPT" ] || { echo "[train_ego_teacher] missing RESUME_CKPT: $RESUME_CKPT" >&2; exit 1; }
+fi
+if [ -n "$FINETUNE_FROM" ]; then
+  [ -f "$FINETUNE_FROM" ] || { echo "[train_ego_teacher] missing FINETUNE_FROM: $FINETUNE_FROM" >&2; exit 1; }
 fi
 
 if [ "$NUM_GPUS" -lt 1 ]; then
@@ -214,7 +234,9 @@ if [ "$SKIP_COLLECT" != "1" ]; then
     --max-steps "$MAX_STEPS" \
     --workers "$COLLECT_WORKERS"
 else
-  [ -f "$DATASET" ] || { echo "[train_ego_teacher] SKIP_COLLECT=1 but missing DATASET: $DATASET" >&2; exit 1; }
+  if [ "$SKIP_BC" != "1" ]; then
+    [ -f "$DATASET" ] || { echo "[train_ego_teacher] SKIP_COLLECT=1 but missing DATASET: $DATASET" >&2; exit 1; }
+  fi
   log "[Stage 1/3] Skipping collect; reusing DATASET=$DATASET"
 fi
 
@@ -234,7 +256,7 @@ if [ "$SKIP_BC" != "1" ]; then
     --xi-noise-std "$BC_XI_NOISE_STD" \
     --xi-dropout-prob "$BC_XI_DROPOUT_PROB"
 else
-  if [ -z "$RESUME_CKPT" ]; then
+  if [ -z "$RESUME_CKPT" ] && [ -z "$FINETUNE_FROM" ]; then
     [ -f "$STAGE1_CKPT" ] || { echo "[train_ego_teacher] SKIP_BC=1 but missing STAGE1_CKPT: $STAGE1_CKPT" >&2; exit 1; }
   fi
   log "[Stage 2/3] Skipping bc; reusing STAGE1_CKPT=$STAGE1_CKPT"
@@ -257,6 +279,18 @@ if [ "$SKIP_RL" != "1" ]; then
   if [ "$RL_SYNC_DEBUG" = "1" ] || [ "${RL_SYNC_DEBUG,,}" = "true" ]; then
     sync_flag="--sync-debug"
   fi
+  front_emp_flag="--no-plan-front-emphasis"
+  if [ "$RL_PLAN_FRONT_EMPHASIS" = "1" ] || [ "${RL_PLAN_FRONT_EMPHASIS,,}" = "true" ]; then
+    front_emp_flag="--plan-front-emphasis"
+  fi
+  rate_norm_flag="--no-plan-rate-normalize"
+  if [ "$RL_PLAN_RATE_NORMALIZE" = "1" ] || [ "${RL_PLAN_RATE_NORMALIZE,,}" = "true" ]; then
+    rate_norm_flag="--plan-rate-normalize"
+  fi
+  p1_trig_flag="--no-p1-dyn-trigger"
+  if [ "$RL_P1_DYN_TRIGGER" = "1" ] || [ "${RL_P1_DYN_TRIGGER,,}" = "true" ]; then
+    p1_trig_flag="--p1-dyn-trigger"
+  fi
 
   rl_args=(
     --out "$OUT_DIR"
@@ -274,6 +308,7 @@ if [ "$SKIP_RL" != "1" ]; then
     --lr-critic "$RL_LR_CRITIC"
     --lr-schedule "$RL_LR_SCHEDULE"
     --min-lr-ratio "$RL_MIN_LR_RATIO"
+    --actor-warmup-updates "$RL_ACTOR_WARMUP_UPDATES"
     --w-kl-bc "$RL_W_KL_BC"
     --kl-bc-target "$RL_KL_BC_TARGET"
     --terminal-kl-boost "$RL_TERMINAL_KL_BOOST"
@@ -284,6 +319,21 @@ if [ "$SKIP_RL" != "1" ]; then
     --w-wm "$RL_W_WM"
     --w-landability "$RL_W_LANDABILITY"
     --w-clearance "$RL_W_CLEARANCE"
+    --w-contact "$RL_W_CONTACT"
+    --w-fall "$RL_W_FALL"
+    --w-clr-phys-body "$RL_W_CLR_PHYS_BODY"
+    --w-clr-phys-leg "$RL_W_CLR_PHYS_LEG"
+    --clr-phys-leg-thresh-m "$RL_CLR_PHYS_LEG_THRESH_M"
+    --plan-foot-buffer-m "$RL_PLAN_FOOT_BUFFER_M"
+    "$front_emp_flag"
+    "$rate_norm_flag"
+    --progress-speed-cap-mps "$RL_PROGRESS_SPEED_CAP_MPS"
+    --w-near-obs-stride "$RL_W_NEAR_OBS_STRIDE"
+    "$p1_trig_flag"
+    --low-frac "$RL_LOW_FRAC"
+    --dyn-frac "$RL_DYN_FRAC"
+    --corridor-dyn-prob "$RL_CORRIDOR_DYN_PROB"
+    --path-low-pillar-prob "$RL_PATH_LOW_PILLAR_PROB"
     --save-every "$RL_SAVE_EVERY"
     --density-start-min "$RL_DENSITY_START_MIN"
     --density-start-max "$RL_DENSITY_START_MAX"
@@ -302,12 +352,14 @@ if [ "$SKIP_RL" != "1" ]; then
     if [ -f "$STAGE1_CKPT" ]; then
       rl_args+=(--checkpoint "$STAGE1_CKPT")
     fi
+  elif [ -n "$FINETUNE_FROM" ]; then
+    rl_args+=(--finetune-from "$FINETUNE_FROM")
   else
     rl_args+=(--checkpoint "$STAGE1_CKPT")
   fi
 
   local_batch=$((RL_BATCH / NUM_GPUS))
-  log "[Stage 3/3] Training Stage 2 Full-GPU Recurrent PPO (gpus=$NUM_GPUS, global_batch=$RL_BATCH [${NUM_GPUS}x${local_batch}], updates=$RL_UPDATES, steps=$RL_STEPS, epochs=$RL_EPOCHS, mb=$RL_NUM_MINIBATCHES, lr=$RL_LR/$RL_LR_CRITIC, w_kl_bc=$RL_W_KL_BC, kl_target=$RL_KL_BC_TARGET, density=${RL_DENSITY_START_MIN}..${RL_DENSITY_START_MAX}->${RL_DENSITY_END_MIN}..${RL_DENSITY_END_MAX}, ramp=$RL_CURRICULUM_RAMP_FRAC, $dr_flag, $phys_dr_flag, resume=${RESUME_CKPT:-none})..."
+  log "[Stage 3/3] Training Stage 2 Full-GPU Recurrent PPO (gpus=$NUM_GPUS, global_batch=$RL_BATCH [${NUM_GPUS}x${local_batch}], updates=$RL_UPDATES, steps=$RL_STEPS, epochs=$RL_EPOCHS, mb=$RL_NUM_MINIBATCHES, lr=$RL_LR/$RL_LR_CRITIC, w_kl_bc=$RL_W_KL_BC, kl_target=$RL_KL_BC_TARGET, density=${RL_DENSITY_START_MIN}..${RL_DENSITY_START_MAX}->${RL_DENSITY_END_MIN}..${RL_DENSITY_END_MAX}, ramp=$RL_CURRICULUM_RAMP_FRAC, $dr_flag, $phys_dr_flag, resume=${RESUME_CKPT:-none}, finetune=${FINETUNE_FROM:-none})..."
   if [ "$NUM_GPUS" -gt 1 ] && [[ "$DEVICE" == cuda* ]]; then
     run_torchrun scripts/train/train_ego_footstep_teacher.py rl "${rl_args[@]}"
   else

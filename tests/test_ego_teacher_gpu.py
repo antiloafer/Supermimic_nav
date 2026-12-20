@@ -2621,3 +2621,56 @@ def test_dynamic_clearance_continuous_cpa_and_swing_recurrence() -> None:
     clr = _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, cols)
     expected = -(0.10 + 0.08 + 0.05)
     torch.testing.assert_close(clr, torch.full((2,), expected, device=dev), atol=1e-4, rtol=0.0)
+    clr2, clr0 = _dynamic_clearance(
+        stance, swing, queue, duration, stops, lengths, phi, cols, return_step0=True
+    )
+    torch.testing.assert_close(clr2, clr, atol=1e-6, rtol=0.0)
+    assert float(clr0[0].item()) < -0.15 and float(clr0[1].item()) > 0.05
+
+
+def test_p2b_scenario_focus_and_actor_warmup_scheduler() -> None:
+    """P2-B: scenario hard-negative knobs preserve intent/passability & actor warmup scales only group 0."""
+    import importlib.util
+
+    # 1. Default kwargs match positional defaults bit-for-bit; P2-B raises low & dynamic counts cleanly.
+    n_low_def = n_dyn_def = n_low_p2b = n_dyn_p2b = 0
+    for s in range(100, 124):
+        sc0 = sample_unified_se2_scenario(s, 0.25)
+        sc0_eq = sample_unified_se2_scenario(
+            s, 0.25, low_frac=0.30, dyn_frac=0.16, corridor_dyn_prob=0.35, path_low_pillar_prob=0.0
+        )
+        np.testing.assert_array_equal(sc0["columns"], sc0_eq["columns"])
+        sc1 = sample_unified_se2_scenario(
+            s, 0.25, low_frac=0.40, dyn_frac=0.24, corridor_dyn_prob=0.65, path_low_pillar_prob=0.45
+        )
+        np.testing.assert_array_equal(sc0["intent_path"].xy, sc1["intent_path"].xy)
+        assert np.isfinite(sc1["geo_dist_map"]).all()
+        c0, c1 = sc0["columns"], sc1["columns"]
+        act0, act1 = c0[:, 2] > 0.0, c1[:, 2] > 0.0
+        n_low_def += int(np.sum(act0 & (c0[:, 3] <= 0.20)))
+        n_low_p2b += int(np.sum(act1 & (c1[:, 3] <= 0.20)))
+        n_dyn_def += int(np.sum(act0 & ((c0[:, 4] ** 2 + c0[:, 5] ** 2) > 1e-6)))
+        n_dyn_p2b += int(np.sum(act1 & ((c1[:, 4] ** 2 + c1[:, 5] ** 2) > 1e-6)))
+    assert n_low_p2b > n_low_def, f"Expected more low pillars: {n_low_p2b} vs {n_low_def}"
+    assert n_dyn_p2b > n_dyn_def, f"Expected more dynamic obstacles: {n_dyn_p2b} vs {n_dyn_def}"
+
+    # 2. Actor warmup scheduler ramps group 0 (actor) while keeping group 1 (critic) at full schedule.
+    spec = importlib.util.spec_from_file_location(
+        "train_ego_footstep_teacher", REPO_ROOT / "scripts" / "train" / "train_ego_footstep_teacher.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    p_a = torch.nn.Parameter(torch.zeros(2))
+    p_c = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.AdamW([{"params": [p_a], "lr": 1e-4}, {"params": [p_c], "lr": 5e-4}])
+    sched = mod._make_rl_lr_scheduler(
+        opt, schedule="constant", total_updates=20, min_lr_ratio=0.2, actor_warmup_updates=5
+    )
+    assert math.isclose(opt.param_groups[0]["lr"], 1e-5, rel_tol=1e-6)
+    assert math.isclose(opt.param_groups[1]["lr"], 5e-4, rel_tol=1e-6)
+    for _ in range(5):
+        opt.step()
+        sched.step()
+    assert math.isclose(opt.param_groups[0]["lr"], 1e-4, rel_tol=1e-6)
+    assert math.isclose(opt.param_groups[1]["lr"], 5e-4, rel_tol=1e-6)

@@ -195,18 +195,28 @@ def _make_rl_lr_scheduler(
     schedule: str,
     total_updates: int,
     min_lr_ratio: float,
+    actor_warmup_updates: int = 0,
 ) -> torch.optim.lr_scheduler.LambdaLR:
-    """Create a proportional actor/critic LR scheduler supporting cosine and constant modes."""
+    """Create a proportional actor/critic LR scheduler supporting cosine, constant, and actor warmup."""
     steps = max(1, int(total_updates))
     min_ratio = float(min_lr_ratio)
+    warmup = max(0, int(actor_warmup_updates))
 
-    def _lr_mult(step_idx: int) -> float:
+    def _base_mult(step_idx: int) -> float:
         if schedule != "cosine" or steps <= 1:
             return 1.0
         prog = min(1.0, max(0.0, float(step_idx) / float(steps - 1)))
         return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_mult)
+    def _actor_mult(step_idx: int) -> float:
+        mult = _base_mult(step_idx)
+        if warmup > 0 and step_idx < warmup:
+            mult *= 0.1 + 0.9 * (float(step_idx) / float(warmup))
+        return mult
+
+    if len(optimizer.param_groups) == 2 and warmup > 0:
+        return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=[_actor_mult, _base_mult])
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_base_mult)
 
 
 def load_rl_checkpoint(
@@ -605,6 +615,7 @@ def _aggregate_rollout_report_ddp(
 
     local_decisions = float(report.get("total_decisions", 0))
     local_within = float(report.get("within_step_decision_frac", 0.0)) * local_decisions
+    local_pviol = float(report.get("plan_viol_rate", 0.0)) * local_decisions
 
     mean_keys = (
         "density_target_mean",
@@ -626,6 +637,7 @@ def _aggregate_rollout_report_ddp(
         float(report.get("env_steps", 0)),
         float(report.get("env_steps_per_s", 0.0)),
         float(report.get("nonfinite_envs", 0)),
+        local_pviol,
     ]
     sum_vals.extend(float(report.get(k, 0.0)) for k in mean_keys)
     sum_vals.extend(float(reward_comp.get(k, 0.0)) for k in comp_keys)
@@ -662,7 +674,8 @@ def _aggregate_rollout_report_ddp(
     global_sps = round(float(sum_list[4]), 1)
 
     global_nonfinite = round(sum_list[5])
-    off = 6
+    global_pviol = float(sum_list[6])
+    off = 7
     reduced_means: dict[str, float] = {}
     for idx, key in enumerate(mean_keys):
         reduced_means[key] = float(sum_list[off + idx]) * inv_w
@@ -689,6 +702,7 @@ def _aggregate_rollout_report_ddp(
         "decision_capacity": int(report["decision_capacity"]),
         "max_decisions_used": round(max_list[1]),
         "within_step_decision_frac": float(global_within / max(float(global_dec), 1.0)),
+        "plan_viol_rate": float(global_pviol / max(float(global_dec), 1.0)),
         "contact_rate": reduced_means["contact_rate"],
         "contact_ticks_mean": reduced_means["contact_ticks_mean"],
         "fall_rate": reduced_means["fall_rate"],
@@ -799,8 +813,28 @@ def run_rl(args: argparse.Namespace) -> None:
 
         t_start = time.perf_counter()
         resumed_from: Path | None = args.resume
+        finetune_from: Path | None = getattr(args, "finetune_from", None)
         bc_checkpoint_path: Path | None = args.checkpoint
         bc_ckpt_sha = ""
+        actor_warmup_updates = int(getattr(args, "actor_warmup_updates", 0))
+        low_frac = float(getattr(args, "low_frac", 0.30))
+        dyn_frac = float(getattr(args, "dyn_frac", 0.16))
+        corridor_dyn_prob = float(getattr(args, "corridor_dyn_prob", 0.35))
+        path_low_pillar_prob = float(getattr(args, "path_low_pillar_prob", 0.0))
+        w_contact = float(getattr(args, "w_contact", 0.8))
+        w_fall = float(getattr(args, "w_fall", 2.0))
+        w_clr_phys_body = float(getattr(args, "w_clr_phys_body", 1.0))
+        w_clr_phys_leg = float(getattr(args, "w_clr_phys_leg", 1.5))
+        clr_phys_leg_thresh_m = float(getattr(args, "clr_phys_leg_thresh_m", 0.08))
+        plan_foot_buffer_m = float(getattr(args, "plan_foot_buffer_m", 0.0))
+        plan_front_emphasis = bool(getattr(args, "plan_front_emphasis", False))
+        plan_rate_normalize = bool(getattr(args, "plan_rate_normalize", False))
+        progress_speed_cap_mps = float(getattr(args, "progress_speed_cap_mps", 0.75))
+        w_near_obs_stride = float(getattr(args, "w_near_obs_stride", 0.0))
+        p1_dyn_trigger = bool(getattr(args, "p1_dyn_trigger", False))
+
+        if resumed_from is not None and finetune_from is not None:
+            raise ValueError("Specify at most one of --resume and --finetune-from")
 
         if resumed_from is not None:
             state = load_rl_checkpoint(
@@ -827,9 +861,51 @@ def run_rl(args: argparse.Namespace) -> None:
             if state["bc_checkpoint"] is not None:
                 bc_checkpoint_path = Path(state["bc_checkpoint"])
             bc_ckpt_sha = str(state["bc_checkpoint_sha256"])
+        elif finetune_from is not None:
+            ft_ckpt = torch.load(finetune_from, map_location=device, weights_only=True)
+            if ft_ckpt.get("stage") != "rl":
+                raise ValueError(
+                    f"Expected Stage 2 RL checkpoint for --finetune-from, got stage={ft_ckpt.get('stage')!r}"
+                )
+            obs_dim_ft = int(ft_ckpt["obs_dim"])
+            priv_dim_ft = int(ft_ckpt.get("priv_dim", EGO_PRIV_STATE_DIM))
+            hidden_dim_ft = int(ft_ckpt.get("hidden_dim", EGO_HIDDEN_DIM))
+            mlp_hidden_ft = tuple(int(w) for w in ft_ckpt.get("mlp_hidden", (256, 128)))
+            model = EgoFootstepSamplerNet(obs_dim_ft).to(device)
+            model.load_state_dict(ft_ckpt["teacher"])
+            critic = EgoAsymmetricCritic(
+                hidden_dim=hidden_dim_ft, priv_dim=priv_dim_ft, mlp_hidden=mlp_hidden_ft
+            ).to(device)
+            if "critic" in ft_ckpt:
+                critic.load_state_dict(ft_ckpt["critic"])
+            # Anchor KL trust region to the pre-trained Stage 2 RL teacher (preserves docking & gait).
+            ref_actor = freeze_module(deepcopy(model).to(device))
+            bc_checkpoint_path = finetune_from
+            bc_ckpt_sha = compute_file_sha256(finetune_from)
+            optimizer = torch.optim.AdamW(
+                [
+                    {"params": list(model.parameters()), "lr": float(args.lr)},
+                    {"params": list(critic.parameters()), "lr": float(args.lr_critic)},
+                ]
+            )
+            scheduler = _make_rl_lr_scheduler(
+                optimizer,
+                schedule=args.lr_schedule,
+                total_updates=args.updates,
+                min_lr_ratio=args.min_lr_ratio,
+                actor_warmup_updates=actor_warmup_updates,
+            )
+            start_update = 0
+            cur_w_kl_bc = float(args.w_kl_bc)
+            best_score = float("-inf")
+            best_update = 0
+            ema_return = None
+            best_at_full_difficulty = False
         else:
             if bc_checkpoint_path is None:
-                raise ValueError("Stage 2 RL requires --checkpoint (Stage 1 BC) or --resume")
+                raise ValueError(
+                    "Stage 2 RL requires --checkpoint (Stage 1 BC), --resume, or --finetune-from"
+                )
             model, checkpoint = load_teacher(
                 bc_checkpoint_path, device, warmstart=bool(getattr(args, "warmstart", False))
             )
@@ -853,6 +929,7 @@ def run_rl(args: argparse.Namespace) -> None:
                 schedule=args.lr_schedule,
                 total_updates=args.updates,
                 min_lr_ratio=args.min_lr_ratio,
+                actor_warmup_updates=actor_warmup_updates,
             )
             start_update = 0
             cur_w_kl_bc = float(args.w_kl_bc)
@@ -893,6 +970,17 @@ def run_rl(args: argparse.Namespace) -> None:
                 f"(w_kl_bc={cur_w_kl_bc:.4f}, best_score={best_score:.4f}@{best_update})",
                 flush=True,
             )
+        elif finetune_from is not None and is_main:
+            print(
+                f"[rl] Fine-tuning from {finetune_from} (ref_actor anchored to source, "
+                f"actor_warmup={actor_warmup_updates}, low_frac={low_frac:.2f}, dyn_frac={dyn_frac:.2f}, "
+                f"corr_dyn={corridor_dyn_prob:.2f}, path_low={path_low_pillar_prob:.2f}, "
+                f"p1_trig={p1_dyn_trigger}, foot_buf={plan_foot_buffer_m:.2f}, front_emp={plan_front_emphasis}, "
+                f"rate_norm={plan_rate_normalize}, v_cap={progress_speed_cap_mps:.2f}, w_stride={w_near_obs_stride:.2f}, "
+                f"w_clr={args.w_clearance:.2f}, w_cnt={w_contact:.2f}, w_fall={w_fall:.2f}, "
+                f"w_phys={w_clr_phys_body:.1f}/{w_clr_phys_leg:.1f}@{clr_phys_leg_thresh_m:.2f})",
+                flush=True,
+            )
 
         # Distinct per-rank RNG after bit-identical parameter broadcast.
         torch.manual_seed(int(args.seed) + rank * 997)
@@ -920,6 +1008,10 @@ def run_rl(args: argparse.Namespace) -> None:
                 _rank_seed(update_idx),
                 local_batch,
                 density_range=d_range,
+                low_frac=low_frac,
+                dyn_frac=dyn_frac,
+                corridor_dyn_prob=corridor_dyn_prob,
+                path_low_pillar_prob=path_low_pillar_prob,
             )
 
         prefetcher = LayoutPrefetcher(layout_workers=layout_workers)
@@ -1049,6 +1141,21 @@ def run_rl(args: argparse.Namespace) -> None:
                 w_wm=float(args.w_wm),
                 w_landability=float(args.w_landability),
                 w_clearance=float(args.w_clearance),
+                w_contact=w_contact,
+                w_fall=w_fall,
+                w_clr_phys_body=w_clr_phys_body,
+                w_clr_phys_leg=w_clr_phys_leg,
+                clr_phys_leg_thresh_m=clr_phys_leg_thresh_m,
+                plan_foot_buffer_m=plan_foot_buffer_m,
+                plan_front_emphasis=plan_front_emphasis,
+                plan_rate_normalize=plan_rate_normalize,
+                progress_speed_cap_mps=progress_speed_cap_mps,
+                w_near_obs_stride=w_near_obs_stride,
+                p1_dyn_trigger=p1_dyn_trigger,
+                low_frac=low_frac,
+                dyn_frac=dyn_frac,
+                corridor_dyn_prob=corridor_dyn_prob,
+                path_low_pillar_prob=path_low_pillar_prob,
                 include_tanh_jacobian=bool(ppo_cfg.include_tanh_jacobian),
                 layout_workers=layout_workers,
                 sync_debug=bool(args.sync_debug),
@@ -1284,6 +1391,8 @@ def run_rl(args: argparse.Namespace) -> None:
                     f"fall={report.get('fall_rate', 0.0):.2f} "
                     f"nonfinite={report.get('nonfinite_envs', 0)} "
                     f"cont={report.get('contact_rate', 0.0):.2f} "
+                    f"pviol={report.get('plan_viol_rate', 0.0):.2f} "
+                    f"intr={report.get('within_step_decision_frac', 0.0):.3f} "
                     f"kl_bc={update_report.get('kl_bc', 0.0):.4f} "
                     f"w_kl={cur_w_kl_bc:.3f} "
                     f"akl={update_report.get('approx_kl', 0.0):.4f} "
@@ -1502,6 +1611,8 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--checkpoint", type=Path, default=None)
     rl.add_argument("--warmstart", action="store_true")
     rl.add_argument("--resume", type=Path, default=None)
+    rl.add_argument("--finetune-from", type=Path, default=None)
+    rl.add_argument("--actor-warmup-updates", type=int, default=0)
     rl.add_argument("--policy", type=Path, default=V3_CHECKPOINT)
     rl.add_argument("--landability", type=Path, default=LANDABILITY)
     rl.add_argument("--deploy-config", type=Path, default=DEPLOY_CONFIG)
@@ -1530,6 +1641,21 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--w-wm", type=float, default=0.0)
     rl.add_argument("--w-landability", type=float, default=0.10)
     rl.add_argument("--w-clearance", type=float, default=1.5)
+    rl.add_argument("--w-contact", type=float, default=0.8)
+    rl.add_argument("--w-fall", type=float, default=2.0)
+    rl.add_argument("--w-clr-phys-body", type=float, default=1.0)
+    rl.add_argument("--w-clr-phys-leg", type=float, default=1.5)
+    rl.add_argument("--clr-phys-leg-thresh-m", type=float, default=0.08)
+    rl.add_argument("--plan-foot-buffer-m", type=float, default=0.0)
+    rl.add_argument("--plan-front-emphasis", action=argparse.BooleanOptionalAction, default=False)
+    rl.add_argument("--plan-rate-normalize", action=argparse.BooleanOptionalAction, default=False)
+    rl.add_argument("--progress-speed-cap-mps", type=float, default=0.75)
+    rl.add_argument("--w-near-obs-stride", type=float, default=0.0)
+    rl.add_argument("--p1-dyn-trigger", action=argparse.BooleanOptionalAction, default=False)
+    rl.add_argument("--low-frac", type=float, default=0.30)
+    rl.add_argument("--dyn-frac", type=float, default=0.16)
+    rl.add_argument("--corridor-dyn-prob", type=float, default=0.35)
+    rl.add_argument("--path-low-pillar-prob", type=float, default=0.0)
     rl.add_argument("--save-every", type=int, default=25)
     rl.add_argument("--ema-alpha", type=float, default=0.2)
     rl.add_argument("--density-start-min", type=float, default=0.08)
@@ -1566,7 +1692,7 @@ def main(argv: list[str] | None = None) -> None:
         not math.isfinite(args.terminal_kl_boost) or args.terminal_kl_boost < 1.0
     ):
         parser.error("--terminal-kl-boost must be finite and >= 1")
-    for name in ("lr", "lr_critic", "terminal_kl_radius_m"):
+    for name in ("lr", "lr_critic", "terminal_kl_radius_m", "progress_speed_cap_mps"):
         if hasattr(args, name):
             val = getattr(args, name)
             if not math.isfinite(val) or val <= 0:
@@ -1588,11 +1714,25 @@ def main(argv: list[str] | None = None) -> None:
         "w_wm",
         "w_landability",
         "w_clearance",
+        "w_contact",
+        "w_fall",
+        "w_clr_phys_body",
+        "w_clr_phys_leg",
+        "clr_phys_leg_thresh_m",
+        "plan_foot_buffer_m",
+        "w_near_obs_stride",
     ):
         if hasattr(args, name):
             val = getattr(args, name)
             if not math.isfinite(val) or val < 0.0:
                 parser.error(f"--{name.replace('_', '-')} must be finite and >= 0")
+    if hasattr(args, "actor_warmup_updates") and args.actor_warmup_updates < 0:
+        parser.error("--actor-warmup-updates must be >= 0")
+    for prob_name in ("low_frac", "dyn_frac", "corridor_dyn_prob", "path_low_pillar_prob"):
+        if hasattr(args, prob_name):
+            val = getattr(args, prob_name)
+            if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                parser.error(f"--{prob_name.replace('_', '-')} must be in [0, 1]")
     if hasattr(args, "xi_dropout_prob") and (
         not math.isfinite(args.xi_dropout_prob) or not (0.0 <= args.xi_dropout_prob <= 1.0)
     ):
@@ -1667,8 +1807,12 @@ def main(argv: list[str] | None = None) -> None:
     elif args.stage == "bc":
         run_bc(args)
     elif args.stage == "rl":
-        if args.checkpoint is None and args.resume is None:
-            parser.error("rl requires --checkpoint (Stage 1 BC) or --resume (Stage 2 RL)")
+        if args.checkpoint is None and args.resume is None and args.finetune_from is None:
+            parser.error(
+                "rl requires --checkpoint (Stage 1 BC), --resume, or --finetune-from (Stage 2 RL)"
+            )
+        if args.resume is not None and args.finetune_from is not None:
+            parser.error("Specify at most one of --resume and --finetune-from")
         run_rl(args)
     else:
         model = (

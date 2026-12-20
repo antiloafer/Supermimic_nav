@@ -106,13 +106,14 @@ _PLAN_MARGIN = 0.05
 _PLAN_DS_S: float = 0.05  # Prediction interval in EgoPathPlannerCfg.ds_dwell_default_s.
 _WARMUP_TICKS_DEFAULT: int = 5
 _PLAN_HORIZON_WEIGHTS: tuple[float, ...] = (1.0, 0.85, 0.70, 0.55, 0.45, 0.35)
+_PLAN_HORIZON_WEIGHTS_FRONT: tuple[float, ...] = (1.45, 1.05, 0.75, 0.50, 0.35, 0.25)
 
 _LAYOUT_POOL: ProcessPoolExecutor | None = None
 _LAYOUT_POOL_WORKERS: int = 0
 
 DEFAULT_DENSITY_RANGE_START: tuple[float, float] = (0.08, 0.30)
 DEFAULT_DENSITY_RANGE_END: tuple[float, float] = (0.15, 0.42)
-_PrefetchKey = tuple[int, int, float, float]
+_PrefetchKey = tuple[int, int, float, float, float, float, float, float]
 _ScenarioBatch = dict[str, np.ndarray]
 _ChunkOutput = tuple[np.ndarray, _ScenarioBatch]
 
@@ -163,8 +164,26 @@ def _merge_layout_chunks(chunks: list[_ChunkOutput]) -> _ChunkOutput:
     return columns, scenarios
 
 
-def _generate_layout_chunk(tasks: list[tuple[int, float]]) -> _ChunkOutput:
-    return _pack_scenario_batch([sample_unified_se2_scenario(*t) for t in tasks])
+def _generate_layout_chunk(
+    tasks: list[tuple[int, float]],
+    *,
+    low_frac: float = 0.30,
+    dyn_frac: float = 0.16,
+    corridor_dyn_prob: float = 0.35,
+    path_low_pillar_prob: float = 0.0,
+) -> _ChunkOutput:
+    return _pack_scenario_batch(
+        [
+            sample_unified_se2_scenario(
+                *t,
+                low_frac=low_frac,
+                dyn_frac=dyn_frac,
+                corridor_dyn_prob=corridor_dyn_prob,
+                path_low_pillar_prob=path_low_pillar_prob,
+            )
+            for t in tasks
+        ]
+    )
 
 
 def _shutdown_layout_pool() -> None:
@@ -199,20 +218,30 @@ def _generate_layouts_batch(
     densities: list[float],
     *,
     layout_workers: int | None = None,
+    low_frac: float = 0.30,
+    dyn_frac: float = 0.16,
+    corridor_dyn_prob: float = 0.35,
+    path_low_pillar_prob: float = 0.0,
 ) -> _ChunkOutput:
     batch = len(scene_seeds)
     tasks = list(zip(scene_seeds, densities, strict=True))
+    kw = {
+        "low_frac": float(low_frac),
+        "dyn_frac": float(dyn_frac),
+        "corridor_dyn_prob": float(corridor_dyn_prob),
+        "path_low_pillar_prob": float(path_low_pillar_prob),
+    }
     if layout_workers is None:
         workers = 1 if batch < 32 else min(8, os.cpu_count() or 1, batch)
     else:
         workers = max(1, min(int(layout_workers), batch))
     if workers <= 1:
-        return _generate_layout_chunk(tasks)
+        return _generate_layout_chunk(tasks, **kw)
     pool = _get_layout_pool(workers)
     num_chunks = min(batch, max(workers, workers * 2))
     chunk_size = (batch + num_chunks - 1) // num_chunks
     futures = [
-        pool.submit(_generate_layout_chunk, tasks[start : start + chunk_size])
+        pool.submit(_generate_layout_chunk, tasks[start : start + chunk_size], **kw)
         for start in range(0, batch, chunk_size)
     ]
     return _merge_layout_chunks([f.result() for f in futures])
@@ -286,15 +315,29 @@ class LayoutPrefetcher:
             return 1 if batch < 32 else min(8, os.cpu_count() or 1, batch)
         return max(1, min(self.layout_workers, batch))
 
-    def _dispatch_locked(self, tasks: list[tuple[int, float]]) -> list[Future[_ChunkOutput]]:
+    def _dispatch_locked(
+        self,
+        tasks: list[tuple[int, float]],
+        *,
+        low_frac: float = 0.30,
+        dyn_frac: float = 0.16,
+        corridor_dyn_prob: float = 0.35,
+        path_low_pillar_prob: float = 0.0,
+    ) -> list[Future[_ChunkOutput]]:
         batch = len(tasks)
         workers = self._resolve_workers(batch)
+        kw = {
+            "low_frac": float(low_frac),
+            "dyn_frac": float(dyn_frac),
+            "corridor_dyn_prob": float(corridor_dyn_prob),
+            "path_low_pillar_prob": float(path_low_pillar_prob),
+        }
         if workers <= 1:
             if self._thread_pool is None:
                 self._thread_pool = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="ego_layout_prefetch"
                 )
-            return [self._thread_pool.submit(_generate_layout_chunk, tasks)]
+            return [self._thread_pool.submit(_generate_layout_chunk, tasks, **kw)]
         if self._proc_pool is None or self._proc_pool_workers != workers:
             old_pool = self._proc_pool
             self._proc_pool = ProcessPoolExecutor(
@@ -308,21 +351,64 @@ class LayoutPrefetcher:
         num_chunks = min(batch, max(workers, workers * 2))
         chunk_size = (batch + num_chunks - 1) // num_chunks
         return [
-            self._proc_pool.submit(_generate_layout_chunk, tasks[start : start + chunk_size])
+            self._proc_pool.submit(_generate_layout_chunk, tasks[start : start + chunk_size], **kw)
             for start in range(0, batch, chunk_size)
         ]
 
-    def submit(self, seed: int, batch: int, *, density_range=DEFAULT_DENSITY_RANGE_START):
-        key = (seed, batch, *sorted(density_range))
+    def submit(
+        self,
+        seed: int,
+        batch: int,
+        *,
+        density_range=DEFAULT_DENSITY_RANGE_START,
+        low_frac: float = 0.30,
+        dyn_frac: float = 0.16,
+        corridor_dyn_prob: float = 0.35,
+        path_low_pillar_prob: float = 0.0,
+    ):
+        key = (
+            seed,
+            batch,
+            *sorted(density_range),
+            float(low_frac),
+            float(dyn_frac),
+            float(corridor_dyn_prob),
+            float(path_low_pillar_prob),
+        )
         with self._lock:
             if self._closed:
                 raise RuntimeError("Cannot submit to a closed LayoutPrefetcher.")
             if key not in self._pending:
                 tasks = list(zip(*_sample_layout_spec(seed, batch, density_range), strict=True))
-                self._pending[key] = self._dispatch_locked(tasks)
+                self._pending[key] = self._dispatch_locked(
+                    tasks,
+                    low_frac=low_frac,
+                    dyn_frac=dyn_frac,
+                    corridor_dyn_prob=corridor_dyn_prob,
+                    path_low_pillar_prob=path_low_pillar_prob,
+                )
 
-    def get(self, seed: int, batch: int, *, density_range=DEFAULT_DENSITY_RANGE_START, device=None):
-        key = (seed, batch, *sorted(density_range))
+    def get(
+        self,
+        seed: int,
+        batch: int,
+        *,
+        density_range=DEFAULT_DENSITY_RANGE_START,
+        device=None,
+        low_frac: float = 0.30,
+        dyn_frac: float = 0.16,
+        corridor_dyn_prob: float = 0.35,
+        path_low_pillar_prob: float = 0.0,
+    ):
+        key = (
+            seed,
+            batch,
+            *sorted(density_range),
+            float(low_frac),
+            float(dyn_frac),
+            float(corridor_dyn_prob),
+            float(path_low_pillar_prob),
+        )
         with self._lock:
             futures = self._pending.pop(key, None)
             if futures is None:
@@ -330,7 +416,13 @@ class LayoutPrefetcher:
                 if self._closed:
                     raise RuntimeError("Cannot get from a closed LayoutPrefetcher.")
                 tasks = list(zip(*_sample_layout_spec(seed, batch, density_range), strict=True))
-                futures = self._dispatch_locked(tasks)
+                futures = self._dispatch_locked(
+                    tasks,
+                    low_frac=low_frac,
+                    dyn_frac=dyn_frac,
+                    corridor_dyn_prob=corridor_dyn_prob,
+                    path_low_pillar_prob=path_low_pillar_prob,
+                )
             else:
                 self.hits += 1
         arrays = _merge_layout_chunks([f.result() for f in futures])
@@ -802,11 +894,13 @@ def _near_goal_weight(distance):
     return t.square() * (3 - 2 * t)
 
 
-def _progress_reward(delta_psi, xy, terminal, dt):
+def _progress_reward(delta_psi, xy, terminal, dt, *, speed_cap_mps: float = 0.75):
     weight = _near_goal_weight(xy.mean(-1)) * terminal
     # Charge the full regression near the goal. A fast overshoot followed by a
     # slow return must not earn more than the initial loss.
-    return 4.5 * (delta_psi.clamp(0.0, 0.75 * dt) + weight * delta_psi.clamp_max(0.0))
+    return 4.5 * (
+        delta_psi.clamp(0.0, float(speed_cap_mps) * dt) + weight * delta_psi.clamp_max(0.0)
+    )
 
 
 def _terminal_plan(
@@ -970,6 +1064,8 @@ def _plan_dual_envelope_penalty_torch(
     horizon_weights: torch.Tensor,
     k_arange: torch.Tensor,
     p_swing: torch.Tensor,
+    *,
+    plan_foot_buffer_m: float = 0.0,
 ) -> torch.Tensor:
     """Vectorized GPU dual-envelope clearance penalty over planned ``u_1..u_6`` (exact cylinders + Dual ESDF)."""
     # Active planned steps (mask out post-stop steps, locked u_1, and stay-in-DS-stop)
@@ -1033,16 +1129,26 @@ def _plan_dual_envelope_penalty_torch(
         + (0.08 - arc_clr).clamp_min(0)
     )
     viol_bonus = 0.15 * (step_pen > 0.0).float()
+    if plan_foot_buffer_m > 0.0:
+        front_mask = (k_arange < 3).to(dtype=step_pen.dtype).unsqueeze(0)
+        soft_buf = (
+            (G1_FOOT_COLLISION_RADIUS + float(plan_foot_buffer_m) - landing).clamp_min(0.0)
+            + (0.08 + 0.8 * float(plan_foot_buffer_m) - arc_clr).clamp_min(0.0)
+        ) * (0.5 * front_mask)
+        step_pen = step_pen + soft_buf
     return ((step_pen + viol_bonus) * horizon_weights.unsqueeze(0) * step_eval.float()).sum(dim=-1)
 
 
-def _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, columns):
+def _dynamic_clearance(
+    stance, swing, queue, duration, stops, lengths, phi, columns, *, return_step0: bool = False
+):
     """Two near-field landing, continuous-time trunk/swing CPA envelopes with 5 cm safety margin."""
     xy, r, h, vel = columns[..., :2], columns[..., 2], columns[..., 3], columns[..., 4:6]
     moving = (r > 0) & (vel.square().sum(-1) > 0.08**2)
     stance_xy = stance[:, :2]
     swing_xy = swing[:, :2]
     result = torch.full_like(phi, 10.0)
+    step0_gap = result
     elapsed = torch.zeros_like(phi)
     for k in range(2):
         end = queue[:, k, :2]
@@ -1075,10 +1181,12 @@ def _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, colu
 
         gap_sw = _cpa_gap_torch(swing_xy, end, on_xy, vel, dt, 0.25 * dt) - r - 0.08 - _PLAN_MARGIN
         result = torch.minimum(result, gap_sw.masked_fill(~valid, 10.0).amin(-1))
+        if k == 0:
+            step0_gap = result
 
         swing_xy, stance_xy = stance_xy, end
         elapsed = elapsed + dt + _PLAN_DS_S
-    return result
+    return (result, step0_gap) if return_step0 else result
 
 
 @torch.no_grad()
@@ -1158,6 +1266,21 @@ def collect_physics_gpu(
     w_landability: float = 0.10,
     w_clearance: float = 1.5,
     w_kinematic_overshoot: float = 0.25,
+    w_contact: float = 0.8,
+    w_fall: float = 2.0,
+    w_clr_phys_body: float = 1.0,
+    w_clr_phys_leg: float = 1.5,
+    clr_phys_leg_thresh_m: float = 0.08,
+    plan_foot_buffer_m: float = 0.0,
+    plan_front_emphasis: bool = False,
+    plan_rate_normalize: bool = False,
+    progress_speed_cap_mps: float = 0.75,
+    w_near_obs_stride: float = 0.0,
+    p1_dyn_trigger: bool = False,
+    low_frac: float = 0.30,
+    dyn_frac: float = 0.16,
+    corridor_dyn_prob: float = 0.35,
+    path_low_pillar_prob: float = 0.0,
     include_tanh_jacobian: bool = True,
     max_time_s: float | None = None,
     max_decisions: int | None = None,
@@ -1215,10 +1338,25 @@ def collect_physics_gpu(
     scene_seeds, densities = _sample_layout_spec(seed, batch, density_range)
     if layout_prefetch is not None:
         columns, scenes = layout_prefetch.get(
-            seed, batch, density_range=density_range, device=device
+            seed,
+            batch,
+            density_range=density_range,
+            device=device,
+            low_frac=low_frac,
+            dyn_frac=dyn_frac,
+            corridor_dyn_prob=corridor_dyn_prob,
+            path_low_pillar_prob=path_low_pillar_prob,
         )
     else:
-        arrays = _generate_layouts_batch(scene_seeds, densities, layout_workers=layout_workers)
+        arrays = _generate_layouts_batch(
+            scene_seeds,
+            densities,
+            layout_workers=layout_workers,
+            low_frac=low_frac,
+            dyn_frac=dyn_frac,
+            corridor_dyn_prob=corridor_dyn_prob,
+            path_low_pillar_prob=path_low_pillar_prob,
+        )
         columns, scenes = _to_device(*arrays, device)
     path_xy, path_psi, path_s = scenes["path_xy"], scenes["path_psi"], scenes["path_s"]
     path_len, is_terminal = scenes["path_len"], scenes["is_terminal"]
@@ -1305,7 +1443,11 @@ def collect_physics_gpu(
     )
     cont_mid_t = torch.tensor(SAMPLER_CONT_MID, device=device, dtype=torch.float32)
     cont_half_t = torch.tensor(SAMPLER_CONT_HALF, device=device, dtype=torch.float32)
-    horizon_weights = torch.tensor(_PLAN_HORIZON_WEIGHTS, device=device, dtype=torch.float32)
+    horizon_weights = torch.tensor(
+        _PLAN_HORIZON_WEIGHTS_FRONT if plan_front_emphasis else _PLAN_HORIZON_WEIGHTS,
+        device=device,
+        dtype=torch.float32,
+    )
     xi_offset_6 = torch.tensor(OMNI_XI_OFFSET[:6], device=device, dtype=torch.float32)
     xi_scale_6 = torch.tensor(OMNI_XI_SCALE[:6], device=device, dtype=torch.float32)
 
@@ -1372,6 +1514,7 @@ def collect_physics_gpu(
     step_count = torch.zeros((batch,), device=device, dtype=torch.long)
     last_intrusion = torch.full_like(zeros_b, -1e6)
     last_clearance = torch.full_like(zeros_b, 10.0)
+    dyn_replan_count_step = torch.zeros((batch,), device=device, dtype=torch.long)
     done = nonfinite.clone()
     fell = nonfinite.clone()
     reached_goal = torch.zeros((batch,), device=device, dtype=torch.bool)
@@ -1398,6 +1541,7 @@ def collect_physics_gpu(
     contact_ticks = torch.zeros((batch,), device=device, dtype=torch.long)
     ever_contact = torch.zeros((batch,), device=device, dtype=torch.bool)
     within_step_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
+    plan_viol_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
 
     comp_keys = (
         "progress",
@@ -1660,21 +1804,57 @@ def collect_physics_gpu(
             if tick >= warmup_ticks:
                 ds_exit_trigger = (mode == MODE_DS_STOP) & ~(aligned & (settled | (queue_stop[:, 0] > 0.5)))
                 switch_trigger = switched_mask
+                dyn_replan_count_step = torch.where(
+                    switch_trigger | ds_exit_trigger, zeros_l, dyn_replan_count_step
+                )
                 swing = torch.where((mode == MODE_LEFT_SWING)[:, None], p_l, p_r)
-                gap_dyn = _dynamic_clearance(
-                    stance_pos_td, swing, queue_pos, queue_dur, queue_stop, queue_len, phi, columns
-                )
-                mid_step_trigger = (
-                    (mode != MODE_DS_STOP)
-                    & ~switched_mask
-                    & (phi > 0.0)
-                    & (phi < G1_RETARGET_PHI_MAX)
-                    & (queue_stop[:, 0] < 0.5)
-                    & (gap_dyn < 0)
-                    & ((last_clearance >= 0) | (gap_dyn < last_clearance - 0.03))
-                    & (t_now - last_intrusion >= 0.08 - 1e-6)
-                )
+                if p1_dyn_trigger:
+                    gap_dyn, gap0_dyn = _dynamic_clearance(
+                        stance_pos_td,
+                        swing,
+                        queue_pos,
+                        queue_dur,
+                        queue_stop,
+                        queue_len,
+                        phi,
+                        columns,
+                        return_step0=True,
+                    )
+                    base_intr = (
+                        (mode != MODE_DS_STOP)
+                        & ~switched_mask
+                        & (phi > 0.0)
+                        & (queue_stop[:, 0] < 0.5)
+                        & (gap_dyn < 0.0)
+                        & ((last_clearance >= 0.0) | (gap_dyn < last_clearance - 0.05))
+                        & (t_now - last_intrusion >= 0.08 - 1e-6)
+                    )
+                    is_hard_intr = (gap0_dyn < -_PLAN_MARGIN) | (
+                        (last_clearance < 0.0)
+                        & (gap0_dyn < 0.0)
+                        & (gap_dyn < last_clearance - 0.10)
+                    )
+                    soft_ok = (phi < 0.55) & (dyn_replan_count_step < 1)
+                    hard_ok = is_hard_intr & (phi < min(G1_RETARGET_PHI_MAX, 0.62)) & (
+                        dyn_replan_count_step < 2
+                    )
+                    mid_step_trigger = base_intr & (soft_ok | hard_ok)
+                else:
+                    gap_dyn = _dynamic_clearance(
+                        stance_pos_td, swing, queue_pos, queue_dur, queue_stop, queue_len, phi, columns
+                    )
+                    mid_step_trigger = (
+                        (mode != MODE_DS_STOP)
+                        & ~switched_mask
+                        & (phi > 0.0)
+                        & (phi < G1_RETARGET_PHI_MAX)
+                        & (queue_stop[:, 0] < 0.5)
+                        & (gap_dyn < 0)
+                        & ((last_clearance >= 0) | (gap_dyn < last_clearance - 0.03))
+                        & (t_now - last_intrusion >= 0.08 - 1e-6)
+                    )
                 last_intrusion = torch.where(mid_step_trigger, t_now, last_intrusion)
+                dyn_replan_count_step = dyn_replan_count_step + mid_step_trigger.long()
 
                 need_plan = (
                     (ds_exit_trigger | switch_trigger | mid_step_trigger)
@@ -1962,24 +2142,65 @@ def collect_physics_gpu(
                 #    Evaluated BEFORE any DS-left grid roll so we reuse cached ESDFs & keep
                 #    local_grid strictly pre-shift for buf_local_grid!
                 if w_clearance > 0.0:
-                    clr_pen = _plan_dual_envelope_penalty_torch(
-                        plan_st_pos,
-                        plan_st_yaw,
-                        new_queue_pos,
-                        new_queue_dur,
-                        stops_eff,
-                        phi_eff,
-                        u1_locked_mask,
-                        ~need_plan,
-                        columns,
-                        sensor,
-                        stance_pos_td,
-                        stance_yaw_td,
-                        horizon_weights,
-                        k_arange,
-                        plan_swing,
-                    )
-                    r_clr_plan = -float(w_clearance) * clr_pen
+                    if plan_foot_buffer_m > 0.0:
+                        clr_pen = _plan_dual_envelope_penalty_torch(
+                            plan_st_pos,
+                            plan_st_yaw,
+                            new_queue_pos,
+                            new_queue_dur,
+                            stops_eff,
+                            phi_eff,
+                            u1_locked_mask,
+                            ~need_plan,
+                            columns,
+                            sensor,
+                            stance_pos_td,
+                            stance_yaw_td,
+                            horizon_weights,
+                            k_arange,
+                            plan_swing,
+                            plan_foot_buffer_m=plan_foot_buffer_m,
+                        )
+                    else:
+                        clr_pen = _plan_dual_envelope_penalty_torch(
+                            plan_st_pos,
+                            plan_st_yaw,
+                            new_queue_pos,
+                            new_queue_dur,
+                            stops_eff,
+                            phi_eff,
+                            u1_locked_mask,
+                            ~need_plan,
+                            columns,
+                            sensor,
+                            stance_pos_td,
+                            stance_yaw_td,
+                            horizon_weights,
+                            k_arange,
+                            plan_swing,
+                        )
+                    plan_viol_decisions = plan_viol_decisions + (need_plan & (clr_pen > 0.0)).long()
+                    if plan_rate_normalize:
+                        step_dt0 = (
+                            (1.0 - phi_eff.clamp(0.0, 1.0)) * new_queue_dur[:, 0]
+                        ).clamp_min(0.05)
+                        step_disp0 = torch.hypot(
+                            dx_p[:, 0], dy_p[:, 0] - sign_sched[:, 0] * G1_NOMINAL_STANCE_WIDTH
+                        )
+                        rate_scale = (0.5 * (step_dt0 / 0.42 + step_disp0 / 0.25)).clamp(0.75, 1.80)
+                        clr_pen_eff = clr_pen * rate_scale
+                    else:
+                        clr_pen_eff = clr_pen
+                    r_clr_plan = -float(w_clearance) * clr_pen_eff
+                    if w_near_obs_stride > 0.0:
+                        step_reach0 = torch.hypot(
+                            dx_p[:, 0], dy_p[:, 0] - sign_sched[:, 0] * G1_NOMINAL_STANCE_WIDTH
+                        )
+                        r_clr_plan = r_clr_plan - (
+                            float(w_near_obs_stride)
+                            * (step_reach0 - 0.28).clamp_min(0.0)
+                            * (clr_pen > 0.0).float()
+                        )
                 else:
                     r_clr_plan = zeros_b
 
@@ -2271,14 +2492,17 @@ def collect_physics_gpu(
                 mode, is_terminal & ~env_done, foot_xy, feet_hit,
                 remaining_steps=steps_i - step_count, step_credit=step_credit,
             )
-            r_progress = _progress_reward(delta_psi, foot_xy, is_terminal, dt) * (~env_done)
+            r_progress = _progress_reward(
+                delta_psi, foot_xy, is_terminal, dt, speed_cap_mps=progress_speed_cap_mps
+            ) * (~env_done)
             r_track = -0.30 * dt * g_clr * (~is_terminal | (s_end - projected_s > 1.5)) * (1.0 - e_lat / 0.6).clamp_min(0.0) * (1.0 - e_psi.cos())
             stalled = (delta_psi < 0.08 * dt) & ~goal_reached & (tick >= warmup_ticks)
             r_hesitation = -0.20 * dt * stalled.float()
             r_clr_phys = -dt * (
-                (0.12 - body_clr).clamp_min(0.0) + 1.5 * (0.08 - leg_clr).clamp_min(0.0)
+                float(w_clr_phys_body) * (0.12 - body_clr).clamp_min(0.0)
+                + float(w_clr_phys_leg) * (float(clr_phys_leg_thresh_m) - leg_clr).clamp_min(0.0)
             )
-            r_contact = -0.8 * in_contact.float()
+            r_contact = -float(w_contact) * in_contact.float()
             tick_reward = r_progress + r_track + r_hesitation + r_clr_phys + r_contact + r_goal_bonus
             bad_tick |= ~torch.isfinite(tick_reward)
             valid_tick = active_now & ~bad_tick
@@ -2297,7 +2521,7 @@ def collect_physics_gpu(
             r_clr_phys = torch.where(valid_tick, r_clr_phys, zeros_b)
             r_contact = torch.where(valid_tick, r_contact, zeros_b)
             r_goal = torch.where(valid_tick, r_goal_bonus, zeros_b)
-            r_fall = -2.0 * (env_done & active_now).float()
+            r_fall = -float(w_fall) * (env_done & active_now).float()
 
             components["progress"] = components["progress"] + r_progress
             components["track"] = components["track"] + r_track
@@ -2401,6 +2625,7 @@ def collect_physics_gpu(
         "decision_capacity": t_cap,
         "max_decisions_used": max_used,
         "within_step_decision_frac": (float(total_within_step / max(total_decisions, 1))),
+        "plan_viol_rate": float(plan_viol_decisions.sum().item() / max(total_decisions, 1)),
         "contact_rate": float(ever_contact.float().mean().item()),
         "contact_ticks_mean": float(contact_ticks.float().mean().item()),
         "fall_rate": float(fell.float().mean().item()),

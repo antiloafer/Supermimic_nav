@@ -203,3 +203,48 @@
 5. **`PathHeatmapSplat` 严禁预裁剪**：栅格外航点由连续线段解析距离自然衰减，外接包围盒切片加速必须保证扩边 `>= 5σ`（误差 `< 1e-5`）。
 6. **`5 cm` 全高度 + 摆动足弦净空训练-部署严格一致**：部署期 `DualESDF(margin=0.05)` / `_envelope` 与训练期 `_plan_dual_envelope_penalty_torch` 必须同步覆盖高柱躯干（`0.32 + 0.05 m`）、低矮柱落脚点（`0.10 + 0.05 m`）与摆动足弧 `0.50/0.75` 分位弦点（`0.08 + 0.05 m`）。
 7. **步中改脚空中摆速盒同构与 GPU 零同步**：`0 < phi < 0.65` 步中动态重规划在 RL 与部署端均须施加相对实时 `p_swing` 的 `v_swing_max` / `0.14 m` 收缩盒；`collect_physics_gpu` 热循环严禁 `.item()` / `.cpu()`。
+
+---
+
+## 9. 主线部署锁定基线（`P1-Opt1` + `v5_p2b_r2 u60`，`EGO_WEIGHT_SCHEMA = 3`）
+
+在 v3.1 基础上，主线已演进至 **6 通道速度感知 BEV 栅格**（`[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]`、`EGO_WEIGHT_SCHEMA = 3`）并完成 **P0–P2-B 闭环加固**。当前 `footstep-main` 唯一锁定的主部署组合为：
+
+- **底层策略与冻结头**：`deploy_artifacts/footstep_walk_gen2_stable_60k` + `logs/landability_gen2_stable_nopw/landability_np.npz`
+- **规划器权重（锁定默认）**：`logs/ego_teacher_v5_p2b_r2/teacher.npz`（`u60`，`EGO_WEIGHT_SCHEMA = 3`，`sha256: 7e7cb74526a40a6407fd4a8caa5bea77fab39952ecd4a7dc6501563a48e79602`；`scripts/deploy/eval_ego_footstep.sh` 默认加载）
+- **感知与规划器锁定默认（`P1-Opt1`）**：
+  - `LocalEgoGridCfg`（`src/supermimic/planner/ego_grid.py`）：`scan_bridge_1cell_gaps = True`（仅低矮层且不桥接/邻接高柱格 `lowbr`）、`vel_frontier_gate = True`（前沿扩张 + 近场 `< 0.55 m` 缩水防静止柱误升格 `stat_fp`）、`vacated_blind_cone_guard = True`（屏蔽落入倒置 Mid-360 `-52°` 与 D435i 未观测盲锥的 `vacated` 静态擦除）、`blind_coast_enable = False`（P2-A 短时盲锥外推保持 opt-in 关闭）；
+  - `EgoPathPlannerCfg`（`src/supermimic/planner/ego_path_planner.py`，`<= 1000` 行）：`dyn_intrusion` 双层分级重规划（常规轻侵入 `phi < 0.55, max = 1, hyst = 0.05 m`；深度穿透 `gap < -0.05 m` 或剧烈恶化 `drop > 0.10 m` 逃生口 `phi < 0.62, max = 2`）、`enable_dynamic_evade = False`（保留收敛版 `_evade_dynamic` 作为可配置项，默认关闭）。
+
+### 9.1 `ego_random_forest` 1 kHz Sim2Sim 实测对照（32 局 `S0–S3` & 48 局 `S0–S5`）
+
+| 组合 | 评测范围 | 存活 / 收敛 | `zcol` (0 碰) | `comp` (严苛全绿) | `ev` | `fr` (`med_fr`) | `peak_imp >100 (>200)` | `eff` / `hes` | `blk` / `di` | 典型耗时 `main / grid / hold` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `u450 Base`（无 P1） | `S0–S3` (32) | 25/32 (78.1%) / 24 | 13 | 12 | 70 | 11982 (31.5) | 2 (0) | 0.629 / 9.2% | 31.0% / 9.8% | 4.22 / 0.81 ms / 47.6 µs |
+| `u450 P1-Opt1` | `S0–S3` (32) | 27/32 (84.4%) / 27 | 11 | 9 | 94 | 16703 (270.0) | 10 (1) | 0.638 / 8.8% | 26.9% / 7.7% | 3.43 / 0.73 ms / 31.5 µs\* |
+| `u334 P1-Opt1` | `S0–S3` (32) | 28/32 (87.5%) / 28 | 13 | 8 | 97 | 24954 (155.5) | 8 (4) | 0.552 / 11.8% | 25.3% / 7.2% | 3.60 / 0.78 ms / 34.2 µs\* |
+| **`v5_p2b_r2 u60`（锁定）** | **`S0–S3` (32)** | **30/32 (93.8%) / 30** | **13** | 6 | **87** | **14450 (14.5)** | **5 (2)** | 0.605 / **8.1%** | **23.7%** / 7.6% | **3.57 / 0.78 ms / 34.6 µs** |
+| `u450 P1-Opt1` | `S0–S5` (48) | 41/48 (85.4%) / 40 | 15 | 12 | 126 | 24483 (297.0) | 13 (3) | 0.644 / 9.0% | 27.7% / 8.2% | — |
+| `u334 P1-Opt1` | `S0–S5` (48) | 42/48 (87.5%) / 42 | 16 | 11 | 135 | 32071 (215.5) | 10 (4) | 0.553 / 11.7% | 25.1% / 7.0% | — |
+| **`v5_p2b_r2 u60`（锁定）** | **`S0–S5` (48)** | **43/48 (89.6%) / 43** | **21** | 8 | **121** | **22398 (14.5)** | **10 (3)** | 0.611 / **7.9%** | **22.9%** / 7.3% | **3.60 / 0.79 ms / 34.6 µs** |
+
+\*注：基线行耗时取无竞争负载下的 `S4–S5` 均值；`v5_p2b_r2 u60` 与基线网络结构完全一致。
+
+### 9.2 关键训练工程经验与复现命令
+
+- **反大跨步 Reward Hacking**：在 P2-B RL 微调中提高每决策步规划净空罚分 `w_clearance` 时，必须同步开启 `RL_PLAN_RATE_NORMALIZE=1`（按步时与步距对规划罚分做速率归一化）、适度限制推进速率上限 `RL_PROGRESS_SPEED_CAP_MPS=0.58` 并施加近障跨步惩罚 `RL_W_NEAR_OBS_STRIDE=0.80`，否则 PPO 会通过拉大步幅、减少决策次数来规避每步罚分并引发高滑移硬撞。
+- **`v5_p2b_r2` 双卡 DDP 复现入口**（`60 updates / 31.86M env steps / ~57 min`）：
+  ```bash
+  SKIP_COLLECT=1 SKIP_BC=1 OUT_DIR=logs/ego_teacher_v5_p2b_r2 \
+    FINETUNE_FROM=logs/ego_teacher_v4_vel6ch/stage2_best.pt \
+    NUM_GPUS=2 RL_BATCH=512 RL_UPDATES=60 SEED=202 RL_ACTOR_WARMUP_UPDATES=5 \
+    RL_LR=1e-5 RL_LR_CRITIC=1e-4 RL_W_KL_BC=0.03 RL_KL_BC_TARGET=0.15 \
+    RL_W_CLEARANCE=1.65 RL_W_CONTACT=1.0 RL_W_FALL=5.0 \
+    RL_W_CLR_PHYS_BODY=2.0 RL_W_CLR_PHYS_LEG=3.5 RL_CLR_PHYS_LEG_THRESH_M=0.12 \
+    RL_PLAN_FOOT_BUFFER_M=0.04 RL_PLAN_FRONT_EMPHASIS=1 RL_PLAN_RATE_NORMALIZE=1 \
+    RL_PROGRESS_SPEED_CAP_MPS=0.58 RL_W_NEAR_OBS_STRIDE=0.80 RL_P1_DYN_TRIGGER=1 \
+    RL_LOW_FRAC=0.40 RL_DYN_FRAC=0.24 RL_CORRIDOR_DYN_PROB=0.65 RL_PATH_LOW_PILLAR_PROB=0.45 \
+    RL_DENSITY_START_MIN=0.15 RL_DENSITY_START_MAX=0.42 RL_CURRICULUM_RAMP_FRAC=0.0 \
+    bash scripts/train/train_ego_footstep_teacher.sh
+  ```
+- **后续迭代观察点**：当前锁定组合已将 `zcol` 推高至 `21/48 (43.8%)`、`med_fr` 压降至 `14.5`，残余 `comp` 差距（`8/48`）主要来自激进侧绕时的 `crossover_violation`（脚距瞬时略低于 `0.15 m` 软阈值），可在后续微调中针对性收紧防交叉步惩罚进一步改善。

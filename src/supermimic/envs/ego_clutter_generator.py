@@ -87,12 +87,21 @@ def _sample_intent(rng: np.random.Generator) -> tuple[SE2Path, bool]:
     return SE2Path(xy, psi, 0.0, s), bool(terminal)
 
 
-def _scatter(rng, path, density):
+def _scatter(
+    rng,
+    path,
+    density,
+    *,
+    low_frac: float = 0.30,
+    dyn_frac: float = 0.16,
+    corridor_dyn_prob: float = 0.35,
+    path_low_pillar_prob: float = 0.0,
+):
     cols = np.zeros((N_CYLINDERS, 6), dtype=np.float32)
     count = min(N_CYLINDERS, round(density * np.prod(FIELD_MAX - FIELD_MIN)))
     n = 0
 
-    def add(p, r, fixed=False, vel=None):
+    def add(p, r, fixed=False, vel=None, force_low=False):
         nonlocal n
         if n == count or np.any(p < FIELD_MIN + r) or np.any(p > FIELD_MAX - r):
             return False
@@ -100,11 +109,14 @@ def _scatter(rng, path, density):
             return False
         if np.any(np.linalg.norm(cols[:n, :2] - p, axis=1) < r + cols[:n, 2] + 0.85):
             return False
-        h = rng.uniform(0.12, 0.20) if rng.random() < 0.30 else rng.uniform(0.30, 1.80)
+        if force_low:
+            h = rng.uniform(0.12, 0.20)
+        else:
+            h = rng.uniform(0.12, 0.20) if rng.random() < low_frac else rng.uniform(0.30, 1.80)
         cols[n, :4] = (*p, r, h)
         if vel is not None:
             cols[n, 4:] = vel
-        elif not fixed and rng.random() < 0.16:
+        elif not fixed and rng.random() < dyn_frac:
             a = rng.uniform(-math.pi, math.pi)
             cols[n, 4:] = rng.uniform(0.15, 0.65) * np.array([math.cos(a), math.sin(a)])
         n += 1
@@ -124,7 +136,25 @@ def _scatter(rng, path, density):
             for side in (-1, 1):
                 add(path.xy[idx] + spacing * (1.35 * side * lateral - 0.55 * along), r, True)
 
-    if count > 0 and path.s_end >= 2.2 and rng.random() < 0.35:
+    if path_low_pillar_prob > 0.0 and count > 0 and path.s_end >= 2.2 and rng.random() < path_low_pillar_prob:
+        n_low = int(rng.integers(1, 3))
+        for j in range(n_low):
+            s_hi = max(1.3, min(path.s_end - 1.0, 5.8))
+            s_lo = min(1.25, 0.5 * s_hi)
+            s_target = rng.uniform(s_lo, s_hi) if j == 0 else rng.uniform(max(s_lo, 0.5 * s_hi), s_hi)
+            idx = int(np.clip(np.searchsorted(path.s, s_target), 1, len(path.xy) - 2))
+            tangent = path.xy[idx + 1] - path.xy[idx - 1]
+            t_norm = float(np.linalg.norm(tangent))
+            if t_norm > 1e-6:
+                along = tangent / t_norm
+            else:
+                along = np.array([math.cos(float(path.psi[idx])), math.sin(float(path.psi[idx]))])
+            lateral = np.array([-along[1], along[0]])
+            lat_off = rng.uniform(-0.28, 0.28)
+            r_low = rng.uniform(0.10, 0.28)
+            add(path.xy[idx] + lat_off * lateral, r_low, fixed=True, force_low=True)
+
+    if count > 0 and path.s_end >= 2.2 and rng.random() < corridor_dyn_prob:
         n_corr = int(rng.integers(1, 3))
         for j in range(n_corr):
             s_hi = max(1.25, min(path.s_end - 0.9, 5.5))
@@ -238,14 +268,30 @@ def _geodesic(path, columns):
     return field.astype(np.float32), guide
 
 
-def sample_unified_se2_scenario(seed: int, density: float = 0.18) -> dict[str, Any]:
+def sample_unified_se2_scenario(
+    seed: int,
+    density: float = 0.18,
+    *,
+    low_frac: float = 0.30,
+    dyn_frac: float = 0.16,
+    corridor_dyn_prob: float = 0.35,
+    path_low_pillar_prob: float = 0.0,
+) -> dict[str, Any]:
     """The actor sees only intent. The guide and field are offline and critic data."""
     if not 0 <= density <= 0.45:
         raise ValueError("density must be in [0, 0.45]")
     rng = np.random.default_rng(seed)
     intent, terminal = _sample_intent(rng)
     for _ in range(64):
-        columns = _scatter(rng, intent, density)
+        columns = _scatter(
+            rng,
+            intent,
+            density,
+            low_frac=low_frac,
+            dyn_frac=dyn_frac,
+            corridor_dyn_prob=corridor_dyn_prob,
+            path_low_pillar_prob=path_low_pillar_prob,
+        )
         result = _geodesic(intent, columns)
         if result is not None:
             field, guide = result

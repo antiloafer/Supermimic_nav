@@ -6,8 +6,8 @@
 # Defaults:
 #   - Policy         : footstep_walk_gen2_stable_60k
 #   - Landability    : logs/landability_gen2_stable_nopw/landability_np.npz
-#   - Teacher        : logs/ego_teacher_v2_path_v1/teacher_best.npz (or positional arg)
-#   - Ego Planner    : thin (EgoPathFootstepPlanner; set EGO_PLANNER=legacy for HybridFootstepPlanner A/B)
+#   - Teacher        : logs/ego_teacher_v5_p2b_r2/teacher.npz (locked P1-Opt1 + P2-B u60 mainline, or positional arg)
+#   - Ego Planner    : thin (EgoPathFootstepPlanner P1-Opt1; set EGO_PLANNER=legacy for HybridFootstepPlanner A/B)
 #   - Physics / DR   : RealG1 waist-coupling + uniform_8mm + mu in [0.50, 1.20] + ego-sensor-dr + all-trial DR
 #   - Dorsal Foot IMU: OFF by default (set DORSAL_IMU=1 to enable)
 #   - Trials/Workers : TRIALS=8, WORKERS=8, DURATION_S=180
@@ -16,7 +16,7 @@
 # Usage:
 #   bash scripts/deploy/eval_ego_footstep.sh
 #   EGO_PLANNER=legacy bash scripts/deploy/eval_ego_footstep.sh
-#   bash scripts/deploy/eval_ego_footstep.sh logs/ego_teacher_v2_path_v1/teacher_best.npz
+#   bash scripts/deploy/eval_ego_footstep.sh logs/ego_teacher_v5_p2b_r2/teacher.npz
 #   DORSAL_IMU=1 TRIALS=8 WORKERS=8 bash scripts/deploy/eval_ego_footstep.sh
 #   RECORD_DIR=logs/videos_ego_forest TRIALS=1 bash scripts/deploy/eval_ego_footstep.sh
 
@@ -25,8 +25,8 @@ cd "$(dirname "$0")/../.." || exit 1
 
 CKPT=${CKPT:-footstep_walk_gen2_stable_60k}
 LANDABILITY_NPZ=${LANDABILITY_NPZ:-logs/landability_gen2_stable_nopw/landability_np.npz}
-DEFAULT_TEACHER_BEST="logs/ego_teacher_v2_path_v1/teacher_best.npz"
-DEFAULT_TEACHER_LAST="logs/ego_teacher_v2_path_v1/teacher.npz"
+DEFAULT_TEACHER="logs/ego_teacher_v5_p2b_r2/teacher.npz"
+DEFAULT_TEACHER_FALLBACK="logs/ego_teacher_v5_p2b_r2/teacher_best.npz"
 
 if [ $# -ge 1 ] && [[ "$1" != -* ]]; then
   if [ -d "$1" ]; then
@@ -40,10 +40,10 @@ if [ $# -ge 1 ] && [[ "$1" != -* ]]; then
   fi
   shift
 elif [ -z "${TEACHER_NPZ:-}" ]; then
-  if [ -f "$DEFAULT_TEACHER_BEST" ]; then
-    TEACHER_NPZ="$DEFAULT_TEACHER_BEST"
+  if [ -f "$DEFAULT_TEACHER" ]; then
+    TEACHER_NPZ="$DEFAULT_TEACHER"
   else
-    TEACHER_NPZ="$DEFAULT_TEACHER_LAST"
+    TEACHER_NPZ="$DEFAULT_TEACHER_FALLBACK"
   fi
 fi
 
