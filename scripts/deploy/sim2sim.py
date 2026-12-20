@@ -4162,12 +4162,23 @@ def _footstep_run_trial(job: dict) -> dict:
         and ego_planner == "thin"
     )
     if use_thin_ego_planner:
-        from supermimic.planner.ego_path_planner import EgoPathFootstepPlanner
+        from supermimic.planner.ego_path_planner import EgoPathFootstepPlanner, EgoPathPlannerCfg
 
+        planner_overrides: dict = {}
+        raw_pcfg = os.environ.get("SM_EGO_PLANNER_CFG_JSON", "").strip()
+        if raw_pcfg:
+            parsed_pcfg = json.loads(raw_pcfg)
+            if not isinstance(parsed_pcfg, dict):
+                raise ValueError("SM_EGO_PLANNER_CFG_JSON must decode to a JSON object")
+            unknown = set(parsed_pcfg) - set(EgoPathPlannerCfg.__dataclass_fields__)
+            if unknown:
+                raise ValueError(f"Unknown EgoPathPlannerCfg override keys: {sorted(unknown)}")
+            planner_overrides = parsed_pcfg
         trial_planner = EgoPathFootstepPlanner.from_npz(
             teacher_npz=teacher_npz,
             landability_npz=landability_npz,
             lock_waist=lock,
+            **planner_overrides,
         )
     elif use_path_or_hybrid:
         from supermimic.planner.hybrid_planner import (
@@ -4364,7 +4375,7 @@ def _footstep_run_trial(job: dict) -> dict:
             if obstacles:
                 target_holder.set_obstacles(obstacles)
         elif kind == "ego":
-            from supermimic.planner.ego_grid import LocalEgoGridBuilder
+            from supermimic.planner.ego_grid import LocalEgoGridBuilder, LocalEgoGridCfg
 
             if is_random_forest:
                 ego_corridor_xy = np.array([[0.0, 0.0], [float(rf_goal_xy[0]), float(rf_goal_xy[1])]], dtype=np.float64)
@@ -4394,7 +4405,17 @@ def _footstep_run_trial(job: dict) -> dict:
                 aligned0 = _fs_align_map_path_to_odom(se2_path, p_l0, psi_l0, p_l0, psi_l0, 0.0)
                 src.set_path(aligned0, s_cursor=0.0, reset_state=True, is_terminal=True)
             if ego_sensor != "none":
-                grid_builder = LocalEgoGridBuilder()
+                raw_gcfg = os.environ.get("SM_EGO_GRID_CFG_JSON", "").strip()
+                if raw_gcfg:
+                    parsed_gcfg = json.loads(raw_gcfg)
+                    if not isinstance(parsed_gcfg, dict):
+                        raise ValueError("SM_EGO_GRID_CFG_JSON must decode to a JSON object")
+                    unknown_g = set(parsed_gcfg) - set(LocalEgoGridCfg.__dataclass_fields__)
+                    if unknown_g:
+                        raise ValueError(f"Unknown LocalEgoGridCfg override keys: {sorted(unknown_g)}")
+                    grid_builder = LocalEgoGridBuilder(LocalEgoGridCfg(**parsed_gcfg))
+                else:
+                    grid_builder = LocalEgoGridBuilder()
                 if (
                     ego_planner == "thin"
                     and trial_planner is not None

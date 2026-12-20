@@ -54,6 +54,20 @@ class EgoPathPlannerCfg:
     foot_stop_yaw_tol_rad: float = math.radians(6.0)
     cursor_search_ahead_m: float = 1.80
     obs_safety_margin_m: float = 0.05
+    dyn_intrusion_hyst_m: float = 0.05
+    dyn_intrusion_phi_max: float = 0.55
+    dyn_intrusion_max_per_step: int = 1
+    dyn_intrusion_hard_phi_max: float = 0.62
+    dyn_intrusion_hard_max_per_step: int = 2
+    dyn_intrusion_hard_drop_m: float = 0.10
+    enable_dynamic_evade: bool = False
+    evade_side_ttl_s: float = 1.0
+    evade_w_perp: float = 1.3
+    evade_w_retreat: float = 0.8
+    evade_w_retreat_deep: float = 0.35
+    evade_gap_dyn_drop_tol_m: float = 0.01
+    evade_w_side: float = 0.18
+    evade_probe_dist_m: float = 1.0
 
 
 @dataclass
@@ -109,6 +123,11 @@ def _cpa_gap(q0_x, q0_y, q1_x, q1_y, ox, oy, vx, vy, dt, s_min):
     s = min(dt, max(s_min, s))
     dx, dy = rx + rvx * s, ry + rvy * s
     return math.hypot(dx, dy), s, dx, dy
+
+
+def _ray_perp_signed(px, py, ox, oy, nx_hat, ny_hat):
+    """Signed perpendicular offset from obstacle ray origin along unit lateral normal."""
+    return (px - ox) * nx_hat + (py - oy) * ny_hat
 
 
 class EgoPathFootstepPlanner:
@@ -215,6 +234,8 @@ class EgoPathFootstepPlanner:
         self._last_phi = 0.0
         self._stop_committed = self._in_ds_stop = self._path_dirty = False
         self._last_dyn_time, self._dyn_gap = -math.inf, 10.0
+        self._dyn_replan_count_step = 0
+        self._evade_side = {}
         self._hidden = np.zeros(es.EGO_HIDDEN_DIM, np.float32)
         self._grid = np.zeros((es.EGO_GRID_CHANNELS, 64, 64), np.float32)
         self._grid[2] = 1.0
@@ -321,8 +342,9 @@ class EgoPathFootstepPlanner:
     def set_obstacles(self, obstacles):
         self._moving = [
             (*map(float, o.pos_xy), *map(float, o.vel_xy), float(o.radius), float(o.sigma_v),
-             float(o.t0), o.height > ft.G1_LOW_OBS_HEIGHT_MAX)
-            for o in obstacles if math.hypot(*o.vel_xy) > self.cfg.dyn_speed_thresh_mps
+             float(o.t0), o.height > ft.G1_LOW_OBS_HEIGHT_MAX,
+             int(o.obs_id) if getattr(o, "obs_id", 0) != 0 else -(idx + 1))
+            for idx, o in enumerate(obstacles) if math.hypot(*o.vel_xy) > self.cfg.dyn_speed_thresh_mps
         ]
 
     def set_local_obstacles(self, local_tubes, p_td, psi_td, t_now=0.0):
@@ -352,47 +374,224 @@ class EgoPathFootstepPlanner:
         return (self._committed_ref[-1, 4] != ref[-1, 4] or a[0, 4] != b[0, 4]
                 or delta.mean() > 0.35 or np.abs(angle).mean() > math.radians(25))
 
-    def _envelope(self, stance, swing, step, frame, index, now, duration, *, dynamic_only=False):
-        """Minimum signed clearance and outward direction at the worst sample."""
-        esdf = None if dynamic_only or index >= self.cfg.static_horizon_steps else self._esdf
-        moving = self._moving if index < self.cfg.dyn_horizon_steps else ()
-        if esdf is None and not moving:
+    def _static_envelope(self, stance, swing, step, frame, index):
+        """Minimum static DualESDF clearance and outward gradient at the worst sample."""
+        esdf = None if index >= self.cfg.static_horizon_steps else self._esdf
+        if esdf is None:
             return 10.0, 0.0, 0.0
+        x, y = float(step.pos[0]), float(step.pos[1])
+        sx, sy = float(swing[0]), float(swing[1])
+        stx, sty = float(stance[0]), float(stance[1])
+        b1x, b1y = (x + stx) * 0.5, (y + sty) * 0.5
+        best = 10.0, 0.0, 0.0
+        for qx, qy, r, trunk in (
+            (x, y, ft.G1_FOOT_COLLISION_RADIUS, False),
+            (b1x, b1y, ft.G1_UPPER_BODY_RADIUS, True),
+            ((x + sx) * 0.5, (y + sy) * 0.5, 0.08, False),
+            (0.75 * x + 0.25 * sx, 0.75 * y + 0.25 * sy, 0.08, False),
+        ):
+            d, gx, gy = esdf.sample_xy(qx, qy, frame.pos, frame.yaw, trunk)
+            gap = d - r - esdf.margin
+            if gap < best[0]:
+                best = gap, gx, gy
+        return best
+
+    def _envelope_parts(self, stance, swing, step, frame, index, now, duration, *, dynamic_only=False):
+        """Compute static and dynamic clearances in one pass, returning (gap_stat, gap_dyn, gx, gy, threat)."""
+        moving = self._moving if index < self.cfg.dyn_horizon_steps else ()
+        if dynamic_only:
+            gap_stat, s_gx, s_gy = 10.0, 0.0, 0.0
+        else:
+            gap_stat, s_gx, s_gy = self._static_envelope(stance, swing, step, frame, index)
+        if not moving:
+            return gap_stat, 10.0, s_gx, s_gy, None
         x, y = float(step.pos[0]), float(step.pos[1])
         sx, sy = float(swing[0]), float(swing[1])
         stx, sty = float(stance[0]), float(stance[1])
         b0x, b0y = (stx + sx) * 0.5, (sty + sy) * 0.5
         b1x, b1y = (x + stx) * 0.5, (y + sty) * 0.5
-        best = 10.0, 0.0, 0.0
-        if esdf is not None:
-            for qx, qy, r, trunk in (
-                (x, y, ft.G1_FOOT_COLLISION_RADIUS, False),
-                (b1x, b1y, ft.G1_UPPER_BODY_RADIUS, True),
-                ((x + sx) * 0.5, (y + sy) * 0.5, 0.08, False),
-                (0.75 * x + 0.25 * sx, 0.75 * y + 0.25 * sy, 0.08, False),
-            ):
-                d, gx, gy = esdf.sample_xy(qx, qy, frame.pos, frame.yaw, trunk)
-                gap = d - r - esdf.margin
-                if gap < best[0]:
-                    best = gap, gx, gy
+        d_gap, d_gx, d_gy, threat = 10.0, 0.0, 0.0, None
         margin = self.cfg.obs_safety_margin_m
-        for ox, oy, vx, vy, radius, sigma, t0, tall in moving:
+        for ox, oy, vx, vy, radius, sigma, t0, tall, obs_id in moving:
             age0 = max(0.0, now - t0)
             onx, ony = ox + age0 * vx, oy + age0 * vy
             dx, dy = x - onx - duration * vx, y - ony - duration * vy
             gap = math.hypot(dx, dy) - radius - sigma * (age0 + duration) - ft.G1_FOOT_COLLISION_RADIUS - margin
-            if gap < best[0]:
-                best = gap, dx, dy
+            if gap < d_gap:
+                d_gap, d_gx, d_gy = gap, dx, dy
+                threat = (obs_id, onx, ony, vx, vy, radius, t0, tall)
             if tall:
                 d, s, dx, dy = _cpa_gap(b0x, b0y, b1x, b1y, onx, ony, vx, vy, duration, 0.15 * duration)
                 gap = d - radius - sigma * (age0 + s) - ft.G1_UPPER_BODY_RADIUS - margin
-                if gap < best[0]:
-                    best = gap, dx, dy
+                if gap < d_gap:
+                    d_gap, d_gx, d_gy = gap, dx, dy
+                    threat = (obs_id, onx, ony, vx, vy, radius, t0, tall)
             d, s, dx, dy = _cpa_gap(sx, sy, x, y, onx, ony, vx, vy, duration, 0.25 * duration)
             gap = d - radius - sigma * (age0 + s) - 0.08 - margin
-            if gap < best[0]:
-                best = gap, dx, dy
-        return best
+            if gap < d_gap:
+                d_gap, d_gx, d_gy = gap, dx, dy
+                threat = (obs_id, onx, ony, vx, vy, radius, t0, tall)
+        if d_gap < gap_stat:
+            return gap_stat, d_gap, d_gx, d_gy, threat
+        return gap_stat, d_gap, s_gx, s_gy, None
+
+    def _envelope_detail(self, stance, swing, step, frame, index, now, duration, *, dynamic_only=False):
+        """Minimum signed clearance, outward direction, and dominant dynamic threat if any."""
+        gap_stat, gap_dyn, gx, gy, threat = self._envelope_parts(
+            stance, swing, step, frame, index, now, duration, dynamic_only=dynamic_only
+        )
+        return min(gap_stat, gap_dyn), gx, gy, threat
+
+    def _envelope(self, stance, swing, step, frame, index, now, duration, *, dynamic_only=False):
+        """Minimum signed clearance and outward direction at the worst sample."""
+        gap, gx, gy, _ = self._envelope_detail(
+            stance, swing, step, frame, index, now, duration, dynamic_only=dynamic_only
+        )
+        return gap, gx, gy
+
+    def _ref_tangent_world(self, frame, ref):
+        """Unit local reference tangent rotated into world coordinates."""
+        if ref is not None and len(ref) >= 2:
+            x0, y0 = float(ref[0, 0]), float(ref[0, 1])
+            for k in range(1, len(ref)):
+                dx, dy = float(ref[k, 0]) - x0, float(ref[k, 1]) - y0
+                norm = math.hypot(dx, dy)
+                if norm > 0.05:
+                    wx, wy = rotate_xy_np(dx / norm, dy / norm, -frame.yaw)
+                    return float(wx), float(wy)
+        return math.cos(frame.yaw), math.sin(frame.yaw)
+
+    def _probe_side_static_clearance(self, px, py, dir_x, dir_y, frame, tall):
+        """Minimum static DualESDF clearance along a lateral ray up to evade_probe_dist_m."""
+        if self._esdf is None:
+            return 10.0
+        r = ft.G1_UPPER_BODY_RADIUS if tall else ft.G1_FOOT_COLLISION_RADIUS
+        d_max = self.cfg.evade_probe_dist_m
+        min_gap = 10.0
+        for dist in (0.35 * d_max, 0.65 * d_max, d_max):
+            d, _, _ = self._esdf.sample_xy(px + dist * dir_x, py + dist * dir_y, frame.pos, frame.yaw, tall)
+            min_gap = min(min_gap, d - r - self._esdf.margin)
+        return min_gap
+
+    def _pick_evade_side(self, obs_id, pt_x, pt_y, onx, ony, nx_hat, ny_hat, frame, tall, now):
+        """Choose sticky lateral evasion side in {-1, +1}, flipping if static ESDF blocks it."""
+        self._evade_side = {k: v for k, v in self._evade_side.items() if now <= v[1]}
+        clr_pos = self._probe_side_static_clearance(pt_x, pt_y, nx_hat, ny_hat, frame, tall)
+        clr_neg = self._probe_side_static_clearance(pt_x, pt_y, -nx_hat, -ny_hat, frame, tall)
+        entry = self._evade_side.get(obs_id)
+        is_sticky = False
+        if entry is not None:
+            side = entry[0]
+            clr_pref = clr_pos if side > 0 else clr_neg
+            clr_opp = clr_neg if side > 0 else clr_pos
+            if clr_pref < 0.0 and clr_opp > clr_pref + 0.12:
+                side = -side
+            else:
+                is_sticky = True
+        elif abs(clr_pos - clr_neg) > 0.12:
+            side = 1 if clr_pos > clr_neg else -1
+        else:
+            side = 1 if _ray_perp_signed(pt_x, pt_y, onx, ony, nx_hat, ny_hat) >= 0.0 else -1
+        return side, is_sticky
+
+    def _evade_dynamic(
+        self, frame, swing, stance, step, index, dt, project, threat, ref, now, gap_stat_base, gap_dyn_base
+    ):
+        """Converged single-pass lateral evasion search with hard static & gap_dyn floor."""
+        cfg = self.cfg
+        obs_id, onx, ony, vx, vy, _, _, tall = threat
+        tx, ty = self._ref_tangent_world(frame, ref)
+        v_norm = math.hypot(vx, vy)
+        nx_hat, ny_hat = (-vy / v_norm, vx / v_norm) if v_norm > 1e-6 else (-ty, tx)
+
+        base = step.pos.copy()
+        base_yaw = step.yaw
+        bx0, by0 = float(base[0]), float(base[1])
+        stx, sty = float(stance.pos[0]), float(stance.pos[1])
+        sx, sy = float(swing[0]), float(swing[1])
+        b0x, b0y = (stx + sx) * 0.5, (sty + sy) * 0.5
+        ref_x = 0.5 * (bx0 + stx) if tall else bx0
+        ref_y = 0.5 * (by0 + sty) if tall else by0
+        pref_side, is_sticky = self._pick_evade_side(obs_id, ref_x, ref_y, onx, ony, nx_hat, ny_hat, frame, tall, now)
+        side_weight = cfg.evade_w_side if is_sticky else min(0.005, cfg.evade_w_side)
+        d_perp_before = abs(_ray_perp_signed(ref_x, ref_y, onx, ony, nx_hat, ny_hat))
+        w_retreat = cfg.evade_w_retreat_deep if gap_dyn_base < -cfg.obs_safety_margin_m else cfg.evade_w_retreat
+        dyn_floor = gap_dyn_base - cfg.evade_gap_dyn_drop_tol_m
+
+        # Precompute per-obstacle state at t_start once across all candidate probes.
+        t_start = step.t_start
+        margin = cfg.obs_safety_margin_m
+        mov_pre = []
+        if index < cfg.dyn_horizon_steps:
+            for ox, oy, mvx, mvy, rad, sig, t0, mtall, _ in self._moving:
+                age0 = max(0.0, t_start - t0)
+                ox0, oy0 = ox + age0 * mvx, oy + age0 * mvy
+                mov_pre.append((
+                    ox0, oy0, ox0 + dt * mvx, oy0 + dt * mvy, mvx, mvy,
+                    rad + sig * (age0 + dt) + ft.G1_FOOT_COLLISION_RADIUS + margin,
+                    rad + margin, sig, age0, mtall,
+                ))
+
+        head_on = (vx * tx + vy * ty) < -0.10
+        offsets = (
+            ((0.0, 0.14), (0.0, -0.14), (0.0, 0.24), (0.0, -0.24),
+             (-0.06, 0.16), (-0.06, -0.16), (0.0, 0.08), (0.0, -0.08), (-0.10, 0.0))
+            if head_on else
+            ((0.0, 0.14), (0.0, -0.14), (0.0, 0.24), (0.0, -0.24),
+             (0.10, 0.16), (0.10, -0.16), (0.06, 0.08), (0.06, -0.08), (-0.10, 0.0))
+        )
+        base_ss = 1 if gap_stat_base >= 0.0 else 0
+        best_key = (base_ss, 1, min(gap_dyn_base, 0.15) + (25.0 * min(gap_stat_base, 0.0) if not base_ss else 0.0))
+        best_pose = (base, base_yaw)
+        best_lat_move = 0.0
+        seen = [(bx0, by0)]
+        s_body_min, s_sw_min = 0.15 * dt, 0.25 * dt
+
+        for dt_off, dn_off in offsets:
+            project(bx0 + dt_off * tx + dn_off * nx_hat, by0 + dt_off * ty + dn_off * ny_hat)
+            cx, cy = float(step.pos[0]), float(step.pos[1])
+            if any((cx - px0) * (cx - px0) + (cy - py0) * (cy - py0) < 1e-6 for px0, py0 in seen):
+                continue
+            seen.append((cx, cy))
+            gap_stat = self._static_envelope(stance.pos, swing, step, frame, index)[0]
+            gap_dyn = 10.0
+            b1x, b1y = (cx + stx) * 0.5, (cy + sty) * 0.5
+            for ox0, oy0, ox1, oy1, mvx, mvy, foot_pad, base_pad, sig, age0, mtall in mov_pre:
+                g = math.hypot(cx - ox1, cy - oy1) - foot_pad
+                gap_dyn = min(gap_dyn, g)
+                if mtall:
+                    d, s, _, _ = _cpa_gap(b0x, b0y, b1x, b1y, ox0, oy0, mvx, mvy, dt, s_body_min)
+                    g = d - base_pad - sig * (age0 + s) - ft.G1_UPPER_BODY_RADIUS
+                    gap_dyn = min(gap_dyn, g)
+                d, s, _, _ = _cpa_gap(sx, sy, cx, cy, ox0, oy0, mvx, mvy, dt, s_sw_min)
+                g = d - base_pad - sig * (age0 + s) - 0.08
+                gap_dyn = min(gap_dyn, g)
+            px = b1x if tall else cx
+            py = b1y if tall else cy
+            d_perp_after = abs(_ray_perp_signed(px, py, onx, ony, nx_hat, ny_hat))
+            mv_x, mv_y = cx - bx0, cy - by0
+            retreat = max(0.0, -(mv_x * tx + mv_y * ty))
+            lat_move = mv_x * nx_hat + mv_y * ny_hat
+            same_side = 1.0 if lat_move * pref_side > 0.015 else 0.0
+            static_safe = 1 if gap_stat >= 0.0 else 0
+            dyn_ok = 1 if gap_dyn >= dyn_floor else 0
+            score = (
+                min(gap_dyn, 0.15)
+                + cfg.evade_w_perp * (d_perp_after - d_perp_before)
+                - w_retreat * retreat
+                + side_weight * same_side
+                + (25.0 * min(gap_stat, 0.0) if not static_safe else 0.0)
+                - (15.0 * (gap_dyn_base - gap_dyn) if not dyn_ok else 0.0)
+            )
+            key = (static_safe, dyn_ok, score)
+            if key > best_key:
+                best_key = key
+                best_pose = (step.pos.copy(), step.yaw)
+                best_lat_move = lat_move
+
+        step.pos, step.yaw = best_pose
+        chosen_side = pref_side if abs(best_lat_move) <= 0.015 else (1 if best_lat_move > 0.0 else -1)
+        self._evade_side[obs_id] = (chosen_side, now + cfg.evade_side_ttl_s)
 
     def _clearance(self, frame, swing, steps, now, phi, locked=False, dynamic_only=False):
         if not self._moving and (dynamic_only or self._esdf is None):
@@ -411,13 +610,14 @@ class EgoPathFootstepPlanner:
             swing, stance = stance, step.pos
         return gap
 
-    def _guard(self, frame, swing, steps, phi, locked):
+    def _guard(self, frame, swing, steps, phi, locked, *, ref=None, in_terminal=False, t_now=None):
         """Project each free target back into its predecessor's reachable set after every push."""
         stance = frame
         for i, step in enumerate(steps[:2]):
             dt = step.t_end - step.t_start - step.ds_duration
+            now = step.t_start if t_now is None else float(t_now)
 
-            def adjust(x, y, i=i, step=step, swing=swing, stance=stance, dt=dt):
+            def project(x, y, i=i, step=step, swing=swing, stance=stance, dt=dt):
                 if not i and 0.05 < phi <= self.cfg.phi_retarget_max:
                     dx, dy = x - swing[0], y - swing[1]
                     radius = min(ft.G1_RETARGET_PERT_CAP, self.cfg.v_swing_max * dt)
@@ -426,23 +626,37 @@ class EgoPathFootstepPlanner:
                 u = np.array([*rotate_xy_np(x - stance.pos[0], y - stance.pos[1], stance.yaw), 0.0])
                 pos, yaw = ft.clamp_u1_local_np(step.foot, u, step.yaw - stance.yaw)
                 step.pos, step.yaw = ft.local_to_world_pose_np(pos, yaw, stance.pos, stance.yaw)
-                return self._envelope(stance.pos, swing, step, frame, i, step.t_start, dt)
+
+            def adjust(x, y, i=i, step=step, swing=swing, stance=stance, dt=dt, project=project):
+                project(x, y)
+                return self._envelope_detail(stance.pos, swing, step, frame, i, step.t_start, dt)
             if i or not locked:
-                gap, gx, gy = adjust(*step.pos[:2])
-                for _ in range(self.cfg.esdf_push_iters):
-                    if gap >= 0.0:
-                        break
-                    scale = min(self.cfg.esdf_push_step_max_m, 0.01 - gap) / max(1e-9, math.hypot(gx, gy))
-                    gap, gx, gy = adjust(step.pos[0] + scale * gx, step.pos[1] + scale * gy)
-                if gap < 0.0:
-                    base = step.pos
-                    best = gap, base, step.yaw
-                    for dx, dy in ((0.12, 0.0), (-0.12, 0.0), (0.06, 0.10), (0.06, -0.10)):
-                        x, y = rotate_xy_np(dx, dy, -stance.yaw)
-                        gap = adjust(base[0] + x, base[1] + y)[0]
-                        if gap > best[0]:
-                            best = gap, step.pos, step.yaw
-                    _, step.pos, step.yaw = best
+                project(*step.pos[:2])
+                gap_stat, gap_dyn, gx, gy, threat = self._envelope_parts(
+                    stance.pos, swing, step, frame, i, step.t_start, dt
+                )
+                gap = min(gap_stat, gap_dyn)
+                if gap < 0.0 and threat is not None and self.cfg.enable_dynamic_evade:
+                    # Preserve terminal alignment unless a real physical collision (beyond margin) looms.
+                    if not (in_terminal and gap >= -self.cfg.obs_safety_margin_m):
+                        self._evade_dynamic(
+                            frame, swing, stance, step, i, dt, project, threat, ref, now, gap_stat, gap_dyn
+                        )
+                elif gap < 0.0:
+                    for _ in range(self.cfg.esdf_push_iters):
+                        if gap >= 0.0:
+                            break
+                        scale = min(self.cfg.esdf_push_step_max_m, 0.01 - gap) / max(1e-9, math.hypot(gx, gy))
+                        gap, gx, gy, _ = adjust(step.pos[0] + scale * gx, step.pos[1] + scale * gy)
+                    if gap < 0.0:
+                        base = step.pos
+                        best = gap, base, step.yaw
+                        for dx, dy in ((0.12, 0.0), (-0.12, 0.0), (0.06, 0.10), (0.06, -0.10)):
+                            x, y = rotate_xy_np(dx, dy, -stance.yaw)
+                            gap = adjust(base[0] + x, base[1] + y)[0]
+                            if gap > best[0]:
+                                best = gap, step.pos, step.yaw
+                        _, step.pos, step.yaw = best
             swing, stance = stance.pos, step
 
     def _observe(self, mode, stance, swing, yaw, xi, phi, duration, state, active=None, active_yaw=None):
@@ -623,15 +837,34 @@ class EgoPathFootstepPlanner:
                 if old.steps[0].is_stop or self._jump(self._reference(frame.pos, frame.yaw, cursor)):
                     trigger = "path_jump"
                 self._path_dirty = False
-            if (not trigger and not self._stop_committed and self._moving and phi < self.cfg.phi_retarget_max
+            cfg = self.cfg
+            phi_soft = min(cfg.phi_retarget_max, cfg.dyn_intrusion_phi_max)
+            phi_hard = min(cfg.phi_retarget_max, max(cfg.dyn_intrusion_phi_max, cfg.dyn_intrusion_hard_phi_max))
+            max_soft = cfg.dyn_intrusion_max_per_step
+            max_hard = max(max_soft, cfg.dyn_intrusion_hard_max_per_step)
+            if (not trigger and not self._stop_committed and self._moving and phi < phi_hard
+                    and self._dyn_replan_count_step < max_hard
                     and not old.steps[0].is_stop and t_now - self._last_dyn_time >= 0.08 - 1e-9):
                 sw = p_swing_est if p_swing_est is not None else (left if mode == ft.MODE_LEFT_SWING else right)
                 gap = self._clearance(old.stance_foot, sw, old.steps, t_now, phi, dynamic_only=True)
-                if gap < 0 and (self._dyn_gap >= 0 or gap < self._dyn_gap - 0.03):
-                    trigger, self._last_dyn_time = "dyn_intrusion", t_now
+                if gap < 0.0 and (self._dyn_gap >= 0.0 or gap < self._dyn_gap - cfg.dyn_intrusion_hyst_m):
+                    dt0 = max(0.02, (1.0 - phi) * old.steps[0].step_duration)
+                    gap0 = self._envelope(
+                        old.stance_foot.pos, sw, old.steps[0], old.stance_foot, 0, t_now, dt0, dynamic_only=True
+                    )[0]
+                    is_hard = (gap0 < -cfg.obs_safety_margin_m) or (
+                        self._dyn_gap < 0.0 and gap0 < 0.0 and gap < self._dyn_gap - cfg.dyn_intrusion_hard_drop_m
+                    )
+                    phi_lim = phi_hard if is_hard else phi_soft
+                    cnt_lim = max_hard if is_hard else max_soft
+                    if phi < phi_lim and self._dyn_replan_count_step < cnt_lim:
+                        trigger, self._last_dyn_time = "dyn_intrusion", t_now
+                        self._dyn_replan_count_step += 1
             if trigger is None:
                 return self._hold(old, phi, step_id, start)
             reason = trigger
+        else:
+            self._dyn_replan_count_step = 0
 
         cursor, lat, err = self._project(pose)
         self._path_s_cursor = cursor
@@ -716,7 +949,10 @@ class EgoPathFootstepPlanner:
             diag.fallback_tier = "sampler_qp"
             steps = plans[m]
         if not diag.qp_feasible or gaps[m] < 0 or 0.05 < phi <= self.cfg.phi_retarget_max:
-            self._guard(frame, swing, steps, phi, locked is not None)
+            self._guard(
+                frame, swing, steps, phi, locked is not None,
+                ref=ref, in_terminal=diag.qp_feasible and terminal, t_now=t_now,
+            )
             self._gate(frame, steps, diag.qp_feasible and terminal, locked)
         self._stop_committed = steps[0].is_stop
         self._dyn_gap = self._clearance(frame, swing, steps, t_now, phi, dynamic_only=True)

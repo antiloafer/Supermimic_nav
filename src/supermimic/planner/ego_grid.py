@@ -418,6 +418,28 @@ class LocalEgoGridCfg:
     sigma_v_dynamic: float = 0.06
     track_stale_timeout_s: float = 0.35
     scan_active_timeout_s: float = 0.25
+    scan_bridge_1cell_gaps: bool = True
+
+    # Frontier-expansion & near-field truncation gate + blind-cone vacated protection (P1-1)
+    vel_frontier_gate: bool = True
+    vel_frontier_min_new_cells: int = 2
+    vel_frontier_min_new_frac: float = 0.15
+    vel_frontier_cell_tol_m: float = 0.06
+    vel_near_trunc_dist_m: float = 0.55
+    vel_near_trunc_shrink_ratio: float = 0.70
+    vacated_blind_cone_guard: bool = True
+    mid360_low_blind_el_deg: float = 52.0
+    d435_vacated_fov_margin_rad: float = 0.05
+    d435_vacated_near_margin_m: float = 0.06
+
+    # Low-dynamic blind-cone short-horizon kinematic extrapolation (P2-A; opt-in, default False)
+    blind_coast_enable: bool = False
+    blind_coast_max_s: float = 0.75
+    blind_coast_min_clean_streak: int = 3
+    blind_coast_max_speed_mps: float = 0.85
+    blind_coast_use_area_radius: bool = True
+    blind_coast_sigma_v: float = 0.06
+    blind_coast_approach_only: bool = False
 
     def __post_init__(self) -> None:
         assert self.low_obs_cluster_height < G1_LOW_OBS_HEIGHT_MAX
@@ -445,6 +467,18 @@ class _CentroidTrack:
     confirmed_moving: bool = False
     history_cells: list[np.ndarray] = field(default_factory=list)
     pos_hist: list[tuple[float, float, float]] = field(default_factory=list)
+    ref_pts_xy: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.float32))
+    ref_num_cells: int = 0
+    ref_center_xy: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
+    vel_clean_xy: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
+    radius_clean: float = 0.0
+    peak_dyn_cells: int = 0
+    was_confirmed_streak: int = 0
+    clean_confirmed_streak: int = 0
+    coast_active: bool = False
+    coast_pos_xy: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
+    coast_start_t: float = -math.inf
+    coast_last_tick_t: float = -math.inf
 
 
 @dataclass
@@ -465,6 +499,15 @@ class ClusterSegment:
     @property
     def is_body(self) -> bool:
         return bool(self.height > G1_LOW_OBS_HEIGHT_MAX)
+
+
+def _bridge_1cell_gaps(mask: np.ndarray) -> np.ndarray:
+    """Fill isolated 1-cell gaps strictly between opposite occupied neighbors (zero boundary dilation)."""
+    out = mask.copy()
+    out[1:-1, :] |= mask[:-2, :] & mask[2:, :]
+    out[:, 1:-1] |= mask[:, :-2] & mask[:, 2:]
+    out[1:-1, 1:-1] |= (mask[:-2, :-2] & mask[2:, 2:]) | (mask[:-2, 2:] & mask[2:, :-2])
+    return out
 
 
 class LocalEgoGridBuilder:
@@ -502,6 +545,7 @@ class LocalEgoGridBuilder:
         self._buf_free_body: np.ndarray = np.zeros((nx, ny), dtype=bool)
         self._buf_obs_vis: np.ndarray = np.zeros((nx, ny), dtype=bool)
         self._buf_roll_mov: np.ndarray = np.empty((nx, ny), dtype=bool)
+        self._buf_roll_mov_tid: np.ndarray = np.empty((nx, ny), dtype=np.int32)
         self._buf_az_r2: np.ndarray = np.empty((nx, ny), dtype=np.float32)
         self._buf_az_ang: np.ndarray = np.empty((nx, ny), dtype=np.float32)
         self._buf_az_bins: np.ndarray = np.empty((nx, ny), dtype=np.int32)
@@ -533,14 +577,27 @@ class LocalEgoGridBuilder:
 
         # 10 Hz velocity tracker state (in F_stance_td)
         self._moving_cells = np.zeros_like(self._vis_conf, dtype=bool)
-        self._scan_layers: np.ndarray = np.zeros((4, nx, ny), dtype=bool)
-        self._buf_scan_layers: np.ndarray = np.empty((4, nx, ny), dtype=bool)
+        self._moving_tid: np.ndarray = np.zeros((nx, ny), dtype=np.int32)
+        self._scan_layers: np.ndarray = np.zeros((8, nx, ny), dtype=bool)
+        self._buf_scan_layers: np.ndarray = np.empty((8, nx, ny), dtype=bool)
         self._scan_mid360_low: np.ndarray = self._scan_layers[0]
         self._scan_mid360_body: np.ndarray = self._scan_layers[1]
         self._scan_d435_low: np.ndarray = self._scan_layers[2]
         self._scan_d435_body: np.ndarray = self._scan_layers[3]
+        self._scan_mid360_free_low: np.ndarray = self._scan_layers[4]
+        self._scan_mid360_free_body: np.ndarray = self._scan_layers[5]
+        self._scan_d435_free_low: np.ndarray = self._scan_layers[6]
+        self._scan_d435_free_body: np.ndarray = self._scan_layers[7]
         self._scan_mid360_age_s: float = math.inf
         self._scan_d435_age_s: float = math.inf
+        self._last_mid360_origin: np.ndarray | None = None
+        self._last_mid360_az_r_blind: np.ndarray | None = None
+        self._last_mid360_az_yaw0: float = 0.0
+        self._last_d435_origin: np.ndarray | None = None
+        self._last_d435_fwd_xy: np.ndarray | None = None
+        self._last_d435_cos_half_fov: float = 0.76
+        self._last_d435_r_min_low: float = 0.40
+        self._last_d435_r_max_low: float = 3.20
         self._newly_confirmed_history_cells: list[np.ndarray] = []
         self._tracks: list[_CentroidTrack] = []
         self._next_track_id: int = 1
@@ -567,9 +624,18 @@ class LocalEgoGridBuilder:
         self._moving_epoch += 1
         self._static_esdf_cache = None
         self._moving_cells.fill(False)
+        self._moving_tid.fill(0)
         self._scan_layers.fill(False)
         self._scan_mid360_age_s = math.inf
         self._scan_d435_age_s = math.inf
+        self._last_mid360_origin = None
+        self._last_mid360_az_r_blind = None
+        self._last_mid360_az_yaw0 = 0.0
+        self._last_d435_origin = None
+        self._last_d435_fwd_xy = None
+        self._last_d435_cos_half_fov = 0.76
+        self._last_d435_r_min_low = 0.40
+        self._last_d435_r_max_low = 3.20
         self._newly_confirmed_history_cells.clear()
         self._tracks.clear()
         self._next_track_id = 1
@@ -958,17 +1024,39 @@ class LocalEgoGridBuilder:
             np.take(self._moving_cells, src_safe, out=self._buf_roll_mov)
             self._buf_roll_mov &= valid
             self._buf_roll_mov &= self._vis_conf > np.float32(0.0)
+            np.take(self._moving_tid, src_safe, out=self._buf_roll_mov_tid)
+            self._buf_roll_mov_tid *= self._buf_roll_mov
             self._moving_cells, self._buf_roll_mov = self._buf_roll_mov, self._moving_cells
+            self._moving_tid, self._buf_roll_mov_tid = self._buf_roll_mov_tid, self._moving_tid
 
         timeout = float(self.cfg.scan_active_timeout_s)
         if (self._scan_mid360_age_s <= timeout or self._scan_d435_age_s <= timeout) and bool(self._scan_layers.any()):
-            np.take(self._scan_layers.reshape(4, -1), src_safe, axis=1, out=self._buf_scan_layers)
+            np.take(self._scan_layers.reshape(8, -1), src_safe, axis=1, out=self._buf_scan_layers)
             self._buf_scan_layers &= valid
             self._scan_layers, self._buf_scan_layers = self._buf_scan_layers, self._scan_layers
             self._scan_mid360_low = self._scan_layers[0]
             self._scan_mid360_body = self._scan_layers[1]
             self._scan_d435_low = self._scan_layers[2]
             self._scan_d435_body = self._scan_layers[3]
+            self._scan_mid360_free_low = self._scan_layers[4]
+            self._scan_mid360_free_body = self._scan_layers[5]
+            self._scan_d435_free_low = self._scan_layers[6]
+            self._scan_d435_free_body = self._scan_layers[7]
+        if self._last_mid360_origin is not None:
+            mx_r = float(self._last_mid360_origin[0]) - dx
+            my_r = float(self._last_mid360_origin[1]) - dy
+            self._last_mid360_origin[0] = c * mx_r + s * my_r
+            self._last_mid360_origin[1] = -s * mx_r + c * my_r
+            self._last_mid360_az_yaw0 -= dpsi
+        if self._last_d435_origin is not None:
+            dx_r = float(self._last_d435_origin[0]) - dx
+            dy_r = float(self._last_d435_origin[1]) - dy
+            self._last_d435_origin[0] = c * dx_r + s * dy_r
+            self._last_d435_origin[1] = -s * dx_r + c * dy_r
+        if self._last_d435_fwd_xy is not None:
+            fx_o, fy_o = float(self._last_d435_fwd_xy[0]), float(self._last_d435_fwd_xy[1])
+            self._last_d435_fwd_xy[0] = c * fx_o + s * fy_o
+            self._last_d435_fwd_xy[1] = -s * fx_o + c * fy_o
         self._newly_confirmed_history_cells.clear()
         self._occ_dirty = True
         self._esdf_dirty = True
@@ -982,6 +1070,8 @@ class LocalEgoGridBuilder:
         # p_new = R_z(-dpsi) @ (p_old - dxy), v_new = R_z(-dpsi) @ v_old
         all_hc: list[np.ndarray] = []
         owners: list[tuple[_CentroidTrack, int]] = []
+        c_f, s_f = np.float32(c), np.float32(s)
+        dx_f, dy_f = np.float32(dx), np.float32(dy)
         for tr in self._tracks:
             px_r, py_r = tr.pos_xy.tolist()
             px_r -= dx
@@ -996,6 +1086,26 @@ class LocalEgoGridBuilder:
                     (ti, c * (pxi - dx) + s * (pyi - dy), -s * (pxi - dx) + c * (pyi - dy))
                     for ti, pxi, pyi in tr.pos_hist
                 ]
+            if tr.ref_pts_xy.shape[0] > 0:
+                rx_p = tr.ref_pts_xy[:, 0] - dx_f
+                ry_p = tr.ref_pts_xy[:, 1] - dy_f
+                tr.ref_pts_xy = np.column_stack((c_f * rx_p + s_f * ry_p, -s_f * rx_p + c_f * ry_p)).astype(
+                    np.float32, copy=False
+                )
+            rcx_r, rcy_r = tr.ref_center_xy.tolist()
+            rcx_r -= dx
+            rcy_r -= dy
+            tr.ref_center_xy[0] = c * rcx_r + s * rcy_r
+            tr.ref_center_xy[1] = -s * rcx_r + c * rcy_r
+            vcx_o, vcy_o = tr.vel_clean_xy.tolist()
+            tr.vel_clean_xy[0] = c * vcx_o + s * vcy_o
+            tr.vel_clean_xy[1] = -s * vcx_o + c * vcy_o
+            if tr.coast_active:
+                cpx_r, cpy_r = tr.coast_pos_xy.tolist()
+                cpx_r -= dx
+                cpy_r -= dy
+                tr.coast_pos_xy[0] = c * cpx_r + s * cpy_r
+                tr.coast_pos_xy[1] = -s * cpx_r + c * cpy_r
             if tr.history_cells:
                 for arr in tr.history_cells:
                     if arr.size:
@@ -1694,11 +1804,82 @@ class LocalEgoGridBuilder:
         if is_mid360:
             scan_low_buf = self._scan_mid360_low
             scan_body_buf = self._scan_mid360_body
+            self._scan_mid360_free_low[:] = free_low_mask
+            self._scan_mid360_free_body[:] = free_body_mask
             self._scan_mid360_age_s = 0.0
+            self._last_mid360_origin = np.array([float(ox), float(oy), float(oz)], dtype=np.float64)
+            tan_bl = math.tan(math.radians(max(5.0, min(85.0, float(self.cfg.mid360_low_blind_el_deg)))))
+            default_r_bl = max(0.25, (float(oz) - 0.14) / tan_bl + 0.04)
+            az_r_bl = np.full(_AZ_MID360_N, default_r_bl, dtype=np.float32)
+            dx_m = px - ox
+            dy_m = py - oy
+            r_xy_m = np.hypot(dx_m, dy_m)
+            ok_m = r_xy_m > _F32_RAY_MIN_XY
+            if bool(ok_m.any()):
+                r_ok_m = r_xy_m[ok_m]
+                down_slope = np.maximum(_F32_ZERO, (oz - pz[ok_m]) / r_ok_m)
+                if int(r_ok_m.size) > 200:
+                    az_m = np.arctan2(dy_m[ok_m], dx_m[ok_m]) + _F32_PI
+                    bins_m = np.minimum(
+                        (az_m * _AZ_MID360_INV_SECTOR).astype(np.int32), np.int32(_AZ_MID360_N - 1)
+                    )
+                    az_max_down = np.zeros(_AZ_MID360_N, dtype=np.float32)
+                    np.maximum.at(az_max_down, bins_m, down_slope)
+                    az_smooth = np.maximum(
+                        az_max_down, np.maximum(np.roll(az_max_down, 1), np.roll(az_max_down, -1))
+                    )
+                    has_down = az_smooth > np.float32(0.05)
+                    if bool(has_down.any()):
+                        r_from_ray = (
+                            np.maximum(
+                                np.float32(0.20),
+                                np.float32(max(0.0, float(oz) - 0.14))
+                                / np.where(has_down, az_smooth, _F32_ONE),
+                            )
+                            + np.float32(0.04)
+                        )
+                        az_r_bl = np.where(has_down, r_from_ray, az_r_bl)
+                else:
+                    max_down = float(np.max(down_slope))
+                    if max_down > 0.05:
+                        az_r_bl.fill(np.float32(max(0.20, max(0.0, float(oz) - 0.14) / max_down)))
+            self._last_mid360_az_r_blind = az_r_bl
+            self._last_mid360_az_yaw0 = 0.0
         else:
             scan_low_buf = self._scan_d435_low
             scan_body_buf = self._scan_d435_body
+            self._scan_d435_free_low[:] = free_low_mask
+            self._scan_d435_free_body[:] = free_body_mask
             self._scan_d435_age_s = 0.0
+            self._last_d435_origin = np.array([float(ox), float(oy), float(oz)], dtype=np.float64)
+            dx_s = px - ox
+            dy_s = py - oy
+            r_xy_s = np.hypot(dx_s, dy_s)
+            ok_r = r_xy_s > _F32_RAY_MIN_XY
+            if bool(ok_r.any()):
+                r_ok = r_xy_s[ok_r]
+                inv_r = _F32_ONE / r_ok
+                ux_m = float(np.mean(dx_s[ok_r] * inv_r))
+                uy_m = float(np.mean(dy_s[ok_r] * inv_r))
+                un = math.hypot(ux_m, uy_m)
+                if un > 1e-4:
+                    fx, fy = ux_m / un, uy_m / un
+                    self._last_d435_fwd_xy = np.array([fx, fy], dtype=np.float64)
+                    dots = (dx_s[ok_r] * np.float32(fx) + dy_s[ok_r] * np.float32(fy)) * inv_r
+                    k_c = max(0, min(int(dots.size) - 1, int(dots.size) // 50))
+                    min_cos = float(np.clip(np.partition(dots, k_c)[k_c], 0.725, 0.999))
+                    half_ang = max(0.0, math.acos(min_cos) - float(self.cfg.d435_vacated_fov_margin_rad))
+                    self._last_d435_cos_half_fov = float(math.cos(half_ang))
+                low_r = ok_r & (pz <= z_low_max)
+                if bool(low_r.any()):
+                    r_lo = r_xy_s[low_r]
+                    k_r = max(0, min(int(r_lo.size) - 1, int(r_lo.size) // 50))
+                    r_min_est = float(np.partition(r_lo, k_r)[k_r])
+                    self._last_d435_r_min_low = max(0.25, r_min_est) + float(self.cfg.d435_vacated_near_margin_m)
+                    self._last_d435_r_max_low = min(3.35, float(np.max(r_lo)) - 0.05)
+                else:
+                    self._last_d435_r_min_low = 0.40
+                    self._last_d435_r_max_low = 3.20
         scan_low_buf.fill(False)
         if low_u is not None:
             scan_low_buf.reshape(-1)[low_u] = True
@@ -1941,10 +2122,24 @@ class LocalEgoGridBuilder:
         """Run fixed 10 Hz 1-to-1 centroid velocity tracker on non-split compact clusters (§4.3.2(3))."""
         cfg = self.cfg
         self._newly_confirmed_history_cells.clear()
-        # Prune expired tracks
+        # Prune expired tracks (coasting confirmed low tracks may stay alive up to blind_coast_max_s)
         if self._tracks:
+            stale_lim = cfg.track_stale_timeout_s + 1e-6
+            coast_on = bool(cfg.blind_coast_enable)
+            coast_lim = max(cfg.track_stale_timeout_s, cfg.blind_coast_max_s) + 1e-6
             self._tracks = [
-                tr for tr in self._tracks if (t_now - tr.last_t) <= cfg.track_stale_timeout_s + 1e-6
+                tr
+                for tr in self._tracks
+                if (
+                    (t_now - tr.last_t) <= stale_lim
+                    or (
+                        coast_on
+                        and tr.coast_active
+                        and tr.confirmed_moving
+                        and tr.height <= G1_LOW_OBS_HEIGHT_MAX
+                        and (t_now - tr.coast_start_t) <= coast_lim
+                    )
+                )
             ]
 
         should_step_tracker = (
@@ -2020,6 +2215,9 @@ class LocalEgoGridBuilder:
                             [seg.cells.copy()] if (seg.cells is not None and seg.cells.size > 0) else []
                         ),
                         pos_hist=[(float(t_now), float(seg.pos_xy[0]), float(seg.pos_xy[1]))],
+                        ref_pts_xy=self._cells_to_xy_f32(seg.cells),
+                        ref_num_cells=int(seg.num_cells),
+                        ref_center_xy=seg.pos_xy.copy(),
                     )
                 )
                 seg_to_vel[s_idx] = (np.zeros(2, dtype=np.float64), cfg.sigma_v_static, tid)
@@ -2038,14 +2236,25 @@ class LocalEgoGridBuilder:
         t_spd = np.hypot(t_vel[:, 0], t_vel[:, 1])
 
         t_pred = t_pos + np.where((t_streak >= 1)[:, None], t_vel * np.maximum(0.0, t_dt)[:, None], 0.0)
+        t_gate = np.full(len(self._tracks), dist_gate, dtype=np.float64)
+        use_pred_only = (t_streak >= cfg.vel_min_match_streak) & (t_spd > cfg.vel_min_dynamic_mps)
+        if cfg.blind_coast_enable:
+            for ti_c, tr_c in enumerate(self._tracks):
+                if tr_c.coast_active:
+                    vc = tr_c.vel_clean_xy if math.hypot(float(tr_c.vel_clean_xy[0]), float(tr_c.vel_clean_xy[1])) > cfg.vel_min_dynamic_mps else tr_c.vel_xy
+                    dt_c_step = max(0.0, float(t_now) - tr_c.coast_last_tick_t)
+                    t_pred[ti_c] = tr_c.coast_pos_xy + vc * dt_c_step
+                    t_gate[ti_c] = min(0.45, dist_gate + 0.12 * max(0.0, float(t_now) - tr_c.coast_start_t))
+                    if tr_c.radius_clean > 0.0:
+                        t_rad[ti_c] = tr_c.radius_clean
+                    use_pred_only[ti_c] = True
         dist_raw = np.hypot(s_xy[:, None, 0] - t_pos[None, :, 0], s_xy[:, None, 1] - t_pos[None, :, 1])
         dist_pred = np.hypot(s_xy[:, None, 0] - t_pred[None, :, 0], s_xy[:, None, 1] - t_pred[None, :, 1])
         # Confirmed moving tracks match by constant-velocity prediction (prevents crossing-cylinder ID swaps!)
-        use_pred_only = (t_streak >= cfg.vel_min_match_streak) & (t_spd > cfg.vel_min_dynamic_mps)
         dist_eff = np.where(use_pred_only[None, :], dist_pred, np.minimum(dist_raw, dist_pred))
         valid_m = (
             (t_dt[None, :] > 1e-4)
-            & (dist_eff < dist_gate)
+            & (dist_eff < t_gate[None, :])
             & (np.abs(s_rad[:, None] - t_rad[None, :]) < cfg.vel_gate_dr_m)
         )
         si_arr, ti_arr = np.nonzero(valid_m)
@@ -2054,6 +2263,12 @@ class LocalEgoGridBuilder:
         matched_segs: set[int] = set()
         matched_tracks: set[int] = set()
         alpha = float(cfg.vel_ema_alpha)
+        frontier_tol_sq = np.float32(float(cfg.vel_frontier_cell_tol_m) ** 2)
+        timeout = float(cfg.scan_active_timeout_s)
+        mid_ok = self._scan_mid360_age_s <= timeout
+        d435_ok = self._scan_d435_age_s <= timeout
+        d435_orig = self._last_d435_origin if d435_ok else None
+        mid_orig = self._last_mid360_origin if mid_ok else None
 
         for idx_o in order.tolist():
             s_idx = int(si_arr[idx_o])
@@ -2064,7 +2279,17 @@ class LocalEgoGridBuilder:
             matched_tracks.add(t_idx)
             seg = compact_segments[s_idx]
             tr = self._tracks[t_idx]
+            was_confirmed = tr.confirmed_moving
             dt_tr = max(1e-3, float(t_now - tr.last_t))
+
+            obs_seg_ok = True
+            if cfg.blind_coast_enable and seg.height <= G1_LOW_OBS_HEIGHT_MAX:
+                _, obs_seg_ok, _ = self._low_point_observability(
+                    float(seg.pos_xy[0]), float(seg.pos_xy[1]), mid_ok, d435_ok
+                )
+            v_clean_spd = math.hypot(float(tr.vel_clean_xy[0]), float(tr.vel_clean_xy[1]))
+            was_coasting = tr.coast_active
+            tr.coast_active = False
             v_meas = (seg.pos_xy - tr.pos_xy) / dt_tr
             v_meas_spd = math.hypot(float(v_meas[0]), float(v_meas[1]))
             if v_meas_spd >= 0.10:
@@ -2078,6 +2303,9 @@ class LocalEgoGridBuilder:
                 tr.move_streak = 0
             if tr.match_streak == 0:
                 tr.vel_xy = v_meas.copy()
+            elif was_coasting and v_clean_spd > cfg.vel_min_dynamic_mps:
+                # Smoothly re-anchor velocity upon emerging from blind cone
+                tr.vel_xy = (1.0 - alpha) * tr.vel_clean_xy + alpha * v_meas
             else:
                 tr.vel_xy = (1.0 - alpha) * tr.vel_xy + alpha * v_meas
             tr.pos_xy = seg.pos_xy.copy()
@@ -2099,7 +2327,7 @@ class LocalEgoGridBuilder:
                 d_net = math.hypot(dx_n, dy_n)
                 v_net = d_net / max(dt_w, 1e-3)
                 align = (float(tr.vel_xy[0]) * dx_n + float(tr.vel_xy[1]) * dy_n) / max(1e-9, spd * d_net)
-                if tr.confirmed_moving:
+                if was_confirmed:
                     if d_net >= 0.055 and v_net >= 0.12 and align > 0.35:
                         is_moving = True
                 elif (
@@ -2110,6 +2338,40 @@ class LocalEgoGridBuilder:
                 ):
                     is_moving = True
 
+            cur_pts: np.ndarray | None = None
+            if is_moving and (not was_confirmed) and cfg.vel_frontier_gate and seg.cells is not None and seg.cells.size > 0:
+                d_sens = math.inf
+                if d435_orig is not None:
+                    d_sens = min(
+                        d_sens,
+                        math.hypot(float(seg.pos_xy[0]) - float(d435_orig[0]), float(seg.pos_xy[1]) - float(d435_orig[1])),
+                    )
+                if mid_orig is not None:
+                    d_sens = min(
+                        d_sens,
+                        math.hypot(float(seg.pos_xy[0]) - float(mid_orig[0]), float(seg.pos_xy[1]) - float(mid_orig[1])),
+                    )
+                if (
+                    d_sens < float(cfg.vel_near_trunc_dist_m)
+                    and tr.ref_num_cells >= 4
+                    and int(seg.num_cells) <= float(cfg.vel_near_trunc_shrink_ratio) * float(tr.ref_num_cells)
+                ):
+                    is_moving = False
+                else:
+                    cur_pts = self._cells_to_xy_f32(seg.cells)
+                    if tr.ref_pts_xy.shape[0] > 0:
+                        dx_f = cur_pts[:, None, 0] - tr.ref_pts_xy[None, :, 0]
+                        dy_f = cur_pts[:, None, 1] - tr.ref_pts_xy[None, :, 1]
+                        is_new = (dx_f * dx_f + dy_f * dy_f).min(axis=1) > frontier_tol_sq
+                    else:
+                        is_new = np.ones(cur_pts.shape[0], dtype=bool)
+                    n_cur = int(seg.num_cells)
+                    n_new = int(np.count_nonzero(is_new))
+                    frac_new = n_new / max(1, n_cur)
+                    min_new = 1 if n_cur <= 4 else int(cfg.vel_frontier_min_new_cells)
+                    if n_new < min_new or frac_new < float(cfg.vel_frontier_min_new_frac):
+                        is_moving = False
+
             if is_moving:
                 if spd > cfg.vel_max_dynamic_mps:
                     tr.vel_xy *= cfg.vel_max_dynamic_mps / spd
@@ -2118,9 +2380,69 @@ class LocalEgoGridBuilder:
                     if tr.history_cells:
                         self._newly_confirmed_history_cells.extend(tr.history_cells)
                         tr.history_cells.clear()
+                tr.was_confirmed_streak += 1
+                v_now_spd = math.hypot(float(tr.vel_xy[0]), float(tr.vel_xy[1]))
+                if (
+                    cfg.blind_coast_enable
+                    and seg.height <= G1_LOW_OBS_HEIGHT_MAX
+                    and obs_seg_ok
+                    and v_now_spd <= float(cfg.blind_coast_max_speed_mps)
+                    and (
+                        tr.peak_dyn_cells == 0
+                        or int(seg.num_cells) >= 0.55 * float(tr.peak_dyn_cells)
+                    )
+                ):
+                    tr.clean_confirmed_streak += 1
+                    # Use multi-frame window velocity when available (5x less stance-switch jitter than 1-step EMA)
+                    t0_h, p0_x, p0_y = tr.pos_hist[0]
+                    dt_hw = float(t_now) - t0_h
+                    if len(tr.pos_hist) >= 3 and dt_hw >= 0.18:
+                        v_win = np.array(
+                            [(float(seg.pos_xy[0]) - p0_x) / dt_hw, (float(seg.pos_xy[1]) - p0_y) / dt_hw],
+                            dtype=np.float64,
+                        )
+                        if math.hypot(float(v_win[0]), float(v_win[1])) <= float(cfg.blind_coast_max_speed_mps):
+                            if tr.clean_confirmed_streak == 1:
+                                tr.vel_clean_xy = v_win
+                            else:
+                                tr.vel_clean_xy = 0.65 * tr.vel_clean_xy + 0.35 * v_win
+                    elif tr.clean_confirmed_streak == 1:
+                        tr.vel_clean_xy = tr.vel_xy.copy()
+                    else:
+                        tr.vel_clean_xy = 0.65 * tr.vel_clean_xy + 0.35 * tr.vel_xy
+                    tr.radius_clean = float(tr.radius)
+                    tr.peak_dyn_cells = max(tr.peak_dyn_cells, int(seg.num_cells))
                 seg_to_vel[s_idx] = (tr.vel_xy.copy(), cfg.sigma_v_dynamic, tr.track_id)
             else:
                 tr.confirmed_moving = False
+                if tr.move_streak == 0:
+                    if tr.was_confirmed_streak > 0:
+                        tr.was_confirmed_streak -= 1
+                    tr.clean_confirmed_streak = 0
+                if seg.cells is not None and seg.cells.size > 0:
+                    if was_confirmed:
+                        tr.ref_pts_xy = self._cells_to_xy_f32(seg.cells) if cur_pts is None else cur_pts
+                        tr.ref_num_cells = int(seg.num_cells)
+                        tr.ref_center_xy = seg.pos_xy.copy()
+                    elif (
+                        tr.move_streak == 0
+                        and math.hypot(
+                            float(seg.pos_xy[0] - tr.ref_center_xy[0]),
+                            float(seg.pos_xy[1] - tr.ref_center_xy[1]),
+                        )
+                        < 0.05
+                    ):
+                        pts_now = self._cells_to_xy_f32(seg.cells) if cur_pts is None else cur_pts
+                        if tr.ref_pts_xy.shape[0] == 0:
+                            tr.ref_pts_xy = pts_now
+                        elif tr.ref_pts_xy.shape[0] < 32:
+                            dx_m = pts_now[:, None, 0] - tr.ref_pts_xy[None, :, 0]
+                            dy_m = pts_now[:, None, 1] - tr.ref_pts_xy[None, :, 1]
+                            add = pts_now[(dx_m * dx_m + dy_m * dy_m).min(axis=1) > np.float32(0.04 * 0.04)]
+                            if add.shape[0] > 0:
+                                rem = 32 - int(tr.ref_pts_xy.shape[0])
+                                tr.ref_pts_xy = np.vstack((tr.ref_pts_xy, add[:rem]))
+                        tr.ref_num_cells = max(tr.ref_num_cells, int(seg.num_cells))
                 if tr.move_streak >= 1 and tr.match_streak <= 5:
                     if seg.cells is not None and seg.cells.size > 0:
                         tr.history_cells.append(seg.cells.copy())
@@ -2150,11 +2472,22 @@ class LocalEgoGridBuilder:
                         [seg.cells.copy()] if (seg.cells is not None and seg.cells.size > 0) else []
                     ),
                     pos_hist=[(float(t_now), float(seg.pos_xy[0]), float(seg.pos_xy[1]))],
+                    ref_pts_xy=self._cells_to_xy_f32(seg.cells),
+                    ref_num_cells=int(seg.num_cells),
                 )
             )
             seg_to_vel[s_idx] = (np.zeros(2, dtype=np.float64), cfg.sigma_v_static, tid)
 
         return seg_to_vel
+
+    def _cells_to_xy_f32(self, cells: np.ndarray | None) -> np.ndarray:
+        """Convert ``(M, 2)`` integer cell indices into ``(M, 2) float32`` local cell centers."""
+        if cells is None or cells.size == 0:
+            return np.empty((0, 2), dtype=np.float32)
+        out = np.empty((int(cells.shape[0]), 2), dtype=np.float32)
+        out[:, 0] = self._cell_x_1d[cells[:, 0]]
+        out[:, 1] = self._cell_y_1d[cells[:, 1]]
+        return out
 
     def extract_cluster_segments(self) -> list[ClusterSegment]:
         """Extract intermediate bounded BEV :class:`ClusterSegment` list prior to velocity attachment."""
@@ -2178,6 +2511,7 @@ class LocalEgoGridBuilder:
         self._last_dyn_track_time = None
         self._last_dyn_query_time = None
         self._moving_cells.fill(False)
+        self._moving_tid.fill(0)
         self._vel_x.fill(_F32_ZERO)
         self._vel_y.fill(_F32_ZERO)
         self._vel_dirty = True
@@ -2212,6 +2546,7 @@ class LocalEgoGridBuilder:
             if seg.cells is not None and math.hypot(float(vel_xy[0]), float(vel_xy[1])) > v_min_dyn:
                 ix_c, iy_c = seg.cells[:, 0], seg.cells[:, 1]
                 self._moving_cells[ix_c, iy_c] = True
+                self._moving_tid[ix_c, iy_c] = int(obs_id)
                 self._vel_x[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[0]) * inv_norm)))
                 self._vel_y[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[1]) * inv_norm)))
             tubes.append(
@@ -2227,17 +2562,229 @@ class LocalEgoGridBuilder:
             )
         return tubes
 
-    def _clear_vacated_cells(self, vacated: np.ndarray) -> None:
-        """Close vacated dynamic-obstacle trail cells in the static evidence layer."""
-        cleared = ((self._l_low > _F32_ZERO) | (self._l_body > _F32_ZERO)) & vacated
-        if bool(cleared.any()):
-            self._l_low[cleared] = _F32_ZERO
-            self._l_body[cleared] = _F32_ZERO
+    def _build_vacated_observable_masks(
+        self, mid_ok: bool, d435_ok: bool
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Build per-band sensor-observable masks so blind-cone cells are never wiped by vacated clearing."""
+        if not self.cfg.vacated_blind_cone_guard:
+            return None, None
+        if self._last_mid360_origin is None and self._last_d435_origin is None:
+            return None, None
+        nx, ny = int(self.cfg.nx), int(self.cfg.ny)
+        obs_low = np.zeros((nx, ny), dtype=bool)
+        obs_body = np.zeros((nx, ny), dtype=bool)
+        if mid_ok:
+            obs_low |= self._scan_mid360_free_low
+            obs_body |= self._scan_mid360_free_body
+            if self._last_mid360_origin is not None:
+                dx = self._cell_cx - np.float32(self._last_mid360_origin[0])
+                dy = self._cell_cy - np.float32(self._last_mid360_origin[1])
+                r2 = dx * dx + dy * dy
+                if self._last_mid360_az_r_blind is not None:
+                    c_az = np.arctan2(dy, dx) - np.float32(self._last_mid360_az_yaw0)
+                    c_az = np.remainder(c_az + _F32_PI, np.float32(math.tau))
+                    cbins = np.minimum(
+                        (c_az * _AZ_MID360_INV_SECTOR).astype(np.int32), np.int32(_AZ_MID360_N - 1)
+                    )
+                    r_bl = self._last_mid360_az_r_blind[cbins]
+                else:
+                    r_bl = np.float32(0.85)
+                obs_low |= (r2 >= r_bl * r_bl) & (r2 <= np.float32(4.8 * 4.8))
+                obs_body |= (r2 >= np.float32(0.20 * 0.20)) & (r2 <= np.float32(4.8 * 4.8))
+        if d435_ok:
+            obs_low |= self._scan_d435_free_low
+            obs_body |= self._scan_d435_free_body
+            if self._last_d435_origin is not None and self._last_d435_fwd_xy is not None:
+                dx = self._cell_cx - np.float32(self._last_d435_origin[0])
+                dy = self._cell_cy - np.float32(self._last_d435_origin[1])
+                r = np.hypot(dx, dy)
+                dot = dx * np.float32(self._last_d435_fwd_xy[0]) + dy * np.float32(self._last_d435_fwd_xy[1])
+                in_cone = dot >= r * np.float32(self._last_d435_cos_half_fov)
+                obs_low |= in_cone & (r >= np.float32(self._last_d435_r_min_low)) & (
+                    r <= np.float32(self._last_d435_r_max_low)
+                )
+                obs_body |= in_cone & (r >= np.float32(0.35)) & (r <= np.float32(3.35))
+        return obs_low, obs_body
+
+    def _clear_vacated_cells(
+        self,
+        vacated: np.ndarray,
+        *,
+        obs_low: np.ndarray | None = None,
+        obs_body: np.ndarray | None = None,
+    ) -> None:
+        """Close vacated dynamic-obstacle trail cells in the static evidence layer (blind-cone safe)."""
+        vac_low = vacated if obs_low is None else (vacated & obs_low)
+        vac_body = vacated if obs_body is None else (vacated & obs_body)
+        clr_low = (self._l_low > _F32_ZERO) & vac_low
+        clr_body = (self._l_body > _F32_ZERO) & vac_body
+        any_low = bool(clr_low.any())
+        any_body = bool(clr_body.any())
+        if any_low or any_body:
+            if any_low:
+                self._l_low[clr_low] = _F32_ZERO
+            if any_body:
+                self._l_body[clr_body] = _F32_ZERO
             self._occ_dirty = True
             self._esdf_dirty = True
             self._esdf_body_dirty = True
             self._grid_epoch += 1
             self._static_esdf_cache = None
+
+    def _low_point_observability(
+        self, px: float, py: float, mid_ok: bool, d435_ok: bool
+    ) -> tuple[bool, bool, bool]:
+        """O(1) scalar check: ``(in_grid, is_low_observable, actively_cleared_free)`` at ``(px, py)``."""
+        nx, ny = int(self.cfg.nx), int(self.cfg.ny)
+        ix = math.floor((px - float(self.cfg.x_min)) / float(self.cfg.resolution))
+        iy = math.floor((py - float(self.cfg.y_min)) / float(self.cfg.resolution))
+        if not (0 <= ix < nx and 0 <= iy < ny):
+            return False, False, False
+        if self._last_mid360_origin is None and self._last_d435_origin is None:
+            return True, True, False
+        act_free = (mid_ok and bool(self._scan_mid360_free_low[ix, iy])) or (
+            d435_ok and bool(self._scan_d435_free_low[ix, iy])
+        )
+        if act_free:
+            return True, True, True
+        if mid_ok and self._last_mid360_origin is not None:
+            dx = px - float(self._last_mid360_origin[0])
+            dy = py - float(self._last_mid360_origin[1])
+            r = math.hypot(dx, dy)
+            if self._last_mid360_az_r_blind is not None:
+                c_az = (math.atan2(dy, dx) - float(self._last_mid360_az_yaw0) + math.pi) % math.tau
+                cbin = min(_AZ_MID360_N - 1, int(c_az * float(_AZ_MID360_INV_SECTOR)))
+                r_bl = float(self._last_mid360_az_r_blind[cbin])
+            else:
+                r_bl = 0.85
+            if r_bl <= r <= 4.8:
+                return True, True, False
+        if d435_ok and self._last_d435_origin is not None and self._last_d435_fwd_xy is not None:
+            dx = px - float(self._last_d435_origin[0])
+            dy = py - float(self._last_d435_origin[1])
+            r = math.hypot(dx, dy)
+            dot = dx * float(self._last_d435_fwd_xy[0]) + dy * float(self._last_d435_fwd_xy[1])
+            if (
+                dot >= r * float(self._last_d435_cos_half_fov)
+                and float(self._last_d435_r_min_low) <= r <= float(self._last_d435_r_max_low)
+            ):
+                return True, True, False
+        return True, False, False
+
+    def _has_scan_near(self, scan_occ: np.ndarray | None, px: float, py: float, radius_m: float) -> bool:
+        """Check if instantaneous ``scan_occ`` has any occupied cell within ``radius_m + res`` of ``(px, py)``."""
+        if scan_occ is None:
+            return False
+        res = float(self.cfg.resolution)
+        ix = math.floor((px - float(self.cfg.x_min)) / res)
+        iy = math.floor((py - float(self.cfg.y_min)) / res)
+        rad_c = max(1, math.ceil((radius_m + res) / res))
+        x0, x1 = max(0, ix - rad_c), min(int(self.cfg.nx), ix + rad_c + 1)
+        y0, y1 = max(0, iy - rad_c), min(int(self.cfg.ny), iy + rad_c + 1)
+        return x0 < x1 and y0 < y1 and bool(scan_occ[x0:x1, y0:y1].any())
+
+    def _coast_unmatched_low_tracks(
+        self,
+        t_f: float,
+        active_tids: set[int],
+        scan_occ: np.ndarray | None,
+        mid_ok: bool,
+        d435_ok: bool,
+    ) -> list[DynamicObstacleTube]:
+        """Short-horizon kinematic extrapolation strictly inside the low blind cone for clean confirmed tracks (P2-A)."""
+        cfg = self.cfg
+        if not cfg.blind_coast_enable or not self._tracks:
+            return []
+        out: list[DynamicObstacleTube] = []
+        v_min = float(cfg.vel_min_dynamic_mps)
+        v_max = float(cfg.blind_coast_max_speed_mps)
+        max_s = float(cfg.blind_coast_max_s)
+        min_clean = int(cfg.blind_coast_min_clean_streak)
+        mid_orig = self._last_mid360_origin if mid_ok else None
+        d435_orig = self._last_d435_origin if d435_ok else None
+        for tr in self._tracks:
+            if (
+                tr.track_id in active_tids
+                or (not tr.confirmed_moving)
+                or tr.height > G1_LOW_OBS_HEIGHT_MAX
+                or tr.clean_confirmed_streak < min_clean
+            ):
+                continue
+            vc_spd = math.hypot(float(tr.vel_clean_xy[0]), float(tr.vel_clean_xy[1]))
+            if not (v_min < vc_spd <= v_max):
+                tr.coast_active = False
+                continue
+            v_use = tr.vel_clean_xy
+            if tr.coast_active:
+                start_t = tr.coast_start_t
+                base_pos = tr.coast_pos_xy
+                prev_tick_t = tr.coast_last_tick_t
+            else:
+                start_t = tr.last_t
+                base_pos = tr.pos_xy
+                prev_tick_t = tr.last_t
+            dt_coast = max(0.0, t_f - start_t)
+            if dt_coast > max_s + 1e-6:
+                if tr.coast_active:
+                    tr.coast_active = False
+                    tr.confirmed_moving = False
+                continue
+            dt_step = max(0.0, t_f - prev_tick_t)
+            p_pred = base_pos + v_use * dt_step
+            in_grid, obs_ok, _ = self._low_point_observability(
+                float(p_pred[0]), float(p_pred[1]), mid_ok, d435_ok
+            )
+            if not in_grid:
+                if tr.coast_active:
+                    tr.coast_active = False
+                    tr.confirmed_moving = False
+                continue
+            r_base = tr.radius_clean if tr.radius_clean > 0.0 else tr.radius
+            if cfg.blind_coast_use_area_radius and tr.peak_dyn_cells >= 2:
+                res = float(cfg.resolution)
+                r_area = math.sqrt(float(tr.peak_dyn_cells) * (res * res) / math.pi) + 0.02
+                r_base = max(float(cfg.r_cluster_min_m), min(r_base, r_area))
+            d_sens = math.inf
+            if mid_orig is not None:
+                d_sens = min(d_sens, math.hypot(float(p_pred[0]) - float(mid_orig[0]), float(p_pred[1]) - float(mid_orig[1])))
+            if d435_orig is not None:
+                d_sens = min(d_sens, math.hypot(float(p_pred[0]) - float(d435_orig[0]), float(p_pred[1]) - float(d435_orig[1])))
+            if obs_ok:
+                if tr.coast_active:
+                    tr.coast_active = False
+                    if not self._has_scan_near(scan_occ, float(p_pred[0]), float(p_pred[1]), r_base):
+                        tr.confirmed_moving = False
+                continue
+            if mid_orig is not None:
+                # Strictly near-field blind cone (reject far grid-edge noise)
+                if d_sens > 1.25:
+                    if tr.coast_active:
+                        tr.coast_active = False
+                    continue
+                if cfg.blind_coast_approach_only and d_sens > 0.50:
+                    rdx = float(p_pred[0]) - float(mid_orig[0])
+                    rdy = float(p_pred[1]) - float(mid_orig[1])
+                    if rdx * float(v_use[0]) + rdy * float(v_use[1]) >= 0.0:
+                        if tr.coast_active:
+                            tr.coast_active = False
+                        continue
+            if not tr.coast_active:
+                tr.coast_active = True
+                tr.coast_start_t = start_t
+            tr.coast_pos_xy = p_pred
+            tr.coast_last_tick_t = t_f
+            out.append(
+                DynamicObstacleTube(
+                    pos_xy=p_pred.copy(),
+                    vel_xy=v_use.copy(),
+                    radius=float(min(r_base, float(cfg.r_compact_max_m))),
+                    sigma_v=float(cfg.blind_coast_sigma_v),
+                    t0=t_f,
+                    height=float(tr.height),
+                    obs_id=int(tr.track_id),
+                )
+            )
+        return out
 
     def extract_dynamic_obstacle_tubes(self, *, t_now: float = 0.0) -> list[DynamicObstacleTube]:
         """10 Hz lightweight dynamic foreground tracker returning ONLY moving obstacle tubes.
@@ -2262,8 +2809,11 @@ class LocalEgoGridBuilder:
 
         self._last_dyn_track_time = t_f
         self._last_dyn_query_time = t_f
+        has_prev_mov = bool(self._moving_cells.any())
         prev_moving = self._moving_cells.copy()
+        prev_tid = self._moving_tid.copy() if has_prev_mov else None
         self._moving_cells.fill(False)
+        self._moving_tid.fill(0)
         self._vel_x.fill(_F32_ZERO)
         self._vel_y.fill(_F32_ZERO)
         self._vel_dirty = True
@@ -2296,13 +2846,42 @@ class LocalEgoGridBuilder:
 
         if scan_occ is None or not bool(np.any(scan_occ)):
             self._update_velocity_tracks_10hz([], t_f)
-            self._cached_dyn_tubes = []
+            coasted = self._coast_unmatched_low_tracks(t_f, set(), None, mid_ok, d435_ok)
+            self._cached_dyn_tubes = coasted
             if bool(prev_moving.any()):
-                self._clear_vacated_cells(prev_moving)
-            return []
+                vac_trail = np.zeros_like(prev_moving)
+                vac_vanished = prev_moving
+                if prev_tid is not None and coasted:
+                    still_active = np.zeros_like(prev_moving)
+                    for tb in coasted:
+                        still_active |= prev_tid == int(tb.obs_id)
+                    still_active &= prev_moving
+                    vac_trail |= still_active
+                    vac_vanished = prev_moving & (~still_active)
+                if bool(vac_trail.any()):
+                    self._clear_vacated_cells(vac_trail)
+                if bool(vac_vanished.any()):
+                    obs_l, obs_b = self._build_vacated_observable_masks(mid_ok, d435_ok)
+                    self._clear_vacated_cells(vac_vanished, obs_low=obs_l, obs_body=obs_b)
+            return list(self._cached_dyn_tubes)
 
         scan_body_bin = scan_body & occ_body_bin  # type: ignore[operator]
-        comps = self._connected_components_8(scan_occ)
+        use_bridge = bool(cfg.scan_bridge_1cell_gaps)
+        if use_bridge:
+            low_only = scan_occ & (~scan_body_bin)
+            bridged_low = _bridge_1cell_gaps(low_only) & (~low_only)
+            # Never bridge into or 8-adjacent to body-band cells (prevents welding tall & low obstacles).
+            if bool(scan_body_bin.any()) and bool(bridged_low.any()):
+                body_dil = scan_body_bin.copy()
+                body_dil[1:, :] |= scan_body_bin[:-1, :]
+                body_dil[:-1, :] |= scan_body_bin[1:, :]
+                body_dil[:, 1:] |= body_dil[:, :-1]
+                body_dil[:, :-1] |= body_dil[:, 1:]
+                bridged_low &= ~body_dil
+            scan_work = scan_occ | bridged_low
+        else:
+            scan_work = scan_occ
+        comps = self._connected_components_8(scan_work)
         res = float(cfg.resolution)
         half_cell = 0.5 * res
         max_span_m = 2.0 * float(cfg.r_compact_max_m) + res
@@ -2312,15 +2891,16 @@ class LocalEgoGridBuilder:
 
         compact_segs: list[ClusterSegment] = []
         for comp_ij in comps:
-            n_comp = int(comp_ij.shape[0])
+            real_ij = comp_ij[scan_occ[comp_ij[:, 0], comp_ij[:, 1]]] if use_bridge else comp_ij
+            n_comp = int(real_ij.shape[0])
             if n_comp < 2:
                 continue
 
             # Immediate O(1) static wall/box rejection by cell count & bbox span (zero PCA bisection!).
             if n_comp > max_compact_cells:
                 continue
-            ix_col = comp_ij[:, 0]
-            iy_col = comp_ij[:, 1]
+            ix_col = real_ij[:, 0]
+            iy_col = real_ij[:, 1]
             if (
                 int(ix_col.max()) - int(ix_col.min()) > max_span_cells
                 or int(iy_col.max()) - int(iy_col.min()) > max_span_cells
@@ -2364,7 +2944,7 @@ class LocalEgoGridBuilder:
                     height=float(h_val),
                     is_split_segment=False,
                     num_cells=n_comp,
-                    cells=comp_ij.copy(),
+                    cells=real_ij.copy(),
                 )
             )
 
@@ -2382,6 +2962,7 @@ class LocalEgoGridBuilder:
             if seg.cells is not None:
                 ix_c, iy_c = seg.cells[:, 0], seg.cells[:, 1]
                 self._moving_cells[ix_c, iy_c] = True
+                self._moving_tid[ix_c, iy_c] = int(obs_id)
                 self._vel_x[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[0]) * inv_norm)))
                 self._vel_y[ix_c, iy_c] = np.float32(max(-1.0, min(1.0, float(vel_xy[1]) * inv_norm)))
             dyn_tubes.append(
@@ -2396,15 +2977,32 @@ class LocalEgoGridBuilder:
                 )
             )
 
-        vacated = prev_moving
+        active_tids = {int(tb.obs_id) for tb in dyn_tubes}
+        if cfg.blind_coast_enable:
+            dyn_tubes.extend(self._coast_unmatched_low_tracks(t_f, active_tids, scan_occ, mid_ok, d435_ok))
+
+        vac_trail = np.zeros_like(prev_moving)
         if self._newly_confirmed_history_cells:
             for hc in self._newly_confirmed_history_cells:
-                vacated[hc[:, 0], hc[:, 1]] = True
+                vac_trail[hc[:, 0], hc[:, 1]] = True
             self._newly_confirmed_history_cells.clear()
-        if bool(vacated.any()):
-            vacated &= ~scan_occ
-            if bool(vacated.any()):
-                self._clear_vacated_cells(vacated)
+        vac_vanished = prev_moving
+        if has_prev_mov and prev_tid is not None and dyn_tubes:
+            still_active = np.zeros_like(prev_moving)
+            for tb in dyn_tubes:
+                still_active |= prev_tid == int(tb.obs_id)
+            still_active &= prev_moving
+            vac_trail |= still_active
+            vac_vanished = prev_moving & (~still_active)
+        if bool(vac_trail.any()):
+            vac_trail &= ~scan_occ
+            if bool(vac_trail.any()):
+                self._clear_vacated_cells(vac_trail)
+        if bool(vac_vanished.any()):
+            vac_vanished &= ~scan_occ
+            if bool(vac_vanished.any()):
+                obs_l, obs_b = self._build_vacated_observable_masks(mid_ok, d435_ok)
+                self._clear_vacated_cells(vac_vanished, obs_low=obs_l, obs_body=obs_b)
 
         self._cached_dyn_tubes = dyn_tubes
         return list(self._cached_dyn_tubes)
