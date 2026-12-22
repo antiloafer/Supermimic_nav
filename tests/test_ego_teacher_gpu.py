@@ -69,7 +69,6 @@ from supermimic.policy.ego_footstep_net import EgoFootstepSamplerNet, export_ego
 from supermimic.training.ego_imitation import collect_demonstrations, imitation_loss
 from supermimic.training.ego_physical_rollout import (
     LayoutPrefetcher,
-    _dynamic_clearance,
     _physical_clearances,
     interpolate_curriculum_ranges,
     query_geodesic_torch,
@@ -2615,44 +2614,103 @@ def test_batched_gpu_10ch_multiframe_zero_sync_dr_roll_and_cpu_parity() -> None:
         assert max_diff < 1e-4, f"CPU-GPU parity failed on ch {ch}: max_diff={max_diff:.3e}"
 
 
-def test_dynamic_clearance_continuous_cpa_and_swing_recurrence() -> None:
-    """Verify _dynamic_clearance catches mid-step crossing CPA and steps from stance_xy on step k=1."""
-    from supermimic.training.ego_physical_rollout import _PLAN_DS_S
+def test_hwm_progress_blocks_oscillation_and_keeps_near_goal_penalty() -> None:
+    """Verify HWM r_progress stops far-field oscillation farming & retains near-goal regression."""
+    from supermimic.training.ego_physical_rollout import _progress_reward
 
     dev = _device()
-    stance = torch.tensor([[0.0, -0.12, 0.0], [0.0, -0.12, 0.0]], device=dev)
-    swing = torch.tensor([[0.0, 0.12, 0.0], [0.0, 0.12, 0.0]], device=dev)
-    queue = torch.tensor(
-        [
-            [[0.40, 0.12, 0.0], [0.40, -0.12, 0.0]],
-            [[0.36, 0.12, 0.0], [0.40, -0.12, 0.0]],
-        ],
-        device=dev,
-    )
-    duration = torch.full((2, 2), 0.40, device=dev)
-    stops = torch.zeros((2, 2), device=dev)
-    lengths = torch.full((2,), 2, device=dev, dtype=torch.long)
-    phi = torch.zeros((2,), device=dev)
+    dt = 0.50
+    speed_cap = 0.70  # cap per tick = 0.35 m so 0.30 m steps are unclipped
+    terminal = torch.tensor([True], device=dev)
 
-    # Env 0: low obstacle crosses k=0 swing midpoint (0.20, 0.12) at t=0.20 s (clear at t=0 and t=0.40).
-    # Env 1: k=0 swing clears cleanly; obstacle hits k=1 true swing midpoint (0.20, -0.12) at t=0.60+_PLAN_DS_S
-    #        (whereas buggy midpoint (u1+u2)/2=(0.38, 0.0) would be > 0.40 m away!).
-    t1_mid = 0.40 + float(_PLAN_DS_S) + 0.20
-    cols = torch.tensor(
-        [
-            [[0.20, -0.38, 0.10, 0.18, 0.0, 2.50]],
-            [[0.20, -0.12 - 1.00 * t1_mid, 0.10, 0.18, 0.0, 1.00]],
-        ],
-        device=dev,
+    # Far field (>= 1.0 m): +0.30 m -> -0.30 m -> +0.30 m earns reward ONLY on the first advance.
+    xy_far = torch.full((1, 2), 2.5, device=dev)
+    pot = torch.tensor([5.0], device=dev)
+    best = pot.clone()
+    rewards = []
+    for next_val in (4.7, 5.0, 4.7, 4.4):
+        nxt = torch.tensor([next_val], device=dev)
+        d_psi = pot - nxt
+        d_hwm = (best - nxt).clamp_min(0.0)
+        best = torch.minimum(best, nxt)
+        pot = nxt
+        rewards.append(
+            float(
+                _progress_reward(
+                    d_psi, xy_far, terminal, dt, speed_cap_mps=speed_cap, delta_hwm=d_hwm
+                ).item()
+            )
+        )
+    assert math.isclose(rewards[0], 4.5 * 0.30, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(rewards[1], 0.0, abs_tol=1e-6)
+    assert math.isclose(rewards[2], 0.0, abs_tol=1e-6)
+    assert math.isclose(rewards[3], 4.5 * 0.30, rel_tol=1e-5, abs_tol=1e-5)
+
+    # Near goal (< 1.0 m, weight == 1.0 at dist=0.25 m): regression stays fully charged.
+    xy_near = torch.full((1, 2), 0.25, device=dev)
+    pot_n = torch.tensor([0.50], device=dev)
+    best_n = pot_n.clone()
+    nxt_out = torch.tensor([0.80], device=dev)
+    r_out = float(
+        _progress_reward(
+            pot_n - nxt_out,
+            xy_near,
+            terminal,
+            dt,
+            speed_cap_mps=speed_cap,
+            delta_hwm=(best_n - nxt_out).clamp_min(0.0),
+        ).item()
     )
-    clr = _dynamic_clearance(stance, swing, queue, duration, stops, lengths, phi, cols)
-    expected = -(0.10 + 0.08 + 0.05)
-    torch.testing.assert_close(clr, torch.full((2,), expected, device=dev), atol=1e-4, rtol=0.0)
-    clr2, clr0 = _dynamic_clearance(
-        stance, swing, queue, duration, stops, lengths, phi, cols, return_step0=True
+    best_n = torch.minimum(best_n, nxt_out)
+    r_back = float(
+        _progress_reward(
+            nxt_out - pot_n,
+            xy_near,
+            terminal,
+            dt,
+            speed_cap_mps=speed_cap,
+            delta_hwm=(best_n - pot_n).clamp_min(0.0),
+        ).item()
     )
-    torch.testing.assert_close(clr2, clr, atol=1e-6, rtol=0.0)
-    assert float(clr0[0].item()) < -0.15 and float(clr0[1].item()) > 0.05
+    assert math.isclose(r_out, -4.5 * 0.30, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(r_back, 0.0, abs_tol=1e-6)
+
+
+def test_hesitation_and_window_stall_defaults_and_cli_flags() -> None:
+    """Verify strengthened hesitation/stall-window defaults and p1_dyn_trigger removal."""
+    import importlib.util
+    import inspect
+
+    from supermimic.training.ego_physical_rollout import collect_physics_gpu
+
+    sig = inspect.signature(collect_physics_gpu)
+    assert "p1_dyn_trigger" not in sig.parameters
+    assert sig.parameters["use_hwm_progress"].default is True
+    assert math.isclose(sig.parameters["w_hesitation"].default, 0.80, rel_tol=1e-6)
+    assert math.isclose(sig.parameters["hesitation_speed_thresh_mps"].default, 0.14, rel_tol=1e-6)
+    assert math.isclose(sig.parameters["w_stall_window"].default, 0.50, rel_tol=1e-6)
+    assert math.isclose(sig.parameters["stall_window_s"].default, 2.0, rel_tol=1e-6)
+
+    spec = importlib.util.spec_from_file_location(
+        "train_ego_footstep_teacher",
+        REPO_ROOT / "scripts" / "train" / "train_ego_footstep_teacher.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    parser = mod.build_parser()
+    args = parser.parse_args(["rl", "--out", "/tmp/unused", "--finetune-from", "/tmp/src.pt"])
+    assert args.use_hwm_progress is True
+    assert not hasattr(args, "p1_dyn_trigger")
+    assert math.isclose(args.w_hesitation, 0.80, rel_tol=1e-6)
+    assert math.isclose(args.hesitation_speed_thresh_mps, 0.14, rel_tol=1e-6)
+    assert math.isclose(args.w_stall_window, 0.50, rel_tol=1e-6)
+    assert math.isclose(args.stall_window_s, 2.0, rel_tol=1e-6)
+    args_off = parser.parse_args(
+        ["rl", "--out", "/tmp/unused", "--no-use-hwm-progress", "--w-stall-window", "0"]
+    )
+    assert args_off.use_hwm_progress is False
+    assert math.isclose(args_off.w_stall_window, 0.0, abs_tol=1e-9)
 
 
 def test_p2b_scenario_focus_and_actor_warmup_scheduler() -> None:

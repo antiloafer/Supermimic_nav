@@ -894,12 +894,22 @@ def _near_goal_weight(distance):
     return t.square() * (3 - 2 * t)
 
 
-def _progress_reward(delta_psi, xy, terminal, dt, *, speed_cap_mps: float = 0.75):
+def _progress_reward(
+    delta_psi,
+    xy,
+    terminal,
+    dt,
+    *,
+    speed_cap_mps: float = 0.75,
+    delta_hwm=None,
+):
     weight = _near_goal_weight(xy.mean(-1)) * terminal
+    pos_delta = delta_psi if delta_hwm is None else delta_hwm
     # Charge the full regression near the goal. A fast overshoot followed by a
-    # slow return must not earn more than the initial loss.
+    # slow return must not earn more than the initial loss. When delta_hwm is
+    # supplied, positive credit is strictly gated on new best-potential highs.
     return 4.5 * (
-        delta_psi.clamp(0.0, float(speed_cap_mps) * dt) + weight * delta_psi.clamp_max(0.0)
+        pos_delta.clamp(0.0, float(speed_cap_mps) * dt) + weight * delta_psi.clamp_max(0.0)
     )
 
 
@@ -1212,56 +1222,6 @@ def _committed_esdf_gap_torch(
     return torch.minimum(gap_leg, gap_body)
 
 
-def _dynamic_clearance(
-    stance, swing, queue, duration, stops, lengths, phi, columns, *, return_step0: bool = False
-):
-    """Two near-field landing, continuous-time trunk/swing CPA envelopes with 5 cm safety margin."""
-    xy, r, h, vel = columns[..., :2], columns[..., 2], columns[..., 3], columns[..., 4:6]
-    moving = (r > 0) & (vel.square().sum(-1) > 0.08**2)
-    stance_xy = stance[:, :2]
-    swing_xy = swing[:, :2]
-    result = torch.full_like(phi, 10.0)
-    step0_gap = result
-    elapsed = torch.zeros_like(phi)
-    for k in range(2):
-        end = queue[:, k, :2]
-        valid = moving & (lengths[:, None] > k)
-        if k:
-            valid = valid & (stops[:, :1] < 0.5)
-        dt = duration[:, k] if k else ((1 - phi) * duration[:, k]).clamp_min(0.02)
-        on_xy = xy + vel * elapsed[:, None, None]
-
-        centers_end = on_xy + vel * dt[:, None, None]
-        gap_foot = (
-            (end[:, None] - centers_end).norm(dim=-1)
-            - r
-            - G1_FOOT_COLLISION_RADIUS
-            - _PLAN_MARGIN
-        )
-        result = torch.minimum(result, gap_foot.masked_fill(~valid, 10.0).amin(-1))
-
-        b0 = 0.5 * (stance_xy + swing_xy)
-        b1 = 0.5 * (end + stance_xy)
-        gap_trunk = (
-            _cpa_gap_torch(b0, b1, on_xy, vel, dt, 0.15 * dt)
-            - r
-            - G1_UPPER_BODY_RADIUS
-            - _PLAN_MARGIN
-        )
-        result = torch.minimum(
-            result, gap_trunk.masked_fill(~(valid & (h > G1_LOW_OBS_HEIGHT_MAX)), 10.0).amin(-1)
-        )
-
-        gap_sw = _cpa_gap_torch(swing_xy, end, on_xy, vel, dt, 0.25 * dt) - r - 0.08 - _PLAN_MARGIN
-        result = torch.minimum(result, gap_sw.masked_fill(~valid, 10.0).amin(-1))
-        if k == 0:
-            step0_gap = result
-
-        swing_xy, stance_xy = stance_xy, end
-        elapsed = elapsed + dt + _PLAN_DS_S
-    return (result, step0_gap) if return_step0 else result
-
-
 @torch.no_grad()
 def _shape_with_world_model_gpu(
     world: Any,
@@ -1348,10 +1308,14 @@ def collect_physics_gpu(
     plan_front_emphasis: bool = False,
     plan_rate_normalize: bool = False,
     progress_speed_cap_mps: float = 0.75,
+    use_hwm_progress: bool = True,
+    w_hesitation: float = 0.80,
+    hesitation_speed_thresh_mps: float = 0.14,
+    w_stall_window: float = 0.50,
+    stall_window_s: float = 2.0,
     w_near_obs_stride: float = 0.0,
     w_crossover_margin: float = 0.0,
     crossover_margin_thresh_m: float = 0.165,
-    p1_dyn_trigger: bool = False,
     low_frac: float = 0.30,
     dyn_frac: float = 0.16,
     corridor_dyn_prob: float = 0.35,
@@ -1569,6 +1533,10 @@ def collect_physics_gpu(
         torch.stack((p_l0, p_r0), 1), torch.stack((psi_l0, psi_r0), 1), target_slots, path_psi_end
     )
     potential = _potential(geo_remaining, foot_xy, foot_yaw, is_terminal)
+    best_potential = potential.clone()
+    hwm_stall_ref = potential.clone()
+    ticks_no_hwm = torch.zeros((batch,), device=device, dtype=torch.long)
+    stall_window_ticks = max(1, round(float(stall_window_s) / dt))
     init_pair_err = foot_xy.mean(-1) + 0.25 * foot_yaw.sum(-1)
     best_plan_scores = torch.stack((torch.exp(-6.0 * init_pair_err), zeros_b), -1)
     step_credit = (max(0.0, w_landability) if landability is not None else 0.0) + (
@@ -1702,7 +1670,6 @@ def collect_physics_gpu(
         previous_sync_mode = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
 
-    del p1_dyn_trigger
     try:
         # ---- 4. Zero-Sync Full-GPU Control-Tick Hot Loop ----
         for tick in range(max_ticks):
@@ -2562,6 +2529,13 @@ def collect_physics_gpu(
             next_potential = _potential(geo_remaining, foot_xy, foot_yaw, is_terminal)
             delta_psi = potential - next_potential
             potential = next_potential
+            active_finite_pre = active_now & ~bad_tick
+            delta_hwm = (best_potential - next_potential).clamp_min(0.0)
+            best_potential = torch.where(
+                active_finite_pre,
+                torch.minimum(best_potential, next_potential),
+                best_potential,
+            )
             projected_s, e_lat, e_psi, _ = project_se2_cursor_torch(
                 (p_l_next[:, :2] + p_r_next[:, :2]) * 0.5,
                 yaw_l + 0.5 * _wrap_angle(yaw_r - yaw_l),
@@ -2582,11 +2556,36 @@ def collect_physics_gpu(
                 remaining_steps=steps_i - step_count, step_credit=step_credit,
             )
             r_progress = _progress_reward(
-                delta_psi, foot_xy, is_terminal, dt, speed_cap_mps=progress_speed_cap_mps
+                delta_psi,
+                foot_xy,
+                is_terminal,
+                dt,
+                speed_cap_mps=progress_speed_cap_mps,
+                delta_hwm=delta_hwm if use_hwm_progress else None,
             ) * (~env_done)
             r_track = -0.30 * dt * g_clr * (~is_terminal | (s_end - projected_s > 1.5)) * (1.0 - e_lat / 0.6).clamp_min(0.0) * (1.0 - e_psi.cos())
-            stalled = (delta_psi < 0.08 * dt) & ~goal_reached & (tick >= warmup_ticks)
-            r_hesitation = -0.20 * dt * stalled.float()
+            stalled = (
+                (delta_psi < float(hesitation_speed_thresh_mps) * dt)
+                & ~goal_reached
+                & (tick >= warmup_ticks)
+            )
+            r_hesitation = -float(w_hesitation) * dt * stalled.float()
+            if w_stall_window > 0.0:
+                improved_stall = (hwm_stall_ref - next_potential) >= 0.015
+                hwm_stall_ref = torch.where(
+                    active_finite_pre & improved_stall, next_potential, hwm_stall_ref
+                )
+                ticks_no_hwm = torch.where(
+                    (tick < warmup_ticks) | goal_reached | improved_stall | ~active_finite_pre,
+                    zeros_l,
+                    ticks_no_hwm + 1,
+                )
+                window_stalled = (
+                    (ticks_no_hwm >= stall_window_ticks)
+                    & ~goal_reached
+                    & (tick >= warmup_ticks)
+                )
+                r_hesitation = r_hesitation - float(w_stall_window) * dt * window_stalled.float()
             r_clr_phys = -dt * (
                 float(w_clr_phys_body) * (0.12 - body_clr).clamp_min(0.0)
                 + float(w_clr_phys_leg) * (float(clr_phys_leg_thresh_m) - leg_clr).clamp_min(0.0)

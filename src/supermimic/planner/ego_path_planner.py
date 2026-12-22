@@ -24,6 +24,7 @@ from .types import FootstepPlan, FootstepTarget
 
 _TIERS = (
     "sampler_qp", "astar_qp", "capture_stop", "ds_stop",
+    # "closing_snap" is retained solely for HybridPlanDiagnostics enum compatibility (no override).
     "closing_snap", "cached_qp", "hold_step",
 )
 _STAND = np.array([-0.312, 0.0, 0.0, 0.669, -0.363, 0.0] * 2, dtype=np.float32)
@@ -513,6 +514,10 @@ class EgoPathFootstepPlanner:
     def _capture(self, frame, xi, phi, now, duration, locked):
         t = duration or 0.34
         dx, dy = rotate_xy_np(*(xi - frame.pos[:2]), frame.yaw)
+        xi_norm, cap_xi_m = math.hypot(dx, dy), 0.45
+        if xi_norm > cap_xi_m:
+            scale = cap_xi_m / xi_norm
+            dx, dy = dx * scale, dy * scale
         f = math.exp(self.cfg.omega_0 * max(0.02, t * (1 - phi)))
         w = (1 - 2 * frame.foot) * ft.G1_NOMINAL_STANCE_WIDTH
         return self._chain(frame, [(f * dx, f * dy, 1.0, 0.0, t, False), (0.0, w, 1.0, 0.0, 0.36, False)], now, phi, locked, duration)

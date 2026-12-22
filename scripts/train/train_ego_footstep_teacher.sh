@@ -76,10 +76,14 @@ RL_PLAN_FOOT_BUFFER_M=${RL_PLAN_FOOT_BUFFER_M:-0.04}
 RL_PLAN_FRONT_EMPHASIS=${RL_PLAN_FRONT_EMPHASIS:-1}
 RL_PLAN_RATE_NORMALIZE=${RL_PLAN_RATE_NORMALIZE:-1}
 RL_PROGRESS_SPEED_CAP_MPS=${RL_PROGRESS_SPEED_CAP_MPS:-0.58}
+RL_USE_HWM_PROGRESS=${RL_USE_HWM_PROGRESS:-1}
+RL_W_HESITATION=${RL_W_HESITATION:-0.80}
+RL_HESITATION_SPEED_THRESH_MPS=${RL_HESITATION_SPEED_THRESH_MPS:-0.14}
+RL_W_STALL_WINDOW=${RL_W_STALL_WINDOW:-0.50}
+RL_STALL_WINDOW_S=${RL_STALL_WINDOW_S:-2.0}
 RL_W_NEAR_OBS_STRIDE=${RL_W_NEAR_OBS_STRIDE:-0.80}
 RL_W_CROSSOVER_MARGIN=${RL_W_CROSSOVER_MARGIN:-1.5}
 RL_CROSSOVER_MARGIN_THRESH_M=${RL_CROSSOVER_MARGIN_THRESH_M:-0.165}
-RL_P1_DYN_TRIGGER=${RL_P1_DYN_TRIGGER:-0}
 RL_LOW_FRAC=${RL_LOW_FRAC:-0.38}
 RL_DYN_FRAC=${RL_DYN_FRAC:-0.22}
 RL_CORRIDOR_DYN_PROB_START=${RL_CORRIDOR_DYN_PROB_START:-0.25}
@@ -291,9 +295,9 @@ if [ "$SKIP_RL" != "1" ]; then
   if [ "$RL_PLAN_RATE_NORMALIZE" = "1" ] || [ "${RL_PLAN_RATE_NORMALIZE,,}" = "true" ]; then
     rate_norm_flag="--plan-rate-normalize"
   fi
-  p1_trig_flag="--no-p1-dyn-trigger"
-  if [ "$RL_P1_DYN_TRIGGER" = "1" ] || [ "${RL_P1_DYN_TRIGGER,,}" = "true" ]; then
-    p1_trig_flag="--p1-dyn-trigger"
+  hwm_flag="--no-use-hwm-progress"
+  if [ "$RL_USE_HWM_PROGRESS" = "1" ] || [ "${RL_USE_HWM_PROGRESS,,}" = "true" ]; then
+    hwm_flag="--use-hwm-progress"
   fi
 
   rl_args=(
@@ -332,10 +336,14 @@ if [ "$SKIP_RL" != "1" ]; then
     "$front_emp_flag"
     "$rate_norm_flag"
     --progress-speed-cap-mps "$RL_PROGRESS_SPEED_CAP_MPS"
+    "$hwm_flag"
+    --w-hesitation "$RL_W_HESITATION"
+    --hesitation-speed-thresh-mps "$RL_HESITATION_SPEED_THRESH_MPS"
+    --w-stall-window "$RL_W_STALL_WINDOW"
+    --stall-window-s "$RL_STALL_WINDOW_S"
     --w-near-obs-stride "$RL_W_NEAR_OBS_STRIDE"
     --w-crossover-margin "$RL_W_CROSSOVER_MARGIN"
     --crossover-margin-thresh-m "$RL_CROSSOVER_MARGIN_THRESH_M"
-    "$p1_trig_flag"
     --low-frac "$RL_LOW_FRAC"
     --dyn-frac "$RL_DYN_FRAC"
     --corridor-dyn-prob-start "$RL_CORRIDOR_DYN_PROB_START"

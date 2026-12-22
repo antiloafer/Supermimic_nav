@@ -836,10 +836,14 @@ def run_rl(args: argparse.Namespace) -> None:
         plan_front_emphasis = bool(getattr(args, "plan_front_emphasis", True))
         plan_rate_normalize = bool(getattr(args, "plan_rate_normalize", True))
         progress_speed_cap_mps = float(getattr(args, "progress_speed_cap_mps", 0.58))
+        use_hwm_progress = bool(getattr(args, "use_hwm_progress", True))
+        w_hesitation = float(getattr(args, "w_hesitation", 0.80))
+        hesitation_speed_thresh_mps = float(getattr(args, "hesitation_speed_thresh_mps", 0.14))
+        w_stall_window = float(getattr(args, "w_stall_window", 0.50))
+        stall_window_s = float(getattr(args, "stall_window_s", 2.0))
         w_near_obs_stride = float(getattr(args, "w_near_obs_stride", 0.80))
         w_crossover_margin = float(getattr(args, "w_crossover_margin", 1.5))
         crossover_margin_thresh_m = float(getattr(args, "crossover_margin_thresh_m", 0.165))
-        p1_dyn_trigger = bool(getattr(args, "p1_dyn_trigger", False))
 
         if resumed_from is not None and finetune_from is not None:
             raise ValueError("Specify at most one of --resume and --finetune-from")
@@ -975,7 +979,8 @@ def run_rl(args: argparse.Namespace) -> None:
         if resumed_from is not None and is_main:
             print(
                 f"[rl] Resumed from {resumed_from} at update={start_update} "
-                f"(w_kl_bc={cur_w_kl_bc:.4f}, best_score={best_score:.4f}@{best_update})",
+                f"(w_kl_bc={cur_w_kl_bc:.4f}, best_score={best_score:.4f}@{best_update}); "
+                "note: rl_metrics.jsonl is append-only on resume, deduplicate by 'update' when analyzing",
                 flush=True,
             )
         elif finetune_from is not None and is_main:
@@ -986,6 +991,8 @@ def run_rl(args: argparse.Namespace) -> None:
                 f"path_low={path_low_pillar_prob_start:.2f}->{path_low_pillar_prob:.2f}, "
                 f"foot_buf={plan_foot_buffer_m:.2f}, front_emp={plan_front_emphasis}, "
                 f"rate_norm={plan_rate_normalize}, v_cap={progress_speed_cap_mps:.2f}, "
+                f"hwm={use_hwm_progress}, w_hes={w_hesitation:.2f}@{hesitation_speed_thresh_mps:.2f}, "
+                f"stall_win={w_stall_window:.2f}@{stall_window_s:.1f}s, "
                 f"w_stride={w_near_obs_stride:.2f}, w_xov={w_crossover_margin:.2f}@{crossover_margin_thresh_m:.3f}, "
                 f"w_clr={args.w_clearance:.2f}, w_cnt={w_contact:.2f}, w_fall={w_fall:.2f}, "
                 f"w_phys={w_clr_phys_body:.1f}/{w_clr_phys_leg:.1f}@{clr_phys_leg_thresh_m:.2f})",
@@ -1162,10 +1169,14 @@ def run_rl(args: argparse.Namespace) -> None:
                 plan_front_emphasis=plan_front_emphasis,
                 plan_rate_normalize=plan_rate_normalize,
                 progress_speed_cap_mps=progress_speed_cap_mps,
+                use_hwm_progress=use_hwm_progress,
+                w_hesitation=w_hesitation,
+                hesitation_speed_thresh_mps=hesitation_speed_thresh_mps,
+                w_stall_window=w_stall_window,
+                stall_window_s=stall_window_s,
                 w_near_obs_stride=w_near_obs_stride,
                 w_crossover_margin=w_crossover_margin,
                 crossover_margin_thresh_m=crossover_margin_thresh_m,
-                p1_dyn_trigger=p1_dyn_trigger,
                 low_frac=low_frac,
                 dyn_frac=dyn_frac,
                 corridor_dyn_prob=corridor_dyn_prob,
@@ -1274,6 +1285,7 @@ def run_rl(args: argparse.Namespace) -> None:
             if is_best or do_periodic_save:
                 if is_ddp:
                     dist.barrier()
+                best_export_error = ""
                 if is_main:
                     if is_best:
                         save_rl_checkpoint(
@@ -1301,9 +1313,17 @@ def run_rl(args: argparse.Namespace) -> None:
                             },
                         )
                         if args.export:
-                            best_export_report = _export_named_teacher(
-                                model, args.out, stem="teacher_best", verify=True
-                            )
+                            try:
+                                best_export_report = _export_named_teacher(
+                                    model, args.out, stem="teacher_best", verify=True
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                best_export_error = f"{type(exc).__name__}: {exc}"
+                                print(
+                                    f"[rl update {update_num:04d}] ERROR: "
+                                    f"teacher_best export failed: {best_export_error}",
+                                    flush=True,
+                                )
                     if do_periodic_save:
                         for ckpt_path in (
                             args.out / f"stage2_step{update_num:04d}.pt",
@@ -1334,6 +1354,18 @@ def run_rl(args: argparse.Namespace) -> None:
                             )
                 if is_ddp:
                     dist.barrier()
+                    err_flag = torch.tensor(
+                        [1 if best_export_error else 0], device=device, dtype=torch.int64
+                    )
+                    dist.broadcast(err_flag, src=0)
+                    if int(err_flag.item()) != 0:
+                        raise RuntimeError(
+                            f"teacher_best export failed on rank 0: {best_export_error}"
+                            if is_main
+                            else "teacher_best export failed on rank 0"
+                        )
+                elif best_export_error:
+                    raise RuntimeError(f"teacher_best export failed: {best_export_error}")
 
             if (updates_ran % freeze_check_every == 0) or update_num == int(args.updates):
                 _verify_all_frozen()
@@ -1437,6 +1469,7 @@ def run_rl(args: argparse.Namespace) -> None:
         if is_ddp:
             dist.barrier()
 
+        final_export_error = ""
         if is_main:
             for ckpt_name in ("stage2_latest.pt", "stage2.pt"):
                 save_rl_checkpoint(
@@ -1465,7 +1498,14 @@ def run_rl(args: argparse.Namespace) -> None:
 
             export_report: dict[str, float | int] | None = None
             if args.export:
-                export_report = export_ego_teacher(model, args.out, verify=True)
+                try:
+                    export_report = export_ego_teacher(model, args.out, verify=True)
+                except Exception as exc:  # noqa: BLE001
+                    final_export_error = f"{type(exc).__name__}: {exc}"
+                    print(
+                        f"[rl final] ERROR: teacher export failed: {final_export_error}",
+                        flush=True,
+                    )
 
             total_elapsed_s = float(time.perf_counter() - t_start)
             global_env_steps_per_s = (
@@ -1560,6 +1600,20 @@ def run_rl(args: argparse.Namespace) -> None:
                 ),
                 flush=True,
             )
+
+        if is_ddp:
+            err_flag = torch.tensor(
+                [1 if final_export_error else 0], device=device, dtype=torch.int64
+            )
+            dist.broadcast(err_flag, src=0)
+            if int(err_flag.item()) != 0:
+                raise RuntimeError(
+                    f"final teacher export failed on rank 0: {final_export_error}"
+                    if is_main
+                    else "final teacher export failed on rank 0"
+                )
+        elif final_export_error:
+            raise RuntimeError(f"final teacher export failed: {final_export_error}")
 
         normal_exit = True
     finally:
@@ -1666,10 +1720,14 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--plan-front-emphasis", action=argparse.BooleanOptionalAction, default=True)
     rl.add_argument("--plan-rate-normalize", action=argparse.BooleanOptionalAction, default=True)
     rl.add_argument("--progress-speed-cap-mps", type=float, default=0.58)
+    rl.add_argument("--use-hwm-progress", action=argparse.BooleanOptionalAction, default=True)
+    rl.add_argument("--w-hesitation", type=float, default=0.80)
+    rl.add_argument("--hesitation-speed-thresh-mps", type=float, default=0.14)
+    rl.add_argument("--w-stall-window", type=float, default=0.50)
+    rl.add_argument("--stall-window-s", type=float, default=2.0)
     rl.add_argument("--w-near-obs-stride", type=float, default=0.80)
     rl.add_argument("--w-crossover-margin", type=float, default=1.5)
     rl.add_argument("--crossover-margin-thresh-m", type=float, default=0.165)
-    rl.add_argument("--p1-dyn-trigger", action=argparse.BooleanOptionalAction, default=False)
     rl.add_argument("--low-frac", type=float, default=0.38)
     rl.add_argument("--dyn-frac", type=float, default=0.22)
     rl.add_argument("--corridor-dyn-prob-start", type=float, default=0.25)
@@ -1712,7 +1770,13 @@ def main(argv: list[str] | None = None) -> None:
         not math.isfinite(args.terminal_kl_boost) or args.terminal_kl_boost < 1.0
     ):
         parser.error("--terminal-kl-boost must be finite and >= 1")
-    for name in ("lr", "lr_critic", "terminal_kl_radius_m", "progress_speed_cap_mps"):
+    for name in (
+        "lr",
+        "lr_critic",
+        "terminal_kl_radius_m",
+        "progress_speed_cap_mps",
+        "stall_window_s",
+    ):
         if hasattr(args, name):
             val = getattr(args, name)
             if not math.isfinite(val) or val <= 0:
@@ -1740,6 +1804,9 @@ def main(argv: list[str] | None = None) -> None:
         "w_clr_phys_leg",
         "clr_phys_leg_thresh_m",
         "plan_foot_buffer_m",
+        "w_hesitation",
+        "hesitation_speed_thresh_mps",
+        "w_stall_window",
         "w_near_obs_stride",
         "w_crossover_margin",
         "crossover_margin_thresh_m",

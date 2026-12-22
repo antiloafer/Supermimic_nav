@@ -1643,4 +1643,22 @@ def test_planner_pure_occupancy_midstep_replan_hysteresis_and_slim_bounds() -> N
     assert pl._mid_replan_count_step == 0
 
 
+def test_capture_clamps_distorted_xi_radius() -> None:
+    """Verify _capture clamps extreme impact-distorted xi to 0.45 m before exp(omega_0 * dt)."""
+    from supermimic.planner import types as ft
+
+    planner = EgoPathFootstepPlanner(teacher=_DeterministicMockTeacher(), cfg=EgoPathPlannerCfg())
+    frame = ft.FootstepTarget(ft.FOOT_LEFT, np.array([1.0, -0.5, 0.0], dtype=np.float64), 0.3)
+    xi_extreme = frame.pos[:2] + np.array([0.0, 2.0], dtype=np.float64)
+    steps_ext = planner._capture(frame, xi_extreme, phi=0.5, now=0.0, duration=0.34, locked=None)
+    f = math.exp(planner.cfg.omega_0 * max(0.02, 0.34 * 0.5))
+    disp_ext = float(np.hypot(*(steps_ext[0].pos[:2] - frame.pos[:2])))
+    assert math.isclose(disp_ext, f * 0.45, rel_tol=1e-6, abs_tol=1e-6)
+    # Normal xi inside 0.45 m stays exact and unclipped.
+    xi_small = frame.pos[:2] + np.array([0.12, -0.16], dtype=np.float64)
+    steps_small = planner._capture(frame, xi_small, phi=0.5, now=0.0, duration=0.34, locked=None)
+    disp_small = float(np.hypot(*(steps_small[0].pos[:2] - frame.pos[:2])))
+    assert math.isclose(disp_small, f * 0.20, rel_tol=1e-6, abs_tol=1e-6)
+
+
 
