@@ -192,24 +192,21 @@ def test_tail_reconnect_and_dual_esdf_infeasibility():
     np.testing.assert_array_equal(result.steps[0].pos, ref[0].pos)
 
 
-def test_dynamic_cells_exclude_only_owned_component(monkeypatch):
+def test_dual_esdf_no_dynamic_carving():
+    """Verify DualESDF reflects all physical obstacle occupancy with zero dynamic exclusion carving."""
     grid = LocalEgoGridBuilder()
     low = np.zeros((64, 64), np.float32)
     body = low.copy()
     body[20:22, 22:24] = 3.0
     low[29:31, 22:24] = 3.0
     grid.replace_evidence(low, body, np.ones_like(body))
-    monkeypatch.setattr(
-        grid,
-        "_update_velocity_tracks_10hz",
-        lambda segments, t: {0: (np.array([0.0, 0.5]), 0.0, 1)},
-    )
-    tubes = grid.extract_bounded_obstacle_tubes()
-    assert any(np.linalg.norm(t.vel_xy) > 0.08 for t in tubes)
-    union, tall = grid.get_static_dual_esdf_m()
-    assert union[20, 22] > 0 and np.all(tall == 1.0)
-    assert union[29, 22] < 0
-    assert grid.get_dual_esdf_m()[1][20, 22] < 0
+    assert grid.get_local_grid().shape == (10, 64, 64)
+    union, tall = grid.get_dual_esdf_m()
+    assert union[20, 22] < 0 and tall[20, 22] < 0
+    assert union[29, 22] < 0 and tall[29, 22] > 0
+    stat_union, stat_tall = grid.get_static_dual_esdf_m()
+    np.testing.assert_array_equal(stat_union, union)
+    np.testing.assert_array_equal(stat_tall, tall)
 
 
 @pytest.mark.parametrize("obs_dim", [34, 40])
@@ -223,7 +220,7 @@ def test_teacher_multitick_export(tmp_path, obs_dim):
     deploy_params = sum(
         p.numel() for n, p in model.named_parameters() if not n.startswith("blind_occ.")
     )
-    assert deploy_params == (296_958 if obs_dim == 40 else 296_574)
+    assert deploy_params == (297_534 if obs_dim == 40 else 297_150)
 
     result = export_ego_teacher(model, tmp_path)
     assert result["ir_version"] <= 9
@@ -236,10 +233,10 @@ def test_teacher_multitick_export(tmp_path, obs_dim):
     assert props["schema"] == str(EGO_WEIGHT_SCHEMA)
     assert props["obs_dim"] == str(obs_dim)
 
-    # Reject legacy schema-1 and schema-2 .npz weights.
+    # Reject legacy schema-1, schema-2, and schema-3 .npz weights.
     with np.load(tmp_path / "teacher.npz", allow_pickle=False) as d:
         payload = {k: d[k] for k in d.files if k != "version"}
-    for bad_ver in (1, 2):
+    for bad_ver in (1, 2, 3):
         bad_npz = tmp_path / f"teacher_v{bad_ver}.npz"
         np.savez_compressed(bad_npz, version=bad_ver, **payload)
         with pytest.raises(ValueError, match="Unsupported Teacher weight schema"):
@@ -671,8 +668,8 @@ def test_chain_alignment_rotates_offsets_and_weights_both_terminal_feet():
     assert pred.grad[0, 0, :2].abs().sum() > 0
 
 
-def test_ego_teacher_warmstart_5ch_to_7ch_parity_and_schema_v3_export(tmp_path: Path):
-    """Verify 5->7 convs.0 zero-init warmstart preserves static predictions and exports schema 3."""
+def test_ego_teacher_warmstart_to_11ch_parity_and_schema_v4_export(tmp_path: Path):
+    """Verify 5/7->11 convs.0 zero-init warmstart preserves static predictions and exports schema 4."""
     import torch
     import torch.nn.functional as F
 
@@ -686,17 +683,17 @@ def test_ego_teacher_warmstart_5ch_to_7ch_parity_and_schema_v3_export(tmp_path: 
     ref_model = EgoFootstepSamplerNet(obs_dim=40).eval()
     sd = {k: v.clone() for k, v in ref_model.state_dict().items()}
     w5 = sd["convs.0.weight"][:, :5].clone()
-    w5[:, 4] = sd["convs.0.weight"][:, 6].clone()  # Legacy channel 4 = path_heat.
+    w5[:, 4] = sd["convs.0.weight"][:, 10].clone()  # Legacy v2 channel 4 = path_heat.
     old_sd = dict(sd)
     old_sd["convs.0.weight"] = w5
 
     warm_model = EgoFootstepSamplerNet(obs_dim=40).eval()
     warm_model.load_state_dict_warmstart(old_sd)
     torch.testing.assert_close(warm_model.convs[0].weight[:, :4], w5[:, :4], atol=0.0, rtol=0.0)
-    torch.testing.assert_close(warm_model.convs[0].weight[:, 6], w5[:, 4], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_model.convs[0].weight[:, 10], w5[:, 4], atol=0.0, rtol=0.0)
     torch.testing.assert_close(
-        warm_model.convs[0].weight[:, 4:6],
-        torch.zeros_like(warm_model.convs[0].weight[:, 4:6]),
+        warm_model.convs[0].weight[:, 4:10],
+        torch.zeros_like(warm_model.convs[0].weight[:, 4:10]),
         atol=0.0,
         rtol=0.0,
     )
@@ -707,30 +704,46 @@ def test_ego_teacher_warmstart_5ch_to_7ch_parity_and_schema_v3_export(tmp_path: 
     np.savez_compressed(old_npz, version=2, obs_dim=40, **np_payload)
     loaded_warm = warmstart_ego_teacher_from_npz(old_npz).eval()
 
-    grid6 = torch.randn(2, 6, 64, 64)
-    grid6[:, 4:6] = 0.0
+    grid10 = torch.randn(2, 10, 64, 64)
+    grid10[:, 4:10] = 0.0
     obs = torch.randn(2, 40)
     path = torch.randn(2, 12, 5)
     mode_emb = torch.randn(2, 3)
     foot_st = torch.randn(2, 28)
     h0 = torch.randn(2, 128)
     with torch.inference_mode():
-        raw_warm, h_warm = loaded_warm(grid6, obs, path, mode_emb, foot_st, h0)
+        raw_warm, h_warm = loaded_warm(grid10, obs, path, mode_emb, foot_st, h0)
         assert torch.isfinite(raw_warm).all() and torch.isfinite(h_warm).all()
-        # Recompute convs[0] using old 5-ch weights against [0:4] + heat[6]:
-        grid5 = torch.cat((grid6[:, :4], loaded_warm.path_splat(path)), dim=1)
+        # Recompute convs[0] using old 5-ch weights against [0:4] + heat[10]:
+        grid5 = torch.cat((grid10[:, :4], loaded_warm.path_splat(path)), dim=1)
         conv0_ref = F.silu(F.conv2d(grid5, w5, bias=old_sd["convs.0.bias"], stride=2, padding=1))
         conv0_got = F.silu(
-            loaded_warm.convs[0](torch.cat((grid6, loaded_warm.path_splat(path)), dim=1))
+            loaded_warm.convs[0](torch.cat((grid10, loaded_warm.path_splat(path)), dim=1))
         )
         torch.testing.assert_close(conv0_got, conv0_ref, atol=1e-6, rtol=0.0)
-        # Nonzero velocity channels with warmstarted weights should still export valid schema=3.
+
+    # Also verify legacy schema=3 (7-ch conv0) warmstarts cleanly to 11-ch schema=4.
+    w7 = sd["convs.0.weight"][:, :7].clone()
+    w7[:, 6] = sd["convs.0.weight"][:, 10].clone()
+    sd_v3 = dict(sd)
+    sd_v3["convs.0.weight"] = w7
+    warm_v3 = EgoFootstepSamplerNet(obs_dim=40).eval()
+    warm_v3.load_state_dict_warmstart(sd_v3)
+    torch.testing.assert_close(warm_v3.convs[0].weight[:, :4], w7[:, :4], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v3.convs[0].weight[:, 10], w7[:, 6], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(
+        warm_v3.convs[0].weight[:, 4:10],
+        torch.zeros_like(warm_v3.convs[0].weight[:, 4:10]),
+        atol=0.0,
+        rtol=0.0,
+    )
+
     import onnx
 
-    report = export_ego_teacher(ref_model, tmp_path / "exp_v3")
-    graph = onnx.load(tmp_path / "exp_v3" / "teacher.onnx")
+    report = export_ego_teacher(ref_model, tmp_path / "exp_v4")
+    graph = onnx.load(tmp_path / "exp_v4" / "teacher.onnx")
     props = {p.key: p.value for p in graph.metadata_props}
-    assert props["schema"] == "3"
+    assert props["schema"] == "4"
     assert report["ir_version"] <= 9
     assert report["numpy_max_abs_error"] < 1e-5
     assert report["onnx_max_abs_error"] < 1e-5

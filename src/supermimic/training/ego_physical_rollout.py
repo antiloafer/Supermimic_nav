@@ -1139,6 +1139,79 @@ def _plan_dual_envelope_penalty_torch(
     return ((step_pen + viol_bonus) * horizon_weights.unsqueeze(0) * step_eval.float()).sum(dim=-1)
 
 
+_LEG_RADII_CACHE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def _dev_key(device: torch.device) -> str:
+    if device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        return f"cuda:{idx}"
+    return device.type
+
+
+def _leg_radii_tensor(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Cached 6-probe leg envelope radii tensor matching ``pts_leg`` ordering (zero sync)."""
+    key = (_dev_key(device), dtype)
+    cached = _LEG_RADII_CACHE.get(key)
+    if cached is not None:
+        return cached
+    t = torch.tensor(
+        (G1_FOOT_COLLISION_RADIUS, 0.08, 0.08, G1_FOOT_COLLISION_RADIUS, 0.08, 0.08),
+        device=device,
+        dtype=dtype,
+    )
+    _LEG_RADII_CACHE[key] = t
+    return t
+
+
+def _committed_esdf_gap_torch(
+    stance: torch.Tensor,
+    swing: torch.Tensor,
+    queue_pos: torch.Tensor,
+    queue_stop: torch.Tensor,
+    sensor: BatchedGpuCylinderSensors,
+    grid_st_pos: torch.Tensor,
+    grid_st_yaw: torch.Tensor,
+) -> torch.Tensor:
+    """Pure-physics DualESDF minimum clearance along committed ``u_1 / u_2`` envelopes."""
+    st = stance[:, :2]
+    sw = swing[:, :2]
+    u1 = queue_pos[:, 0, :2]
+    u2 = queue_pos[:, 1, :2]
+    step1_valid = (queue_stop[:, 0] < 0.5).unsqueeze(-1)
+
+    pts_leg = torch.stack(
+        (
+            u1,
+            0.5 * (sw + u1),
+            0.25 * sw + 0.75 * u1,
+            u2,
+            0.5 * (st + u2),
+            0.25 * st + 0.75 * u2,
+        ),
+        dim=1,
+    )
+    r_leg = _leg_radii_tensor(stance.device, stance.dtype)
+    mask_leg = torch.cat((torch.ones_like(step1_valid).expand(-1, 3), step1_valid.expand(-1, 3)), dim=-1)
+
+    pts_body = torch.stack((0.5 * (st + u1), 0.5 * (u1 + u2)), dim=1)
+    mask_body = torch.cat((torch.ones_like(step1_valid), step1_valid), dim=-1)
+
+    c_g = grid_st_yaw.cos().unsqueeze(-1)
+    s_g = grid_st_yaw.sin().unsqueeze(-1)
+    loc_leg = _rot2d_inv_xy(c_g, s_g, pts_leg - grid_st_pos[:, None, :2])
+    loc_body = _rot2d_inv_xy(c_g, s_g, pts_body - grid_st_pos[:, None, :2])
+
+    gap_leg = (
+        sensor.grid.sample_dual_esdf_torch(loc_leg, body=False) - r_leg.unsqueeze(0) - _PLAN_MARGIN
+    )
+    gap_leg = torch.where(mask_leg, gap_leg, 10.0).amin(dim=-1)
+
+    gap_body = sensor.grid.sample_dual_esdf_torch(loc_body, body=True) - G1_UPPER_BODY_RADIUS - _PLAN_MARGIN
+    gap_body = torch.where(mask_body, gap_body, 10.0).amin(dim=-1)
+    return torch.minimum(gap_leg, gap_body)
+
+
 def _dynamic_clearance(
     stance, swing, queue, duration, stops, lengths, phi, columns, *, return_step0: bool = False
 ):
@@ -1276,11 +1349,15 @@ def collect_physics_gpu(
     plan_rate_normalize: bool = False,
     progress_speed_cap_mps: float = 0.75,
     w_near_obs_stride: float = 0.0,
+    w_crossover_margin: float = 0.0,
+    crossover_margin_thresh_m: float = 0.165,
     p1_dyn_trigger: bool = False,
     low_frac: float = 0.30,
     dyn_frac: float = 0.16,
     corridor_dyn_prob: float = 0.35,
     path_low_pillar_prob: float = 0.0,
+    corridor_dyn_prob_start: float | None = None,
+    path_low_pillar_prob_start: float | None = None,
     include_tanh_jacobian: bool = True,
     max_time_s: float | None = None,
     max_decisions: int | None = None,
@@ -1335,6 +1412,16 @@ def collect_physics_gpu(
         density_range_start=density_range_start,
         density_range_end=density_range_end,
     )
+    eff_corridor_dyn_prob = (
+        float(corridor_dyn_prob)
+        if corridor_dyn_prob_start is None
+        else (1.0 - p_cur) * float(corridor_dyn_prob_start) + p_cur * float(corridor_dyn_prob)
+    )
+    eff_path_low_pillar_prob = (
+        float(path_low_pillar_prob)
+        if path_low_pillar_prob_start is None
+        else (1.0 - p_cur) * float(path_low_pillar_prob_start) + p_cur * float(path_low_pillar_prob)
+    )
     scene_seeds, densities = _sample_layout_spec(seed, batch, density_range)
     if layout_prefetch is not None:
         columns, scenes = layout_prefetch.get(
@@ -1344,8 +1431,8 @@ def collect_physics_gpu(
             device=device,
             low_frac=low_frac,
             dyn_frac=dyn_frac,
-            corridor_dyn_prob=corridor_dyn_prob,
-            path_low_pillar_prob=path_low_pillar_prob,
+            corridor_dyn_prob=eff_corridor_dyn_prob,
+            path_low_pillar_prob=eff_path_low_pillar_prob,
         )
     else:
         arrays = _generate_layouts_batch(
@@ -1354,8 +1441,8 @@ def collect_physics_gpu(
             layout_workers=layout_workers,
             low_frac=low_frac,
             dyn_frac=dyn_frac,
-            corridor_dyn_prob=corridor_dyn_prob,
-            path_low_pillar_prob=path_low_pillar_prob,
+            corridor_dyn_prob=eff_corridor_dyn_prob,
+            path_low_pillar_prob=eff_path_low_pillar_prob,
         )
         columns, scenes = _to_device(*arrays, device)
     path_xy, path_psi, path_s = scenes["path_xy"], scenes["path_psi"], scenes["path_s"]
@@ -1552,6 +1639,7 @@ def collect_physics_gpu(
         "clearance_plan",
         "terminal_plan",
         "kinematic_overshoot",
+        "crossover_margin",
         "contact",
         "goal",
         "wm",
@@ -1607,10 +1695,14 @@ def collect_physics_gpu(
     setup_time_s = time.perf_counter() - t_total_start
     t_rollout_start = time.perf_counter()
 
+    # Pre-warm cached constant GPU tensors before enabling strict zero-sync debug mode.
+    _leg_radii_tensor(device, torch.float32)
+
     if sync_debug and device.type == "cuda":
         previous_sync_mode = torch.cuda.get_sync_debug_mode()
         torch.cuda.set_sync_debug_mode("error")
 
+    del p1_dyn_trigger
     try:
         # ---- 4. Zero-Sync Full-GPU Control-Tick Hot Loop ----
         for tick in range(max_ticks):
@@ -1808,52 +1900,30 @@ def collect_physics_gpu(
                     switch_trigger | ds_exit_trigger, zeros_l, dyn_replan_count_step
                 )
                 swing = torch.where((mode == MODE_LEFT_SWING)[:, None], p_l, p_r)
-                if p1_dyn_trigger:
-                    gap_dyn, gap0_dyn = _dynamic_clearance(
-                        stance_pos_td,
-                        swing,
-                        queue_pos,
-                        queue_dur,
-                        queue_stop,
-                        queue_len,
-                        phi,
-                        columns,
-                        return_step0=True,
-                    )
-                    base_intr = (
-                        (mode != MODE_DS_STOP)
-                        & ~switched_mask
-                        & (phi > 0.0)
-                        & (queue_stop[:, 0] < 0.5)
-                        & (gap_dyn < 0.0)
-                        & ((last_clearance >= 0.0) | (gap_dyn < last_clearance - 0.05))
-                        & (t_now - last_intrusion >= 0.08 - 1e-6)
-                    )
-                    is_hard_intr = (gap0_dyn < -_PLAN_MARGIN) | (
-                        (last_clearance < 0.0)
-                        & (gap0_dyn < 0.0)
-                        & (gap_dyn < last_clearance - 0.10)
-                    )
-                    soft_ok = (phi < 0.55) & (dyn_replan_count_step < 1)
-                    hard_ok = is_hard_intr & (phi < min(G1_RETARGET_PHI_MAX, 0.62)) & (
-                        dyn_replan_count_step < 2
-                    )
-                    mid_step_trigger = base_intr & (soft_ok | hard_ok)
-                else:
-                    gap_dyn = _dynamic_clearance(
-                        stance_pos_td, swing, queue_pos, queue_dur, queue_stop, queue_len, phi, columns
-                    )
-                    mid_step_trigger = (
-                        (mode != MODE_DS_STOP)
-                        & ~switched_mask
-                        & (phi > 0.0)
-                        & (phi < G1_RETARGET_PHI_MAX)
-                        & (queue_stop[:, 0] < 0.5)
-                        & (gap_dyn < 0)
-                        & ((last_clearance >= 0) | (gap_dyn < last_clearance - 0.03))
-                        & (t_now - last_intrusion >= 0.08 - 1e-6)
-                    )
-                last_intrusion = torch.where(mid_step_trigger, t_now, last_intrusion)
+                local_grid = sensor.get_local_grid()
+                check_mask = (
+                    (mode != MODE_DS_STOP)
+                    & ~switched_mask
+                    & (phi > 0.0)
+                    & (phi <= min(G1_RETARGET_PHI_MAX, 0.60))
+                    & (queue_stop[:, 0] < 0.5)
+                    & (dyn_replan_count_step < 2)
+                    & (t_now - last_intrusion >= 0.10 - 1e-6)
+                )
+                last_intrusion = torch.where(check_mask, t_now, last_intrusion)
+                gap_esdf = _committed_esdf_gap_torch(
+                    stance_pos_td,
+                    swing,
+                    queue_pos,
+                    queue_stop,
+                    sensor,
+                    stance_pos_td,
+                    stance_yaw_td,
+                )
+                esdf_intr = (gap_esdf < 0.0) & (
+                    (last_clearance >= 0.0) | (gap_esdf < last_clearance - 0.05)
+                )
+                mid_step_trigger = check_mask & esdf_intr
                 dyn_replan_count_step = dyn_replan_count_step + mid_step_trigger.long()
 
                 need_plan = (
@@ -1926,7 +1996,6 @@ def collect_physics_gpu(
                     obs_state[:, 24:26] = obs_state[:, 24:26] + v_com_n
                     obs_state[:, 26:28] = obs_state[:, 26:28] + xi_dcm_n
 
-                local_grid = sensor.get_local_grid()
                 local_ref_path = slice_ref_path_5d_torch(
                     path_xy,
                     path_psi,
@@ -2125,6 +2194,17 @@ def collect_physics_gpu(
                 r_kin_over = -float(w_kinematic_overshoot) * (overshoot_k * kin_mask.float()).sum(
                     dim=-1
                 )
+                if w_crossover_margin > 0.0:
+                    xov_def = (
+                        ((float(crossover_margin_thresh_m) - sign_sched * dy_p).clamp_min(0.0) / 0.05)
+                        .clamp_max(2.5)
+                        .square()
+                    )
+                    r_xov_plan = -float(w_crossover_margin) * (
+                        xov_def * horizon_weights.unsqueeze(0) * kin_mask.float()
+                    ).mean(dim=-1)
+                else:
+                    r_xov_plan = zeros_b
 
                 # Privileged 32-D critic state & asymmetric value prediction
                 priv_state = _build_priv_state_torch(
@@ -2272,7 +2352,7 @@ def collect_physics_gpu(
                 extra_plan = term_visible & (mid_step_trigger | (step_count >= steps_i))
                 r_land = torch.where(extra_plan, r_land.clamp_max(0.0), r_land)
                 r_wm = torch.where(extra_plan, r_wm.clamp_max(0.0), r_wm)
-                dec_shaping = r_clr_plan + r_kin_over + r_land + r_wm + r_terminal_plan
+                dec_shaping = r_clr_plan + r_kin_over + r_xov_plan + r_land + r_wm + r_terminal_plan
                 bad_tick |= need_plan & ~(
                     _finite_rows(priv_state)
                     & torch.isfinite(val_pred)
@@ -2283,11 +2363,13 @@ def collect_physics_gpu(
                 ds_go_left &= need_plan
                 r_clr_plan = torch.where(need_plan, r_clr_plan, zeros_b)
                 r_kin_over = torch.where(need_plan, r_kin_over, zeros_b)
+                r_xov_plan = torch.where(need_plan, r_xov_plan, zeros_b)
                 r_land = torch.where(need_plan, r_land, zeros_b)
                 r_wm = torch.where(need_plan, r_wm, zeros_b)
                 components["terminal_plan"] += torch.where(need_plan, r_terminal_plan, zeros_b)
                 components["clearance_plan"] = components["clearance_plan"] + r_clr_plan
                 components["kinematic_overshoot"] = components["kinematic_overshoot"] + r_kin_over
+                components["crossover_margin"] = components["crossover_margin"] + r_xov_plan
                 components["landability"] = components["landability"] + r_land
                 components["wm"] = components["wm"] + r_wm
 
@@ -2374,12 +2456,19 @@ def collect_physics_gpu(
                 mode = torch.where(commit_walk, eff_mode, mode)
                 phi = torch.where(ds_go, zeros_b, phi)
 
-                # Hysteresis is relative to the new committed trajectory, as on the CPU.
+                # Hysteresis relative to the new committed trajectory in current F_stance_td.
                 swing = torch.where((mode == MODE_LEFT_SWING)[:, None], p_l, p_r)
-                committed_gap = _dynamic_clearance(
-                    stance_pos_td, swing, queue_pos, queue_dur, queue_stop, queue_len, phi, columns
+                committed_gap = _committed_esdf_gap_torch(
+                    stance_pos_td,
+                    swing,
+                    queue_pos,
+                    queue_stop,
+                    sensor,
+                    stance_pos_td,
+                    stance_yaw_td,
                 )
                 last_clearance = torch.where(commit_walk, committed_gap, last_clearance)
+                last_intrusion = torch.where(commit_walk, t_now, last_intrusion)
                 h = torch.where(need_plan.unsqueeze(-1), h_next, h)
 
             # 4e. Encode canonical 17-D g_step on GPU & execute frozen low-level policy
@@ -2503,7 +2592,22 @@ def collect_physics_gpu(
                 + float(w_clr_phys_leg) * (float(clr_phys_leg_thresh_m) - leg_clr).clamp_min(0.0)
             )
             r_contact = -float(w_contact) * in_contact.float()
-            tick_reward = r_progress + r_track + r_hesitation + r_clr_phys + r_contact + r_goal_bonus
+            if w_crossover_margin > 0.0:
+                mid_yaw_next = yaw_l + 0.5 * _wrap_angle(yaw_r - yaw_l)
+                lat_sep_exec = mid_yaw_next.cos() * (p_l_next[:, 1] - p_r_next[:, 1]) - mid_yaw_next.sin() * (
+                    p_l_next[:, 0] - p_r_next[:, 0]
+                )
+                r_xov_exec = (
+                    -dt
+                    * float(w_crossover_margin)
+                    * (mode != MODE_DS_STOP).float()
+                    * (((float(crossover_margin_thresh_m) - lat_sep_exec).clamp_min(0.0) / 0.05).clamp_max(2.5).square())
+                )
+            else:
+                r_xov_exec = zeros_b
+            tick_reward = (
+                r_progress + r_track + r_hesitation + r_clr_phys + r_contact + r_xov_exec + r_goal_bonus
+            )
             bad_tick |= ~torch.isfinite(tick_reward)
             valid_tick = active_now & ~bad_tick
             nonfinite |= active_now & bad_tick
@@ -2520,6 +2624,7 @@ def collect_physics_gpu(
             r_hesitation = torch.where(valid_tick, r_hesitation, zeros_b)
             r_clr_phys = torch.where(valid_tick, r_clr_phys, zeros_b)
             r_contact = torch.where(valid_tick, r_contact, zeros_b)
+            r_xov_exec = torch.where(valid_tick, r_xov_exec, zeros_b)
             r_goal = torch.where(valid_tick, r_goal_bonus, zeros_b)
             r_fall = -float(w_fall) * (env_done & active_now).float()
 
@@ -2528,6 +2633,7 @@ def collect_physics_gpu(
             components["hesitation"] = components["hesitation"] + r_hesitation
             components["clearance_phys"] = components["clearance_phys"] + r_clr_phys
             components["contact"] = components["contact"] + r_contact
+            components["crossover_margin"] = components["crossover_margin"] + r_xov_exec
             components["goal"] = components["goal"] + r_goal
             components["fall"] = components["fall"] + r_fall
 

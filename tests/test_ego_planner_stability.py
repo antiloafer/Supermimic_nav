@@ -61,14 +61,12 @@ from supermimic.planner import (
     HybridFootstepPlanner,
     HybridPlannerCfg,
     LocalEgoGridBuilder,
-    LocalEgoGridCfg,
     PathFollowingAStarPlanner,
     SE2Path,
     compute_capture_stop_fallback,
     compute_esdf_2d_np,
     edt_2d_np,
     encode_obstacles_local_np,
-    extract_bounded_obstacle_tubes,
     wrap_to_pi_np,
 )
 from supermimic.planner.ego_esdf import DualESDF
@@ -119,7 +117,7 @@ import supermimic.deploy.stance_estimator
 
 b = eg.LocalEgoGridBuilder()
 g = b.get_local_grid()
-assert g.shape == (6, 64, 64)
+assert g.shape == (10, 64, 64)
 
 forbidden = ("torch", "mjlab", "mujoco", "scipy.ndimage")
 leaked = [
@@ -168,7 +166,7 @@ sys.modules["supermimic.planner.ego_grid"] = mod_e
 spec_e.loader.exec_module(mod_e)
 
 b = mod_e.LocalEgoGridBuilder()
-assert b.get_local_grid().shape == (6, 64, 64)
+assert b.get_local_grid().shape == (10, 64, 64)
 """
     p_ego = subprocess.run(
         [sys.executable, "-c", code_ego_zero_scipy],
@@ -703,71 +701,45 @@ def test_ego_grid_ground_tilt_comp_height_band_clearing_roll_and_eviction() -> N
     assert float(np.max(g_evict[3])) == 0.0
 
 
-def test_bounded_pca_wall_clustering_inward_offset_heights_and_10hz_velocity() -> None:
-    builder = LocalEgoGridBuilder(LocalEgoGridCfg(r_split_max_m=0.20))
+def test_multiframe_bev_bins_decay_roll_and_pure_ray_clearing() -> None:
+    """Verify pure-physics 10-ch BEV: wall/low-box height separation, 0.25 s scan bins, & roll."""
+    builder = LocalEgoGridBuilder()
     origin = np.array([0.0, 0.0, 1.20], dtype=np.float32)
 
-    # 1. Single-sided long side wall at y = +0.90 m, x in [0.60, 2.60] m + L-corner wall at x = 2.60 m, y in [0.10, 0.90] m
+    # 1. Side wall (body band) + low box (low band) populate ch 0, 1, 4, 5 accurately
     wall_xs = np.arange(0.60, 2.61, 0.035, dtype=np.float32)
     side_wall = np.stack([wall_xs, np.full_like(wall_xs, 0.90), np.full_like(wall_xs, 0.85)], axis=1)
-    corner_ys = np.arange(0.10, 0.90, 0.035, dtype=np.float32)
-    corner_wall = np.stack([np.full_like(corner_ys, 2.60), corner_ys, np.full_like(corner_ys, 0.85)], axis=1)
-
-    # 2. Low-only step box at (1.20, -0.35), z = 0.16 m
     low_box = np.array(
         [[1.18, -0.36, 0.16], [1.22, -0.34, 0.16], [1.20, -0.35, 0.15], [1.19, -0.33, 0.17]],
         dtype=np.float32,
     )
-    all_pts = np.concatenate([side_wall, corner_wall, low_box], axis=0)
+    all_pts = np.concatenate([side_wall, low_box], axis=0)
     builder.integrate_scan(origin, all_pts, np.ones(all_pts.shape[0], dtype=bool), sensor="mid360")
+    grid0 = builder.get_local_grid()
+    assert grid0.shape == (10, 64, 64)
+    assert bool((grid0[1] > 0.5).any()) and bool((grid0[5] > 0.5).any())
+    assert bool((grid0[0] > 0.5).any()) and bool((grid0[4] > 0.5).any())
+    esdf_union, esdf_body = builder.get_dual_esdf_m()
+    ix_l, iy_l = builder.xy_to_indices(1.20, -0.35)
+    assert float(esdf_union[int(ix_l), int(iy_l)]) < 0.0
+    assert float(esdf_body[int(ix_l), int(iy_l)]) > 0.0
 
-    segs = builder.extract_cluster_segments()
-    split_segs = [s for s in segs if s.is_split_segment]
-    assert len(split_segs) >= 6
-    for s in split_segs:
-        assert s.radius <= 0.20 + 1e-6, f"Split wall circle exceeded 0.20 m cap: r={s.radius}"
-        assert s.height == 1.70
-
-    # Verify inward wall offset: no side-wall circle protrudes inward past y_wall - 0.5*res (~0.865 m) into corridor!
-    side_segs = [s for s in split_segs if s.center_xy[0] < 2.20 and s.center_xy[1] > 0.50]
-    assert len(side_segs) >= 4
-    for s in side_segs:
-        corridor_inner_edge = float(s.center_xy[1]) - float(s.radius)
-        assert corridor_inner_edge >= 0.83, f"Wall circle bloated into corridor: edge={corridor_inner_edge:.3f} < 0.83"
-
-    low_segs = [s for s in segs if not s.is_body]
-    assert len(low_segs) == 1
-    assert abs(low_segs[0].height - 0.18) < 1e-6
-    assert low_segs[0].height < G1_LOW_OBS_HEIGHT_MAX
-
-    # 3. 10 Hz 1-to-1 velocity tracker: moving compact cylinder gets tracked, split static wall keeps v == 0!
+    # 2. Moving cylinder across 0.25 s scan windows creates crisp displaced snapshots in t0, t1, t2
     builder.reset()
-    for step_k in range(4):
-        t_k = 0.12 * step_k  # >= 0.10 s (10 Hz)
-        # Clear previous frame via full radial rays + place moving cylinder at x=1.50, y = -0.40 + 0.40 * t_k (vy = +0.40 m/s)
-        builder._l_low.fill(0.0)
-        builder._l_body.fill(0.0)
-        builder._vis_conf.fill(0.5)
-        cy_dyn = -0.40 + 0.40 * t_k
-        angs = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False, dtype=np.float32)
+    angs = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False, dtype=np.float32)
+    for k, y_c in enumerate((-0.40, -0.15, 0.10)):
+        if k > 0:
+            builder.decay(0.25)
         cyl_pts = np.stack(
-            [1.50 + 0.14 * np.cos(angs), cy_dyn + 0.14 * np.sin(angs), np.full_like(angs, 0.80)],
+            [1.50 + 0.14 * np.cos(angs), y_c + 0.14 * np.sin(angs), np.full_like(angs, 0.80)],
             axis=1,
         )
-        pts_k = np.concatenate([side_wall, cyl_pts], axis=0)
-        builder.integrate_scan(origin, pts_k, np.ones(pts_k.shape[0], dtype=bool), sensor="mid360")
-        tubes_k = extract_bounded_obstacle_tubes(builder, t_now=t_k)
-
-    # All split wall tubes must have strictly zero velocity
-    wall_tubes = [tb for tb in tubes_k if tb.pos_xy[1] > 0.65]
-    assert len(wall_tubes) >= 4
-    for wt in wall_tubes:
-        np.testing.assert_allclose(wt.vel_xy, [0.0, 0.0], atol=1e-12)
-
-    # Dynamic compact cylinder must have positive tracked +Y velocity
-    dyn_tubes = [tb for tb in tubes_k if tb.pos_xy[1] < 0.30]
-    assert len(dyn_tubes) == 1
-    assert 0.12 < float(dyn_tubes[0].vel_xy[1]) <= 1.20
+        builder.integrate_scan(origin, cyl_pts, np.ones(cyl_pts.shape[0], dtype=bool), sensor="mid360")
+    g_mf = builder.get_local_grid()
+    y_t0 = float(builder._cell_cy[g_mf[5] > 0.5].mean())
+    y_t1 = float(builder._cell_cy[g_mf[7] > 0.5].mean())
+    y_t2 = float(builder._cell_cy[g_mf[9] > 0.5].mean())
+    assert y_t2 < y_t1 - 0.15 and y_t1 < y_t0 - 0.15
 
 
 # ---------------------------------------------------------------------------
@@ -997,15 +969,18 @@ def test_sim_sensors_inverted_mid360_group4_friction_contact_and_bev_pip() -> No
     p_st = np.array([0.0, 0.12, 0.0], dtype=np.float64)
     grid_inv = LocalEgoGridBuilder()
     sim_inv = ss.G1DualSensorSimulator(m, ss.G1HeadSensorMountCfg(mid360_inverted=True), sensor_mode="mid360")
-    tubes_inv = sim_inv.update_ego_grid(d, grid_inv, t_now=0.0, dt=0.02, p_stance_true_w=p_st, psi_stance_true_w=0.0)
-    low_detected_inv = [tb for tb in tubes_inv if tb.height <= G1_LOW_OBS_HEIGHT_MAX]
-    assert len(low_detected_inv) >= 1, "Inverted Mid-360 failed to detect 0.18 m low box at 1.55 m!"
+    sim_inv.update_ego_grid(
+        d, grid_inv, t_now=0.0, dt=0.02, p_stance_true_w=p_st, psi_stance_true_w=0.0, extract_tubes=False
+    )
+    assert bool((grid_inv.get_local_grid()[0] > 0.5).any()), "Inverted Mid-360 failed to detect 0.18 m low box at 1.55 m!"
 
     grid_up = LocalEgoGridBuilder()
     sim_up = ss.G1DualSensorSimulator(m, ss.G1HeadSensorMountCfg(mid360_inverted=False), sensor_mode="mid360")
-    tubes_up = sim_up.update_ego_grid(d, grid_up, t_now=0.0, dt=0.02, p_stance_true_w=p_st, psi_stance_true_w=0.0)
-    low_detected_up = [tb for tb in tubes_up if tb.height <= G1_LOW_OBS_HEIGHT_MAX]
-    assert len(low_detected_up) == 0, "Upright Mid-360 [-7,+52] deg geometrically cannot hit 0.18 m box at 1.55 m!"
+    sim_up.update_ego_grid(
+        d, grid_up, t_now=0.0, dt=0.02, p_stance_true_w=p_st, psi_stance_true_w=0.0, extract_tubes=False
+    )
+    assert not bool((grid_up.get_local_grid()[0] > 0.5).any()), "Upright Mid-360 [-7,+52] deg geometrically cannot hit 0.18 m box at 1.55 m!"
+    tubes_inv = []
 
     # Verify BEV 160x160 PiP compositor
     dummy_frame = np.zeros((360, 640, 3), dtype=np.uint8)
@@ -1284,7 +1259,7 @@ def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
     assert row_m3["ds_converged"] is True
     assert row_m3["ego_completed"] is True
 
-    teacher_best = REPO_ROOT / "logs" / "ego_teacher_v4_vel6ch" / "teacher_best.npz"
+    teacher_best = REPO_ROOT / "logs" / "ego_teacher_v6_multiframe" / "teacher_best.npz"
     gen2_ckpt = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "policy.onnx"
     land_gen2 = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_np.npz"
     if teacher_best.exists() and gen2_ckpt.exists() and land_gen2.exists():
@@ -1311,7 +1286,6 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     import sim2sim as s2s
 
     from supermimic.planner import world_to_local_pose_np
-    from supermimic.planner.ego_grid import ClusterSegment
 
     # 1. Stationary in-place turn nonprogress exemption, QP DualESDF active gate, and _check_path_jump_trigger
     class _PivotTeacher:
@@ -1350,7 +1324,7 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     pl_esdf = HybridFootstepPlanner(teacher=_PivotTeacher(), cfg=HybridPlannerCfg(step_triggered_hold=True))
     pl_esdf.set_path(_make_straight_path(length_m=3.0))
     occ_esdf = DualESDF(np.full((64, 64), -0.5), np.full((64, 64), -0.5))
-    pl_esdf.set_teacher_perception(np.zeros((6, 64, 64), dtype=np.float32), occ_esdf)
+    pl_esdf.set_teacher_perception(np.zeros((10, 64, 64), dtype=np.float32), occ_esdf)
     ref_fwd = [
         FootstepTarget(FOOT_LEFT, np.array([0.22, 0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
         FootstepTarget(FOOT_RIGHT, np.array([0.44, -0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
@@ -1403,46 +1377,46 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     mocap_dyn = ss.DynamicMocapController(m_dyn, obs_dyn)
     gb_dyn = LocalEgoGridBuilder()
     sim_dyn = ss.G1DualSensorSimulator(m_dyn, sensor_mode="both")
-    valid_vel_frames = 0
-    for step_i in range(10):
+    for step_i in range(6):
         t_cur = 0.10 * step_i
         mocap_dyn.step(d_dyn, t_cur)
         mujoco.mj_forward(m_dyn, d_dyn)
-        tubes_d = sim_dyn.update_ego_grid(
+        sim_dyn.update_ego_grid(
             d_dyn,
             gb_dyn,
             t_now=t_cur,
             dt=0.10,
             p_stance_true_w=np.array([3.80, 0.0, 0.0]),
             psi_stance_true_w=0.0,
+            extract_tubes=False,
         )
-        if any(float(tb.vel_xy[1]) > 0.15 for tb in tubes_d if 3.80 + float(tb.pos_xy[0]) > 4.5):
-            valid_vel_frames += 1
-    assert valid_vel_frames >= 4, f"Real single-sided raycast failed to track moving cylinder ({valid_vel_frames}/10 frames)"
+    g_dyn = gb_dyn.get_local_grid()
+    # Moving cylinder displaced in +Y between t - 0.50 s (ch 9), t - 0.25 s (ch 7), and t0 (ch 5)
+    assert bool((g_dyn[5] > 0.5).any()) and bool((g_dyn[7] > 0.5).any()) and bool((g_dyn[9] > 0.5).any())
+    y_mean_t0 = float(gb_dyn._cell_cy[g_dyn[5] > 0.5].mean())
+    y_mean_t2 = float(gb_dyn._cell_cy[g_dyn[9] > 0.5].mean())
+    assert y_mean_t0 > y_mean_t2 + 0.05, f"Expected +Y multi-frame displacement: t2={y_mean_t2:.3f}, t0={y_mean_t0:.3f}"
 
-    # 3. Two dynamic cylinders crossing within < 0.25 m during roll_on_stance_switch (zero track-ID swap)
-    gb_cross = LocalEgoGridBuilder()
-
-    for k in range(5):
-        t_k = 0.10 * k
-        if k == 3:
-            # Stance switch occurs right as cylinders pass within 0.16 m of each other!
-            gb_cross.roll_on_stance_switch((0.20, -0.24), 0.05)
-        # Compute positions in current F_stance_td frame
-        y_a = -0.30 + 0.50 * t_k + (0.24 if k >= 3 else 0.0)
-        y_b = +0.30 - 0.50 * t_k + (0.24 if k >= 3 else 0.0)
-        x_a = 1.40 - (0.20 if k >= 3 else 0.0)
-        x_b = 1.52 - (0.20 if k >= 3 else 0.0)
-        if k >= 3:
-            c_r, s_r = math.cos(0.05), math.sin(0.05)
-            x_a, y_a = c_r * x_a + s_r * y_a, -s_r * x_a + c_r * y_a
-            x_b, y_b = c_r * x_b + s_r * y_b, -s_r * x_b + c_r * y_b
-        segs_c = [
-            ClusterSegment(pos_xy=np.array([x_a, y_a]), radius=0.16, height=1.70, is_split_segment=False, num_cells=6),
-            ClusterSegment(pos_xy=np.array([x_b, y_b]), radius=0.16, height=1.70, is_split_segment=False, num_cells=6),
-        ]
-        vmap = gb_cross._update_velocity_tracks_10hz(segs_c, t_k)
-    assert vmap[0][0][1] > 0.25 and vmap[1][0][1] < -0.25, f"Track ID swap during crossing + stance switch: {vmap}"
+    # 3. Rigid stance switch warps all 10 scalar channels consistently into new F_stance_td
+    gb_warp = LocalEgoGridBuilder()
+    gb_warp.integrate_scan(
+        np.array([0.0, 0.0, 1.2], dtype=np.float32),
+        np.array([[1.40, 0.10, 0.80]], dtype=np.float32),
+        np.ones(1, dtype=bool),
+        sensor="mid360",
+    )
+    gb_warp.decay(0.25)
+    gb_warp.integrate_scan(
+        np.array([0.0, 0.0, 1.2], dtype=np.float32),
+        np.array([[1.40, 0.45, 0.80]], dtype=np.float32),
+        np.ones(1, dtype=bool),
+        sensor="mid360",
+    )
+    gb_warp.roll_on_stance_switch((0.20, -0.24), 0.0)
+    gw = gb_warp.get_local_grid()
+    ix_w0, iy_w0 = gb_warp.xy_to_indices(1.20, 0.69)
+    ix_w1, iy_w1 = gb_warp.xy_to_indices(1.20, 0.34)
+    assert gw[5, int(ix_w0), int(iy_w0)] > 0.5 and gw[7, int(ix_w1), int(iy_w1)] > 0.5
 
     # 4. >125 stance switches stale eviction + LOCAL_GOAL convergence to MODE_DS_STOP
     gb_ev = LocalEgoGridBuilder()

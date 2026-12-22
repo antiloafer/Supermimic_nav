@@ -646,10 +646,15 @@ def imitation_loss(
     try:
         for t, mask in enumerate(active):
             gf_box.clear()
+            local_grid_t = data["local_grid"][t].float()
             inputs = [
-                obs_state[t]
-                if key == "obs_state"
-                else (local_ref_path[t] if key == "local_ref_path" else data[key][t])
+                local_grid_t
+                if key == "local_grid"
+                else (
+                    obs_state[t]
+                    if key == "obs_state"
+                    else (local_ref_path[t] if key == "local_ref_path" else data[key][t])
+                )
                 for key in INPUTS[:-1]
             ]
             ds = data["obs_state"][t, :, MODE_DS_STOP]
@@ -710,7 +715,7 @@ def imitation_loss(
                 reduction="none",
             )
             if augment:
-                grid = data["local_grid"][t]
+                grid = local_grid_t
                 if t == 0:
                     use_right = ds.bool() & data["first_left"][t].bool()
                     shifted = shift_ego_grid_torch(grid, data["step_delta"][t])

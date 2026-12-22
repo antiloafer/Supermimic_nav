@@ -5034,7 +5034,8 @@ def _footstep_run_trial(job: dict) -> dict:
                                         step_delta_xy=est_cur.last_step_delta_xy,
                                         step_delta_yaw=float(est_cur.last_step_delta_yaw),
                                         torso_odom=torso_odom,
-                                        dynamic_only=True,
+                                        azimuth_fold_clearing=True,
+                                        extract_tubes=False,
                                     )
                                 else:
                                     tubes_loc = sensor_sim.update_ego_grid(
@@ -5049,13 +5050,15 @@ def _footstep_run_trial(job: dict) -> dict:
                                         step_delta_xy=est_cur.last_step_delta_xy,
                                         step_delta_yaw=float(est_cur.last_step_delta_yaw),
                                         torso_odom=torso_odom,
+                                        azimuth_fold_clearing=False,
+                                        extract_tubes=False,
                                     )
                                     if teacher_npz is not None:
                                         from supermimic.planner.ego_esdf import DualESDF
 
                                         trial_planner.set_teacher_perception(
                                             grid_builder.get_local_grid(),
-                                            DualESDF(*grid_builder.get_static_dual_esdf_m(), margin=0.01),
+                                            DualESDF(*grid_builder.get_dual_esdf_m(), margin=0.01),
                                         )
                                 if sensor_sim.last_ray_ms:
                                     ego_raycast_ms_samples.append(sensor_sim.last_ray_ms)

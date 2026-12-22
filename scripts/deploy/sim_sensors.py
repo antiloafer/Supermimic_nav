@@ -455,8 +455,9 @@ class G1DualSensorSimulator:
         torso_odom: tuple[np.ndarray, np.ndarray] | None = None,
         dynamic_only: bool = False,
         azimuth_fold_clearing: bool | None = None,
+        extract_tubes: bool = True,
     ) -> list[DynamicObstacleTube]:
-        """Roll BEV grid on stance switch, decay confidence, fuse scans in ``F_stance_td``, and extract tubes."""
+        """Roll BEV grid on stance switch, decay confidence, and fuse scans in ``F_stance_td``."""
         if stance_switched and step_delta_xy is not None:
             grid_builder.roll_on_stance_switch(step_delta_xy, float(step_delta_yaw))
         if dt > 0.0:
@@ -476,6 +477,9 @@ class G1DualSensorSimulator:
                 dpsi_slip=float(dpsi_slip),
                 azimuth_fold_clearing=use_az_fold,
             )
+        if not extract_tubes:
+            self.last_cluster_ms = 0.0
+            return []
         t_cluster = time.perf_counter()
         if dynamic_only:
             tubes = grid_builder.extract_dynamic_obstacle_tubes(t_now=float(t_now))

@@ -14,7 +14,6 @@ from supermimic.planner.ego_grid import (
     EGO_GRID_RES_M,
     EGO_GRID_X_MIN,
     EGO_GRID_Y_MIN,
-    EGO_VEL_NORM_MPS,
     LocalEgoGridBuilder,
     LocalEgoGridCfg,
 )
@@ -210,9 +209,10 @@ if _HAS_TRITON:
         l_low_ptr,
         l_body_ptr,
         vis_ptr,
-        vel_x_ptr,
-        vel_y_ptr,
+        scan_ptr,
+        shifts_ptr,
         active_ptr,
+        batch,
         cells,
         factor,
         stale_thr,
@@ -235,30 +235,52 @@ if _HAS_TRITON:
 
         l_low = tl.load(l_low_ptr + g_offs, mask=m, other=0.0)
         l_body = tl.load(l_body_ptr + g_offs, mask=m, other=0.0)
-        vx = tl.load(vel_x_ptr + g_offs, mask=m, other=0.0)
-        vy = tl.load(vel_y_ptr + g_offs, mask=m, other=0.0)
         tl.store(l_low_ptr + g_offs, tl.where(evict, 0.0, l_low), mask=m)
         tl.store(l_body_ptr + g_offs, tl.where(evict, 0.0, l_body), mask=m)
-        tl.store(vel_x_ptr + g_offs, tl.where(evict, 0.0, vx), mask=m)
-        tl.store(vel_y_ptr + g_offs, tl.where(evict, 0.0, vy), mask=m)
+
+        shifts = tl.load(shifts_ptr + b)
+        if shifts > 0:
+            stride_bin = batch * cells
+            zero_blk = tl.zeros([BLOCK_C], dtype=tl.float32)
+            s0_l = tl.load(scan_ptr + 0 * stride_bin + g_offs, mask=m, other=0.0)
+            s0_b = tl.load(scan_ptr + 1 * stride_bin + g_offs, mask=m, other=0.0)
+            s1_l = tl.load(scan_ptr + 2 * stride_bin + g_offs, mask=m, other=0.0)
+            s1_b = tl.load(scan_ptr + 3 * stride_bin + g_offs, mask=m, other=0.0)
+            if shifts >= 3:
+                ns0_l, ns0_b = zero_blk, zero_blk
+                ns1_l, ns1_b = zero_blk, zero_blk
+                ns2_l, ns2_b = zero_blk, zero_blk
+            elif shifts == 2:
+                ns0_l, ns0_b = zero_blk, zero_blk
+                ns1_l, ns1_b = zero_blk, zero_blk
+                ns2_l, ns2_b = s0_l, s0_b
+            else:
+                ns0_l, ns0_b = zero_blk, zero_blk
+                ns1_l, ns1_b = s0_l, s0_b
+                ns2_l, ns2_b = s1_l, s1_b
+            tl.store(scan_ptr + 0 * stride_bin + g_offs, ns0_l, mask=m)
+            tl.store(scan_ptr + 1 * stride_bin + g_offs, ns0_b, mask=m)
+            tl.store(scan_ptr + 2 * stride_bin + g_offs, ns1_l, mask=m)
+            tl.store(scan_ptr + 3 * stride_bin + g_offs, ns1_b, mask=m)
+            tl.store(scan_ptr + 4 * stride_bin + g_offs, ns2_l, mask=m)
+            tl.store(scan_ptr + 5 * stride_bin + g_offs, ns2_b, mask=m)
 
     @triton.jit
     def _roll_grid_kernel(
         src_low_ptr,
         src_body_ptr,
         src_vis_ptr,
-        src_vx_ptr,
-        src_vy_ptr,
+        src_scan_ptr,
         dst_low_ptr,
         dst_body_ptr,
         dst_vis_ptr,
-        dst_vx_ptr,
-        dst_vy_ptr,
+        dst_scan_ptr,
         cell_cx_ptr,
         cell_cy_ptr,
         dxy_ptr,
         dyaw_ptr,
         switched_ptr,
+        batch,
         nx: tl.constexpr,
         ny: tl.constexpr,
         x_min,
@@ -274,6 +296,7 @@ if _HAS_TRITON:
                 return
         cb = tl.program_id(1)
         cells = nx * ny
+        stride_bin = batch * cells
         offs = cb * BLOCK_C + tl.arange(0, BLOCK_C)
         m = offs < cells
 
@@ -297,32 +320,28 @@ if _HAS_TRITON:
         keep = valid & (new_vis >= stale_thr)
         new_low = tl.load(src_low_ptr + old_idx, mask=keep, other=0.0)
         new_body = tl.load(src_body_ptr + old_idx, mask=keep, other=0.0)
-        old_vx = tl.load(src_vx_ptr + old_idx, mask=keep, other=0.0)
-        old_vy = tl.load(src_vy_ptr + old_idx, mask=keep, other=0.0)
-        new_vx = tl.where(keep, c * old_vx + s * old_vy, 0.0)
-        new_vy = tl.where(keep, -s * old_vx + c * old_vy, 0.0)
         new_vis = tl.where(keep, new_vis, 0.0)
 
         dst_idx = b * cells + offs
         tl.store(dst_low_ptr + dst_idx, new_low, mask=m)
         tl.store(dst_body_ptr + dst_idx, new_body, mask=m)
         tl.store(dst_vis_ptr + dst_idx, new_vis, mask=m)
-        tl.store(dst_vx_ptr + dst_idx, new_vx, mask=m)
-        tl.store(dst_vy_ptr + dst_idx, new_vy, mask=m)
+        for k in tl.static_range(6):
+            sv = tl.load(src_scan_ptr + k * stride_bin + old_idx, mask=valid, other=0.0)
+            tl.store(dst_scan_ptr + k * stride_bin + dst_idx, sv, mask=m)
 
     @triton.jit
-    def _copy_masked_5buf_kernel(
+    def _copy_masked_9buf_kernel(
         src_low_ptr,
         src_body_ptr,
         src_vis_ptr,
-        src_vx_ptr,
-        src_vy_ptr,
+        src_scan_ptr,
         dst_low_ptr,
         dst_body_ptr,
         dst_vis_ptr,
-        dst_vx_ptr,
-        dst_vy_ptr,
+        dst_scan_ptr,
         switched_ptr,
+        batch,
         cells,
         BLOCK_C: tl.constexpr,
     ):
@@ -333,11 +352,16 @@ if _HAS_TRITON:
         offs = cb * BLOCK_C + tl.arange(0, BLOCK_C)
         m = offs < cells
         g_offs = b * cells + offs
+        stride_bin = batch * cells
         tl.store(dst_low_ptr + g_offs, tl.load(src_low_ptr + g_offs, mask=m, other=0.0), mask=m)
         tl.store(dst_body_ptr + g_offs, tl.load(src_body_ptr + g_offs, mask=m, other=0.0), mask=m)
         tl.store(dst_vis_ptr + g_offs, tl.load(src_vis_ptr + g_offs, mask=m, other=0.0), mask=m)
-        tl.store(dst_vx_ptr + g_offs, tl.load(src_vx_ptr + g_offs, mask=m, other=0.0), mask=m)
-        tl.store(dst_vy_ptr + g_offs, tl.load(src_vy_ptr + g_offs, mask=m, other=0.0), mask=m)
+        for k in tl.static_range(6):
+            tl.store(
+                dst_scan_ptr + k * stride_bin + g_offs,
+                tl.load(src_scan_ptr + k * stride_bin + g_offs, mask=m, other=0.0),
+                mask=m,
+            )
 
     @triton.jit
     def _ground_cand_prep_kernel(
@@ -760,6 +784,8 @@ if _HAS_TRITON:
         l_low_ptr,
         l_body_ptr,
         vis_ptr,
+        scan_ptr,
+        batch,
         cells,
         l_min,
         l_max,
@@ -779,6 +805,7 @@ if _HAS_TRITON:
         offs = cb * BLOCK_C + tl.arange(0, BLOCK_C)
         m = offs < cells
         g_offs = b * cells + offs
+        stride_bin = batch * cells
 
         c_low = tl.load(cnt_low_ptr + g_offs, mask=m, other=0)
         c_body = tl.load(cnt_body_ptr + g_offs, mask=m, other=0)
@@ -822,13 +849,17 @@ if _HAS_TRITON:
         tl.store(l_body_ptr + g_offs, nb, mask=m)
         tl.store(vis_ptr + g_offs, nv, mask=m)
 
+        prev_sl0 = tl.load(scan_ptr + 0 * stride_bin + g_offs, mask=m, other=0.0)
+        prev_sb0 = tl.load(scan_ptr + 1 * stride_bin + g_offs, mask=m, other=0.0)
+        tl.store(scan_ptr + 0 * stride_bin + g_offs, tl.where(occ_low, 1.0, prev_sl0), mask=m)
+        tl.store(scan_ptr + 1 * stride_bin + g_offs, tl.where(occ_body, 1.0, prev_sb0), mask=m)
+
     @triton.jit
     def _sync_occ_and_masks_kernel(
         l_low_ptr,
         l_body_ptr,
         vis_ptr,
-        vel_x_ptr,
-        vel_y_ptr,
+        scan_ptr,
         occ_low_ptr,
         occ_body_ptr,
         local_grid_ptr,
@@ -845,6 +876,7 @@ if _HAS_TRITON:
         offs = cb * BLOCK_C + tl.arange(0, BLOCK_C)
         m = offs < cells
         g_offs = b * cells + offs
+        stride_bin = batch * cells
 
         if SYNC_OCC:
             ol = _tl_libdevice.tanh(0.5 * tl.load(l_low_ptr + g_offs, mask=m, other=0.0))
@@ -856,15 +888,14 @@ if _HAS_TRITON:
             ob = tl.load(occ_body_ptr + g_offs, mask=m, other=0.0)
 
         vis = tl.load(vis_ptr + g_offs, mask=m, other=0.0)
-        vx = tl.load(vel_x_ptr + g_offs, mask=m, other=0.0)
-        vy = tl.load(vel_y_ptr + g_offs, mask=m, other=0.0)
 
         lg_base = b * CHANNELS * cells + offs
         tl.store(local_grid_ptr + lg_base + 0 * cells, ol, mask=m)
         tl.store(local_grid_ptr + lg_base + 1 * cells, ob, mask=m)
         tl.store(local_grid_ptr + lg_base + 3 * cells, vis, mask=m)
-        tl.store(local_grid_ptr + lg_base + 4 * cells, vx, mask=m)
-        tl.store(local_grid_ptr + lg_base + 5 * cells, vy, mask=m)
+        for k in tl.static_range(6):
+            sv = tl.load(scan_ptr + k * stride_bin + g_offs, mask=m, other=0.0)
+            tl.store(local_grid_ptr + lg_base + (4 + k) * cells, sv, mask=m)
 
         vis_ok = vis > 0.0
         m_body = (ob > thr) & vis_ok
@@ -1109,7 +1140,7 @@ def shift_ego_grid_torch(grid: torch.Tensor, delta: torch.Tensor) -> torch.Tenso
     Parameters
     ----------
     grid:
-        ``(*lead, 6, 64, 64)`` float32 BEV grid tensor.
+        ``(*lead, 10, 64, 64)`` float32 BEV grid tensor.
     delta:
         ``(*lead, 3)`` float32 pose shift ``(dx, dy, dpsi)`` of new frame in old frame.
     """
@@ -1145,20 +1176,6 @@ def shift_ego_grid_torch(grid: torch.Tensor, delta: torch.Tensor) -> torch.Tenso
     if c_ch > 2:
         default[:, 2] = 1.0
     shifted = torch.where(valid.unsqueeze(1), gathered, default)
-    if c_ch >= 6:
-        vx = shifted[:, 4]
-        vy = shifted[:, 5]
-        c_rot = c.to(dtype=shifted.dtype)
-        s_rot = s.to(dtype=shifted.dtype)
-        vx_new = torch.where(valid, c_rot * vx + s_rot * vy, 0.0)
-        vy_new = torch.where(valid, -s_rot * vx + c_rot * vy, 0.0)
-        if c_ch == 6:
-            shifted = torch.cat((shifted[:, :4], vx_new.unsqueeze(1), vy_new.unsqueeze(1)), dim=1)
-        else:
-            shifted = torch.cat(
-                (shifted[:, :4], vx_new.unsqueeze(1), vy_new.unsqueeze(1), shifted[:, 6:]),
-                dim=1,
-            )
     return shifted.reshape(*lead_shape, c_ch, nx, ny)
 
 
@@ -1496,17 +1513,17 @@ class BatchedTorchEgoGrid:
         self._sizes: torch.Tensor = torch.tensor((nx, ny), device=self.device, dtype=torch.long)
 
         # Primary evidence state in F_stance_td (contiguous, mutated in-place on GPU)
+        # Scan bins: [scan_low_t0, scan_body_t0, scan_low_t1, scan_body_t1, scan_low_t2, scan_body_t2]
         self.l_low: torch.Tensor = torch.zeros((self.batch, nx, ny), device=self.device, dtype=torch.float32)
         self.l_body: torch.Tensor = torch.zeros((self.batch, nx, ny), device=self.device, dtype=torch.float32)
         self.vis_conf: torch.Tensor = torch.zeros((self.batch, nx, ny), device=self.device, dtype=torch.float32)
-        self.vel_x: torch.Tensor = torch.zeros((self.batch, nx, ny), device=self.device, dtype=torch.float32)
-        self.vel_y: torch.Tensor = torch.zeros((self.batch, nx, ny), device=self.device, dtype=torch.float32)
+        self._scan_bins: torch.Tensor = torch.zeros(
+            (6, self.batch, nx, ny), device=self.device, dtype=torch.float32
+        )
+        self.scan_bin_elapsed: torch.Tensor = torch.zeros(
+            (self.batch,), device=self.device, dtype=torch.float32
+        )
         self.last_ground_plane: torch.Tensor = torch.zeros((self.batch, 3), device=self.device, dtype=torch.float32)
-        self._col_vis_timer: torch.Tensor | None = None
-        self._col_vel_noise: torch.Tensor | None = None
-        self._col_drop_mask: torch.Tensor | None = None
-        self._vel_dr_accum_s: float = 0.0
-        self._vel_dr_init: bool = False
 
         # Lazily computed caches (guarded by Python flags — zero GPU sync)
         self._occ_low: torch.Tensor = torch.zeros((self.batch, nx, ny), device=self.device, dtype=torch.float32)
@@ -1520,7 +1537,7 @@ class BatchedTorchEgoGrid:
         self._local_grid[:, 2].fill_(1.0)
         self._occ_dirty: bool = False
         self._esdf_dirty: bool = False
-        self._vel_dirty: bool = False
+        self._scan_bins_dirty: bool = False
 
         # Reusable Triton scratch buffers (always zero between integrate_scan_torch calls)
         if self._use_triton:
@@ -1572,17 +1589,9 @@ class BatchedTorchEgoGrid:
             self.l_low.zero_()
             self.l_body.zero_()
             self.vis_conf.zero_()
-            self.vel_x.zero_()
-            self.vel_y.zero_()
+            self._scan_bins.zero_()
+            self.scan_bin_elapsed.zero_()
             self.last_ground_plane.zero_()
-            if self._col_vis_timer is not None:
-                self._col_vis_timer.zero_()
-            if self._col_vel_noise is not None:
-                self._col_vel_noise.zero_()
-            if self._col_drop_mask is not None:
-                self._col_drop_mask.zero_()
-            self._vel_dr_accum_s = 0.0
-            self._vel_dr_init = False
             self._occ_low.zero_()
             self._occ_body.zero_()
             self._esdf_2b.fill_(1.0)
@@ -1590,34 +1599,48 @@ class BatchedTorchEgoGrid:
             self._local_grid[:, 2].fill_(1.0)
             self._occ_dirty = False
             self._esdf_dirty = False
-            self._vel_dirty = False
+            self._scan_bins_dirty = False
             return
 
-        m2 = mask.to(device=self.device, dtype=torch.bool).reshape(self.batch, 1)
+        m1 = mask.to(device=self.device, dtype=torch.bool).reshape(self.batch)
+        m2 = m1.unsqueeze(-1)
         m3 = m2.unsqueeze(-1)
         self.l_low.masked_fill_(m3, 0.0)
         self.l_body.masked_fill_(m3, 0.0)
         self.vis_conf.masked_fill_(m3, 0.0)
-        self.vel_x.masked_fill_(m3, 0.0)
-        self.vel_y.masked_fill_(m3, 0.0)
+        self._scan_bins.masked_fill_(m3.unsqueeze(0), 0.0)
+        self.scan_bin_elapsed.masked_fill_(m1, 0.0)
         self.last_ground_plane.masked_fill_(m2, 0.0)
-        if self._col_vis_timer is not None:
-            self._col_vis_timer.masked_fill_(m2, 0.0)
-        if self._col_vel_noise is not None:
-            self._col_vel_noise.masked_fill_(m2.unsqueeze(-1), 0.0)
-        if self._col_drop_mask is not None:
-            self._col_drop_mask.masked_fill_(m2, False)
         self._occ_dirty = True
         self._esdf_dirty = True
-        self._vel_dirty = True
+        self._scan_bins_dirty = True
 
     def decay(self, dt: float, active_mask: torch.Tensor | None = None) -> None:
-        """Exponential visibility decay (``tau_mem``) + stale cell eviction (``vis_conf < 0.15``)."""
+        """Decay visibility confidence, evict ``vis_conf < stale_vis_thresh``, and advance scan bins."""
         dt_f = float(dt)
         if dt_f <= 0.0:
             return
         factor = float(math.exp(-dt_f / max(float(self.cfg.tau_mem), 1e-3)))
         stale_thr = float(self.cfg.stale_vis_thresh)
+        bin_dt = float(self.cfg.scan_bin_dt_s)
+
+        if active_mask is None:
+            new_el = self.scan_bin_elapsed + dt_f
+            shifts = torch.floor((new_el + 1e-6) / bin_dt).to(torch.int32)
+            self.scan_bin_elapsed = torch.where(
+                shifts > 0, torch.clamp(new_el - shifts.to(torch.float32) * bin_dt, min=0.0), new_el
+            )
+        else:
+            act1 = active_mask.to(device=self.device, dtype=torch.bool).reshape(self.batch)
+            new_el = self.scan_bin_elapsed + dt_f
+            shifts_cand = torch.floor((new_el + 1e-6) / bin_dt).to(torch.int32)
+            shifts = torch.where(act1, shifts_cand, torch.zeros_like(shifts_cand))
+            upd_el = torch.where(
+                shifts_cand > 0,
+                torch.clamp(new_el - shifts_cand.to(torch.float32) * bin_dt, min=0.0),
+                new_el,
+            )
+            self.scan_bin_elapsed = torch.where(act1, upd_el, self.scan_bin_elapsed)
 
         if self._use_triton and self.batch > 0:
             has_act = active_mask is not None
@@ -1632,9 +1655,10 @@ class BatchedTorchEgoGrid:
                     self.l_low,
                     self.l_body,
                     self.vis_conf,
-                    self.vel_x,
-                    self.vel_y,
+                    self._scan_bins,
+                    shifts,
                     act_u8,
+                    self.batch,
                     self._cells,
                     factor,
                     stale_thr,
@@ -1643,7 +1667,7 @@ class BatchedTorchEgoGrid:
                 )
             self._occ_dirty = True
             self._esdf_dirty = True
-            self._vel_dirty = True
+            self._scan_bins_dirty = True
             return
 
         if active_mask is None:
@@ -1652,8 +1676,6 @@ class BatchedTorchEgoGrid:
             self.vis_conf = torch.where(evict, 0.0, new_vis)
             self.l_low = torch.where(evict, 0.0, self.l_low)
             self.l_body = torch.where(evict, 0.0, self.l_body)
-            self.vel_x = torch.where(evict, 0.0, self.vel_x)
-            self.vel_y = torch.where(evict, 0.0, self.vel_y)
         else:
             act = active_mask.to(device=self.device, dtype=torch.bool).reshape(self.batch, 1, 1)
             new_vis = self.vis_conf * factor
@@ -1661,12 +1683,35 @@ class BatchedTorchEgoGrid:
             self.vis_conf = torch.where(act, torch.where(evict, 0.0, new_vis), self.vis_conf)
             self.l_low = torch.where(act & evict, 0.0, self.l_low)
             self.l_body = torch.where(act & evict, 0.0, self.l_body)
-            self.vel_x = torch.where(act & evict, 0.0, self.vel_x)
-            self.vel_y = torch.where(act & evict, 0.0, self.vel_y)
+
+        sh3 = shifts.reshape(self.batch, 1, 1)
+        zeros_p = torch.zeros_like(self._scan_bins[0])
+        old_0 = self._scan_bins[0].clone()
+        old_1 = self._scan_bins[1].clone()
+        old_2 = self._scan_bins[2].clone()
+        old_3 = self._scan_bins[3].clone()
+        self._scan_bins[0].copy_(torch.where(sh3 == 0, old_0, zeros_p))
+        self._scan_bins[1].copy_(torch.where(sh3 == 0, old_1, zeros_p))
+        self._scan_bins[2].copy_(torch.where(sh3 == 1, old_0, torch.where(sh3 == 0, old_2, zeros_p)))
+        self._scan_bins[3].copy_(torch.where(sh3 == 1, old_1, torch.where(sh3 == 0, old_3, zeros_p)))
+        self._scan_bins[4].copy_(
+            torch.where(
+                sh3 == 1,
+                old_2,
+                torch.where(sh3 == 2, old_0, torch.where(sh3 == 0, self._scan_bins[4], zeros_p)),
+            )
+        )
+        self._scan_bins[5].copy_(
+            torch.where(
+                sh3 == 1,
+                old_3,
+                torch.where(sh3 == 2, old_1, torch.where(sh3 == 0, self._scan_bins[5], zeros_p)),
+            )
+        )
 
         self._occ_dirty = True
         self._esdf_dirty = True
-        self._vel_dirty = True
+        self._scan_bins_dirty = True
 
     def roll_on_stance_switch_torch(
         self,
@@ -1679,15 +1724,14 @@ class BatchedTorchEgoGrid:
         dyaw = delta_yaw.to(device=self.device, dtype=torch.float32)
 
         if self._use_triton and self.batch > 0:
-            if self._roll_buf is None or self._roll_buf.shape[0] != 5:
+            if self._roll_buf is None or self._roll_buf.shape[0] != 9:
                 self._roll_buf = torch.empty(
-                    (5, self.batch, self._nx, self._ny), device=self.device, dtype=torch.float32
+                    (9, self.batch, self._nx, self._ny), device=self.device, dtype=torch.float32
                 )
             dst_low = self._roll_buf[0]
             dst_body = self._roll_buf[1]
             dst_vis = self._roll_buf[2]
-            dst_vx = self._roll_buf[3]
-            dst_vy = self._roll_buf[4]
+            dst_scan = self._roll_buf[3:9]
             has_sw = switched_mask is not None
             sw_u8 = (
                 switched_mask.to(device=self.device, dtype=torch.bool).contiguous().view(torch.uint8)
@@ -1701,18 +1745,17 @@ class BatchedTorchEgoGrid:
                     self.l_low,
                     self.l_body,
                     self.vis_conf,
-                    self.vel_x,
-                    self.vel_y,
+                    self._scan_bins,
                     dst_low,
                     dst_body,
                     dst_vis,
-                    dst_vx,
-                    dst_vy,
+                    dst_scan,
                     self._cell_cx,
                     self._cell_cy,
                     dxy.contiguous(),
                     dyaw.contiguous(),
                     sw_u8,
+                    self.batch,
                     self._nx,
                     self._ny,
                     float(self.cfg.x_min),
@@ -1723,18 +1766,17 @@ class BatchedTorchEgoGrid:
                     BLOCK_C=block_c,
                 )
                 if has_sw:
-                    _copy_masked_5buf_kernel[grid_dims](
+                    _copy_masked_9buf_kernel[grid_dims](
                         dst_low,
                         dst_body,
                         dst_vis,
-                        dst_vx,
-                        dst_vy,
+                        dst_scan,
                         self.l_low,
                         self.l_body,
                         self.vis_conf,
-                        self.vel_x,
-                        self.vel_y,
+                        self._scan_bins,
                         sw_u8,
+                        self.batch,
                         self._cells,
                         BLOCK_C=block_c,
                     )
@@ -1742,11 +1784,10 @@ class BatchedTorchEgoGrid:
                     self.l_low.copy_(dst_low)
                     self.l_body.copy_(dst_body)
                     self.vis_conf.copy_(dst_vis)
-                    self.vel_x.copy_(dst_vx)
-                    self.vel_y.copy_(dst_vy)
+                    self._scan_bins.copy_(dst_scan)
             self._occ_dirty = True
             self._esdf_dirty = True
-            self._vel_dirty = True
+            self._scan_bins_dirty = True
             return
 
         dx = dxy[:, 0].reshape(self.batch, 1, 1)
@@ -1781,42 +1822,33 @@ class BatchedTorchEgoGrid:
             self.vis_conf.reshape(self.batch, self._cells).gather(1, flat_idx).reshape(self.batch, nx, ny),
             0.0,
         )
-        raw_vx = torch.where(
-            valid,
-            self.vel_x.reshape(self.batch, self._cells).gather(1, flat_idx).reshape(self.batch, nx, ny),
-            0.0,
+        scan_gath = (
+            self._scan_bins.reshape(6, self.batch, self._cells)
+            .gather(2, flat_idx.unsqueeze(0).expand(6, self.batch, self._cells))
+            .reshape(6, self.batch, nx, ny)
         )
-        raw_vy = torch.where(
-            valid,
-            self.vel_y.reshape(self.batch, self._cells).gather(1, flat_idx).reshape(self.batch, nx, ny),
-            0.0,
-        )
+        new_scan = torch.where(valid.unsqueeze(0), scan_gath, 0.0)
 
         evict = new_vis < float(self.cfg.stale_vis_thresh)
-        keep = valid & (~evict)
         new_low = torch.where(evict, 0.0, new_low)
         new_body = torch.where(evict, 0.0, new_body)
         new_vis = torch.where(evict, 0.0, new_vis)
-        new_vx = torch.where(keep, c * raw_vx + s * raw_vy, 0.0)
-        new_vy = torch.where(keep, -s * raw_vx + c * raw_vy, 0.0)
 
         if switched_mask is None:
             self.l_low.copy_(new_low)
             self.l_body.copy_(new_body)
             self.vis_conf.copy_(new_vis)
-            self.vel_x.copy_(new_vx)
-            self.vel_y.copy_(new_vy)
+            self._scan_bins.copy_(new_scan)
         else:
             sw = switched_mask.to(device=self.device, dtype=torch.bool).reshape(self.batch, 1, 1)
             self.l_low.copy_(torch.where(sw, new_low, self.l_low))
             self.l_body.copy_(torch.where(sw, new_body, self.l_body))
             self.vis_conf.copy_(torch.where(sw, new_vis, self.vis_conf))
-            self.vel_x.copy_(torch.where(sw, new_vx, self.vel_x))
-            self.vel_y.copy_(torch.where(sw, new_vy, self.vel_y))
+            self._scan_bins.copy_(torch.where(sw.unsqueeze(0), new_scan, self._scan_bins))
 
         self._occ_dirty = True
         self._esdf_dirty = True
-        self._vel_dirty = True
+        self._scan_bins_dirty = True
 
     def _fit_near_ground_plane_torch(
         self,
@@ -1990,6 +2022,8 @@ class BatchedTorchEgoGrid:
                 self.l_low,
                 self.l_body,
                 self.vis_conf,
+                self._scan_bins,
+                self.batch,
                 self._cells,
                 float(cfg.l_min),
                 float(cfg.l_max),
@@ -2004,6 +2038,7 @@ class BatchedTorchEgoGrid:
 
         self._occ_dirty = True
         self._esdf_dirty = True
+        self._scan_bins_dirty = True
 
     def integrate_scan_torch(
         self,
@@ -2158,19 +2193,28 @@ class BatchedTorchEgoGrid:
         ).clamp(l_min, l_max).reshape(self.batch, self._nx, self._ny)
         observed = (occupied.any(dim=1) | free.any(dim=1)).reshape(self.batch, self._nx, self._ny)
         new_vis = torch.where(observed, 1.0, self.vis_conf)
+        occ_l_2d = occupied[:, 0].reshape(self.batch, self._nx, self._ny)
+        occ_b_2d = occupied[:, 1].reshape(self.batch, self._nx, self._ny)
+        new_sl0 = torch.where(occ_l_2d, 1.0, self._scan_bins[0])
+        new_sb0 = torch.where(occ_b_2d, 1.0, self._scan_bins[1])
 
         if act_b is None:
             self.l_low = new_low
             self.l_body = new_body
             self.vis_conf = new_vis
+            self._scan_bins[0].copy_(new_sl0)
+            self._scan_bins[1].copy_(new_sb0)
         else:
             act3 = act_b.reshape(self.batch, 1, 1)
             self.l_low = torch.where(act3, new_low, self.l_low)
             self.l_body = torch.where(act3, new_body, self.l_body)
             self.vis_conf = torch.where(act3, new_vis, self.vis_conf)
+            self._scan_bins[0].copy_(torch.where(act3, new_sl0, self._scan_bins[0]))
+            self._scan_bins[1].copy_(torch.where(act3, new_sb0, self._scan_bins[1]))
 
         self._occ_dirty = True
         self._esdf_dirty = True
+        self._scan_bins_dirty = True
 
     def _sync_occ(self) -> None:
         if self._occ_dirty:
@@ -2195,8 +2239,7 @@ class BatchedTorchEgoGrid:
                     self.l_low,
                     self.l_body,
                     self.vis_conf,
-                    self.vel_x,
-                    self.vel_y,
+                    self._scan_bins,
                     self._occ_low,
                     self._occ_body,
                     self._local_grid,
@@ -2221,8 +2264,14 @@ class BatchedTorchEgoGrid:
             )
             torch.clamp(self._esdf_low_union_m, -0.5, 1.0, out=self._local_grid[:, 2])
             self._esdf_dirty = False
-            self._vel_dirty = False
+            self._scan_bins_dirty = False
             return
+
+        if not self._esdf_dirty and self._scan_bins_dirty:
+            self._local_grid[:, 4:10].copy_(self._scan_bins.transpose(0, 1))
+            self._scan_bins_dirty = False
+            if not self._occ_dirty:
+                return
 
         self._sync_occ()
         if self._esdf_dirty:
@@ -2251,141 +2300,12 @@ class BatchedTorchEgoGrid:
             self._local_grid[:, 1].copy_(self._occ_body)
             torch.clamp(self._esdf_low_union_m, -0.5, 1.0, out=self._local_grid[:, 2])
             self._local_grid[:, 3].copy_(self.vis_conf)
-            self._local_grid[:, 4].copy_(self.vel_x)
-            self._local_grid[:, 5].copy_(self.vel_y)
+            self._local_grid[:, 4:10].copy_(self._scan_bins.transpose(0, 1))
             self._esdf_dirty = False
-            self._vel_dirty = False
-
-    def update_velocity_channels_torch(
-        self,
-        columns_w: torch.Tensor,
-        stance_pos_w: torch.Tensor,
-        stance_yaw_w: torch.Tensor,
-        dt: float,
-        *,
-        sensor_dr: bool = False,
-        generator: torch.Generator | None = None,
-        lock_delay_s: float = 0.20,
-    ) -> None:
-        """Synthesize zero-sync normalized ``(vx_norm, vy_norm)`` channels on observed moving columns."""
-        if self.batch == 0:
-            return
-        cols = columns_w.to(device=self.device, dtype=torch.float32)
-        k_cols = int(cols.shape[1])
-        if k_cols == 0:
-            self.vel_x.zero_()
-            self.vel_y.zero_()
-            self._local_grid[:, 4].zero_()
-            self._local_grid[:, 5].zero_()
-            self._vel_dirty = False
-            return
-
-        if self._col_vis_timer is None or self._col_vis_timer.shape[1] != k_cols:
-            self._col_vis_timer = torch.zeros(
-                (self.batch, k_cols), device=self.device, dtype=torch.float32
-            )
-            self._col_vel_noise = torch.zeros(
-                (self.batch, k_cols, 2), device=self.device, dtype=torch.float32
-            )
-            self._col_drop_mask = torch.zeros(
-                (self.batch, k_cols), device=self.device, dtype=torch.bool
-            )
-
-        dt_f = max(0.0, float(dt))
-        if sensor_dr:
-            assert self._col_vel_noise is not None and self._col_drop_mask is not None
-            self._vel_dr_accum_s += dt_f
-            if not self._vel_dr_init or self._vel_dr_accum_s >= (0.10 - 1e-5):
-                self._vel_dr_init = True
-                if self._vel_dr_accum_s >= (0.10 - 1e-5):
-                    self._vel_dr_accum_s = self._vel_dr_accum_s % 0.10
-                noise = (
-                    torch.randn(
-                        (self.batch, k_cols, 2),
-                        device=self.device,
-                        dtype=torch.float32,
-                        generator=generator,
-                    )
-                    * float(self.cfg.sigma_v_dynamic)
-                )
-                u_drop = torch.rand(
-                    (self.batch, k_cols),
-                    device=self.device,
-                    dtype=torch.float32,
-                    generator=generator,
-                )
-                self._col_vel_noise.copy_(noise)
-                self._col_drop_mask.copy_(u_drop < 0.10)
-
-        self._sync_occ()
-        thr = float(self.cfg.occ_binary_thresh)
-        occ_union = ((self._occ_low > thr) | (self._occ_body > thr)) & (self.vis_conf > 0.0)
-
-        s_pos = stance_pos_w.to(device=self.device, dtype=torch.float32)[:, :2]
-        s_yaw = stance_yaw_w.to(device=self.device, dtype=torch.float32)
-        c_st = torch.cos(s_yaw).reshape(self.batch, 1)
-        s_st = torch.sin(s_yaw).reshape(self.batch, 1)
-
-        dxy = cols[..., :2] - s_pos.unsqueeze(1)
-        cx_td = c_st * dxy[..., 0] + s_st * dxy[..., 1]
-        cy_td = -s_st * dxy[..., 0] + c_st * dxy[..., 1]
-
-        vx_w = cols[..., 4]
-        vy_w = cols[..., 5]
-        vx_td = c_st * vx_w + s_st * vy_w
-        vy_td = -s_st * vx_w + c_st * vy_w
-
-        col_r = cols[..., 2]
-        v_min_sq = float(self.cfg.vel_min_dynamic_mps) ** 2
-        is_dyn = (col_r > 0.0) & ((vx_td * vx_td + vy_td * vy_td) > v_min_sq)
-
-        if sensor_dr:
-            assert self._col_vel_noise is not None and self._col_drop_mask is not None
-            vx_td = vx_td + self._col_vel_noise[..., 0]
-            vy_td = vy_td + self._col_vel_noise[..., 1]
-
-        inv_norm = 1.0 / EGO_VEL_NORM_MPS
-        vx_n = (vx_td * inv_norm).clamp(-1.0, 1.0)
-        vy_n = (vy_td * inv_norm).clamp(-1.0, 1.0)
-
-        r_cover = (col_r + 0.75 * float(self.cfg.resolution)).clamp_min(0.0)
-        r2 = r_cover * r_cover
-        x_1d = self._cell_x_1d.reshape(1, 1, self._nx, 1)
-        y_1d = self._cell_y_1d.reshape(1, 1, 1, self._ny)
-        lock_thr = max(0.0, float(lock_delay_s) - 1e-4)
-
-        vel_x_sum = torch.zeros_like(self.vel_x)
-        vel_y_sum = torch.zeros_like(self.vel_y)
-        vel_cnt = torch.zeros_like(self.vel_x)
-        for k0 in range(0, k_cols, 10):
-            k1 = min(k_cols, k0 + 10)
-            dx2 = (x_1d - cx_td[:, k0:k1, None, None]).square()
-            dy2 = (y_1d - cy_td[:, k0:k1, None, None]).square()
-            in_disk = is_dyn[:, k0:k1, None, None] & ((dx2 + dy2) <= r2[:, k0:k1, None, None])
-            cov_occ = in_disk & occ_union.unsqueeze(1)
-            col_obs = cov_occ.any(dim=(-2, -1))
-            vis_act = is_dyn[:, k0:k1] & col_obs
-            timer_k = torch.where(
-                vis_act,
-                (self._col_vis_timer[:, k0:k1] + dt_f).clamp_max(10.0),
-                0.0,
-            )
-            self._col_vis_timer[:, k0:k1].copy_(timer_k)
-            act_k = vis_act & (timer_k >= lock_thr)
-            if sensor_dr:
-                assert self._col_drop_mask is not None
-                act_k = act_k & (~self._col_drop_mask[:, k0:k1])
-            cov_f = (cov_occ & act_k[:, :, None, None]).to(torch.float32)
-            vel_x_sum += (cov_f * vx_n[:, k0:k1, None, None]).sum(dim=1)
-            vel_y_sum += (cov_f * vy_n[:, k0:k1, None, None]).sum(dim=1)
-            vel_cnt += cov_f.sum(dim=1)
-
-        denom = vel_cnt.clamp_min(1.0)
-        self.vel_x.copy_((vel_x_sum / denom).clamp(-1.0, 1.0))
-        self.vel_y.copy_((vel_y_sum / denom).clamp(-1.0, 1.0))
-        self._local_grid[:, 4].copy_(self.vel_x)
-        self._local_grid[:, 5].copy_(self.vel_y)
-        self._vel_dirty = False
+            self._scan_bins_dirty = False
+        elif self._scan_bins_dirty:
+            self._local_grid[:, 4:10].copy_(self._scan_bins.transpose(0, 1))
+            self._scan_bins_dirty = False
 
     @property
     def occ_low(self) -> torch.Tensor:
@@ -2398,6 +2318,11 @@ class BatchedTorchEgoGrid:
         return self._occ_body
 
     @property
+    def scan_bins(self) -> torch.Tensor:
+        """Return ``(B, 6, Nx, Ny)`` view ``[low_t0, body_t0, low_t1, body_t1, low_t2, body_t2]``."""
+        return self._scan_bins.transpose(0, 1)
+
+    @property
     def esdf_low_union_m(self) -> torch.Tensor:
         self._sync_esdf_and_grid()
         return self._esdf_low_union_m
@@ -2408,12 +2333,11 @@ class BatchedTorchEgoGrid:
         return self._esdf_body_m
 
     def get_local_grid(self) -> torch.Tensor:
-        """Return ``(B, 6, 64, 64)`` float32 ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]``."""
+        """Return ``(B, 10, 64, 64)`` float32 pure-physics multi-frame BEV channels."""
         self._sync_esdf_and_grid()
-        if self._vel_dirty:
-            self._local_grid[:, 4].copy_(self.vel_x)
-            self._local_grid[:, 5].copy_(self.vel_y)
-            self._vel_dirty = False
+        if self._scan_bins_dirty:
+            self._local_grid[:, 4:10].copy_(self._scan_bins.transpose(0, 1))
+            self._scan_bins_dirty = False
         return self._local_grid
 
     def get_dual_esdf_m(self) -> tuple[torch.Tensor, torch.Tensor]:

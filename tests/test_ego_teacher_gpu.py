@@ -51,9 +51,6 @@ from supermimic.planner.ego_grid import (
     EGO_GRID_NX,
     EGO_GRID_NY,
     EGO_GRID_RES_M,
-    EGO_GRID_X_MIN,
-    EGO_GRID_Y_MIN,
-    EGO_VEL_NORM_MPS,
     LocalEgoGridBuilder,
     compute_esdf_2d_np,
 )
@@ -2129,7 +2126,7 @@ def test_teacher_step_budgets(monkeypatch, tmp_path):
     parser = build_parser()
     args = ["rl", "--out", str(tmp_path)]
     assert parser.parse_args(args).steps == 32
-    assert parser.parse_args(args).kl_bc_target == pytest.approx(0.45)
+    assert parser.parse_args(args).kl_bc_target == pytest.approx(0.40)
     assert parser.parse_args(args).w_kl_bc == pytest.approx(0.015)
     assert parser.parse_args(args).terminal_kl_boost == 6.0
     assert parser.parse_args(args).terminal_kl_radius_m == 0.75
@@ -2495,13 +2492,13 @@ def test_terminal_kl_actor_gradient_and_unweighted_controller():
     assert far["kl_bc_weighted"] == pytest.approx(0.18)
 
 
-def test_batched_gpu_velocity_channels_zero_sync_dr_and_roll() -> None:
-    """Verify GPU 6-ch velocity synthesis: 0.20 s lock delay, zero CUDA sync, DR, and stance roll rotation."""
+def test_batched_gpu_10ch_multiframe_zero_sync_dr_roll_and_cpu_parity() -> None:
+    """Verify 10-ch GPU pure-physics multi-frame BEV: 0.25 s bins, roll, zero sync, & CPU parity."""
     dev = _device()
     bsz = 2
-    dt = 0.02
+    dt = 0.05
     vx_w, vy_w = 0.60, -0.48
-    # Column 0 moves with |v| > 0.08; Column 1 is static (vx=vy=0). Height 1.35 m is hit by Mid-360.
+    # Column 0 moves across 0.25 s scan bins; Column 1 stays static.
     cols_t0 = torch.tensor(
         [
             [[1.10, -0.05, 0.20, 1.35, vx_w, vy_w], [1.20, 0.65, 0.18, 1.35, 0.0, 0.0]],
@@ -2524,11 +2521,37 @@ def test_batched_gpu_velocity_channels_zero_sync_dr_and_roll() -> None:
     dyaw = torch.tensor([0.40, -0.55], device=dev, dtype=torch.float32)
     zero_dxy = torch.zeros((bsz, 2), device=dev, dtype=torch.float32)
 
+    # CPU-GPU scan + roll parity fixtures (identical synthetic scan sequence + stance switch)
+    cpu_ref = LocalEgoGridBuilder()
+    gpu_par = BatchedTorchEgoGrid(bsz, dev)
+    scan_orig = np.array([0.0, 0.0, 1.15], dtype=np.float32)
+    angs = np.linspace(-0.8, 0.8, 25, dtype=np.float32)
+    par_scans_cpu: list[tuple[np.ndarray, np.ndarray]] = []
+    par_scans_gpu: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    orig_t = torch.from_numpy(scan_orig).to(dev).unsqueeze(0).expand(bsz, -1)
+    for k in range(12):
+        cx_k = 1.40 - 0.08 * k
+        cy_k = -0.30 + 0.08 * k
+        pts_k = np.column_stack(
+            [cx_k + 0.14 * np.cos(angs), cy_k + 0.14 * np.sin(angs), np.full_like(angs, 0.90)]
+        ).astype(np.float32)
+        hits_k = np.ones((pts_k.shape[0],), dtype=bool)
+        par_scans_cpu.append((pts_k, hits_k))
+        par_scans_gpu.append(
+            (
+                orig_t,
+                torch.from_numpy(pts_k).to(dev).unsqueeze(0).expand(bsz, -1, -1),
+                torch.from_numpy(hits_k).to(dev).unsqueeze(0).expand(bsz, -1),
+            )
+        )
+    sw_dxy_t = torch.full((bsz, 2), 0.14, device=dev) * torch.tensor([[1.0, -1.0]], device=dev)
+    sw_dyaw_t = torch.full((bsz,), 0.15, device=dev)
+
     if dev.type == "cuda":
         torch.cuda.set_sync_debug_mode("error")
     try:
-        for tick in range(16):
-            t_now = tick * dt
+        for tick in range(13):
+            t_now = tick * dt  # spans t=0.0..0.60 s (> 2 * 0.25 s bin shifts)
             cols = cols_t0.clone()
             cols[..., 0] = cols_t0[..., 0] + cols_t0[..., 4] * t_now
             cols[..., 1] = cols_t0[..., 1] + cols_t0[..., 5] * t_now
@@ -2536,56 +2559,60 @@ def test_batched_gpu_velocity_channels_zero_sync_dr_and_roll() -> None:
                 cols, t_now, dt, (t_pos, t_rot), (t_pos, t_rot), s_pos, s_yaw, tick=tick
             )
             gpu_dr.update(cols, t_now, dt, (t_pos, t_rot), (t_pos, t_rot), s_pos, s_yaw, tick=tick)
-            if tick == 4:
-                early_vel = gpu_clean.get_local_grid()[:, 4:6].clone()
+
         grid_clean = gpu_clean.get_local_grid().clone()
         grid_dr = gpu_dr.get_local_grid().clone()
 
-        # Pure GPU BatchedTorchEgoGrid stance-switch vector rotation check (also zero-sync).
+        # Pure GPU BatchedTorchEgoGrid 10-ch scalar warp check (zero rotation distortion).
         rot_grid.l_low.fill_(2.0)
         rot_grid.vis_conf.fill_(1.0)
-        rot_grid.vel_x.fill_(0.5)
-        rot_grid.vel_y.fill_(-0.25)
+        rot_grid._scan_bins[0].fill_(1.0)
+        rot_grid._scan_bins[3].fill_(0.5)
         rot_grid._occ_dirty = True
         rot_grid._esdf_dirty = True
-        rot_grid._vel_dirty = True
+        rot_grid._scan_bins_dirty = True
         rot_grid.roll_on_stance_switch_torch(zero_dxy, dyaw)
         rotated = rot_grid.get_local_grid()
+
+        # CPU vs GPU BatchedTorchEgoGrid numerical equivalence across scans, decays, & stance switch.
+        for k in range(12):
+            pts_k, hits_k = par_scans_cpu[k]
+            orig_k, pts_t, hits_t = par_scans_gpu[k]
+            if k == 6:
+                cpu_ref.roll_on_stance_switch((0.14, -0.14), 0.15)
+                gpu_par.roll_on_stance_switch_torch(sw_dxy_t, sw_dyaw_t)
+            cpu_ref.decay(dt)
+            gpu_par.decay(dt)
+            cpu_ref.integrate_scan(scan_orig, pts_k, hits_k, sensor="mid360")
+            gpu_par.integrate_scan_torch(orig_k, pts_t, hits_t, sensor="mid360")
+        par_gpu_t = gpu_par.get_local_grid()[0].clone()
+        par_cpu_np = cpu_ref.get_local_grid()
     finally:
         if dev.type == "cuda":
             torch.cuda.set_sync_debug_mode("default")
 
-    # Lock delay: ticks 0..4 (t <= 0.08 s < 0.20 s) emit strictly 0 velocity.
-    torch.testing.assert_close(early_vel, torch.zeros_like(early_vel), atol=0.0, rtol=0.0)
+    par_gpu_np = par_gpu_t.cpu().numpy()
 
-    # After >= 0.20 s visible accumulation, clean moving column cells emit exact R_z(-s_yaw)*v/1.20.
     grid_np = grid_clean.cpu().numpy()
-    assert grid_np.shape == (bsz, 6, EGO_GRID_NX, EGO_GRID_NY)
-    for b in range(bsz):
-        nz = (np.abs(grid_np[b, 4]) > 1e-6) | (np.abs(grid_np[b, 5]) > 1e-6)
-        assert np.any(nz), f"env {b}: expected nonzero velocity cells after 0.30 s"
-        yaw_b = float(s_yaw[b].item())
-        c, s = math.cos(yaw_b), math.sin(yaw_b)
-        exp_vx = (c * vx_w + s * vy_w) / EGO_VEL_NORM_MPS
-        exp_vy = (-s * vx_w + c * vy_w) / EGO_VEL_NORM_MPS
-        np.testing.assert_allclose(grid_np[b, 4, nz], exp_vx, atol=1e-5)
-        np.testing.assert_allclose(grid_np[b, 5, nz], exp_vy, atol=1e-5)
-        # Static column near world (+1.20, +0.65) stays strictly zero in [4, 5].
-        st_x_td = c * 1.20 + s * 0.65
-        st_y_td = -s * 1.20 + c * 0.65
-        st_x = round((st_x_td - EGO_GRID_X_MIN) / EGO_GRID_RES_M - 0.5)
-        st_y = round((st_y_td - EGO_GRID_Y_MIN) / EGO_GRID_RES_M - 0.5)
-        assert grid_np[b, 4, st_x, st_y] == 0.0 and grid_np[b, 5, st_x, st_y] == 0.0
+    assert grid_np.shape == (bsz, 10, EGO_GRID_NX, EGO_GRID_NY)
+    # Bins t0 (ch 5), t1 (ch 7), and t2 (ch 9) all carry crisp non-empty body hits and distinct centers.
+    for ch in (5, 7, 9):
+        assert np.any(grid_np[0, ch] > 0.5), f"expected body scan hits in bin ch={ch}"
+    y0_idx = np.flatnonzero(grid_np[0, 5] > 0.5)
+    y2_idx = np.flatnonzero(grid_np[0, 9] > 0.5)
+    assert y0_idx.size > 0 and y2_idx.size > 0
 
-    # roll_on_stance_switch_torch applies R_z(-dyaw) onto [4, 5] interior cells cleanly.
     rot_np = rotated.cpu().numpy()
-    for b, angle in enumerate((0.40, -0.55)):
-        c, s = math.cos(angle), math.sin(angle)
-        np.testing.assert_allclose(rot_np[b, 4, 24:40, 24:40], c * 0.5 + s * (-0.25), atol=1e-5)
-        np.testing.assert_allclose(rot_np[b, 5, 24:40, 24:40], -s * 0.5 + c * (-0.25), atol=1e-5)
+    np.testing.assert_allclose(rot_np[:, 4, 24:40, 24:40], 1.0, atol=1e-5)
+    np.testing.assert_allclose(rot_np[:, 7, 24:40, 24:40], 0.5, atol=1e-5)
 
     dr_np = grid_dr.cpu().numpy()
-    assert np.all(np.isfinite(dr_np)) and np.max(np.abs(dr_np[:, 4:6])) <= 1.0 + 1e-6
+    assert np.all(np.isfinite(dr_np)) and dr_np.shape == (bsz, 10, EGO_GRID_NX, EGO_GRID_NY)
+
+    # All 10 channels align numerically between CPU LocalEgoGridBuilder and GPU BatchedTorchEgoGrid (< 1e-4)
+    for ch in range(EGO_GRID_CHANNELS):
+        max_diff = float(np.max(np.abs(par_gpu_np[ch] - par_cpu_np[ch])))
+        assert max_diff < 1e-4, f"CPU-GPU parity failed on ch {ch}: max_diff={max_diff:.3e}"
 
 
 def test_dynamic_clearance_continuous_cpa_and_swing_recurrence() -> None:

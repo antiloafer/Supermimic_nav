@@ -90,12 +90,12 @@ def test_smart_follow_camera_never_changes_elevation_or_distance_when_occluded(m
             }
         ]
     )
-    ctl = fv.SmartFollowCamera(model, mode=mode, distance=3.85, elevation=-13.0)
+    ctl = fv.SmartFollowCamera(model, mode=mode)
     pelvis = np.array([0.0, 0.0, 0.75], dtype=np.float64)
     for _ in range(30):
         cam = ctl.update(data, pelvis, 0.0)
-        assert cam.elevation == pytest.approx(-13.0)
-        assert cam.distance == pytest.approx(3.85)
+        assert cam.elevation == pytest.approx(-18.0)
+        assert cam.distance == pytest.approx(4.4)
 
 
 def test_bev_window_overlay_replaces_fan_and_anchors_to_stance_td() -> None:
@@ -134,9 +134,10 @@ def test_bev_window_overlay_replaces_fan_and_anchors_to_stance_td() -> None:
         bev_frame_xy_yaw=bev_anchor,
     )
 
-    # Filter BEV window segments by their thin half-height (0.0008 grid lines, 0.0010 borders)
+    # Filter BEV window segments by their thin half-height (0.0008 grid lines, 0.0010 borders, 0.0012 accents)
     grid_geoms = []
     border_geoms = []
+    accent_geoms = []
     for i in range(int(scn.ngeom)):
         g = scn.geoms[i]
         hz = float(g.size[2])
@@ -144,9 +145,12 @@ def test_bev_window_overlay_replaces_fan_and_anchors_to_stance_td() -> None:
             grid_geoms.append(np.asarray(g.pos, dtype=np.float64))
         elif abs(hz - 0.0010) < 1e-5:
             border_geoms.append((np.asarray(g.pos, dtype=np.float64), float(g.size[0]), float(g.rgba[3])))
+        elif abs(hz - 0.0012) < 1e-5:
+            accent_geoms.append(np.asarray(g.pos, dtype=np.float64))
 
     assert len(grid_geoms) == 14  # 7 interior lines along X + 7 along Y (8x8 macro cells)
     assert len(border_geoms) == 4  # 4 outer edges of the exact 4.48 x 4.48 m BEV rectangle
+    assert len(accent_geoms) == 12  # 8 L-corner brackets + 2 +X chevron + 2 origin crosshair arms
 
     ox, oy, oyaw = bev_anchor
     c, s = math.cos(oyaw), math.sin(oyaw)
@@ -167,7 +171,7 @@ def test_bev_window_overlay_replaces_fan_and_anchors_to_stance_td() -> None:
     side_ys = sorted([edge_centers_local[1][0][1], edge_centers_local[2][0][1]])
     assert side_ys[0] == pytest.approx(EGO_GRID_Y_MIN, abs=1e-4)
     assert side_ys[1] == pytest.approx(EGO_GRID_Y_MAX, abs=1e-4)
-    expected_side_cx = 0.5 * ((EGO_GRID_X_MIN - 0.0060) + (EGO_GRID_X_MAX + 0.0085))
+    expected_side_cx = 0.5 * ((EGO_GRID_X_MIN - 0.0110) + (EGO_GRID_X_MAX + 0.0150))
     assert edge_centers_local[1][0][0] == pytest.approx(expected_side_cx, abs=1e-4)
 
 
@@ -233,7 +237,8 @@ def test_occlusion_fader_multiray_inline_obstacles_and_smooth_fade() -> None:
         },
     ]
     model, data = _build_dummy_robot_scene(obstacles)
-    fader = fv.ObstacleOcclusionFader(model, occluded_alpha=0.22)
+    fader = fv.ObstacleOcclusionFader(model)
+    assert fader.occluded_alpha == pytest.approx(0.10)
 
     id_by_name = {
         (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, i) or ""): i
@@ -255,9 +260,9 @@ def test_occlusion_fader_multiray_inline_obstacles_and_smooth_fade() -> None:
     # Frame 0 snaps immediately to target alpha
     hit_ids = fader.update(data, cam, sim_time=0.0)
     assert hit_ids == {gid_near, gid_far, gid_low}
-    assert model.geom_rgba[gid_near, 3] == pytest.approx(0.22)
-    assert model.geom_rgba[gid_far, 3] == pytest.approx(0.22)
-    assert model.geom_rgba[gid_low, 3] == pytest.approx(0.22)
+    assert model.geom_rgba[gid_near, 3] == pytest.approx(0.10)
+    assert model.geom_rgba[gid_far, 3] == pytest.approx(0.10)
+    assert model.geom_rgba[gid_low, 3] == pytest.approx(0.10)
     assert model.geom_rgba[gid_behind, 3] == pytest.approx(1.0)
     assert model.geom_rgba[gid_side, 3] == pytest.approx(1.0)
 
@@ -265,16 +270,16 @@ def test_occlusion_fader_multiray_inline_obstacles_and_smooth_fade() -> None:
     cam.azimuth = -90.0
     hit_ids_2 = fader.update(data, cam, sim_time=0.04)
     assert hit_ids_2 == {gid_behind}
-    assert 0.22 < float(model.geom_rgba[gid_near, 3]) < 1.0
-    assert 0.22 < float(model.geom_rgba[gid_behind, 3]) < 1.0
+    assert 0.10 < float(model.geom_rgba[gid_near, 3]) < 1.0
+    assert 0.10 < float(model.geom_rgba[gid_behind, 3]) < 1.0
 
-    # After 1.0 s, alphas settle cleanly to exact endpoints (0.22 and 1.0)
+    # After 1.0 s, alphas settle cleanly to exact endpoints (0.10 and 1.0)
     for k in range(25):
         fader.update(data, cam, sim_time=0.04 * (k + 2))
     assert model.geom_rgba[gid_near, 3] == pytest.approx(1.0)
     assert model.geom_rgba[gid_far, 3] == pytest.approx(1.0)
     assert model.geom_rgba[gid_low, 3] == pytest.approx(1.0)
-    assert model.geom_rgba[gid_behind, 3] == pytest.approx(0.22, abs=1e-3)
+    assert model.geom_rgba[gid_behind, 3] == pytest.approx(0.10, abs=1e-3)
 
     # reset() restores all base alphas
     fader.reset()
@@ -286,7 +291,7 @@ def test_occlusion_fader_handles_camera_inside_cylinder() -> None:
     model, data = _build_dummy_robot_scene(
         [{"name": "enclosing", "type": mujoco.mjtGeom.mjGEOM_CYLINDER, "size": [0.5, 1.5, 0.0], "pos": [0.0, -3.85, 1.0]}]
     )
-    fader = fv.ObstacleOcclusionFader(model, occluded_alpha=0.22)
+    fader = fv.ObstacleOcclusionFader(model)
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
     cam.lookat[:] = [0.0, 0.0, 0.72]
@@ -295,4 +300,28 @@ def test_occlusion_fader_handles_camera_inside_cylinder() -> None:
     cam.distance = 3.85
     hit_ids = fader.update(data, cam, sim_time=0.0)
     assert len(hit_ids) == 1
-    assert model.geom_rgba[next(iter(hit_ids)), 3] == pytest.approx(0.22)
+    assert model.geom_rgba[next(iter(hit_ids)), 3] == pytest.approx(0.10)
+
+
+def test_bev_pad_rgb_uv_orientation_and_layers() -> None:
+    grid = np.zeros((6, 64, 64), dtype=np.float32)
+    # Mark (+X max, +Y max) -> expected row 0, col 63 (top-right in tex) as body obstacle (coral red)
+    grid[1, 63, 63] = 1.0
+    grid[3, 63, 63] = 1.0
+    # Mark (-X min, -Y min) -> expected row 63, col 0 (bot-left in tex) as low obstacle (amber)
+    grid[0, 0, 0] = 1.0
+    grid[3, 0, 0] = 1.0
+    # Mark observed free cell at (ix=10, iy=20) -> row 43, col 10
+    grid[3, 10, 20] = 1.0
+
+    tex = fv._build_bev_pad_rgb(grid, tex_size=256)
+    assert tex.shape == (256, 256, 3)
+    assert tex.dtype == np.uint8
+    # body obstacle (red dominant) at top-right texel
+    assert int(tex[0, 255, 0]) > 200 and int(tex[0, 255, 1]) < 130
+    # low obstacle (amber: R high, G high, B low) at bot-left texel
+    assert int(tex[255, 0, 0]) > 200 and int(tex[255, 0, 1]) > 160 and int(tex[255, 0, 2]) < 120
+    # observed free cell (calm matte blueprint teal) vs unobserved cool gray
+    obs_px = tex[(63 - 20) * 4, 10 * 4].astype(int)
+    unobs_px = tex[0, 0].astype(int)
+    assert obs_px[0] < unobs_px[0] - 20 and obs_px[2] >= unobs_px[2]

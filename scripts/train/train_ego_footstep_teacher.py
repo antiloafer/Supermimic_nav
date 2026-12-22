@@ -361,7 +361,11 @@ def run_bc(args: argparse.Namespace) -> None:
         # A step can include extra decisions. Trim only the all-padding suffix.
         end = np.flatnonzero(dataset["mask"][:, indices].any(axis=1))[-1] + 1
         return {
-            key: torch.as_tensor(x[:end, indices], device=args.device)
+            key: torch.as_tensor(
+                x[:end, indices],
+                device=args.device,
+                dtype=(torch.float32 if key == "local_grid" else None),
+            )
             for key, x in dataset.items()
             if x.ndim >= 2
         }
@@ -817,20 +821,24 @@ def run_rl(args: argparse.Namespace) -> None:
         bc_checkpoint_path: Path | None = args.checkpoint
         bc_ckpt_sha = ""
         actor_warmup_updates = int(getattr(args, "actor_warmup_updates", 0))
-        low_frac = float(getattr(args, "low_frac", 0.30))
-        dyn_frac = float(getattr(args, "dyn_frac", 0.16))
-        corridor_dyn_prob = float(getattr(args, "corridor_dyn_prob", 0.35))
-        path_low_pillar_prob = float(getattr(args, "path_low_pillar_prob", 0.0))
-        w_contact = float(getattr(args, "w_contact", 0.8))
-        w_fall = float(getattr(args, "w_fall", 2.0))
-        w_clr_phys_body = float(getattr(args, "w_clr_phys_body", 1.0))
-        w_clr_phys_leg = float(getattr(args, "w_clr_phys_leg", 1.5))
-        clr_phys_leg_thresh_m = float(getattr(args, "clr_phys_leg_thresh_m", 0.08))
-        plan_foot_buffer_m = float(getattr(args, "plan_foot_buffer_m", 0.0))
-        plan_front_emphasis = bool(getattr(args, "plan_front_emphasis", False))
-        plan_rate_normalize = bool(getattr(args, "plan_rate_normalize", False))
-        progress_speed_cap_mps = float(getattr(args, "progress_speed_cap_mps", 0.75))
-        w_near_obs_stride = float(getattr(args, "w_near_obs_stride", 0.0))
+        low_frac = float(getattr(args, "low_frac", 0.38))
+        dyn_frac = float(getattr(args, "dyn_frac", 0.22))
+        corridor_dyn_prob_start = float(getattr(args, "corridor_dyn_prob_start", 0.25))
+        corridor_dyn_prob = float(getattr(args, "corridor_dyn_prob", 0.60))
+        path_low_pillar_prob_start = float(getattr(args, "path_low_pillar_prob_start", 0.0))
+        path_low_pillar_prob = float(getattr(args, "path_low_pillar_prob", 0.40))
+        w_contact = float(getattr(args, "w_contact", 1.0))
+        w_fall = float(getattr(args, "w_fall", 4.5))
+        w_clr_phys_body = float(getattr(args, "w_clr_phys_body", 2.0))
+        w_clr_phys_leg = float(getattr(args, "w_clr_phys_leg", 3.5))
+        clr_phys_leg_thresh_m = float(getattr(args, "clr_phys_leg_thresh_m", 0.12))
+        plan_foot_buffer_m = float(getattr(args, "plan_foot_buffer_m", 0.04))
+        plan_front_emphasis = bool(getattr(args, "plan_front_emphasis", True))
+        plan_rate_normalize = bool(getattr(args, "plan_rate_normalize", True))
+        progress_speed_cap_mps = float(getattr(args, "progress_speed_cap_mps", 0.58))
+        w_near_obs_stride = float(getattr(args, "w_near_obs_stride", 0.80))
+        w_crossover_margin = float(getattr(args, "w_crossover_margin", 1.5))
+        crossover_margin_thresh_m = float(getattr(args, "crossover_margin_thresh_m", 0.165))
         p1_dyn_trigger = bool(getattr(args, "p1_dyn_trigger", False))
 
         if resumed_from is not None and finetune_from is not None:
@@ -974,9 +982,11 @@ def run_rl(args: argparse.Namespace) -> None:
             print(
                 f"[rl] Fine-tuning from {finetune_from} (ref_actor anchored to source, "
                 f"actor_warmup={actor_warmup_updates}, low_frac={low_frac:.2f}, dyn_frac={dyn_frac:.2f}, "
-                f"corr_dyn={corridor_dyn_prob:.2f}, path_low={path_low_pillar_prob:.2f}, "
-                f"p1_trig={p1_dyn_trigger}, foot_buf={plan_foot_buffer_m:.2f}, front_emp={plan_front_emphasis}, "
-                f"rate_norm={plan_rate_normalize}, v_cap={progress_speed_cap_mps:.2f}, w_stride={w_near_obs_stride:.2f}, "
+                f"corr_dyn={corridor_dyn_prob_start:.2f}->{corridor_dyn_prob:.2f}, "
+                f"path_low={path_low_pillar_prob_start:.2f}->{path_low_pillar_prob:.2f}, "
+                f"foot_buf={plan_foot_buffer_m:.2f}, front_emp={plan_front_emphasis}, "
+                f"rate_norm={plan_rate_normalize}, v_cap={progress_speed_cap_mps:.2f}, "
+                f"w_stride={w_near_obs_stride:.2f}, w_xov={w_crossover_margin:.2f}@{crossover_margin_thresh_m:.3f}, "
                 f"w_clr={args.w_clearance:.2f}, w_cnt={w_contact:.2f}, w_fall={w_fall:.2f}, "
                 f"w_phys={w_clr_phys_body:.1f}/{w_clr_phys_leg:.1f}@{clr_phys_leg_thresh_m:.2f})",
                 flush=True,
@@ -1004,14 +1014,16 @@ def run_rl(args: argparse.Namespace) -> None:
                 density_range_start=density_range_start,
                 density_range_end=density_range_end,
             )
+            cur_corr = (1.0 - prog) * corridor_dyn_prob_start + prog * corridor_dyn_prob
+            cur_low_p = (1.0 - prog) * path_low_pillar_prob_start + prog * path_low_pillar_prob
             prefetcher.submit(
                 _rank_seed(update_idx),
                 local_batch,
                 density_range=d_range,
                 low_frac=low_frac,
                 dyn_frac=dyn_frac,
-                corridor_dyn_prob=corridor_dyn_prob,
-                path_low_pillar_prob=path_low_pillar_prob,
+                corridor_dyn_prob=cur_corr,
+                path_low_pillar_prob=cur_low_p,
             )
 
         prefetcher = LayoutPrefetcher(layout_workers=layout_workers)
@@ -1151,11 +1163,15 @@ def run_rl(args: argparse.Namespace) -> None:
                 plan_rate_normalize=plan_rate_normalize,
                 progress_speed_cap_mps=progress_speed_cap_mps,
                 w_near_obs_stride=w_near_obs_stride,
+                w_crossover_margin=w_crossover_margin,
+                crossover_margin_thresh_m=crossover_margin_thresh_m,
                 p1_dyn_trigger=p1_dyn_trigger,
                 low_frac=low_frac,
                 dyn_frac=dyn_frac,
                 corridor_dyn_prob=corridor_dyn_prob,
                 path_low_pillar_prob=path_low_pillar_prob,
+                corridor_dyn_prob_start=corridor_dyn_prob_start,
+                path_low_pillar_prob_start=path_low_pillar_prob_start,
                 include_tanh_jacobian=bool(ppo_cfg.include_tanh_jacobian),
                 layout_workers=layout_workers,
                 sync_debug=bool(args.sync_debug),
@@ -1624,15 +1640,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum foot touchdowns per environment in a rollout (default: %(default)s).",
     )
     rl.add_argument("--batch", type=int, default=512)
-    rl.add_argument("--updates", type=int, default=450)
+    rl.add_argument("--updates", type=int, default=400)
     rl.add_argument("--epochs", type=int, default=4)
     rl.add_argument("--num-minibatches", type=int, default=8)
     rl.add_argument("--lr", type=float, default=3e-5)
     rl.add_argument("--lr-critic", type=float, default=1e-4)
     rl.add_argument("--lr-schedule", choices=("cosine", "constant"), default="cosine")
-    rl.add_argument("--min-lr-ratio", type=float, default=0.20)
+    rl.add_argument("--min-lr-ratio", type=float, default=0.13)
     rl.add_argument("--w-kl-bc", type=float, default=0.015)
-    rl.add_argument("--kl-bc-target", type=_optional_float, default=0.45)
+    rl.add_argument("--kl-bc-target", type=_optional_float, default=0.40)
     rl.add_argument("--terminal-kl-boost", type=float, default=6.0)
     rl.add_argument("--terminal-kl-radius-m", type=float, default=0.75)
     rl.add_argument("--ent-coef-discrete", type=float, default=0.005)
@@ -1640,22 +1656,26 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--target-kl", type=_optional_float, default=0.05)
     rl.add_argument("--w-wm", type=float, default=0.0)
     rl.add_argument("--w-landability", type=float, default=0.10)
-    rl.add_argument("--w-clearance", type=float, default=1.5)
-    rl.add_argument("--w-contact", type=float, default=0.8)
-    rl.add_argument("--w-fall", type=float, default=2.0)
-    rl.add_argument("--w-clr-phys-body", type=float, default=1.0)
-    rl.add_argument("--w-clr-phys-leg", type=float, default=1.5)
-    rl.add_argument("--clr-phys-leg-thresh-m", type=float, default=0.08)
-    rl.add_argument("--plan-foot-buffer-m", type=float, default=0.0)
-    rl.add_argument("--plan-front-emphasis", action=argparse.BooleanOptionalAction, default=False)
-    rl.add_argument("--plan-rate-normalize", action=argparse.BooleanOptionalAction, default=False)
-    rl.add_argument("--progress-speed-cap-mps", type=float, default=0.75)
-    rl.add_argument("--w-near-obs-stride", type=float, default=0.0)
+    rl.add_argument("--w-clearance", type=float, default=1.65)
+    rl.add_argument("--w-contact", type=float, default=1.0)
+    rl.add_argument("--w-fall", type=float, default=4.5)
+    rl.add_argument("--w-clr-phys-body", type=float, default=2.0)
+    rl.add_argument("--w-clr-phys-leg", type=float, default=3.5)
+    rl.add_argument("--clr-phys-leg-thresh-m", type=float, default=0.12)
+    rl.add_argument("--plan-foot-buffer-m", type=float, default=0.04)
+    rl.add_argument("--plan-front-emphasis", action=argparse.BooleanOptionalAction, default=True)
+    rl.add_argument("--plan-rate-normalize", action=argparse.BooleanOptionalAction, default=True)
+    rl.add_argument("--progress-speed-cap-mps", type=float, default=0.58)
+    rl.add_argument("--w-near-obs-stride", type=float, default=0.80)
+    rl.add_argument("--w-crossover-margin", type=float, default=1.5)
+    rl.add_argument("--crossover-margin-thresh-m", type=float, default=0.165)
     rl.add_argument("--p1-dyn-trigger", action=argparse.BooleanOptionalAction, default=False)
-    rl.add_argument("--low-frac", type=float, default=0.30)
-    rl.add_argument("--dyn-frac", type=float, default=0.16)
-    rl.add_argument("--corridor-dyn-prob", type=float, default=0.35)
-    rl.add_argument("--path-low-pillar-prob", type=float, default=0.0)
+    rl.add_argument("--low-frac", type=float, default=0.38)
+    rl.add_argument("--dyn-frac", type=float, default=0.22)
+    rl.add_argument("--corridor-dyn-prob-start", type=float, default=0.25)
+    rl.add_argument("--corridor-dyn-prob", type=float, default=0.60)
+    rl.add_argument("--path-low-pillar-prob-start", type=float, default=0.0)
+    rl.add_argument("--path-low-pillar-prob", type=float, default=0.40)
     rl.add_argument("--save-every", type=int, default=25)
     rl.add_argument("--ema-alpha", type=float, default=0.2)
     rl.add_argument("--density-start-min", type=float, default=0.08)
@@ -1663,7 +1683,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--density-end-min", type=float, default=0.15)
     rl.add_argument("--density-end-max", type=float, default=0.42)
     rl.add_argument("--curriculum-warmup-frac", type=float, default=0.0)
-    rl.add_argument("--curriculum-ramp-frac", type=float, default=0.50)
+    rl.add_argument("--curriculum-ramp-frac", type=float, default=0.45)
     rl.add_argument("--sensor-dr", action=argparse.BooleanOptionalAction, default=True)
     rl.add_argument("--physics-dr", action=argparse.BooleanOptionalAction, default=True)
     rl.add_argument("--export", action=argparse.BooleanOptionalAction, default=True)
@@ -1721,6 +1741,8 @@ def main(argv: list[str] | None = None) -> None:
         "clr_phys_leg_thresh_m",
         "plan_foot_buffer_m",
         "w_near_obs_stride",
+        "w_crossover_margin",
+        "crossover_margin_thresh_m",
     ):
         if hasattr(args, name):
             val = getattr(args, name)
@@ -1728,7 +1750,14 @@ def main(argv: list[str] | None = None) -> None:
                 parser.error(f"--{name.replace('_', '-')} must be finite and >= 0")
     if hasattr(args, "actor_warmup_updates") and args.actor_warmup_updates < 0:
         parser.error("--actor-warmup-updates must be >= 0")
-    for prob_name in ("low_frac", "dyn_frac", "corridor_dyn_prob", "path_low_pillar_prob"):
+    for prob_name in (
+        "low_frac",
+        "dyn_frac",
+        "corridor_dyn_prob_start",
+        "corridor_dyn_prob",
+        "path_low_pillar_prob_start",
+        "path_low_pillar_prob",
+    ):
         if hasattr(args, prob_name):
             val = getattr(args, prob_name)
             if not math.isfinite(val) or not (0.0 <= val <= 1.0):
@@ -1779,7 +1808,10 @@ def main(argv: list[str] | None = None) -> None:
             workers=args.workers,
         )
         elapsed_s = float(time.perf_counter() - t_start)
-        np.savez_compressed(args.out / "demonstrations.npz", **data)
+        save_payload = {
+            k: (v.astype(np.float16) if k == "local_grid" else v) for k, v in data.items()
+        }
+        np.savez_compressed(args.out / "demonstrations.npz", **save_payload)
         summary = {
             "args": vars(args),
             "sequences": int(args.sequences),

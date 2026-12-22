@@ -1,12 +1,12 @@
-"""Comprehensive verification tests for the Ego-Path Thin Planner refactor (Phase R0 + R1 + A/B).
+"""Comprehensive verification tests for the Ego-Path Thin Planner (v6 Pure-Physics BEV).
 
 Covers:
   1. Strict AST & subprocess zero-heavy-dependency isolation (``ego_path_planner.py``,
      ``ego_grid.py``, ``ego_sampler_np.py``, ``ego_esdf.py``, ``path_utils.py``, ``core.py``,
      ``sim_sensors.py``, ``sim2sim.py``).
-  2. True O(1) ``HOLD_STEP`` fast-path: 0.0% mid-step u1 jitter, zero perception provider calls
-     during ``HOLD_STEP``, single-core wall time < 0.05 ms (median/P95 over >= 200 calls),
-     immunity to DCM perturbations, and Trigger 1/2 correctness.
+  2. True O(1) ``HOLD_STEP`` fast-path: 0.0% mid-step u1 jitter, bounded periodic check
+     only in ``0 < phi <= 0.60``, single-core wall time < 0.05 ms (median/P95), immunity to DCM
+     perturbations, and ``occ_intrusion`` replanning.
   3. Atomic stop lock: once the neural landing pair is committed, subsequent ticks
      stay in ``HOLD_STEP`` straight to ``MODE_DS_STOP`` without replanning;
      loading a new non-stop path via ``set_path(..., reset_state=False)`` clears
@@ -18,14 +18,15 @@ Covers:
      ``p_feasible < 0.35``.
   5. Omnidirectional zero false-veto: in-place turn, lateral strafe,
      and backward ``SE2Path`` all emit valid non-stop walking steps.
-  6. Phase R1 ``ego_grid``: azimuth-folded 2.5D ray clearing (D435i 48x36 low/body height-band
-     gating, no clearing behind hits, moving obstacle wake clearing with zero blind stripes) and
-     10 Hz ``extract_dynamic_obstacle_tubes`` (skips static walls, tracks moving pillar
-     ``|v| > 0.08 m/s``, O(1) cache on non-10 Hz ticks, rigid warp on ``roll_on_stance_switch``).
+  6. Phase R1 & v6 ``ego_grid``: azimuth-folded 2.5D ray clearing (D435i 48x36 low/body
+     height-band gating, no clearing behind hits, moving obstacle wake clearing), full union
+     DualESDF without dynamic carving, 3-window 0.25 s scan bins, and 9-layer SE(2) warp.
   7. Phase R1 ``ego_sampler_np``: numerical equivalence of optimized ``splat_ref_path_heatmap_np``
      (``max_abs_err < 1e-5`` vs brute-force reference) and ``NumpyEgoFootstepSampler.forward_raw``
      (``max_abs_err < 1e-6`` vs reference & PyTorch).
   8. Dual-mode ``thin`` vs ``legacy`` smoke tests via ``FootstepGoalSource`` and ``sim2sim.py``.
+  9. Pure-physics blind-cone retention, near-field FOV truncation immunity, 3-bin motion cues,
+     and pure-occupancy mid-step replan hysteresis + slim-file bounds.
 """
 
 from __future__ import annotations
@@ -36,7 +37,6 @@ import math
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 os.environ.setdefault("MUJOCO_GL", "egl")
@@ -50,17 +50,13 @@ from supermimic.deploy.core import DeployConfig, DeployCore, FootstepGoalSource
 from supermimic.planner import (
     EGO_PATH_HEATMAP_SIGMA_M,
     EGO_RAW_DIM,
-    FOOT_LEFT,
-    FOOT_RIGHT,
     HYBRID_TIER_HOLD_STEP,
     MODE_DS_STOP,
     MODE_LEFT_SWING,
     MODE_RIGHT_SWING,
     DualESDF,
-    DynamicObstacleTube,
     EgoPathFootstepPlanner,
     EgoPathPlannerCfg,
-    FootstepTarget,
     HybridFootstepPlanner,
     LocalEgoGridBuilder,
     LocalEgoGridCfg,
@@ -81,7 +77,7 @@ SCRIPTS_DEPLOY = REPO_ROOT / "scripts" / "deploy"
 if str(SCRIPTS_DEPLOY) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DEPLOY))
 
-TEACHER_BEST_NPZ = REPO_ROOT / "logs" / "ego_teacher_v4_vel6ch" / "teacher_best.npz"
+TEACHER_BEST_NPZ = REPO_ROOT / "logs" / "ego_teacher_v6_multiframe" / "teacher_best.npz"
 LANDABILITY_GEN2_NPZ = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_np.npz"
 WALK_GEN2_BUNDLE = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "deploy_config.json"
 WALK_V3_BUNDLE = REPO_ROOT / "deploy_artifacts" / "footstep_walk_v3_60k" / "deploy_config.json"
@@ -338,8 +334,9 @@ import supermimic.planner.ego_path_planner as epp
 import supermimic.deploy.core
 
 assert epp.EgoPathFootstepPlanner.accepts_hybrid_state is True
+assert not hasattr(epp.EgoPathFootstepPlanner, "_evade_dynamic")
 gb = eg.LocalEgoGridBuilder(eg.LocalEgoGridCfg(azimuth_fold_clearing=True))
-assert gb.get_local_grid().shape == (6, 64, 64)
+assert gb.get_local_grid().shape == (10, 64, 64)
 assert gb.extract_dynamic_obstacle_tubes(t_now=0.0) == []
 
 forbidden = ("torch", "mjlab", "mujoco", "scipy")
@@ -368,19 +365,35 @@ assert not leaked, f"Leaked forbidden modules at runtime: {{leaked}}"
 
 
 def test_hold_step_zero_jitter_zero_perception_dcm_immune_and_single_core_latency() -> None:
-    """Verify O(1) HOLD_STEP invariants: 0% jitter, no perception pull, DCM immunity, <0.05 ms."""
-    teacher = _DeterministicMockTeacher(dx=0.24, dy_mag=0.24)
+    """Verify O(1) HOLD_STEP invariants: 0% jitter, bounded periodic check, DCM immunity, <0.05 ms."""
+    teacher = _DeterministicMockTeacher(
+        mode_steps=[
+            (0.24, 0.24, 0.0, 0.42),
+            (0.06, 0.36, 0.0, 0.42),
+            (-0.10, 0.24, 0.0, 0.42),
+        ],
+    )
     planner = EgoPathFootstepPlanner(teacher=teacher, cfg=EgoPathPlannerCfg())
     planner.set_path(_make_straight_path(length_m=6.0))
 
     perc_calls = 0
+    perc_state = {"intrude_xy": None}
 
     def _counting_provider() -> tuple[np.ndarray, DualESDF]:
         nonlocal perc_calls
         perc_calls += 1
-        g = np.zeros((6, 64, 64), dtype=np.float32)
+        g = np.zeros((10, 64, 64), dtype=np.float32)
         g[2] = 1.0
-        return g, DualESDF(np.ones((64, 64), dtype=np.float32), np.ones((64, 64), dtype=np.float32))
+        foot_m = np.ones((64, 64), dtype=np.float32)
+        body_m = np.ones((64, 64), dtype=np.float32)
+        if perc_state["intrude_xy"] is not None:
+            ix, iy = perc_state["intrude_xy"]
+            c = grid_cell_centers().reshape(64, 64, 2)
+            foot_m = (np.hypot(c[..., 0] - ix, c[..., 1] - iy) - 0.03).astype(np.float32)
+            ci = max(0, min(63, math.floor((ix - (-1.00)) / 0.07)))
+            cj = max(0, min(63, math.floor((iy - (-2.24)) / 0.07)))
+            g[4, ci, cj] = 1.0
+        return g, DualESDF(foot_m, body_m, margin=planner.cfg.obs_safety_margin_m)
 
     planner.set_perception_provider(_counting_provider)
 
@@ -398,11 +411,8 @@ def test_hold_step_zero_jitter_zero_perception_dcm_immune_and_single_core_latenc
     g_u1_ref = p0.g_step[3:8].copy()
     g_u2_ref = p0.g_step[11:17].copy()
 
-    # 20 mid-step ticks with HUGE DCM perturbations (would break legacy dcm_deadband!),
-    # lagging p_swing_est, AND static obstacle tubes: MUST all hit HOLD_STEP with 0.0% jitter!
-    planner.set_obstacles(
-        [DynamicObstacleTube(pos_xy=u1_ref[:2].copy(), vel_xy=np.zeros(2), radius=0.16, height=1.70)]
-    )
+    # 20 mid-step ticks with HUGE DCM perturbations and lagging p_swing_est:
+    # MUST all hit HOLD_STEP with 0.0% jitter and at most 0.10 s periodic pulls in phi <= 0.60!
     lagging_swing = np.array([-0.20, 0.12, 0.03], dtype=np.float64)
     for k in range(1, 21):
         phi_k = min(0.95, 0.045 * k)
@@ -421,37 +431,37 @@ def test_hold_step_zero_jitter_zero_perception_dcm_immune_and_single_core_latenc
         )
         assert pk.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
         assert pk.diagnostics.replanned is False
-        # Strictly 0.0% mid-step u1/u2 jitter
         np.testing.assert_allclose(pk.steps[0].pos, u1_ref, atol=0.0)
         np.testing.assert_allclose(pk.g_step[3:8], g_u1_ref, atol=0.0)
         np.testing.assert_allclose(pk.g_step[11:17], g_u2_ref, atol=0.0)
-        # Phase timing updated cleanly
         np.testing.assert_allclose(pk.g_step[8], math.sin(math.pi * phi_k), atol=1e-12)
         np.testing.assert_allclose(pk.g_step[9], math.cos(math.pi * phi_k), atol=1e-12)
 
-    assert perc_calls == 1, f"Perception provider illegally called during HOLD_STEP ({perc_calls} times)"
+    assert perc_calls == 3, f"Expected 1 TD + 2 periodic (t=0.10, 0.20) pulls, got {perc_calls}"
     assert teacher.call_count == 1
     assert planner.get_diagnostics()["tier_counts"][HYBRID_TIER_HOLD_STEP] == 20
 
-    # Trigger 2: Moving dynamic obstacle (|v| > 0.08 m/s) hard intrusion at phi < 0.65 DOES break HOLD_STEP
-    moving_intruder = DynamicObstacleTube(
-        pos_xy=u1_ref[:2] - np.array([0.0, 0.08]),
-        vel_xy=np.array([0.0, 0.40]),
-        radius=0.18,
-        t0=0.20,
-        height=1.70,
+    # Late phi (> 0.60) MUST stay in HOLD_STEP with ZERO perception pulls even when intruder appears!
+    perc_state["intrude_xy"] = (float(u1_ref[0]), float(u1_ref[1] - p_R[1]))
+    p_late = planner.plan_step(
+        MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.72, xi_dcm=xi_0, t_now=0.45, step_id=1
     )
-    planner.set_obstacles([moving_intruder])
-    p_dyn_late = planner.plan_step(
-        MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.72, xi_dcm=xi_0, t_now=0.35, step_id=1
-    )
-    assert p_dyn_late.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP  # phi >= 0.65 stays held!
+    assert p_late.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
+    assert perc_calls == 3
+
+    # Fresh clear step at phi=0.0 -> then new intruder at phi=0.35 (<= 0.60) DOES trigger occ_intrusion!
+    perc_state["intrude_xy"] = None
+    p1 = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi_0, t_now=0.50, step_id=2)
+    assert perc_calls == 4
+    perc_state["intrude_xy"] = (float(p1.steps[0].pos[0]), float(p1.steps[0].pos[1] - p_R[1]))
     p_dyn_early = planner.plan_step(
-        MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.50, xi_dcm=xi_0, t_now=0.20, step_id=1
+        MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.35, xi_dcm=xi_0, t_now=0.60, step_id=2
     )
     assert p_dyn_early.diagnostics.replanned is True
     assert p_dyn_early.diagnostics.fallback_tier != HYBRID_TIER_HOLD_STEP
-    assert perc_calls == 2
+    assert p_dyn_early.diagnostics.selected_mode in (1, 2)
+    assert p_dyn_early.diagnostics.selected_mode != 0
+    assert perc_calls == 5
 
     # Single-core HOLD_STEP latency micro-benchmark (>= 200 calls with OMP/OPENBLAS=1): median & P95 < 0.05 ms
     bench_code = """
@@ -622,11 +632,11 @@ def test_default_static_margin_and_capture_projection():
     assert esdf.radius(True) == pytest.approx(0.37)
 
     class Wall:
-        def get_static_dual_esdf_m(self):
+        def get_dual_esdf_m(self):
             return field, body
 
         def get_local_grid(self):
-            return np.zeros((6, 64, 64), np.float32)
+            return np.zeros((10, 64, 64), np.float32)
 
     for low in (False, True):
         head = _ConstantLandability((0.1, 0.2, 0.3)) if low else None
@@ -667,10 +677,10 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     close_u1 = p_wd.steps[0].pos.copy()
 
     # Subsequent mid-step ticks stay strictly in HOLD_STEP without re-triggering closing_snap
-    # (even if a dynamic obstacle or path dirty flag happens!)
-    planner.set_obstacles(
-        [DynamicObstacleTube(pos_xy=close_u1[:2].copy(), vel_xy=np.array([0.0, 0.30]), radius=0.15, t0=1.25)]
-    )
+    # (even if new obstacles or path dirty flags occur!)
+    g_blk = np.zeros((10, 64, 64), dtype=np.float32)
+    g_blk[2], g_blk[5] = -0.2, 1.0
+    planner.set_teacher_perception(g_blk, DualESDF(np.full((64, 64), -0.2, np.float32), np.full((64, 64), -0.2, np.float32)))
     for k, phi_k in enumerate((0.45, 0.60, 0.75, 0.90), start=1):
         pk = planner.plan_step(
             MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=phi_k, xi_dcm=xi, t_now=1.20 + 0.04 * k, step_id=1
@@ -690,7 +700,7 @@ def test_atomic_stop_lock_watchdog_and_new_intent_unlock() -> None:
     assert planner.in_ds_stop is True
 
     # 2. Load a new non-stop terminal in-place turn path via set_path(..., reset_state=False)
-    planner.set_obstacles([])
+    planner._manual = False
     mid_now = 0.5 * (p_L_td[:2] + p_R[:2])
     turn_path = _make_stationary_turn_path((float(mid_now[0]), float(mid_now[1])), 0.0, math.radians(95.0))
     planner.set_path(turn_path, reset_state=False, is_terminal=True)
@@ -766,7 +776,7 @@ def test_analytic_esdf_push_guardrail_and_fall_fuse() -> None:
     )
     gb.integrate_scan(origin, pillar_pts, np.ones(len(angs), dtype=bool), sensor="mid360")
     gb.integrate_scan(origin, pillar_pts, np.ones(len(angs), dtype=bool), sensor="mid360")
-    esdf = DualESDF(*gb.get_static_dual_esdf_m(), margin=planner.cfg.obs_safety_margin_m)
+    esdf = DualESDF(*gb.get_dual_esdf_m(), margin=planner.cfg.obs_safety_margin_m)
     planner.set_teacher_perception(gb.get_local_grid(), esdf)
 
     p_L = np.array([0.0, 0.12, 0.0], dtype=np.float64)
@@ -803,7 +813,7 @@ def test_analytic_esdf_push_guardrail_and_fall_fuse() -> None:
     )
     gb.integrate_scan(origin, pillar2_pts, np.ones(len(angs), dtype=bool), sensor="mid360")
     gb.integrate_scan(origin, pillar2_pts, np.ones(len(angs), dtype=bool), sensor="mid360")
-    esdf2 = DualESDF(*gb.get_static_dual_esdf_m(), margin=planner.cfg.obs_safety_margin_m)
+    esdf2 = DualESDF(*gb.get_dual_esdf_m(), margin=planner.cfg.obs_safety_margin_m)
     planner.set_teacher_perception(gb.get_local_grid(), esdf2)
 
     plan_locked = planner.plan_step(
@@ -882,7 +892,7 @@ def test_omnidirectional_zero_false_veto() -> None:
         assert len(out.steps) == 6
         assert "nonprogress_modes" not in pl.teacher_trace[-1]
 
-    # Also verify with real schema=3 teacher_best.npz if available
+    # Also verify with real schema=4 teacher_best.npz if available
     if TEACHER_BEST_NPZ.exists():
         land_arg = LANDABILITY_GEN2_NPZ if LANDABILITY_GEN2_NPZ.exists() else None
         pl_real = EgoPathFootstepPlanner.from_npz(TEACHER_BEST_NPZ, landability_npz=land_arg)
@@ -1006,8 +1016,8 @@ def test_ego_grid_azimuth_folded_clearing_height_bands_no_behind_clear_and_wake(
     assert float(np.max(g_cleared[0, ix_band, iy_band])) == 0.0, "Blind stripe left uncleared low wake!"
 
 
-def test_ego_grid_10hz_dynamic_tracker_cache_static_skip_and_stance_warp() -> None:
-    """Verify 10 Hz extract_dynamic_obstacle_tubes: skips walls, tracks moving pillar, O(1) cache, stance warp."""
+def test_ego_grid_10ch_union_esdf_bins_and_stance_warp() -> None:
+    """Verify 10-ch pure-physics BEV: no dynamic carving, 0.25 s 3-bin motion, and 9-layer SE(2) warp."""
     gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
     origin = np.array([0.0, 0.0, 1.20], dtype=np.float32)
 
@@ -1019,66 +1029,55 @@ def test_ego_grid_10hz_dynamic_tracker_cache_static_skip_and_stance_warp() -> No
         axis=1,
     )
 
-    # Run 4 frames at 10 Hz (0.0, 0.12, 0.24, 0.36 s) with a moving pillar at x=1.60, vy=+0.45 m/s
-    tubes_10hz: list[DynamicObstacleTube] = []
-    for k in range(4):
-        t_k = 0.12 * k
-        gb._l_low.fill(0.0)
-        gb._l_body.fill(0.0)
-        gb._vis_conf.fill(0.5)
-        cy = -0.45 + 0.45 * t_k
+    for k, dt_step in enumerate((0.0, 0.25, 0.25)):
+        cy = -0.45 + 0.45 * (0.25 * k)
         dyn_pillar = np.stack(
             [1.60 + 0.14 * np.cos(angs), cy + 0.14 * np.sin(angs), np.full_like(angs, 0.90)],
             axis=1,
         )
         pts = np.concatenate([static_wall, static_pillar, dyn_pillar], axis=0)
-        gb.integrate_scan(origin, pts, np.ones(pts.shape[0], dtype=bool), sensor="mid360")
-        tubes_10hz = gb.extract_dynamic_obstacle_tubes(t_now=t_k)
+        gb.integrate_scan(origin, pts, np.ones(pts.shape[0], dtype=bool), sensor="mid360", dt=dt_step)
+        if k == 0:
+            gb.integrate_scan(origin, pts, np.ones(pts.shape[0], dtype=bool), sensor="mid360", dt=0.0)
 
-    # Static wall AND static pillar must be excluded; ONLY moving pillar (|v| > 0.08) emitted!
-    assert len(tubes_10hz) == 1, f"Expected exactly 1 dynamic tube, got {tubes_10hz}"
-    tb = tubes_10hz[0]
-    assert math.hypot(float(tb.vel_xy[0]), float(tb.vel_xy[1])) > 0.08
-    assert 0.20 < float(tb.vel_xy[1]) <= 1.20
+    grid = gb.get_local_grid()
+    assert grid.shape == (10, 64, 64)
+    assert gb.extract_dynamic_obstacle_tubes(t_now=0.50) == []
 
-    # Static dual ESDF must exclude the moving pillar while keeping static wall & static pillar perimeter!
-    _stat_foot, stat_body = gb.get_static_dual_esdf_m()
-    ix_dyn, iy_dyn = gb.xy_to_indices(np.array([tb.pos_xy[0]]), np.array([tb.pos_xy[1]]))
+    # DualESDF reflects ALL occupied cells (no fragile dynamic carving).
+    _union_foot, union_body = gb.get_dual_esdf_m()
+    np.testing.assert_allclose(gb.get_static_dual_esdf_m()[1], union_body, atol=0.0)
+    ix_dyn, iy_dyn = gb.xy_to_indices(np.array([1.60 - 0.14]), np.array([-0.45 + 0.45 * 0.50]))
     ix_sp, iy_sp = gb.xy_to_indices(np.array([1.10 + 0.14]), np.array([-0.80]))
     ix_wall, iy_wall = gb.xy_to_indices(np.array([1.60]), np.array([0.95]))
-    assert stat_body[int(ix_dyn[0]), int(iy_dyn[0])] > 0.0, "Dynamic pillar leaked into static ESDF!"
-    assert stat_body[int(ix_sp[0]), int(iy_sp[0])] < 0.0, "Static pillar missing from static ESDF!"
-    assert stat_body[int(ix_wall[0]), int(iy_wall[0])] < 0.0, "Static wall missing from static ESDF!"
+    assert union_body[int(ix_dyn[0]), int(iy_dyn[0])] < 0.0
+    assert union_body[int(ix_sp[0]), int(iy_sp[0])] < 0.0
+    assert union_body[int(ix_wall[0]), int(iy_wall[0])] < 0.0
 
-    # Intermediate non-10 Hz tick (t = 0.38 s, dt = 0.02 < 0.10) returns cached tubes in O(1)
-    t_c0 = time.perf_counter()
-    for _ in range(100):
-        tubes_cached = gb.extract_dynamic_obstacle_tubes(t_now=0.38)
-    cache_ms = (time.perf_counter() - t_c0) * 1e3 / 100.0
-    assert len(tubes_cached) == 1
-    np.testing.assert_allclose(tubes_cached[0].pos_xy, tb.pos_xy, atol=1e-12)
-    np.testing.assert_allclose(tubes_cached[0].vel_xy, tb.vel_xy, atol=1e-12)
-    assert cache_ms < 0.05, f"Non-10Hz cached dynamic tube return took {cache_ms:.4f} ms"
+    # Temporal bins reflect disjoint moving pillar positions: ch 5 (t0), ch 7 (t1), ch 9 (t2).
+    ix_t0, iy_t0 = gb.xy_to_indices(
+        np.array([1.60 - 0.14] * 3),
+        np.array([-0.45 + 0.45 * 0.50, -0.45 + 0.45 * 0.25, -0.45]),
+    )
+    assert float(grid[5, int(ix_t0[0]), int(iy_t0[0])]) == 1.0
+    assert float(grid[7, int(ix_t0[1]), int(iy_t0[1])]) == 1.0
+    assert float(grid[9, int(ix_t0[2]), int(iy_t0[2])]) == 1.0
 
-    # roll_on_stance_switch must rigidly transform cached tubes (pos_xy & vel_xy) and _moving_cells
+    # roll_on_stance_switch transforms all 3 temporal bins rigidly into new F_stance_td.
     dx_sw, dy_sw, dyaw_sw = 0.25, -0.24, 0.18
     c_r, s_r = math.cos(dyaw_sw), math.sin(dyaw_sw)
-    px_r = float(tb.pos_xy[0]) - dx_sw
-    py_r = float(tb.pos_xy[1]) - dy_sw
-    exp_pos = np.array([c_r * px_r + s_r * py_r, -s_r * px_r + c_r * py_r], dtype=np.float64)
-    exp_vel = np.array(
-        [c_r * float(tb.vel_xy[0]) + s_r * float(tb.vel_xy[1]), -s_r * float(tb.vel_xy[0]) + c_r * float(tb.vel_xy[1])],
-        dtype=np.float64,
-    )
+    px_r, py_r = (1.60 - 0.14) - dx_sw, (-0.45 + 0.45 * 0.50) - dy_sw
+    exp_x, exp_y = c_r * px_r + s_r * py_r, -s_r * px_r + c_r * py_r
     gb.roll_on_stance_switch((dx_sw, dy_sw), dyaw_sw)
-    tubes_warped = gb.extract_dynamic_obstacle_tubes(t_now=0.40)
-    assert len(tubes_warped) == 1
-    np.testing.assert_allclose(tubes_warped[0].pos_xy, exp_pos, atol=1e-6)
-    np.testing.assert_allclose(tubes_warped[0].vel_xy, exp_vel, atol=1e-6)
+    grid_w = gb.get_local_grid()
+    ix_w, iy_w = gb.xy_to_indices(np.array([exp_x]), np.array([exp_y]))
+    assert float(grid_w[5, int(ix_w[0]), int(iy_w[0])]) == 1.0
+    assert float(grid_w[7].max()) == 1.0 and float(grid_w[9].max()) == 1.0
 
-    # Reset clears cached tubes
     gb.reset()
-    assert gb.extract_dynamic_obstacle_tubes(t_now=0.42) == []
+    g_rst = gb.get_local_grid()
+    np.testing.assert_array_equal(g_rst[4:10], 0.0)
+    np.testing.assert_array_equal(g_rst[2], 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1142,10 +1141,10 @@ def test_ego_sampler_np_splat_and_forward_raw_numerical_equivalence(tmp_path: Pa
     if TEACHER_BEST_NPZ.exists():
         samplers_to_check.append(("teacher_best", NumpyEgoFootstepSampler.load_npz(TEACHER_BEST_NPZ)))
     else:
-        # Fallback synthetic schema=3 weights
+        # Fallback synthetic schema=4 weights
         for obs_dim in (34, 40):
             layout = {
-                "convs.0": (16, 7, 3, 3),
+                "convs.0": (16, 11, 3, 3),
                 "convs.1": (32, 16, 3, 3),
                 "convs.2": (48, 32, 3, 3),
                 "convs.3": (64, 48, 3, 3),
@@ -1244,6 +1243,9 @@ def test_dual_mode_thin_vs_legacy_goal_source_and_sim2sim_smoke(tmp_path: Path) 
             (
                 p
                 for p in (
+                    REPO_ROOT / "logs" / "ego_teacher_v5_p2b_r2" / "teacher_best.npz",
+                    REPO_ROOT / "logs" / "ego_teacher_v5_p2b" / "teacher_best.npz",
+                    REPO_ROOT / "logs" / "ego_teacher_v4_vel6ch" / "teacher_best.npz",
                     REPO_ROOT / "logs" / "ego_teacher_v3_rl_termfix" / "teacher_best.npz",
                     REPO_ROOT / "logs" / "ego_teacher_v2_path_v1" / "teacher_best.npz",
                 )
@@ -1258,7 +1260,7 @@ def test_dual_mode_thin_vs_legacy_goal_source_and_sim2sim_smoke(tmp_path: Path) 
         except ImportError:
             pytest.skip(f"Missing {TEACHER_BEST_NPZ} and torch unavailable for warmstart")
         teacher_npz = warmstart_ego_teacher_from_npz(warm_src).to_numpy().save_npz(
-            tmp_path / "teacher_warm_v3.npz"
+            tmp_path / "teacher_warm_v4.npz"
         )
     bundle_path = WALK_GEN2_BUNDLE if WALK_GEN2_BUNDLE.exists() else WALK_V3_BUNDLE
     dcfg = DeployConfig.load(bundle_path)
@@ -1396,154 +1398,18 @@ def _make_mid360_synthetic_scan(
     return endpoints, hits
 
 
-def test_ego_grid_10hz_non_cleared_single_sided_tracking_vacated_closure_and_stale_sensor() -> None:
-    """Verify 10 Hz single-sided r=0.26 m tracking without manual clear, vacated static closure, and stale sensor drop."""
-    origin = np.array([0.0, 0.0, 1.20], dtype=np.float32)
-    gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
-
-    static_wall = (1.15, 0.50, 2.50, 1.40)
-    real_static_pillar = (2.05, -0.45, 0.16, 1.40)  # behind moving pillar mid-pass, re-exposed afterward
-
-    tubes_final: list[DynamicObstacleTube] = []
-    tracked_vys: list[float] = []
-    # Simulate realistic 50 Hz decay(0.02) + 10 Hz integrate_scan without manually zeroing _l_low/_l_body
-    for step_50 in range(81):
-        t_k = 0.02 * step_50
-        if step_50 > 0:
-            gb.decay(0.02)
-        if step_50 % 5 == 0:
-            cy_dyn = -0.85 + 0.50 * t_k
-            pts, hits = _make_mid360_synthetic_scan(
-                origin,
-                pillars=[real_static_pillar, (1.40, cy_dyn, 0.26, 1.40)],
-                walls_y=[static_wall],
-            )
-            gb.integrate_scan(origin, pts, hits, sensor="mid360", azimuth_fold_clearing=True)
-            tubes_final = gb.extract_dynamic_obstacle_tubes(t_now=t_k)
-            if t_k >= 0.20 - 1e-9:
-                dyn_matches = [
-                    tb for tb in tubes_final if float(tb.pos_xy[0]) < 1.50 and float(tb.vel_xy[1]) > 0.25
-                ]
-                assert len(dyn_matches) == 1, f"Lost moving pillar lock at t={t_k:.2f}: {tubes_final}"
-                tracked_vys.append(float(dyn_matches[0].vel_xy[1]))
-
-    # Verify accurate 10 Hz velocity tracking on single-sided r=0.26 m moving cylinder (static wall & pillar excluded)
-    assert len(tubes_final) == 1, f"Expected only moving pillar at t=1.60, got {tubes_final}"
-    tb = tubes_final[0]
-    assert abs(float(np.mean(tracked_vys)) - 0.50) < 0.08, f"Bad mean tracked vy: {tracked_vys}"
-    assert 0.30 < float(tb.vel_xy[1]) < 0.70, f"Bad final tracked vy: {tb.vel_xy}"
-    assert abs(float(tb.vel_xy[0])) < 0.10, f"Bad tracked vx: {tb.vel_xy}"
-
-    # Verify static memory grid & static dual ESDF have zero phantom trail at early vacated front-face cells,
-    # while preserving both the real static pillar behind it and the static wall.
-    grid = gb.get_local_grid()
-    _stat_low, stat_body = gb.get_static_dual_esdf_m()
-    ix_vac, iy_vac = gb.xy_to_indices(np.array([1.14, 1.18]), np.array([-0.85, -0.80]))
-    for ix_v, iy_v in zip(ix_vac.tolist(), iy_vac.tolist(), strict=True):
-        assert grid[0, ix_v, iy_v] == 0.0 and grid[1, ix_v, iy_v] == 0.0, "Phantom trail left in occ_union!"
-        assert stat_body[ix_v, iy_v] > 0.0, "Phantom trail leaked into static_dual_esdf_m!"
-
-    ix_sp, iy_sp = gb.xy_to_indices(np.array([2.05 - 0.16]), np.array([-0.45]))
-    ix_w, iy_w = gb.xy_to_indices(np.array([1.50]), np.array([1.15]))
-    assert stat_body[int(ix_sp[0]), int(iy_sp[0])] < 0.0, "Real static pillar behind moving pillar was deleted!"
-    assert stat_body[int(ix_w[0]), int(iy_w[0])] < 0.0, "Static wall was deleted!"
-
-    # Verify stale sensor deactivation (> 0.25 s without new packets):
-    # Inject a D435i hit at (1.70, -0.95) so D435i buffer has a compact obstacle, then let D435i go stale
-    # for 0.30 s while Mid-360 reports empty ground. Frozen D435i buffer must NOT emit a track!
-    ep_d435, hit_d435 = _make_d435_synthetic_scan(origin, pillars=[(1.70, -0.95, 0.14, 1.40)])
-    gb.integrate_scan(origin, ep_d435, hit_d435, sensor="d435", azimuth_fold_clearing=True)
-    gb.integrate_scan(origin, ep_d435, hit_d435, sensor="d435", azimuth_fold_clearing=True)
-    assert gb._scan_d435_age_s == 0.0
-    for s in range(1, 31):
-        gb.decay(0.02)
-        if s % 5 == 0:
-            pts_e, hits_e = _make_mid360_synthetic_scan(origin)
-            gb.integrate_scan(origin, pts_e, hits_e, sensor="mid360", azimuth_fold_clearing=True)
-            gb.extract_dynamic_obstacle_tubes(t_now=1.6 + 0.02 * s)
-            if 0.02 * s > gb.cfg.scan_active_timeout_s + 1e-6:
-                assert all(tr.last_t <= 1.80 + 1e-6 for tr in gb._tracks)
-    assert gb._scan_d435_age_s > gb.cfg.scan_active_timeout_s
-    assert gb._tracks == [], f"Stale D435i hits leaked into 10 Hz tracks after timeout: {gb._tracks}"
-
-    # Verify jittering static pillar (+-0.03 m) and 1-cell speckle do not emit fake moving tubes or get erased
-    gb_jit = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
-    for k in range(8):
-        t_j = 0.10 * k
-        gb_jit.decay(0.10)
-        dy_j = 0.03 * ((-1) ** k)
-        pts_j, hits_j = _make_mid360_synthetic_scan(origin, pillars=[(1.50, 0.25 + dy_j, 0.16, 1.40)])
-        # Append an isolated 1-cell moving speckle far away
-        speckle = np.array([[2.60, -1.20 + 0.07 * (k % 2), 0.90]], dtype=np.float32)
-        pts_all = np.concatenate([pts_j, speckle], axis=0)
-        hits_all = np.concatenate([hits_j, np.array([True], dtype=bool)], axis=0)
-        gb_jit.integrate_scan(origin, pts_all, hits_all, sensor="mid360", azimuth_fold_clearing=True)
-        tubes_j = gb_jit.extract_dynamic_obstacle_tubes(t_now=t_j)
-        assert tubes_j == [], f"Jittering static pillar or 1-cell speckle triggered fake dynamic tube: {tubes_j}"
-    _, sb_j = gb_jit.get_static_dual_esdf_m()
-    ix_j, iy_j = gb_jit.xy_to_indices(np.array([1.50 - 0.16]), np.array([0.25]))
-    assert sb_j[int(ix_j[0]), int(iy_j[0])] < 0.0, "Jittering static pillar was falsely erased from static ESDF!"
-
-
-def test_cpa_midstep_trunk_cut_push_direction_and_receding_behind_immunity() -> None:
-    """Verify continuous CPA catches s*=0.35*dt mid-step trunk cut missed at t=dt, and ignores receding rear obs."""
-    planner = EgoPathFootstepPlanner(teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24))
-    frame = FootstepTarget(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, 0.0, 0.05)
-    swing = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    step = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.40, 0.05, False, 0.0, 0.45)
-
-    # Trunk sweeps b0=(0,0) -> b1=(0.12,0) over dt=0.40 (v_trunk=(0.30, 0)).
-    # Tall pillar moves along y=-0.25 with vx=-2.00 from x0=0.322: s*=0.322/2.30=0.14=0.35*dt,
-    # b(0.14)=(0.042, 0), o(0.14)=(0.042, -0.25) -> gap = 0.25 - 0.14 - 0.32 - 0.05 = -0.26 < 0,
-    # while at t=0.40 o=( -0.478, -0.25) is strictly clear (+0.118 > 0) and swing foot stays >= 0.37 m away!
-    cut_obs = DynamicObstacleTube(
-        pos_xy=np.array([0.322, -0.25]),
-        vel_xy=np.array([-2.00, 0.0]),
-        radius=0.14,
-        sigma_v=0.0,
-        t0=0.0,
-        height=1.70,
-    )
-    planner.set_obstacles([cut_obs])
-    gap, dx, dy = planner._envelope(frame.pos, swing, step, frame, 0, 0.0, 0.40)
-    assert gap == pytest.approx(-0.26, abs=1e-6)
-    assert abs(dx) < 1e-6 and dy == pytest.approx(0.25, abs=1e-6)
-
-    # Guardrail pushes step away in +Y direction (outward from o(0.14) at y=-0.25)
-    orig_y = float(step.pos[1])
-    planner._guard(frame, swing, [step, step.copy()], 0.0, locked=False)
-    assert step.pos[1] > orig_y + 0.01
-
-    # Receding tall obstacle behind robot (gap < 0 at s=0, clear for s >= 0.15*dt=0.06) must NOT trigger!
-    receding = DynamicObstacleTube(
-        pos_xy=np.array([-0.44, 0.0]),
-        vel_xy=np.array([-1.60, 0.0]),
-        radius=0.14,
-        sigma_v=0.0,
-        t0=0.0,
-        height=1.70,
-    )
-    planner.set_obstacles([receding])
-    gap_rec, _, _ = planner._envelope(frame.pos, swing, step, frame, 0, 0.0, 0.40)
-    assert gap_rec > 0.0, f"Receding rear obstacle falsely triggered negative CPA clearance: {gap_rec}"
-
-
-def test_multistep_swing_recurrence_and_unified_5cm_dyn_intrusion() -> None:
-    """Verify step-1 swing starts from stance (frame.pos) and dynamic_only enforces 5 cm margin."""
+def test_multistep_swing_recurrence_enforces_5cm_esdf_margin() -> None:
+    """Verify step-1 swing starts from stance (frame.pos) and guardrail enforces 5 cm margin."""
     teacher = _DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.40)
     planner = EgoPathFootstepPlanner(teacher=teacher, cfg=EgoPathPlannerCfg())
     planner.set_path(_make_straight_path(length_m=4.0))
 
-    # Static low obstacle centered at local (0.24, -0.02) -> world (0.24, -0.14) in F_stance_td (frame=(0, -0.12)).
-    # Step 0 u1=(0.24, +0.12) & swing along y=+0.12 are clear, step 1 u2=(0.48, -0.12) is clear,
-    # and the buggy midpoint (u1+u2)/2=(0.36, 0.0) is clear, ONLY step 1's true swing midpoint
-    # (p_R + u2)/2 = (0.24, -0.12) hits the obstacle!
     centers = grid_cell_centers().reshape(64, 64, 2)
     cx, cy = centers[..., 0], centers[..., 1]
     foot_m = (np.hypot(cx - 0.24, cy + 0.02) - 0.02).astype(np.float32)
     body_m = np.ones_like(foot_m)
     esdf = DualESDF(foot_m, body_m, margin=planner.cfg.obs_safety_margin_m)
-    grid = np.zeros((6, 64, 64), dtype=np.float32)
+    grid = np.zeros((10, 64, 64), dtype=np.float32)
     grid[2] = 1.0
     planner.set_teacher_perception(grid, esdf)
 
@@ -1556,493 +1422,42 @@ def test_multistep_swing_recurrence_and_unified_5cm_dyn_intrusion() -> None:
     )
     assert plan.steps[1].pos[1] > -0.12 + 0.01, f"Guard failed to push u2 in +Y: u2={plan.steps[1].pos}"
 
-    # Verify unified 5 cm margin in dynamic_only HOLD_STEP intrusion check:
-    # Low moving obstacle leaving +0.025 m raw clearance (> 0 without margin, -0.025 < 0 with 0.05 m margin).
-    planner2 = EgoPathFootstepPlanner(teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.40))
-    planner2.set_path(_make_straight_path(length_m=4.0))
-    p0 = planner2.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.0, step_id=1)
-    u1 = p0.steps[0].pos[:2]
-    # At phi=0.35, dt_rem = 0.65 * 0.40 = 0.26 s; obstacle at u1 + (0, 0.275) at t_now + 0.26 s
-    dt_rem = 0.26
-    obs_5cm = DynamicObstacleTube(
-        pos_xy=np.array([float(u1[0]) - 0.12 * dt_rem, float(u1[1]) + 0.275]),
-        vel_xy=np.array([0.12, 0.0]),
-        radius=0.15,
-        sigma_v=0.0,
-        t0=0.20,
-        height=0.16,
-    )
-    planner2.set_obstacles([obs_5cm])
-    p_mid = planner2.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.35, xi_dcm=xi, t_now=0.20, step_id=1)
-    assert p_mid.diagnostics.replanned is True
-    assert p_mid.diagnostics.fallback_tier != HYBRID_TIER_HOLD_STEP
 
-
-def test_ego_grid_6ch_velocity_write_roll_rotation_and_clear() -> None:
-    """Verify LocalEgoGridBuilder populates [4,5] on confirmed moving segments, zeroes static, and rotates on switch."""
-    from supermimic.planner.ego_grid import EGO_VEL_NORM_MPS, LocalEgoGridBuilder, LocalEgoGridCfg
-
+def test_ego_grid_pure_ray_clearing_blind_cone_retention_and_fov_truncation() -> None:
+    """Verify v6 pure-physics Bayesian grid: free-ray clearing, blind-cone non-erasure, FOV truncation."""
     gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
-    origin = np.array([0.0, 0.0, 1.20], dtype=np.float32)
-    angs = np.linspace(0.0, 2.0 * math.pi, 18, endpoint=False, dtype=np.float32)
-    static_pillar = np.stack(
-        [1.10 + 0.14 * np.cos(angs), -0.90 + 0.14 * np.sin(angs), np.full_like(angs, 0.90)],
-        axis=1,
-    )
-
-    tubes = []
-    for k in range(4):
-        t_k = 0.12 * k
-        gb._l_low.fill(0.0)
-        gb._l_body.fill(0.0)
-        gb._vis_conf.fill(0.5)
-        cx = 1.65 - 0.15 * t_k
-        cy = -0.30 + 0.45 * t_k
-        dyn_pillar = np.stack(
-            [cx + 0.14 * np.cos(angs), cy + 0.14 * np.sin(angs), np.full_like(angs, 0.90)],
-            axis=1,
-        )
-        pts = np.concatenate([static_pillar, dyn_pillar], axis=0)
-        gb.integrate_scan(origin, pts, np.ones(pts.shape[0], dtype=bool), sensor="mid360")
-        tubes = gb.extract_dynamic_obstacle_tubes(t_now=t_k)
-
-    assert len(tubes) == 1
-    tb = tubes[0]
-    grid = gb.get_local_grid()
-    assert grid.shape == (6, 64, 64)
-
-    # Static obstacle cell must stay strictly zero in velocity channels [4, 5].
-    ix_st, iy_st = gb.xy_to_indices(np.array([1.10 + 0.14]), np.array([-0.90]))
-    assert grid[4, int(ix_st[0]), int(iy_st[0])] == 0.0
-    assert grid[5, int(ix_st[0]), int(iy_st[0])] == 0.0
-
-    # Moving tube center/cells carry normalized velocity matching clip(tb.vel_xy / EGO_VEL_NORM_MPS, -1, 1).
-    vx_exp = float(np.clip(tb.vel_xy[0] / EGO_VEL_NORM_MPS, -1.0, 1.0))
-    vy_exp = float(np.clip(tb.vel_xy[1] / EGO_VEL_NORM_MPS, -1.0, 1.0))
-    nz_mask = (np.abs(grid[4]) > 1e-6) | (np.abs(grid[5]) > 1e-6)
-    assert np.any(nz_mask)
-    np.testing.assert_allclose(grid[4, nz_mask], vx_exp, atol=1e-5)
-    np.testing.assert_allclose(grid[5, nz_mask], vy_exp, atol=1e-5)
-
-    # Stance switch warp must rotate velocity vectors by R_z(-dpsi) and keep OOB cells at 0.0.
-    dyaw = 0.35
-    c_r, s_r = math.cos(dyaw), math.sin(dyaw)
-    vx_rot = c_r * vx_exp + s_r * vy_exp
-    vy_rot = -s_r * vx_exp + c_r * vy_exp
-    gb.roll_on_stance_switch((0.14, -0.14), dyaw)
-    grid_rot = gb.get_local_grid()
-    nz_rot = (np.abs(grid_rot[4]) > 1e-6) | (np.abs(grid_rot[5]) > 1e-6)
-    assert np.any(nz_rot)
-    np.testing.assert_allclose(grid_rot[4, nz_rot], vx_rot, atol=1e-4)
-    np.testing.assert_allclose(grid_rot[5, nz_rot], vy_rot, atol=1e-4)
-
-    # Reset clears velocity channels completely.
-    gb.reset()
-    grid_rst = gb.get_local_grid()
-    np.testing.assert_array_equal(grid_rst[4:6], 0.0)
-
-
-def test_guard_head_on_dynamic_evades_laterally_not_backward() -> None:
-    """Head-on moving cylinder must trigger lateral evasion that raises d_perp, not backward retreat."""
-    planner = EgoPathFootstepPlanner(
-        teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.42),
-        enable_dynamic_evade=True,
-    )
-    frame = FootstepTarget(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, 0.0, 0.05)
-    swing = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    step = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    base_pos = step.pos.copy()
-
-    # Tall head-on cylinder (dyn_05-like): r=0.16, h=0.80, v=(-0.30, 0.0) aimed directly at b1=(0.12, 0.0).
-    head_on = DynamicObstacleTube(
-        pos_xy=np.array([0.62, 0.0]),
-        vel_xy=np.array([-0.30, 0.0]),
-        radius=0.16,
-        sigma_v=0.06,
-        t0=0.0,
-        height=0.80,
-        obs_id=5,
-    )
-    planner.set_obstacles([head_on])
-    ref = np.column_stack([np.linspace(0.0, 2.2, 12), np.zeros(12), np.ones(12), np.zeros(12), np.zeros(12)]).astype(np.float32)
-    b1_before = 0.5 * (base_pos[:2] + frame.pos[:2])
-    planner._guard(frame, swing, [step, step.copy()], 0.0, locked=False, ref=ref, t_now=0.0)
-    b1_after = 0.5 * (step.pos[:2] + frame.pos[:2])
-
-    assert abs(float(b1_after[1])) > abs(float(b1_before[1])) + 0.05, f"Expected lateral d_perp gain: {b1_before} -> {b1_after}"
-    # Head-on deep threat must never rush forward, and stays forward of stance (at most -0.06 m stride trim).
-    assert float(step.pos[0] - base_pos[0]) <= 1e-6, f"Unexpected forward rush into head-on threat: {base_pos} -> {step.pos}"
-    assert float(step.pos[0] - base_pos[0]) >= -0.06 - 1e-6, f"Unexpected full backward retreat: {base_pos} -> {step.pos}"
-    assert 5 in planner._evade_side
-
-    # Mild head-on threat (-0.05 <= gap < 0): keeps pure lateral evasion with zero stride trim.
-    mild_head_on = DynamicObstacleTube(
-        pos_xy=np.array([0.78, 0.0]),
-        vel_xy=np.array([-0.30, 0.0]),
-        radius=0.16,
-        sigma_v=0.06,
-        t0=0.0,
-        height=0.80,
-        obs_id=6,
-    )
-    planner.set_obstacles([mild_head_on])
-    step_mild = FootstepTarget(FOOT_LEFT, base_pos.copy(), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    planner._guard(frame, swing, [step_mild, step_mild.copy()], 0.0, locked=False, ref=ref, t_now=0.0)
-    assert abs(float(0.5 * (step_mild.pos[1] + frame.pos[1]))) > abs(float(b1_before[1])) + 0.05
-    assert float(step_mild.pos[0] - base_pos[0]) >= -1e-6
-
-
-def test_evade_side_sticky_and_flips_when_static_blocked() -> None:
-    """_evade_side stays sticky across steps, then flips automatically if static ESDF blocks that side."""
-    planner = EgoPathFootstepPlanner(
-        teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.42),
-        enable_dynamic_evade=True,
-    )
-    frame = FootstepTarget(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, 0.0, 0.05)
-    swing = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    ref = np.column_stack([np.linspace(0.0, 2.2, 12), np.zeros(12), np.ones(12), np.zeros(12), np.zeros(12)]).astype(np.float32)
-
-    # First encounter: threat slightly at y=-0.02 so +Y side (n_hat=(0,-1), side=-1) is selected.
-    obs_a = DynamicObstacleTube(
-        pos_xy=np.array([0.62, -0.02]),
-        vel_xy=np.array([-0.30, 0.0]),
-        radius=0.16,
-        sigma_v=0.06,
-        t0=0.0,
-        height=0.80,
-        obs_id=7,
-    )
-    planner.set_obstacles([obs_a])
-    step1 = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    planner._guard(frame, swing, [step1, step1.copy()], 0.0, locked=False, ref=ref, t_now=0.0)
-    side_0 = planner._evade_side[7][0]
-    assert side_0 == -1  # moved toward +Y (since v=(-0.3, 0) -> n_hat=(0, -1))
-    assert step1.pos[1] > 0.12 + 0.05
-
-    # Next step (0.2 s later): shift threat slightly across centerline to y=+0.03 without static blockage -> stick to +Y!
-    obs_b = DynamicObstacleTube(
-        pos_xy=np.array([0.56, 0.03]),
-        vel_xy=np.array([-0.30, 0.0]),
-        radius=0.16,
-        sigma_v=0.06,
-        t0=0.20,
-        height=0.80,
-        obs_id=7,
-    )
-    planner.set_obstacles([obs_b])
-    step2 = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.20, 0.67)
-    planner._guard(frame, swing, [step2, step2.copy()], 0.0, locked=False, ref=ref, t_now=0.20)
-    assert planner._evade_side[7][0] == side_0
-    assert step2.pos[1] > 0.12 + 0.05
-
-    # Now place a static pillar blocking the +Y side (local y=+0.72 relative to frame=(0,-0.12) => world y=+0.60).
-    centers = grid_cell_centers().reshape(64, 64, 2)
-    cx, cy = centers[..., 0], centers[..., 1]
-    body_m = (np.hypot(cx - 0.24, cy - 0.72) - 0.20).astype(np.float32)
-    esdf = DualESDF(body_m, body_m, margin=planner.cfg.obs_safety_margin_m)
-    grid = np.zeros((6, 64, 64), dtype=np.float32)
-    grid[2] = 1.0
-    planner.set_teacher_perception(grid, esdf)
-    step3 = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.40, 0.87)
-    planner._guard(frame, swing, [step3, step3.copy()], 0.0, locked=False, ref=ref, t_now=0.40)
-    assert planner._evade_side[7][0] == -side_0
-    # Must remain strictly clear of static pillar on +Y side!
-    gap_stat = planner._static_envelope(frame.pos, swing, step3, frame, 0)[0]
-    assert gap_stat >= 0.0, f"Evaded into static ESDF: gap_stat={gap_stat}"
-
-    # reset() clears _evade_side memory.
-    planner.reset()
-    assert planner._evade_side == {}
-
-
-def test_dyn_intrusion_hysteresis_phi_cap_and_step_limit() -> None:
-    """Two-tier dyn_intrusion: mild (-0.05<=gap<0) caps at phi<0.55/1x; deep (gap<-0.05 or drop>0.10) allows phi<0.62/2x."""
-    planner = EgoPathFootstepPlanner(teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.50))
-    planner.set_path(_make_straight_path(length_m=4.0))
-    p_L = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    p_R = np.array([0.0, -0.12, 0.0], dtype=np.float64)
-    xi = np.array([0.06, -0.02], dtype=np.float64)
-    from supermimic.planner import types as ft_types
-
-    def _obs_exact(cur_u1: np.ndarray, target_gap: float, t_now: float, phi: float) -> DynamicObstacleTube:
-        dt_rem = (1.0 - phi) * 0.50
-        dist_y = target_gap + 0.18 + ft_types.G1_FOOT_COLLISION_RADIUS + 0.05
-        return DynamicObstacleTube(
-            pos_xy=np.array([float(cur_u1[0]) - 0.10 * dt_rem, float(cur_u1[1]) + dist_y]),
-            vel_xy=np.array([0.10, 0.0]),
-            radius=0.18,
-            sigma_v=0.0,
-            t0=t_now,
-            height=0.16,
-            obs_id=3,
-        )
-
-    # Step 1 (Tier 1 mild intrusion): start clean (gap > 0), then intrude mildly (-0.03 in [-0.05, 0)).
-    p0 = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.0, step_id=1)
-    assert p0.diagnostics.replanned is True
-    cur_u1 = p0.steps[0].pos[:2]
-
-    # Mild intrusion at phi=0.20 triggers 1st replan.
-    planner.set_obstacles([_obs_exact(cur_u1, -0.03, 0.10, 0.20)])
-    p_mild1 = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.20, xi_dcm=xi, t_now=0.10, step_id=1)
-    assert p_mild1.diagnostics.replanned is True
-    assert planner._dyn_replan_count_step == 1
-
-    # Small worsening (< hyst=0.05) relative to _dyn_gap stays in hold_step even if deep.
-    cur_u1 = p_mild1.steps[0].pos[:2]
-    obs_hyst = _obs_exact(cur_u1, -0.04, 0.20, 0.40)
-    planner.set_obstacles([obs_hyst])
-    actual_gap_h = planner._clearance(p_mild1.stance_foot, p_L, p_mild1.steps, 0.20, 0.40, dynamic_only=True)
-    planner._dyn_gap = actual_gap_h + 0.03  # worsened by only 0.03 < 0.05 hyst
-    p_hyst = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.40, xi_dcm=xi, t_now=0.20, step_id=1)
-    assert p_hyst.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
-
-    # Second MILD intrusion (actual_gap in [-0.05, 0), drop < 0.10) blocked by soft max_per_step=1!
-    obs_mild2 = _obs_exact(cur_u1, -0.02, 0.20, 0.40)
-    planner.set_obstacles([obs_mild2])
-    actual_gap_m2 = planner._clearance(p_mild1.stance_foot, p_L, p_mild1.steps, 0.20, 0.40, dynamic_only=True)
-    assert -0.05 <= actual_gap_m2 < 0.0
-    planner._dyn_gap = 0.02  # worsened from +0.02 -> ~-0.02 (drop < 0.10, mild band)
-    p_soft_cap = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.40, xi_dcm=xi, t_now=0.20, step_id=1)
-    assert p_soft_cap.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
-
-    # Deep physical penetration (gap = -0.18 < -0.05) at phi=0.58 (< 0.62): Tier 2 escape hatch fires 2nd replan!
-    planner.set_obstacles([_obs_exact(cur_u1, -0.18, 0.29, 0.58)])
-    p_hard2 = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.58, xi_dcm=xi, t_now=0.29, step_id=1)
-    assert p_hard2.diagnostics.replanned is True
-    assert p_hard2.diagnostics.fallback_tier != HYBRID_TIER_HOLD_STEP
-    assert planner._dyn_replan_count_step == 2
-
-    # Third trigger in the same step is blocked by hard_max_per_step=2!
-    cur_u1 = p_hard2.steps[0].pos[:2]
-    planner.set_obstacles([_obs_exact(cur_u1, planner._dyn_gap - 0.25, 0.38, 0.60)])
-    p_hard_cap = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.60, xi_dcm=xi, t_now=0.38, step_id=1)
-    assert p_hard_cap.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
-
-    # Next step resets budget cleanly.
-    planner.plan_step(MODE_RIGHT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.55, step_id=2)
-    assert planner._dyn_replan_count_step == 0
-
-    # Fresh step: mild intrusion at phi=0.56 (>= 0.55) stays in hold_step; deep intrusion at phi=0.63 (>= 0.62) stays in hold_step!
-    planner.set_obstacles([])
-    p_s3 = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=1.0, step_id=3)
-    cur_u1 = p_s3.steps[0].pos[:2]
-    planner.set_obstacles([_obs_exact(cur_u1, -0.03, 1.28, 0.56)])
-    p_phi_mild = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.56, xi_dcm=xi, t_now=1.28, step_id=3)
-    assert p_phi_mild.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
-    planner.set_obstacles([_obs_exact(cur_u1, -0.20, 1.32, 0.63)])
-    p_phi_hard = planner.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.63, xi_dcm=xi, t_now=1.32, step_id=3)
-    assert p_phi_hard.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
-    assert planner._dyn_replan_count_step == 0
-
-
-def test_evade_respects_terminal_alignment_without_real_collision() -> None:
-    """In terminal gate zone, pure margin violation (-0.05 <= gap < 0) skips lateral evasion override."""
-    from supermimic.planner import types as ft_types
-
-    planner = EgoPathFootstepPlanner(
-        teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.42),
-        enable_dynamic_evade=True,
-    )
-    frame = FootstepTarget(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, 0.0, 0.05)
-    swing = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    ref = np.column_stack([np.linspace(0.0, 0.5, 12), np.zeros(12), np.ones(12), np.zeros(12), np.ones(12)]).astype(np.float32)
-
-    # Low obstacle leaving +0.02 m physical clearance (gap = -0.03 m within 0.05 m margin).
-    dist_y = 0.02 + 0.15 + ft_types.G1_FOOT_COLLISION_RADIUS
-    margin_obs = DynamicObstacleTube(
-        pos_xy=np.array([0.24 - 0.10 * 0.42, 0.12 + dist_y]),
-        vel_xy=np.array([0.10, 0.0]),
-        radius=0.15,
-        sigma_v=0.0,
-        t0=0.0,
-        height=0.16,
-        obs_id=9,
-    )
-    planner.set_obstacles([margin_obs])
-    step_term = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    orig = step_term.pos.copy()
-    planner._guard(frame, swing, [step_term, step_term.copy()], 0.0, locked=False, ref=ref, in_terminal=True, t_now=0.0)
-    np.testing.assert_allclose(step_term.pos, orig, atol=1e-6)
-
-    # Real collision hazard (physical overlap -0.04 m => gap = -0.09 m < -0.05): evasion MUST fire.
-    dist_y_col = -0.04 + 0.15 + ft_types.G1_FOOT_COLLISION_RADIUS
-    col_obs = DynamicObstacleTube(
-        pos_xy=np.array([0.24 - 0.10 * 0.42, 0.12 + dist_y_col]),
-        vel_xy=np.array([0.10, 0.0]),
-        radius=0.15,
-        sigma_v=0.0,
-        t0=0.0,
-        height=0.16,
-        obs_id=9,
-    )
-    planner.set_obstacles([col_obs])
-    step_col = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    planner._guard(frame, swing, [step_col, step_col.copy()], 0.0, locked=False, ref=ref, in_terminal=True, t_now=0.0)
-    assert np.linalg.norm(step_col.pos[:2] - orig[:2]) > 0.05
-
-
-def test_ego_grid_1cell_gap_bridge_large_low_rear_cylinder_and_wall_safety() -> None:
-    """1-cell opposite-neighbor bridge tracks fragmented r=0.29 m low rear cylinder without wall/static leak."""
-    # Sample two parallel arcs on a rear r=0.29 m, h=0.135 m cylinder separated by a 1-cell (0.07-0.14 m) gap
-    # (mirrors Mid-360 low-ring splits in S1 t0 dyn_14 where raw clusters either split or hit aspect >= 2.5).
-    origin = np.array([0.0, 0.0, 1.20], dtype=np.float32)
-
-    def _run_sequence(*, bridge: bool) -> tuple[list[DynamicObstacleTube], LocalEgoGridBuilder]:
-        gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True, scan_bridge_1cell_gaps=bridge))
-        # Static long wall (1.4 m) with a 1-cell gap near x=2.0 m
-        wall_y = np.linspace(-0.70, 0.70, 19, dtype=np.float32)
-        wall_y = wall_y[np.abs(wall_y) > 0.04]
-        wall_pts = np.stack([np.full_like(wall_y, 2.00), wall_y, np.full_like(wall_y, 0.90)], axis=1)
-        # Static pillar behind/beside cylinder path at (-0.65, -0.85), >= 0.18 m gap from cylinder surface
-        sp_ang = np.linspace(0.0, math.tau, 12, endpoint=False, dtype=np.float32)
-        stat_pillar = np.stack([-0.65 + 0.14 * np.cos(sp_ang), -0.85 + 0.14 * np.sin(sp_ang), np.full_like(sp_ang, 0.15)], axis=1)
-
-        out: list[DynamicObstacleTube] = []
-        for k in range(5):
-            t_k = 0.10 * k
-            cx = -0.60 + 0.04 * k
-            cy = 0.55 - 0.12 * k
-            # Two facing 1-cell-thin chords along X separated by exactly 1 empty grid row (0.14 m = 2*res).
-            xs = np.array([-0.24, -0.17, -0.10, -0.03, 0.04, 0.11, 0.18, 0.25], dtype=np.float32)
-            row_a = np.stack([cx + xs, np.full_like(xs, cy + 0.07), np.full_like(xs, 0.135)], axis=1)
-            row_b = np.stack([cx + xs, np.full_like(xs, cy - 0.07), np.full_like(xs, 0.135)], axis=1)
-            pts = np.concatenate([wall_pts, stat_pillar, row_a, row_b], axis=0)
-            gb.integrate_scan(origin, pts, np.ones(pts.shape[0], dtype=bool), sensor="mid360", dt=0.10 if k > 0 else 0.0)
-            # Track instantaneous occupancy & ensure _occ_low is unmutated by bridge
-            out = gb.extract_dynamic_obstacle_tubes(t_now=t_k)
-        return out, gb
-
-    tubes_off, _ = _run_sequence(bridge=False)
-    tubes_on, gb_on = _run_sequence(bridge=True)
-
-    # Without gap bridging, each 1-cell-thin row has aspect >= 2.5 and is discarded!
-    assert len(tubes_off) == 0, f"Expected raw fragmented chords to be rejected, got {tubes_off}"
-
-    # With gap bridging, the cylinder merges into ONE compact low moving tube with correct velocity direction.
-    assert len(tubes_on) == 1, f"Expected exactly 1 dynamic tube (wall+static skipped), got {tubes_on}"
-    tb = tubes_on[0]
-    assert tb.height < 0.20
-    assert 0.22 <= tb.radius <= 0.40
-    assert tb.vel_xy[1] < -0.10 and tb.vel_xy[0] > 0.0
-
-    # Synthetic empty bridged gap cells (y = cy) must stay strictly free in occ_low, _moving_cells, and vel channels!
-    grid = gb_on.get_local_grid()
-    cx_last = -0.60 + 0.04 * 4
-    cy_last = 0.55 - 0.12 * 4
-    ix_gap, iy_gap = gb_on.xy_to_indices(np.array([cx_last]), np.array([cy_last]))
-    ig, jg = int(ix_gap[0]), int(iy_gap[0])
-    assert grid[0, ig, jg] < 0.5
-    assert not bool(gb_on._moving_cells[ig, jg])
-    assert grid[4, ig, jg] == 0.0 and grid[5, ig, jg] == 0.0
-
-    # Static pillar behind/beside path and long static wall remain strictly occupied and zero-velocity.
-    ix_sp, iy_sp = gb_on.xy_to_indices(np.array([-0.65 + 0.14]), np.array([-0.85]))
-    assert grid[0, int(ix_sp[0]), int(iy_sp[0])] > 0.5
-    assert grid[4, int(ix_sp[0]), int(iy_sp[0])] == 0.0 and grid[5, int(ix_sp[0]), int(iy_sp[0])] == 0.0
-    ix_w, iy_w = gb_on.xy_to_indices(np.array([2.00]), np.array([0.40]))
-    assert grid[1, int(ix_w[0]), int(iy_w[0])] > 0.5
-    assert grid[4, int(ix_w[0]), int(iy_w[0])] == 0.0 and grid[5, int(ix_w[0]), int(iy_w[0])] == 0.0
-
-    # Low-only non-body-adjacent bridge must NEVER weld a moving tall cylinder to a static low pillar 1 cell away.
-    gb_sep = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True, scan_bridge_1cell_gaps=True))
-    low_stat_pts = np.array(
-        [[1.40, 0.00, 0.16], [1.47, 0.00, 0.16], [1.40, -0.07, 0.16], [1.47, -0.07, 0.16]],
-        dtype=np.float32,
-    )
-    tall_tubes: list[DynamicObstacleTube] = []
-    for k in range(5):
-        tx = 1.40 + 0.06 * k
-        ty = 0.21  # 2 cells (0.14 m = 1 empty cell gap at y=0.07..0.14) away from static low pillar at y=0.00
-        tall_pts = np.array(
-            [[tx, ty, 0.90], [tx + 0.07, ty, 0.90], [tx, ty + 0.07, 0.90], [tx + 0.07, ty + 0.07, 0.90]],
-            dtype=np.float32,
-        )
-        pts_s = np.concatenate((low_stat_pts, tall_pts), axis=0)
-        gb_sep.integrate_scan(origin, pts_s, np.ones(pts_s.shape[0], dtype=bool), sensor="mid360", dt=0.10 if k > 0 else 0.0)
-        tall_tubes = gb_sep.extract_dynamic_obstacle_tubes(t_now=0.10 * k)
-    assert len(tall_tubes) == 1, f"Expected tall moving pillar tracked cleanly without welding to low static: {tall_tubes}"
-    assert tall_tubes[0].height > 0.50 and tall_tubes[0].vel_xy[0] > 0.20
-    esdf_sep, _ = gb_sep.get_static_dual_esdf_m()
-    ix_ls, iy_ls = gb_sep.xy_to_indices(np.array([1.43]), np.array([-0.03]))
-    assert float(esdf_sep[int(ix_ls[0]), int(iy_ls[0])]) < 0.0
-
-
-def test_enable_dynamic_evade_false_restores_gradient_push() -> None:
-    """enable_dynamic_evade defaults to False (P1 A/B winner) and falls back to baseline gradient push."""
-    assert EgoPathPlannerCfg().enable_dynamic_evade is False
-    planner = EgoPathFootstepPlanner(
-        teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.42),
-        enable_dynamic_evade=False,
-    )
-    frame = FootstepTarget(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, 0.0, 0.05)
-    swing = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    base_pos = np.array([0.24, 0.12, 0.0], dtype=np.float64)
-    step = FootstepTarget(FOOT_LEFT, base_pos.copy(), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    head_on = DynamicObstacleTube(
-        pos_xy=np.array([0.62, 0.0]),
-        vel_xy=np.array([-0.30, 0.0]),
-        radius=0.16,
-        sigma_v=0.06,
-        t0=0.0,
-        height=0.80,
-        obs_id=5,
-    )
-    planner.set_obstacles([head_on])
-    ref = np.column_stack(
-        [np.linspace(0.0, 2.2, 12), np.zeros(12), np.ones(12), np.zeros(12), np.zeros(12)]
-    ).astype(np.float32)
-    planner._guard(frame, swing, [step, step.copy()], 0.0, locked=False, ref=ref, t_now=0.0)
-    assert planner._evade_side == {}
-    # Pure head-on threat along -X pushes backward via gradient push instead of lateral evasion
-    assert float(step.pos[0] - base_pos[0]) < -0.02
-
-
-def test_p1_1_near_field_truncation_no_stat_fp_and_blind_cone_vacated_guard() -> None:
-    """P1-1: near-field FOV clipping of a static low pillar never false-promotes; blind-cone vacated cells stay intact."""
-    # (1) Near-field truncation of a static low pillar (d ~ 0.35-0.45 m): near-side cells disappear so
-    #     centroid shifts +0.10 m while remaining inside the original footprint.
-    gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
-    # Dense disk of low obstacle points centered at (0.45, 0.00), radius 0.18 m, height 0.16 m
     gx, gy = np.meshgrid(np.linspace(0.28, 0.62, 6), np.linspace(-0.18, 0.18, 6), indexing="ij")
     disk_mask = (gx - 0.45) ** 2 + gy ** 2 <= 0.18 ** 2
     disk_xy = np.column_stack((gx[disk_mask], gy[disk_mask])).astype(np.float32)
     disk_pts = np.column_stack((disk_xy, np.full(disk_xy.shape[0], 0.16, dtype=np.float32)))
-
-    # Add forward-downward D435i ground rays around (0.35..2.0, -0.6..0.6) so FOV/origin are realistic.
     gnd_x, gnd_y = np.meshgrid(np.linspace(0.45, 1.80, 12), np.linspace(-0.70, 0.70, 12), indexing="ij")
     gnd_pts = np.column_stack((gnd_x.ravel(), gnd_y.ravel(), np.zeros(gnd_x.size))).astype(np.float32)
     d435_orig = np.array([0.05, 0.0, 1.22], dtype=np.float32)
 
-    # First 3 ticks: observe full static pillar (stationary)
     for k in range(3):
         pts = np.concatenate((gnd_pts, disk_pts), axis=0)
         gb.integrate_scan(d435_orig, pts, np.ones(pts.shape[0], dtype=bool), sensor="d435", dt=0.10 if k > 0 else 0.0)
         assert gb.extract_dynamic_obstacle_tubes(t_now=0.10 * k) == []
 
-    # Roll across a small footstep switch to verify ref_pts_xy & sensor origins warp cleanly.
+    # Roll on small stance switch then progressively clip near edge under D435i FOV truncation
     gb.roll_on_stance_switch((0.08, 0.0), 0.0)
     d435_orig_w = d435_orig - np.array([0.08, 0.0, 0.0], dtype=np.float32)
     disk_pts_w = disk_pts.copy()
     disk_pts_w[:, 0] -= 0.08
     gnd_pts_w = gnd_pts.copy()
     gnd_pts_w[:, 0] -= 0.08
-
-    # Next 4 ticks: progressively clip near edge (x_cut increases from 0.24 -> 0.41 -> 0.45) so centroid drifts +9 cm
-    for step_i, x_cut in enumerate((0.30, 0.36, 0.41, 0.45), start=3):
+    for x_cut in (0.30, 0.36, 0.41, 0.45):
         sub = disk_pts_w[disk_pts_w[:, 0] >= x_cut]
         pts = np.concatenate((gnd_pts_w, sub), axis=0)
         gb.integrate_scan(d435_orig_w, pts, np.ones(pts.shape[0], dtype=bool), sensor="d435", dt=0.10)
-        tubes = gb.extract_dynamic_obstacle_tubes(t_now=0.10 * step_i)
-        assert tubes == [], f"Near-field truncated static low pillar falsely promoted at step {step_i}: {tubes}"
 
-    # Verify the static pillar remained occupied (esdf < 0) in static dual ESDF!
-    esdf_low_s, _ = gb.get_static_dual_esdf_m()
+    esdf_low_s, _ = gb.get_dual_esdf_m()
     ix_c, iy_c = gb.xy_to_indices(np.array([0.45 - 0.08]), np.array([0.0]))
     assert float(esdf_low_s[int(ix_c[0]), int(iy_c[0])]) < 0.0
+    assert gb.get_local_grid().shape == (10, 64, 64)
 
-    # (2) Blind-cone vacated protection vs open-view vacated trail clearing:
-    #     Build realistic inverted Mid-360 rays (-52..+7 deg, 12 rings x 90 az = 1080 rays) from oz=1.20 m.
+    # Inverted Mid-360 (-52..+7 deg) raycasting: open-view wakes clear cleanly, while blind-cone cells (-0.50, 0.0)
+    # stay occupied without vacated erasure and decay strictly via tau_mem!
     gb2 = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
     mid_orig = np.array([0.0, 0.0, 1.20], dtype=np.float32)
     els = np.radians(np.linspace(-52.0, 7.0, 12, dtype=np.float64))
@@ -2050,15 +1465,14 @@ def test_p1_1_near_field_truncation_no_stat_fp_and_blind_cone_vacated_guard() ->
     ee, aa = np.meshgrid(els, azs, indexing="ij")
     mid_dirs = np.stack([np.cos(ee) * np.cos(aa), np.cos(ee) * np.sin(aa), np.sin(ee)], axis=-1).reshape(-1, 3)
 
-    def _cast_mid360_low(cyl_xy: tuple[float, float] | None, rad: float = 0.16, h: float = 0.16) -> tuple[np.ndarray, np.ndarray]:
+    def _cast_mid360_low(cyl_xy: tuple[float, float] | None, rad: float = 0.20, h: float = 0.18) -> tuple[np.ndarray, np.ndarray]:
         n = mid_dirs.shape[0]
         best_t = np.full(n, 4.0, dtype=np.float64)
         hits = np.zeros(n, dtype=bool)
         down = mid_dirs[:, 2] < -1e-6
         t_g = np.where(down, -1.20 / np.where(down, mid_dirs[:, 2], -1.0), 5.0)
         g_hit = down & (t_g > 0.15) & (t_g < best_t)
-        best_t = np.where(g_hit, t_g, best_t)
-        hits |= g_hit
+        best_t, hits = np.where(g_hit, t_g, best_t), hits | g_hit
         if cyl_xy is not None:
             cx_c, cy_c = cyl_xy
             a = mid_dirs[:, 0] ** 2 + mid_dirs[:, 1] ** 2
@@ -2069,183 +1483,164 @@ def test_p1_1_near_field_truncation_no_stat_fp_and_blind_cone_vacated_guard() ->
             t_c = np.where(ok, (-b - np.sqrt(np.maximum(disc, 0.0))) / np.where(ok, 2.0 * a, 1.0), 5.0)
             z_c = 1.20 + t_c * mid_dirs[:, 2]
             c_hit = ok & (t_c > 0.15) & (t_c < best_t) & (z_c >= 0.0) & (z_c <= h)
-            best_t = np.where(c_hit, t_c, best_t)
-            hits |= c_hit
-            # Top cap z = h of the low cylinder (matches MuJoCo mj_multiRay solid cylinder intersection)
+            best_t, hits = np.where(c_hit, t_c, best_t), hits | c_hit
             t_top = np.where(down, (h - 1.20) / np.where(down, mid_dirs[:, 2], -1.0), 5.0)
-            tx_c = t_top * mid_dirs[:, 0] - cx_c
-            ty_c = t_top * mid_dirs[:, 1] - cy_c
+            tx_c, ty_c = t_top * mid_dirs[:, 0] - cx_c, t_top * mid_dirs[:, 1] - cy_c
             top_hit = down & (t_top > 0.15) & (t_top < best_t) & ((tx_c * tx_c + ty_c * ty_c) <= rad * rad)
-            best_t = np.where(top_hit, t_top, best_t)
-            hits |= top_hit
-        ep = (mid_orig[None, :].astype(np.float64) + best_t[:, None] * mid_dirs).astype(np.float32)
-        return ep, hits
+            best_t, hits = np.where(top_hit, t_top, best_t), hits | top_hit
+        return (mid_orig[None, :].astype(np.float64) + best_t[:, None] * mid_dirs).astype(np.float32), hits
 
-    # Track moving low pillar in open view tangentially along X (x = -0.25 -> +0.20 at y = 1.35, r > 1.3 m > r_blind)
     for k in range(6):
-        cx_k = -0.25 + 0.09 * k
-        ep, ht = _cast_mid360_low((cx_k, 1.35), rad=0.20, h=0.18)
+        ep, ht = _cast_mid360_low((-0.25 + 0.09 * k, 1.35))
         gb2.integrate_scan(mid_orig, ep, ht, sensor="mid360", dt=0.10 if k > 0 else 0.0)
-        tubes_k = gb2.extract_dynamic_obstacle_tubes(t_now=0.10 * k)
-    assert len(tubes_k) == 1, f"Expected moving low pillar tracked in open view, got {tubes_k}"
-    # Open-view vacated trail behind (x = -0.25, y = 1.15..1.45) MUST be cleared cleanly!
+    # After 7 empty Mid-360 scans in open view, open-view vacated trail clears by pure free-ray traversal!
+    ep_empty, ht_empty = _cast_mid360_low(None)
+    for _ in range(7):
+        gb2.integrate_scan(mid_orig, ep_empty, ht_empty, sensor="mid360", dt=0.10)
     ix_tr, iy_tr = gb2.xy_to_indices(np.array([-0.25]), np.array([1.25]))
     assert float(gb2.l_low[int(ix_tr[0]), int(iy_tr[0])]) == 0.0
 
-    # Now manually place confirmed moving low cells inside rear blind cone (-0.50, 0.0) (r = 0.50 < r_blind ~ 0.87)
-    # and run a Mid-360 scan that sees nothing there (pillar is below -52 deg cone).
-    # Vanished track (tid=999 not in active dyn_tubes): vacated MUST NOT wipe its blind-cone low cells!
+    # Inside -52 deg rear blind cone (-0.50, 0.0) (no rays pass through), occupancy is preserved across empty scans
+    # and decays naturally when vis_conf falls below stale_vis_thresh under tau_mem!
     ix_bl, iy_bl = gb2.xy_to_indices(np.array([-0.50]), np.array([0.0]))
     ib, jb = int(ix_bl[0]), int(iy_bl[0])
     gb2._l_low[ib, jb] = np.float32(3.0)
     gb2._vis_conf[ib, jb] = np.float32(1.0)
-    gb2._moving_cells[ib, jb] = True
-    gb2._moving_tid[ib, jb] = 999
     gb2._occ_dirty = True
-    ep_empty, ht_empty = _cast_mid360_low(None)
     gb2.integrate_scan(mid_orig, ep_empty, ht_empty, sensor="mid360", dt=0.10)
-    gb2.extract_dynamic_obstacle_tubes(t_now=0.60)
-    assert float(gb2.l_low[ib, jb]) > 1.5, f"Blind-cone vanished low cell was wiped: {gb2.l_low[ib, jb]}"
-
-    # Conversely, if a moving track IS STILL ACTIVE (e.g., tall obstacle tracked by body band while passing at r < r_blind),
-    # its vacated _l_low trail cells owned by that active track MUST be cleared (no static low ghost wall!).
-    gb3 = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
-    for k in range(5):
-        ep_t, ht_t = _cast_mid360_low((-0.25 + 0.09 * k, 1.35), rad=0.20, h=0.18)
-        gb3.integrate_scan(mid_orig, ep_t, ht_t, sensor="mid360", dt=0.10 if k > 0 else 0.0)
-        tb_act = gb3.extract_dynamic_obstacle_tubes(t_now=0.10 * k)
-    assert len(tb_act) == 1
-    act_tid = int(tb_act[0].obs_id)
-    ix_g, iy_g = gb3.xy_to_indices(np.array([-0.50]), np.array([0.0]))
-    ig, jg = int(ix_g[0]), int(iy_g[0])
-    gb3._l_low[ig, jg] = np.float32(3.0)
-    gb3._vis_conf[ig, jg] = np.float32(1.0)
-    gb3._moving_cells[ig, jg] = True
-    gb3._moving_tid[ig, jg] = act_tid
-    gb3._occ_dirty = True
-    ep_t5, ht_t5 = _cast_mid360_low((-0.25 + 0.09 * 5, 1.35), rad=0.20, h=0.18)
-    gb3.integrate_scan(mid_orig, ep_t5, ht_t5, sensor="mid360", dt=0.10)
-    gb3.extract_dynamic_obstacle_tubes(t_now=0.50)
-    assert float(gb3.l_low[ig, jg]) == 0.0, f"Active-track low trail cell stuck as ghost: {gb3.l_low[ig, jg]}"
+    assert float(gb2.l_low[ib, jb]) == pytest.approx(3.0, abs=1e-5)
+    assert float(gb2.get_local_grid()[0, ib, jb]) > 0.85
+    # After > 3.0 s without observation (exp(-3.2 / 1.5) < stale_vis_thresh=0.15), blind-cone memory evicts cleanly
+    for _ in range(16):
+        gb2.decay(0.20)
+    assert float(gb2.l_low[ib, jb]) == 0.0
 
 
-def test_p1_3_evade_gap_dyn_floor_and_head_on_no_forward_rush() -> None:
-    """P1-3: _evade_dynamic enforces gap_dyn >= gap_dyn_base - 0.01 and forbids forward rush on head-on threats."""
-    planner = EgoPathFootstepPlanner(
-        teacher=_DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.42),
-        enable_dynamic_evade=True,
+def test_ego_grid_10ch_moving_pillar_3_bins_slow_and_medium_motion() -> None:
+    """Verify ch 4..9 capture crisp 0.25 s displacement for slow (0.16 m/s) & medium (0.50 m/s) pillars."""
+    origin = np.array([0.0, 0.0, 1.20], dtype=np.float32)
+    angs = np.linspace(0.0, math.tau, 18, endpoint=False, dtype=np.float32)
+    for vel_y, min_disp_cells in ((0.16, 1.0), (0.50, 3.0)):
+        gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True))
+        wall_xs = np.linspace(0.80, 2.20, 16, dtype=np.float32)
+        static_wall = np.stack([wall_xs, np.full_like(wall_xs, 1.00), np.full_like(wall_xs, 0.90)], axis=1)
+        # Step 8 frames at dt=0.10 s (t = 0.0..0.70 s): t2=[0.0,0.1,0.2], t1=[0.3,0.4], t0=[0.5,0.6,0.7] -> exact 0.50 s span
+        for k in range(8):
+            t_k = 0.10 * k
+            cy = -0.35 + vel_y * t_k
+            dyn = np.stack([1.55 + 0.10 * np.cos(angs), cy + 0.10 * np.sin(angs), np.full_like(angs, 0.90)], axis=1)
+            pts = np.concatenate([static_wall, dyn], axis=0)
+            gb.integrate_scan(origin, pts, np.ones(pts.shape[0], dtype=bool), sensor="mid360", dt=0.10 if k > 0 else 0.0)
+        grid = gb.get_local_grid()
+        assert grid.shape == (10, 64, 64)
+        # Static wall overlaps identically in t0 (ch 5), t1 (ch 7), t2 (ch 9)
+        ix_w, iy_w = gb.xy_to_indices(np.array([1.50]), np.array([1.00]))
+        assert grid[5, int(ix_w[0]), int(iy_w[0])] == 1.0
+        assert grid[7, int(ix_w[0]), int(iy_w[0])] == 1.0
+        assert grid[9, int(ix_w[0]), int(iy_w[0])] == 1.0
+        # Moving pillar y-centroid shifts cleanly from t2 (oldest, ch 9) -> t0 (newest, ch 5) in robot body region (y < 0.7)
+        y_coords = gb._cell_y_1d[None, :]
+        mask_dyn = np.abs(gb._cell_y_1d) < 0.65
+        m_t2 = grid[9][:, mask_dyn] > 0.5
+        m_t0 = grid[5][:, mask_dyn] > 0.5
+        assert m_t2.any() and m_t0.any()
+        cy_t2 = float(np.mean(np.broadcast_to(y_coords[:, mask_dyn], m_t2.shape)[m_t2]))
+        cy_t0 = float(np.mean(np.broadcast_to(y_coords[:, mask_dyn], m_t0.shape)[m_t0]))
+        assert (cy_t0 - cy_t2) / gb.cfg.resolution >= min_disp_cells, (
+            f"v={vel_y}: expected >= {min_disp_cells} cell displacement across 0.50 s bins, got {(cy_t0 - cy_t2) / gb.cfg.resolution:.2f}"
+        )
+
+
+def test_planner_pure_occupancy_midstep_replan_hysteresis_and_slim_bounds() -> None:
+    """Verify slim <=780-line planner, removed _evade_dynamic, periodic max-2 trigger, new-hit mask, and hysteresis."""
+    planner_src = REPO_ROOT / "src" / "supermimic" / "planner" / "ego_path_planner.py"
+    assert len(planner_src.read_text(encoding="utf-8").splitlines()) <= 780
+    for dead_sym in ("_evade_dynamic", "_pick_evade_side", "_probe_side_static_clearance"):
+        assert not hasattr(EgoPathFootstepPlanner, dead_sym), f"Dead heuristic {dead_sym} still present!"
+    assert not hasattr(EgoPathPlannerCfg, "enable_dynamic_evade")
+
+    p_L = np.array([0.0, 0.12, 0.0], dtype=np.float64)
+    p_R = np.array([0.0, -0.12, 0.0], dtype=np.float64)
+    xi = np.array([0.06, -0.02], dtype=np.float64)
+
+    # 1. Hysteresis HOLD + _hidden restore when replanned mode neither improves score > 0.15 nor gap > mid_old_gap + 0.02
+    teacher_same = _DeterministicMockTeacher(dx=0.24, dy_mag=0.24, step_t=0.50)
+    pl_hyst = EgoPathFootstepPlanner(teacher=teacher_same, cfg=EgoPathPlannerCfg())
+    pl_hyst.set_path(_make_straight_path(length_m=4.0))
+    state_h = {"hit_xy": None}
+
+    def _prov_hyst() -> tuple[np.ndarray, DualESDF]:
+        g = np.zeros((10, 64, 64), dtype=np.float32)
+        g[2] = 1.0
+        body_m = np.ones((64, 64), dtype=np.float32)
+        if state_h["hit_xy"] is not None:
+            ix, iy = state_h["hit_xy"]
+            ci = max(0, min(63, math.floor((ix - (-1.00)) / 0.07)))
+            cj = max(0, min(63, math.floor((iy - (-2.24)) / 0.07)))
+            g[5, ci, cj] = 1.0
+        return g, DualESDF(body_m, body_m, margin=pl_hyst.cfg.obs_safety_margin_m)
+
+    pl_hyst.set_perception_provider(_prov_hyst)
+    p0_h = pl_hyst.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.0, step_id=1)
+    pl_hyst._hidden[:] = 0.75
+    state_h["hit_xy"] = (float(p0_h.steps[0].pos[0]), float(p0_h.steps[0].pos[1] - p_R[1]))
+    # All 3 modes score identically -> hysteresis holds p0_h AND restores _hidden == 0.75!
+    p_hold_h = pl_hyst.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.25, xi_dcm=xi, t_now=0.12, step_id=1)
+    assert p_hold_h.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
+    np.testing.assert_allclose(pl_hyst._hidden, 0.75, atol=1e-6)
+
+    # 2. Pure scan_*_t0 new-hit intrusion + max_per_step=2 + phi <= 0.60 cap + step reset
+    teacher_alt = _DeterministicMockTeacher(
+        mode_steps=[(0.28, 0.24, 0.0, 0.50), (0.02, 0.38, 0.0, 0.50), (-0.18, 0.24, 0.0, 0.50)],
+        pi_logits=(2.0, 1.0, 0.0),
     )
-    frame = FootstepTarget(FOOT_RIGHT, np.array([0.0, -0.12, 0.0]), 0.0, 0.0, 0.05)
-    swing = np.array([0.0, 0.12, 0.0], dtype=np.float64)
-    ref = np.column_stack([np.linspace(0.0, 2.2, 12), np.zeros(12), np.ones(12), np.zeros(12), np.zeros(12)]).astype(np.float32)
+    pl = EgoPathFootstepPlanner(teacher=teacher_alt, cfg=EgoPathPlannerCfg())
+    pl.set_path(_make_straight_path(length_m=4.0))
+    scan_hits: dict[str, list[tuple[float, float]]] = {"pts": []}
 
-    # (1) Pinch between two dynamic threats on both lateral sides (+Y and -Y) plus main threat ahead:
-    #     Moving laterally would increase d_perp vs obs_main but slam into obs_left / obs_right (lowering gap_dyn).
-    obs_main = DynamicObstacleTube(np.array([0.65, 0.02]), np.array([-0.30, 0.0]), 0.16, 0.06, 0.0, 0.80, obs_id=11)
-    obs_left = DynamicObstacleTube(np.array([0.36, 0.56]), np.array([-0.15, 0.0]), 0.18, 0.06, 0.0, 0.80, obs_id=12)
-    obs_right = DynamicObstacleTube(np.array([0.36, -0.52]), np.array([-0.15, 0.0]), 0.18, 0.06, 0.0, 0.80, obs_id=13)
-    planner.set_obstacles([obs_main, obs_left, obs_right])
+    def _prov_scan() -> tuple[np.ndarray, DualESDF]:
+        g = np.zeros((10, 64, 64), dtype=np.float32)
+        g[2] = 1.0
+        foot_m = np.ones((64, 64), dtype=np.float32)
+        body_m = np.ones((64, 64), dtype=np.float32)
+        c = grid_cell_centers().reshape(64, 64, 2)
+        for ix, iy in scan_hits["pts"]:
+            d_pt = (np.hypot(c[..., 0] - ix, c[..., 1] - iy) - 0.03).astype(np.float32)
+            foot_m = np.minimum(foot_m, d_pt)
+            ci = max(0, min(63, math.floor((ix - (-1.00)) / 0.07)))
+            cj = max(0, min(63, math.floor((iy - (-2.24)) / 0.07)))
+            g[4, ci, cj] = 1.0
+        return g, DualESDF(foot_m, body_m, margin=pl.cfg.obs_safety_margin_m)
 
-    step = FootstepTarget(FOOT_LEFT, np.array([0.24, 0.12, 0.0]), 0.0, 0.42, 0.05, False, 0.0, 0.47)
-    base_pos = step.pos.copy()
-    gap_dyn_before = planner._envelope_detail(frame.pos, swing, step, frame, 0, 0.0, 0.42, dynamic_only=True)[0]
-    planner._guard(frame, swing, [step, step.copy()], 0.0, locked=False, ref=ref, t_now=0.0)
-    gap_dyn_after = planner._envelope_detail(frame.pos, swing, step, frame, 0, 0.0, 0.42, dynamic_only=True)[0]
+    pl.set_perception_provider(_prov_scan)
+    ps0 = pl.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.0, step_id=1)
+    assert ps0.diagnostics.selected_mode == 0
 
-    assert gap_dyn_after >= gap_dyn_before - planner.cfg.evade_gap_dyn_drop_tol_m - 1e-6, (
-        f"_evade_dynamic degraded gap_dyn beyond 1 cm floor: {gap_dyn_before:.4f} -> {gap_dyn_after:.4f}"
-    )
-    assert float(step.pos[0] - base_pos[0]) <= 1e-6, f"Head-on threat rushed forward: {base_pos} -> {step.pos}"
+    # Intrude mode 0 u1 at t=0.10, phi=0.20 -> triggers 1st occ_intrusion switch to mode 1
+    scan_hits["pts"].append((float(ps0.steps[0].pos[0]), float(ps0.steps[0].pos[1] - p_R[1])))
+    ps1 = pl.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.20, xi_dcm=xi, t_now=0.10, step_id=1)
+    assert ps1.diagnostics.replanned is True and ps1.diagnostics.selected_mode == 1
+    assert pl._mid_replan_count_step == 1
 
+    # Before 0.10 s period elapses (t=0.15 < 0.20): stays held!
+    scan_hits["pts"].append((float(ps1.steps[0].pos[0]), float(ps1.steps[0].pos[1] - p_R[1])))
+    ps_wait = pl.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.30, xi_dcm=xi, t_now=0.15, step_id=1)
+    assert ps_wait.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
 
-def test_p2_a_low_dynamic_blind_cone_coasting_and_observable_kill() -> None:
-    """P2-A: opt-in blind-cone coasting tracks low movers into -52 deg cone, warps on stance switch, and kills in open space."""
-    # Default keeps blind_coast_enable=False to preserve locked Gate-1 P1-Opt1 baseline.
-    assert LocalEgoGridCfg().blind_coast_enable is False
+    # After 0.10 s period (t=0.22): mode 0 & mode 1 intruded -> triggers 2nd occ_intrusion switch to mode 2!
+    ps2 = pl.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.44, xi_dcm=xi, t_now=0.22, step_id=1)
+    assert ps2.diagnostics.replanned is True and ps2.diagnostics.selected_mode == 2
+    assert pl._mid_replan_count_step == 2
 
-    mid_orig = np.array([0.0, 0.0, 1.20], dtype=np.float32)
-    els = np.radians(np.linspace(-52.0, 7.0, 12, dtype=np.float64))
-    azs = np.linspace(-math.pi, math.pi, 90, endpoint=False, dtype=np.float64)
-    ee, aa = np.meshgrid(els, azs, indexing="ij")
-    mid_dirs = np.stack([np.cos(ee) * np.cos(aa), np.cos(ee) * np.sin(aa), np.sin(ee)], axis=-1).reshape(-1, 3)
+    # 3rd trigger in the same step is blocked by mid_replan_max_per_step=2!
+    scan_hits["pts"].append((float(ps2.steps[0].pos[0]), float(ps2.steps[0].pos[1] - p_R[1])))
+    ps_cap = pl.plan_step(MODE_LEFT_SWING, p_L, 0.0, p_R, 0.0, phi=0.58, xi_dcm=xi, t_now=0.35, step_id=1)
+    assert ps_cap.diagnostics.fallback_tier == HYBRID_TIER_HOLD_STEP
 
-    def _cast(cyls: list[tuple[float, float, float, float]]) -> tuple[np.ndarray, np.ndarray]:
-        n = mid_dirs.shape[0]
-        best_t = np.full(n, 4.0, dtype=np.float64)
-        hits = np.zeros(n, dtype=bool)
-        down = mid_dirs[:, 2] < -1e-6
-        t_g = np.where(down, -1.20 / np.where(down, mid_dirs[:, 2], -1.0), 5.0)
-        g_hit = down & (t_g > 0.15) & (t_g < best_t)
-        best_t = np.where(g_hit, t_g, best_t)
-        hits |= g_hit
-        for cx_c, cy_c, rad, h in cyls:
-            a = mid_dirs[:, 0] ** 2 + mid_dirs[:, 1] ** 2
-            b = 2.0 * (-cx_c * mid_dirs[:, 0] - cy_c * mid_dirs[:, 1])
-            c = cx_c * cx_c + cy_c * cy_c - rad * rad
-            disc = b * b - 4.0 * a * c
-            ok = (a > 1e-10) & (disc >= 0.0)
-            t_c = np.where(ok, (-b - np.sqrt(np.maximum(disc, 0.0))) / np.where(ok, 2.0 * a, 1.0), 5.0)
-            z_c = 1.20 + t_c * mid_dirs[:, 2]
-            c_hit = ok & (t_c > 0.15) & (t_c < best_t) & (z_c >= 0.0) & (z_c <= h)
-            best_t = np.where(c_hit, t_c, best_t)
-            hits |= c_hit
-            t_top = np.where(down, (h - 1.20) / np.where(down, mid_dirs[:, 2], -1.0), 5.0)
-            tx_c = t_top * mid_dirs[:, 0] - cx_c
-            ty_c = t_top * mid_dirs[:, 1] - cy_c
-            top_hit = down & (t_top > 0.15) & (t_top < best_t) & ((tx_c * tx_c + ty_c * ty_c) <= rad * rad)
-            best_t = np.where(top_hit, t_top, best_t)
-            hits |= top_hit
-        ep = (mid_orig[None, :].astype(np.float64) + best_t[:, None] * mid_dirs).astype(np.float32)
-        return ep, hits
+    # Touchdown of next step resets _mid_replan_count_step cleanly!
+    scan_hits["pts"].clear()
+    pl.plan_step(MODE_RIGHT_SWING, p_L, 0.0, p_R, 0.0, phi=0.0, xi_dcm=xi, t_now=0.60, step_id=2)
+    assert pl._mid_replan_count_step == 0
 
-    gb = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True, blind_coast_enable=True, blind_coast_max_s=0.75))
-
-    # 1. Track a low cylinder moving radially inward from y=+1.45 -> +0.43 at vy=-0.60 m/s
-    #    (plus a static low pillar at x=+1.5, y=-0.8). Real -52 deg Mid-360 raycasting naturally
-    #    loses all hits once the cylinder crosses inside the blind cone (r < ~0.87 m).
-    vy_true = -0.60
-    tubes: list[DynamicObstacleTube] = []
-    coasted_ks: list[int] = []
-    for k in range(18):
-        t_k = 0.10 * k
-        cy_k = 1.45 + vy_true * t_k
-        ep, ht = _cast([(0.10, cy_k, 0.18, 0.16), (1.50, -0.80, 0.16, 0.16)])
-        gb.integrate_scan(mid_orig, ep, ht, sensor="mid360", dt=0.10 if k > 0 else 0.0)
-        tubes = gb.extract_dynamic_obstacle_tubes(t_now=t_k)
-        if k >= 6:
-            assert len(tubes) == 1, f"Expected tracked/coasted low tube at k={k} (y={cy_k:.2f}), got {tubes}"
-            assert tubes[0].height < 0.20
-            if any(tr.coast_active for tr in gb._tracks):
-                coasted_ks.append(k)
-                err = math.hypot(float(tubes[0].pos_xy[0]) - 0.10, float(tubes[0].pos_xy[1]) - cy_k)
-                assert err < 0.22, f"Blind-cone coasting error too large at k={k}: {err:.3f} m"
-                assert float(tubes[0].vel_xy[1]) < -0.30, f"Expected preserved clean vy < -0.30, got {tubes[0].vel_xy}"
-    assert len(coasted_ks) >= 3, f"Expected >= 3 blind-cone coasting ticks, got {coasted_ks}"
-
-    # 2. Rigid stance switch while coasting transforms coast_pos_xy & vel_clean_xy accurately.
-    prev_pos = tubes[0].pos_xy.copy()
-    prev_vel = tubes[0].vel_xy.copy()
-    dx_s, dy_s, dpsi_s = 0.12, -0.10, 0.15
-    c_s, s_s = math.cos(dpsi_s), math.sin(dpsi_s)
-    gb.roll_on_stance_switch((dx_s, dy_s), dpsi_s)
-    tr_c = next(tr for tr in gb._tracks if tr.coast_active)
-    exp_p = np.array([c_s * (prev_pos[0] - dx_s) + s_s * (prev_pos[1] - dy_s), -s_s * (prev_pos[0] - dx_s) + c_s * (prev_pos[1] - dy_s)])
-    exp_v = np.array([c_s * prev_vel[0] + s_s * prev_vel[1], -s_s * prev_vel[0] + c_s * prev_vel[1]])
-    np.testing.assert_allclose(tr_c.coast_pos_xy, exp_p, atol=1e-6)
-    np.testing.assert_allclose(tr_c.vel_clean_xy, exp_v, atol=1e-6)
-
-    # 3. Open-view single-frame drop NEVER demotes confirmed_moving & emits 0 phantom open-view tubes.
-    gb_open = LocalEgoGridBuilder(LocalEgoGridCfg(azimuth_fold_clearing=True, blind_coast_enable=True, blind_coast_max_s=0.75))
-    for k in range(6):
-        ep_o, ht_o = _cast([(-0.20 + 0.08 * k, 1.40, 0.18, 0.16)])
-        gb_open.integrate_scan(mid_orig, ep_o, ht_o, sensor="mid360", dt=0.10 if k > 0 else 0.0)
-        tb_o = gb_open.extract_dynamic_obstacle_tubes(t_now=0.10 * k)
-    assert len(tb_o) >= 1
-    # 1-frame open-view drop: must emit 0 tubes (no phantom open-view coast!) AND keep tr.confirmed_moving=True!
-    ep_e, ht_e = _cast([])
-    gb_open.integrate_scan(mid_orig, ep_e, ht_e, sensor="mid360", dt=0.10)
-    assert gb_open.extract_dynamic_obstacle_tubes(t_now=0.60) == []
-    assert any(tr.confirmed_moving and not tr.coast_active for tr in gb_open._tracks)
-    assert all(not tr.coast_active for tr in gb_open._tracks)
 
 

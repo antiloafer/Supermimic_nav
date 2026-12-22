@@ -44,6 +44,7 @@ sys.path.insert(0, str(REPO / "scripts" / "deploy"))
 
 import sim_sensors as ss
 from footstep_vis import (
+    BevGroundPadController,
     GhostPoseSpec,
     HolographicGhostCompositor,
     ObstacleOcclusionFader,
@@ -580,6 +581,7 @@ def main() -> None:
     d_vis = mujoco.MjData(m_vis)
     cam_ctl = SmartFollowCamera(m_vis, mode=args.camera)
     occ_fader = ObstacleOcclusionFader(m_vis)
+    bev_pad = BevGroundPadController(m_vis)
     comp = HolographicGhostCompositor(m_vis, m_ghost, width=args.width, height=args.height)
     title_str = args.title or meta.get("title") or format_profile_title(meta.get("profile_name", "Footstep"))
     hud = StudioHudRenderer(hud_mode=args.hud, title=title_str)
@@ -647,9 +649,25 @@ def main() -> None:
             q36 = vis["s71"][fi, :36].astype(np.float64)
             d_vis.qpos[:] = qpos36_to_model_qpos(q36, m_vis, joint_names, qadr, live_mask, fq)
             if has_mocap:
-                d_vis.mocap_pos[:] = vis["mocap_pos"][fi]
-                d_vis.mocap_quat[:] = vis["mocap_quat"][fi]
+                bev_pad.set_obstacle_mocap(d_vis, vis["mocap_pos"][fi], vis["mocap_quat"][fi])
             d_vis.time = float(vis["sim_time"][fi])
+            bev_anchor_fi = (
+                (
+                    float(vis["bev_frame_xy_yaw"][fi, 0]),
+                    float(vis["bev_frame_xy_yaw"][fi, 1]),
+                    float(vis["bev_frame_xy_yaw"][fi, 2]),
+                )
+                if has_bev_frame
+                else (float(vis["p_st_now"][fi, 0]), float(vis["p_st_now"][fi, 1]), float(vis["psi_st_now"][fi]))
+            )
+            show_bev_fi = bool(args.vis_raycast) and str(args.vis_raycast_style).strip().lower() in ("contours", "rays", "fov")
+            bev_pad.update(
+                d_vis,
+                comp.r_base,
+                visible=show_bev_fi,
+                frame_xy_yaw=bev_anchor_fi,
+                grid_64x64=vis["grid"][fi].astype(np.float32) if has_grid else None,
+            )
             mujoco.mj_kinematics(m_vis, d_vis)
             mujoco.mj_camlight(m_vis, d_vis)
 
@@ -745,15 +763,7 @@ def main() -> None:
                     dtype=np.float64,
                 ),
                 pelvis_xy_yaw=(float(q36[0]), float(q36[1]), float(pyaw)),
-                bev_frame_xy_yaw=(
-                    (
-                        float(vis["bev_frame_xy_yaw"][fi, 0]),
-                        float(vis["bev_frame_xy_yaw"][fi, 1]),
-                        float(vis["bev_frame_xy_yaw"][fi, 2]),
-                    )
-                    if has_bev_frame
-                    else None
-                ),
+                bev_frame_xy_yaw=bev_anchor_fi,
                 local_tubes=tb_l,
             )
 

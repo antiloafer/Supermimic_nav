@@ -61,7 +61,7 @@ EGO_INPUT_NAMES = (
     "h_prev",
 )
 EGO_OUTPUT_NAMES = ("raw_output", "h_next")
-EGO_WEIGHT_SCHEMA = 3
+EGO_WEIGHT_SCHEMA = 4
 
 
 def ego_input_shapes(obs_dim: int) -> tuple[tuple[int, ...], ...]:
@@ -1139,13 +1139,6 @@ def shift_ego_grid(grid: np.ndarray, delta: np.ndarray) -> np.ndarray:
     if grid.shape[0] > 2:
         shifted[2] = 1.0
     shifted[:, valid] = grid[:, i[valid], j[valid]]
-    if grid.shape[0] >= 6:
-        vx = shifted[4, valid]
-        vy = shifted[5, valid]
-        c_f = np.asarray(c, dtype=shifted.dtype)
-        s_f = np.asarray(s, dtype=shifted.dtype)
-        shifted[4, valid] = c_f * vx + s_f * vy
-        shifted[5, valid] = -s_f * vx + c_f * vy
     return shifted
 
 

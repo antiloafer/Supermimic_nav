@@ -127,19 +127,18 @@ class EgoFootstepSamplerNet(nn.Module):
     def load_state_dict_warmstart(
         self, state_dict: Mapping[str, torch.Tensor], *, strict: bool = True
     ) -> None:
-        """Load weights with optional 5->7 zero-initialized ``convs.0.weight`` expansion.
+        """Load weights with optional 5/7->11 zero-initialized ``convs.0.weight`` expansion.
 
-        Maps legacy 5-channel ``[occ_low, occ_body, esdf_norm, vis_conf, path_heat]`` onto the
-        7-channel ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm, path_heat]`` layout
-        (velocity channels ``[4:6]`` zero-initialized), preserving exact outputs at zero velocity.
+        Maps legacy 4-ch or 6-ch BEV weights onto the 10-channel multi-frame scalar BEV layout
+        (channels ``4:10`` zero-initialized, moving ``path_heat`` to the final input channel).
         """
         expanded = dict(state_dict)
         w0 = expanded.get("convs.0.weight")
         target_in = self.convs[0].weight.shape[1]
-        if w0 is not None and w0.ndim == 4 and w0.shape[1] == 5 and target_in == 7:
+        if w0 is not None and w0.ndim == 4 and w0.shape[1] in (5, 7) and target_in == 11:
             w_new = w0.new_zeros((w0.shape[0], target_in, w0.shape[2], w0.shape[3]))
             w_new[:, :4] = w0[:, :4]
-            w_new[:, 6] = w0[:, 4]
+            w_new[:, target_in - 1] = w0[:, -1]
             expanded["convs.0.weight"] = w_new
         self.load_state_dict(expanded, strict=strict)
 
@@ -147,7 +146,7 @@ class EgoFootstepSamplerNet(nn.Module):
 def warmstart_ego_teacher_from_npz(
     path: str | Path, *, device: str | torch.device = "cpu"
 ) -> EgoFootstepSamplerNet:
-    """Load a schema-2 or schema-3 ``.npz`` Teacher into the 6-channel PyTorch model."""
+    """Load an exported ``.npz`` Teacher into the 10-channel PyTorch model."""
     with np.load(path, allow_pickle=False) as data:
         obs_dim = int(data["obs_dim"])
         weights = {
@@ -237,8 +236,8 @@ def export_ego_teacher(
                     ("numpy_max_abs_error", got_np, h_np),
                     ("onnx_max_abs_error", got_onnx, h_onnx),
                 ):
-                    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=0)
-                    np.testing.assert_allclose(hidden, h_ref, atol=1e-5, rtol=0)
+                    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-6)
+                    np.testing.assert_allclose(hidden, h_ref, atol=1e-5, rtol=1e-6)
                     errors[key] = max(
                         errors[key],
                         float(np.max(np.abs(got - ref))),

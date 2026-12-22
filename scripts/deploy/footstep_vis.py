@@ -68,7 +68,7 @@ class FootstepVisConfig:
     ghosts: str = "wm_horizon"  # "wm_horizon" | "wm_compare" | "future" | "plan_ik" | "off"
     hud: str = "full"  # "full" | "minimal" | "none"
     camera: str = "follow_3q"  # "follow_3q" | "fixed"
-    occluded_alpha: float = 0.22
+    occluded_alpha: float = 0.10
     world_model_npz: Path | None = None
     wm_steps: tuple[int, int] = (18, 36)  # +0.36s, +0.72s @ 50 Hz
     wm_every: int = 1
@@ -285,6 +285,42 @@ def build_studio_models(
     if ego_obstacles:
         ss.inject_obstacles_into_spec(spec, ego_obstacles)
 
+    # Dynamic ground BEV perception pad (appended last so obstacle mocap indices stay 0..n_obs-1).
+    bev_tex = spec.add_texture(name="bev_pad_tex")
+    bev_tex.type = mujoco.mjtTexture.mjTEXTURE_2D
+    bev_tex.builtin = mujoco.mjtBuiltin.mjBUILTIN_NONE
+    bev_tex.width = 256
+    bev_tex.height = 256
+    bev_tex.nchannel = 3
+    bev_tex.data = np.full((256, 256, 3), (170, 214, 220), dtype=np.uint8).tobytes()
+
+    bev_mat = spec.add_material(name="bev_pad_mat")
+    bev_mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "bev_pad_tex"
+    bev_mat.texrepeat = [1.0, 1.0]
+    bev_mat.rgba = [1.0, 1.0, 1.0, 1.0]
+    bev_mat.specular = 0.08
+    bev_mat.roughness = 0.80
+    bev_mat.emission = 0.0
+
+    bev_body = spec.worldbody.add_body(
+        name="bev_pad_body",
+        mocap=True,
+        pos=[0.0, 0.0, -5.0],
+    )
+    bev_body.add_geom(
+        name="bev_pad_geom",
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        size=[
+            0.5 * (EGO_GRID_X_MAX - EGO_GRID_X_MIN),
+            0.5 * (EGO_GRID_Y_MAX - EGO_GRID_Y_MIN),
+            0.0004,
+        ],
+        material="bev_pad_mat",
+        contype=0,
+        conaffinity=0,
+        group=1,
+    )
+
     m_vis = spec.compile()
     _apply_architectural_materials(m_vis, ego_obstacles)
     key_light_id = mujoco.mj_name2id(m_vis, mujoco.mjtObj.mjOBJ_LIGHT, "studio_key")
@@ -385,8 +421,8 @@ class SmartFollowCamera:
         model: mujoco.MjModel,
         *,
         mode: str = "follow_3q",
-        distance: float = 3.85,
-        elevation: float = -13.0,
+        distance: float = 4.4,
+        elevation: float = -18.0,
         azimuth_offset_deg: float = 68.0,
         fixed_azimuth_deg: float = 72.0,
     ) -> None:
@@ -520,7 +556,7 @@ class ObstacleOcclusionFader:
         self,
         model_vis: mujoco.MjModel,
         *,
-        occluded_alpha: float = 0.22,
+        occluded_alpha: float = 0.10,
         tau_fade_out_s: float = 0.045,
         tau_fade_in_s: float = 0.14,
         pad_xy_m: float = 0.04,
@@ -1229,6 +1265,115 @@ def _subsample_raycast_points(pts_w: np.ndarray | None, max_points: int = 180) -
     return np.concatenate(parts, axis=0)
 
 
+def _build_bev_pad_rgb(grid_64x64: np.ndarray | None, *, tex_size: int = 256) -> np.ndarray:
+    """Build crisp ``(tex_size, tex_size, 3) uint8`` texture matching MuJoCo box top-face UVs.
+
+    MuJoCo ``mjGEOM_BOX`` top face maps row 0 -> ``+Y`` (``y_max``) and col 0 -> ``-X`` (``x_min``).
+    """
+    if grid_64x64 is None:
+        return np.full((tex_size, tex_size, 3), (190, 210, 216), dtype=np.uint8)
+
+    occ_low = np.asarray(grid_64x64[0], dtype=np.float32)
+    occ_body = np.asarray(grid_64x64[1], dtype=np.float32)
+    vis_conf = np.asarray(grid_64x64[3], dtype=np.float32)
+    nx, ny = occ_low.shape
+
+    # Map (ix, iy) -> (row = ny-1-iy, col = ix)
+    vc = np.clip(vis_conf[:, ::-1].T, 0.0, 1.0)
+    ol = np.clip(occ_low[:, ::-1].T, 0.0, 1.0)
+    ob = np.clip(occ_body[:, ::-1].T, 0.0, 1.0)
+
+    # Architectural matte palette baked onto the neutral studio floor tone (212,212,212) so the pad
+    # renders OPAQUE underneath shadows, borders, and footsteps (no MuJoCo alpha-pass washout).
+    rgb = np.empty((ny, nx, 3), dtype=np.float32)
+    # Unobserved: subtle cool slate-gray slightly darker than floor; observed: calm matte blueprint teal
+    rgb[:, :, 0] = 204.0 * (1.0 - vc) + 174.0 * vc
+    rgb[:, :, 1] = 208.0 * (1.0 - vc) + 206.0 * vc
+    rgb[:, :, 2] = 212.0 * (1.0 - vc) + 214.0 * vc
+
+    # Low obstacle layer (refined warm amber)
+    low_m = ol > 0.15
+    if bool(np.any(low_m)):
+        al = np.clip(0.35 + 0.65 * ol[low_m], 0.0, 1.0)
+        rgb[low_m, 0] = (1.0 - al) * rgb[low_m, 0] + al * 234.0
+        rgb[low_m, 1] = (1.0 - al) * rgb[low_m, 1] + al * 188.0
+        rgb[low_m, 2] = (1.0 - al) * rgb[low_m, 2] + al * 92.0
+
+    # Body obstacle layer (refined coral-red) on top
+    body_m = ob > 0.15
+    if bool(np.any(body_m)):
+        ab = np.clip(0.40 + 0.60 * ob[body_m], 0.0, 1.0)
+        rgb[body_m, 0] = (1.0 - ab) * rgb[body_m, 0] + ab * 224.0
+        rgb[body_m, 1] = (1.0 - ab) * rgb[body_m, 1] + ab * 102.0
+        rgb[body_m, 2] = (1.0 - ab) * rgb[body_m, 2] + ab * 92.0
+
+    img = np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+    rep_y = max(1, tex_size // ny)
+    rep_x = max(1, tex_size // nx)
+    return np.repeat(np.repeat(img, rep_y, axis=0), rep_x, axis=1)[:tex_size, :tex_size]
+
+
+class BevGroundPadController:
+    """Updates the single ``bev_pad_geom`` mocap pose and dynamic 2D perception texture on ``m_vis``."""
+
+    def __init__(self, model_vis: mujoco.MjModel) -> None:
+        self.model = model_vis
+        self.body_id = int(mujoco.mj_name2id(model_vis, mujoco.mjtObj.mjOBJ_BODY, "bev_pad_body"))
+        self.mocap_id = int(model_vis.body_mocapid[self.body_id]) if self.body_id >= 0 else -1
+        self.tex_id = int(mujoco.mj_name2id(model_vis, mujoco.mjtObj.mjOBJ_TEXTURE, "bev_pad_tex"))
+        self.mat_id = int(mujoco.mj_name2id(model_vis, mujoco.mjtObj.mjOBJ_MATERIAL, "bev_pad_mat"))
+        self.tex_size = int(model_vis.tex_width[self.tex_id]) if self.tex_id >= 0 else 0
+        self.tex_adr = int(model_vis.tex_adr[self.tex_id]) if self.tex_id >= 0 else -1
+        self._xc = 0.5 * (EGO_GRID_X_MIN + EGO_GRID_X_MAX)
+        self._yc = 0.5 * (EGO_GRID_Y_MIN + EGO_GRID_Y_MAX)
+
+    def set_obstacle_mocap(
+        self,
+        data_vis: mujoco.MjData,
+        mocap_pos: np.ndarray | None,
+        mocap_quat: np.ndarray | None,
+    ) -> None:
+        if mocap_pos is None or mocap_quat is None or self.model.nmocap <= 0:
+            return
+        max_obs = self.mocap_id if self.mocap_id >= 0 else int(self.model.nmocap)
+        n_copy = min(len(mocap_pos), max_obs)
+        if n_copy > 0:
+            data_vis.mocap_pos[:n_copy] = mocap_pos[:n_copy]
+            data_vis.mocap_quat[:n_copy] = mocap_quat[:n_copy]
+
+    def update(
+        self,
+        data_vis: mujoco.MjData,
+        renderer: mujoco.Renderer | None,
+        *,
+        visible: bool,
+        frame_xy_yaw: tuple[float, float, float] | None,
+        grid_64x64: np.ndarray | None,
+    ) -> None:
+        if self.mocap_id < 0 or self.mat_id < 0:
+            return
+        if not visible or frame_xy_yaw is None:
+            data_vis.mocap_pos[self.mocap_id] = [0.0, 0.0, -5.0]
+            self.model.mat_rgba[self.mat_id, 3] = 0.0
+            return
+
+        ox, oy, oyaw = float(frame_xy_yaw[0]), float(frame_xy_yaw[1]), float(frame_xy_yaw[2])
+        c, s = math.cos(oyaw), math.sin(oyaw)
+        half = 0.5 * oyaw
+        data_vis.mocap_pos[self.mocap_id] = [ox + c * self._xc - s * self._yc, oy + s * self._xc + c * self._yc, 0.0004]
+        data_vis.mocap_quat[self.mocap_id] = [math.cos(half), 0.0, 0.0, math.sin(half)]
+        self.model.mat_rgba[self.mat_id, 3] = 1.0
+
+        if self.tex_id >= 0 and self.tex_adr >= 0 and self.tex_size > 0:
+            tex_rgb = _build_bev_pad_rgb(grid_64x64, tex_size=self.tex_size)
+            n_bytes = tex_rgb.size
+            self.model.tex_data[self.tex_adr : self.tex_adr + n_bytes] = tex_rgb.ravel()
+            if renderer is not None and hasattr(renderer, "_mjr_context"):
+                if hasattr(renderer, "_gl_context") and renderer._gl_context is not None:
+                    renderer._gl_context.make_current()
+                mujoco.mjr_uploadTexture(self.model, renderer._mjr_context, self.tex_id)
+
+
 def _draw_bev_window_overlay(
     scn: mujoco.MjvScene,
     frame_xy_yaw: tuple[float, float, float] | None,
@@ -1237,12 +1382,13 @@ def _draw_bev_window_overlay(
     x_max: float = EGO_GRID_X_MAX,
     y_min: float = EGO_GRID_Y_MIN,
     y_max: float = EGO_GRID_Y_MAX,
-    border_rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.42),
-    front_rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.60),
-    grid_rgba: tuple[float, float, float, float] = (0.14, 0.70, 0.76, 0.14),
+    border_rgba: tuple[float, float, float, float] = (0.08, 0.58, 0.66, 0.78),
+    front_rgba: tuple[float, float, float, float] = (0.06, 0.74, 0.78, 0.94),
+    bracket_rgba: tuple[float, float, float, float] = (0.05, 0.44, 0.54, 0.92),
+    grid_rgba: tuple[float, float, float, float] = (0.10, 0.60, 0.68, 0.24),
     n_div: int = 8,
 ) -> None:
-    """Draw the exact ``4.48 x 4.48 m`` BEV window anchored at ``F_stance_td`` with macro grid lines."""
+    """Draw the exact ``4.48 x 4.48 m`` BEV window anchored at ``F_stance_td`` with macro grid, L-brackets & +X chevron."""
     if frame_xy_yaw is None:
         return
     ox, oy, oyaw = float(frame_xy_yaw[0]), float(frame_xy_yaw[1]), float(frame_xy_yaw[2])
@@ -1263,7 +1409,7 @@ def _draw_bev_window_overlay(
                 _to_world(lx, y_max),
                 grid_rgba,
                 z_offset=0.0016,
-                half_width=0.0026,
+                half_width=0.0036,
                 half_height=0.0008,
             )
             add_studio_segment(
@@ -1272,13 +1418,13 @@ def _draw_bev_window_overlay(
                 _to_world(x_max, ly),
                 grid_rgba,
                 z_offset=0.0016,
-                half_width=0.0026,
+                half_width=0.0036,
                 half_height=0.0008,
             )
 
     # Outer rectangular window border (pad ends by half_width for clean mitered corners)
-    hw_b = 0.0060
-    hw_f = 0.0085
+    hw_b = 0.0110
+    hw_f = 0.0150
     add_studio_segment(
         scn,
         _to_world(x_min, y_min - hw_b),
@@ -1306,7 +1452,7 @@ def _draw_bev_window_overlay(
         half_width=hw_b,
         half_height=0.0010,
     )
-    # Slightly stronger +X forward edge for heading legibility
+    # Stronger +X forward edge for heading legibility
     add_studio_segment(
         scn,
         _to_world(x_max, y_min - hw_b),
@@ -1316,6 +1462,41 @@ def _draw_bev_window_overlay(
         half_width=hw_f,
         half_height=0.0010,
     )
+
+    # Crisp L-shaped corner brackets (half_height=0.0012 distinguishes accent geoms cleanly)
+    blen = 0.34
+    hw_k = 0.020
+    for cx, sx_dir in ((x_min, 1.0), (x_max, -1.0)):
+        for cy, sy_dir in ((y_min, 1.0), (y_max, -1.0)):
+            add_studio_segment(
+                scn,
+                _to_world(cx, cy - sy_dir * hw_k),
+                _to_world(cx, cy + sy_dir * blen),
+                bracket_rgba,
+                z_offset=0.0022,
+                half_width=hw_k,
+                half_height=0.0012,
+            )
+            add_studio_segment(
+                scn,
+                _to_world(cx - sx_dir * hw_k, cy),
+                _to_world(cx + sx_dir * blen, cy),
+                bracket_rgba,
+                z_offset=0.0022,
+                half_width=hw_k,
+                half_height=0.0012,
+            )
+
+    # Forward +X chevron at front-edge midpoint
+    ch_tip = _to_world(x_max + 0.22, 0.0)
+    ch_l = _to_world(x_max + 0.04, 0.20)
+    ch_r = _to_world(x_max + 0.04, -0.20)
+    add_studio_segment(scn, ch_l, ch_tip, front_rgba, z_offset=0.0022, half_width=0.016, half_height=0.0012)
+    add_studio_segment(scn, ch_r, ch_tip, front_rgba, z_offset=0.0022, half_width=0.016, half_height=0.0012)
+
+    # Subtle F_stance_td origin crosshair
+    add_studio_segment(scn, _to_world(-0.14, 0.0), _to_world(0.14, 0.0), bracket_rgba, z_offset=0.0021, half_width=0.008, half_height=0.0012)
+    add_studio_segment(scn, _to_world(0.0, -0.14), _to_world(0.0, 0.14), bracket_rgba, z_offset=0.0021, half_width=0.008, half_height=0.0012)
 
 
 def _obstacle_surface_points(
@@ -1618,13 +1799,14 @@ class FootstepStudioSession:
         self.camera = SmartFollowCamera(
             self.m_vis,
             mode=vis_cfg.camera,
-            distance=3.85,
-            elevation=-13.0,
+            distance=4.4,
+            elevation=-18.0,
         )
         self.occlusion_fader = ObstacleOcclusionFader(
             self.m_vis,
             occluded_alpha=vis_cfg.occluded_alpha,
         )
+        self.bev_pad = BevGroundPadController(self.m_vis)
         self.compositor = HolographicGhostCompositor(
             self.m_vis,
             self.m_ghost,
@@ -1817,10 +1999,19 @@ class FootstepStudioSession:
 
     def _render_packet(self, frame_pkt: dict[str, Any], ghosts: list[GhostPoseSpec], wm_dhat: float, ghost_label: str) -> np.ndarray:
         self.d_vis.qpos[:] = frame_pkt["qpos_mj"]
-        if self.m_vis.nmocap > 0 and frame_pkt["mocap_pos"] is not None:
-            self.d_vis.mocap_pos[:] = frame_pkt["mocap_pos"]
-            self.d_vis.mocap_quat[:] = frame_pkt["mocap_quat"]
+        self.bev_pad.set_obstacle_mocap(self.d_vis, frame_pkt["mocap_pos"], frame_pkt["mocap_quat"])
         self.d_vis.time = frame_pkt["sim_time"]
+        bev_anchor = frame_pkt.get("bev_frame_xy_yaw")
+        if bev_anchor is None:
+            bev_anchor = (float(frame_pkt["p_st_now"][0]), float(frame_pkt["p_st_now"][1]), float(frame_pkt["psi_st_now"]))
+        show_bev = self.cfg.vis_raycast and str(self.cfg.raycast_style).strip().lower() in ("contours", "rays", "fov")
+        self.bev_pad.update(
+            self.d_vis,
+            self.compositor.r_base,
+            visible=show_bev,
+            frame_xy_yaw=bev_anchor,
+            grid_64x64=frame_pkt.get("grid_4x64x64"),
+        )
         mujoco.mj_kinematics(self.m_vis, self.d_vis)
         mujoco.mj_camlight(self.m_vis, self.d_vis)
 
@@ -2087,6 +2278,7 @@ class FootstepStudioSession:
 
 
 __all__ = [
+    "BevGroundPadController",
     "FootstepStudioSession",
     "FootstepVisConfig",
     "GhostPoseSpec",

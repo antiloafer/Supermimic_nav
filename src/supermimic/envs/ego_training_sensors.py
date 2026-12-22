@@ -996,17 +996,8 @@ class BatchedGpuCylinderSensors:
                     if self._min_delay_ticks[index] == 0:
                         self._deliver_slot(index, slot, cur_tick, s_pos, c_yaw, s_yaw)
 
-        self.grid.update_velocity_channels_torch(
-            cols,
-            s_pos,
-            s_yaw_t,
-            dt,
-            sensor_dr=self.degradation,
-            generator=self.gen,
-        )
-
     def get_local_grid(self) -> torch.Tensor:
-        """Return ``(B, 6, 64, 64)`` float32 ``[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]``."""
+        """Return ``(B, 10, 64, 64)`` float32 pure-physics multi-frame BEV channels."""
         return self.grid.get_local_grid()
 
     def get_dual_esdf_m(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1146,5 +1137,3 @@ class CylinderSensors:
                     else:
                         grid.integrate_scan(*scan, sensor=name)
             fuse_grid_scans(scan_grids, scans, name, self.device)
-        for grid in self.grids:
-            grid.extract_dynamic_obstacle_tubes(t_now=float(t))
