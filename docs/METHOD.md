@@ -4,6 +4,8 @@
 
 This document collects every actionable number, formula and protocol in the paper (Liao et al., *SuperMimic*, arXiv:2610.28480, CoRL 2026) and lists, item by item, the implementation choices made in this repository. Tags used in the tables: **[paper]** means the paper states it explicitly; **[unspecified]** means the paper does not give it and the reproducers (the upstream repository and this repository) decided it themselves (numbers U1–U20 refer to "[Choices for items the paper leaves unspecified](#choices-for-items-the-paper-leaves-unspecified-u1u20)" below); **[deviation]** means it differs from the paper, or is an addition beyond the paper. The paper PDF is not distributed with the repository.
 
+> **Scope note**: This document describes the upstream **Clip Mimic baseline** (`footstep_walk=False`, inherited from `CuboiLeo/SuperMimic-Reproduced` and `NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real`). For the `footstep-main` discrete footstep-walking mode (`--footstep-walk`, 17-D `g_step`, 15-frame `1395-D` obs, 170-D world model, 41-D `ξ`, Twin LayerNorm Critic, `H=36`, `k=12`), see [FOOTSTEP_PLANNER.md](FOOTSTEP_PLANNER.md) and [EGO_VISION_PATH_PLANNER_DESIGN.md](EGO_VISION_PATH_PLANNER_DESIGN.md).
+
 ## Results
 
 The evaluation protocol is the paper's Appendix F (see [Evaluation protocol](#evaluation-protocol)): every clip is played deterministically in full from its first frame, with no noise and no domain randomization. **Normalized return** = Σ per-step reward / (0.1 × number of steps), where 1.0 is perfect tracking; a "failure" means a training termination condition fired.
@@ -83,9 +85,9 @@ All reward terms are multiplied by Δt = 0.02 s; the per-step reward upper bound
 | Network input [U1] | – | Heading-normalized, 71 dims: root height 1, yaw-removed root rotation in 6D 6, heading-frame root linear velocity 3, body-frame root angular velocity 3, joint positions 29, joint velocities 29. Plus input scales (1, 1, 1, 2, 1, 5) |
 | Parameterization [unspecified U4] | – | 70-dim output: velocity increments (dv_h 3, dw_b 3, dq̇ 29) + position corrections (dp_h 3, dθ_b 3, dq 29), followed by **explicit integration**: v' = v + R_h dv_h, p' = p + Δt v' + R_h dp_h, q' = q ⊗ exp(Δt ω' + dθ_b), q_j' = q_j + Δt q̇' + dq. Output scales (0.3, 0.5, 2.0, 0.01, 0.02, 0.02). The last layer is zero-initialized, so training starts from constant-velocity extrapolation |
 | Loss Eq. 1 [paper] | k = 8 step autoregressive: Σ_j ‖ŝ_j − s_j‖² + (r̂_j − r_j)² + ‖ō̂_j − ō_j‖² + BCE(d̂_j, d_j) | The observation and reward heads are analytic, so they have no loss terms. State errors are normalized by per-dimension nominal scales and then **summed**: root position 0.05 m, rotation vector 0.1 rad, root linear velocity 0.5 m/s, root angular velocity 1.0 rad/s, joint positions 0.1 rad, joint velocities 2.0 rad/s [U2]. The termination BCE weight is `term_loss_weight` = 1.0. Full BPTT across the 8 steps |
-| Termination head | – | Input is the analytic [height error / 0.25, tilt error / 0.8] plus their absolute values, 4 dims in total, through an MLP (64, 64) followed by a sigmoid |
+| Termination head | – | Input is the analytic [height error / 0.25, tilt error / 0.8] plus their absolute values, 4 dims in total, through an MLP (64, 64) outputting raw logits (sigmoid / BCEWithLogits applied outside the module) |
 | Precision [paper] | The world model uses TF32 | matmul uses TF32 (mjlab default); state integration and rewards use fp32; bf16 is not used |
-| Prediction error | 8-step normalized error 0.007–0.011, measured online on policy rollouts; the definition of "nominal error" [unspecified] | Per-dimension ((ŝ − s)/σ)², averaged first over dimensions, then over the k steps. Because the normalization definitions differ, only trends can be compared. Measured values are in [Results](#results) |
+| Prediction error | 8-step normalized error 0.007–0.011, measured online on policy rollouts; the definition of "nominal error" [unspecified] | Per-dimension ((ŝ − s)/σ)², averaged over dimensions; `window_loss` and the training loop report step 1 (`nse_1step`) and step k (`nse_kstep` / `nse_8step`) separately rather than averaging over k (`rollout_error` returns a `(k,)` tensor). Because the normalization definitions differ, only trends can be compared. Measured values are in [Results](#results) |
 
 ## Policy, critic and BPTT
 
@@ -101,7 +103,7 @@ All reward terms are multiplied by Δt = 0.02 s; the per-step reward upper bound
 - **Policy objective Eq. 2 [paper]**: Ĵ = E[Σ_{t<H} γ^t ĉ_t r̂_{t+1} + γ^H ĉ_H V_ψ(ŝ_H, g_H, ξ)]. The action at each step is a_t = π(ō̂_t + η_t, g_t), i.e. the predicted observation plus freshly sampled sensor noise. Gradients flow by first-order BPTT through the world model's Jacobians with respect to ŝ and a. The differences from SHAC are soft survival weights instead of hard terminations, and no EMA target network for the critic.
 - **Critic target Eq. 3 [paper]**: R̂_t = r̂_{t+1} + γ(1 − d̂_{t+1})[(1−λ)V_{t+1} + λR̂_{t+1}], R̂_H = V_H. Targets are computed once per rollout and held fixed during fitting.
 - Gradient flow [unspecified U10]: ĉ_t keeps its gradient with respect to d̂; the terminal value V(ŝ_H) keeps its gradient with respect to ŝ_H and passes no gradient to ψ; during the policy update ω and ψ are frozen, but backpropagation through their inputs is kept; when fitting the critic, inputs and GAE targets are all detached.
-- Imagination start points: (s_0, ξ, clip, frame, history of the previous 9 steps, a_{−1}) are taken from the buffer. When crossing an episode boundary, the history is back-filled with the start-point observation.
+- Imagination start points: (s_0, ξ, frame, history of the previous 9 steps, a_{−1}) are taken from the buffer (`StartBatch` derives the clip from `frame` via `MotionLibrary`, with no `clip` field). When crossing an episode boundary, out-of-episode slots are back-filled with the **first in-episode row of the window** (`tt[first_ok]`, with `hist_actions` zeroed before `ep_start`).
 
 ## Hyperparameters and schedule
 
@@ -143,6 +145,7 @@ For BONES-SEED, accept its license on Hugging Face first and download `g1.tar.gz
 
 ```bash
 uv run python scripts/data/csv_to_npz_batch.py --input-dir data/raw/bones_seed/g1 --output-dir data/npz/bones_seed --input-fps 120 --workers 32
+# Note: scripts/data/filter_bones_seed.py is archived on main / tag archive/full-history-20261217 (not present on footstep-main)
 uv run python scripts/data/filter_bones_seed.py --npz-dir data/npz/bones_seed --workers 24          # -> manifest_paper.csv
 uv run python scripts/data/build_library.py --npz-dir data/npz/bones_seed \
     --manifest data/npz/bones_seed/manifest_paper.csv --out data/library/bones_seed_compact_paper.pt
@@ -200,22 +203,22 @@ The following training options are **all off** by default. Whenever any of them 
 
 | CLI | Effect |
 |---|---|
-| `--env.anchor-obs` | Appends a 9-dim anchor-relative pose to the goal group (such checkpoints cannot be exported to the real robot; the ONNX export checks this) |
-| `--env.tilt-hinge-weight W --env.tilt-hinge-knee K` | Reward term −\|W\|·max(0, tilt_err − K), where tilt_err is the angle between the robot's and the reference's pelvis gravity directions (rad, default K = 0.21); added to both the simulator reward and the imagined reward. The real robot aborts at a tilt error of 20°, whereas the training termination condition is about 78°. The `e13i` fine-tune used W = −24, K = 0.17; `e24_0355000` used W = −40, K = 0.12 |
-| `--env.joint-torque-weight W` | **Added only to the imagined reward**: −\|W\|·Σ_j w_j (τ_j / effort_j)², where τ is the PD torque. Default weights: waist roll/pitch 2.0, waist yaw 1.0, knee 1.0, hip roll 0.5, everything else 0.1 (`--env.joint-torque-jw`, `--env.joint-torque-jw-default`). Used to mitigate waist and knee heating on the real robot |
+| `--env.anchor-obs` | Appends a 9-dim anchor-relative pose to the goal group (Clip Mimic checkpoints trained with it cannot be exported to the real robot; `deploy_export.py` asserts this under `if not is_footstep:`) |
+| `--env.tilt-hinge-weight W --env.tilt-hinge-knee K` | Reward term `W · max(0, tilt_err − K)` (**signed** weight — pass negative `W` to penalize), where tilt_err is the angle between the robot's and the reference's pelvis gravity directions (rad, default K = 0.21); added to both the simulator reward and the imagined reward. The real robot aborts at a tilt error of 20°, whereas the training termination condition is about 78°. The `e13i` fine-tune used W = −24, K = 0.17; `e24_0355000` used W = −40, K = 0.12 |
+| `--env.joint-torque-weight W` | **In Clip Mimic, added only to the imagined reward** (also added to simulator reward when `footstep_walk=True`): `W · Σ_j w_j (τ_j / effort_j)²` (**signed** weight — pass negative `W` to penalize), where τ is the PD torque. Default weights: waist roll/pitch 2.0, waist yaw 1.0, knee 1.0, hip roll 0.5, everything else 0.1 (`--env.joint-torque-jw`, `--env.joint-torque-jw-default`). Used to mitigate waist and knee heating on the real robot |
 | `--env.dr-kp-range LO HI`, `--env.dr-torso-mass-add LO HI` | Per-episode randomization of the PD stiffness scale and an added torso mass, matching the perturbation range of the sim2sim G2 gate (kp 0.85 / 1.15, +1.8 kg) |
 | `--env.sampler-hard-clip-cap F` | Cap on a single clip's share of the 40% difficulty portion |
 | `--env.fail-reset-frac F --env.fail-reset-list FILE [--env.fail-reset-window-s 3.0]` | A fraction F of resets start uniformly within the window before known failure frames. FILE is a json produced by the benchmark, or a csv in the format `clip_name,fail_step` |
-| `--env.lock-waist` (`--env.lock-waist-refs feasible\|original`, `--env.locked-action-weight -0.1`) | Waist-locked G1 (`mode_machine = 6`): waist roll/pitch are removed from the model, the 29-dim interface is unchanged, actions 13/14 are ignored and their observations are always 0. `feasible` mode zeroes the waist roll/pitch in the reference and redoes FK |
+| `--env.lock-waist` (`--env.lock-waist-refs feasible\|original`, `--env.locked-action-weight -0.1`) | Waist-locked G1 (`mode_machine = 6`): waist roll/pitch are removed from the model, the 29-dim interface is unchanged, actions 13/14 are ignored, and their `joint_pos`/`joint_vel` observations (plus encoder bias/noise) are zeroed while `last_action` keeps the policy's clean outputs at 13/14. `feasible` mode zeroes the waist roll/pitch in the reference and redoes FK |
 | `--env.waist-coupling` | Real-G1 waist roll/pitch linkage as a simulator constraint \|roll\| + 1.4 \|pitch\| ≤ 0.95 (two limited tendons; `src/supermimic/deploy/waist_coupling.py`, fitted on real logs). The world model learns it from the transitions |
 | `--env.waist-roll-range R`, `--env.dr-waist-roll-damping LO HI`, `--env.dr-waist-roll-friction LO HI` | Waist roll range ±R in the simulator instead of ±0.52 (the real G1 reaches 0.70), and per-episode extra waist-roll damping / frictionloss (`src/supermimic/deploy/waist_roll.py`). The soft limits of the rewards stay nominal |
 | `--env.dr-action-delay-substeps N` | Per-episode command latency of 0..N physics substeps (5 ms each) |
 | `--env.dr-push-prob P --env.dr-push-frames A B --env.dr-push-clips NAME...` | With probability P per episode, a short constant pelvis force/torque starting at a clip frame in [A, B], only on clips whose name contains one of NAME (`src/supermimic/envs/mdp/events.py`) |
 | `--env.dr-knee-effort-scale LO HI` | Per-episode scale of the knee effort limit |
-| `--env.imu-sat-prob P` | Saturating IMU observation in a fraction P of episodes: gyro clipped at ±500°/s and projected gravity integrated from the clipped gyro with a weak random accelerometer correction, in the simulator and in imagination (`src/supermimic/envs/imu_model.py`). The world model, critic and rewards keep the true state |
-| `--env.joint-vel-hinge-weight W --env.joint-vel-hinge-thr T` | **Imagined reward only**: −\|W\|·Σ max(0, \|dq_j\| − T)² over the knees (the real runner aborts at 16 rad/s) |
+| `--env.imu-sat-prob P` | Saturating IMU observation in a fraction P of episodes: gyro clipped at ±500°/s and projected gravity integrated from the clipped gyro with a weak random accelerometer correction, in the simulator (200 Hz `physics_dt`, initialized at `true_g`) and in imagination (50 Hz `wm.spec.dt`, initialized with `random_tilt(g_true, imu.init_tilt_deg)` default 8°) (`src/supermimic/envs/imu_model.py`). The world model, critic and rewards keep the true state |
+| `--env.joint-vel-hinge-weight W --env.joint-vel-hinge-thr T` | **In Clip Mimic, imagined reward only** (also in simulator reward when `footstep_walk=True`): `W · Σ max(0, \|dq_j\| − T)²` (**signed** weight — pass negative `W` to penalize) over the knees (the real runner aborts at 16 rad/s) |
 | `--env.yaw-rate-hinge-weight W --env.yaw-rate-hinge-thr T` | −\|W\|·max(0, \|pelvis yaw rate\| − T)², in the simulator and the imagined reward (fast spins saturate the real gyro) |
-| `--env.real-reset-file FILE --env.real-reset-prob P [--env.real-reset-vel clip\|foot\|mix]` | A fraction P of resets start from a real-robot state of FILE (made by `scripts/data/build_real_reset_states.py` from real deploy logs), with the motion command at that state's clip frame |
+| `--env.real-reset-file FILE --env.real-reset-prob P [--env.real-reset-vel clip\|foot\|mix]` | A fraction P of resets start from a real-robot state of FILE (made by `scripts/data/build_real_reset_states.py`, archived on `main` / tag `archive/full-history-20261217`), with the motion command at that state's clip frame |
 | `--schedule.lr-constant LR` | Use a constant learning rate instead of the cosine schedule when fine-tuning |
 | `--env.sampler-gmax-mode const` | Fall back to the old sampler (single constant G_max) |
 
@@ -231,7 +234,7 @@ The following training options are **all off** by default. Whenever any of them 
 
 **Implementation notes**:
 - mjlab's `csv_to_npz` quaternion slerp returns early when adjacent frames are nearly identical, which makes the orientation lag by one frame. This repository uses its own vectorized slerp (matching scipy to 1e-9).
-- MuJoCo Warp's solver-overflow printf is a compile-time constant; it must be turned off after `put_model` and before graph capture (`QuietSimulationCfg`). Otherwise early policies trigger it on every step and the simulation runs 10× slower.
+- MuJoCo Warp's solver-overflow printf is disabled via `QuietSimulationCfg.apply_wp_opt` (`wp_opt.warn_overflow = 0`). Otherwise early policies trigger it on every step and the simulation runs 10× slower.
 - Under torchrun, MuJoCo Warp always uses the first visible GPU, so `CUDA_VISIBLE_DEVICES` has to be set per rank (`sm-train` handles this automatically).
-- mjlab is pinned to main-branch commit `8bb2bc9` rather than 1.6.0 on PyPI (the two differ in their mujoco-warp version and in how `csv_to_npz` handles the last frame).
-- Correctness tests (`tests/`): FK, analytic rewards, the observation head and state write-back are all checked element by element against MuJoCo / mjlab; TF32 is turned off in the tests.
+- `mjlab` is pinned to main-branch commit `8bb2bc9` rather than 1.6.0 on PyPI (though `importlib.metadata.version("mjlab")` still reports `"1.6.0"`; the git commit differs in its mujoco-warp version and in how `csv_to_npz` handles the last frame).
+- Correctness tests (`tests/`): FK, analytic rewards, the observation head and state write-back are all checked element by element against MuJoCo / mjlab; TF32 is turned off in most numerical unit tests (while `tests/test_deploy_parity.py` compares TF32 vs IEEE).

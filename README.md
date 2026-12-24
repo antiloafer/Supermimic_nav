@@ -24,9 +24,9 @@
 本项目在 `mjlab` / `MuJoCo Warp` 平台上利用可微世界模型与想象 rollout BPTT，面向 Unitree G1 29-DoF 人形机器人构建端到端离散步态导航控制栈：
 
 1. **Footstep Walker（17-D `g_step` 底层步态策略）**：无任何连续机体速度变量，以重力调平支撑脚系 `F_stance` 下的两步落脚点目标 `g_step (17-D)` 与 15 帧本体历史（`1395-D`）驱动 29-DoF 全身控制，导出为 **ONNX IR 9**（零 `torch` / `mjlab` 依赖）。
-2. **Footstep Planner（Ego-Vision v3.1 主部署规划器 + 解析/混合对照基线）**：
-   - **主路径（`--ego-planner thin`）**：纯 NumPy 无分层单轨纯神经规划器 `EgoPathFootstepPlanner` + `EgoFootstepSamplerNet`（`K=6`、`~296.7k` 参数、触地懒拉取 `DualESDF` `5 cm` 静/动态余量、纯神经末两步落脚点对齐、冻结 `LandabilityHead` 选模与 LIPM 捕获兜底），零 `torch` / `mjlab` / `mujoco` / `scipy` 依赖，详见 [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)。
-   - **离线示范与 A/B 对照基线**：保留纯解析 Anytime 时空 A* / DCM-DCBF-QP / 末端站姿（`spatiotemporal_astar.py`、`dcm_dcbf_qp.py`、`terminal_stance.py`）与 `HybridFootstepPlanner`（`--ego-planner legacy` / `--footstep-planner astar|hybrid`），支撑 Stage 1 A* 示范采集与定量对照评测，详见 [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md)。
+2. **Footstep Planner（Ego-Vision 主部署规划器 + 解析/混合对照基线）**：
+   - **主路径（`--ego-planner thin`）**：纯 NumPy 无分层单轨纯神经规划器 `EgoPathFootstepPlanner` + `EgoFootstepSamplerNet`（`K=6`、`~297.8k` 部署参数 / `363,870` 总参数（含训练专属 `blind_occ`）、`12-ch` BEV + 外置 10 Hz `ExternalDynamicCPATracker` 与连续时间 CPA 护栏、触地懒拉取纯物理 `DualESDF` `5 cm` 静/动态余量、纯神经末两步落脚点对齐、冻结 `LandabilityHead` 选模与 LIPM 捕获兜底），零 `torch` / `mjlab` / `mujoco` / `scipy` 依赖，当前默认锁定 `v7_vel12_p2_antihes`（`EGO_WEIGHT_SCHEMA = 5`），详见 [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)。
+   - **离线示范与 A/B 对照基线**：保留纯解析 Anytime 时空 A* / DCM-DCBF-QP / 末端站姿（`spatiotemporal_astar.py`、`dcm_dcbf_qp.py`、`terminal_stance.py`）与 `HybridFootstepPlanner`（`--ego-planner legacy` / `--footstep-planner astar|hybrid`），支撑 `collect` 阶段离线 A* 示范采集与定量对照评测，详见 [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md)。
 3. **机载状态估计与可视化工具链**：
    - 双模支撑脚估计器 `StanceStateEstimator`（Mode A：500 Hz 广义动量 GRF 无外设回退；Mode B：可选 1 kHz 双足背 6 轴 IMU ZUPT / 地面倾角调平 / 支撑脚偏航打滑积分）+ C++ `g1_bridge` v2 64 槽无锁环形缓冲；
    - Studio 高保真可视化与纯 NumPy 世界模型导出的全息想象预览（`footstep_vis.py`、`footstep_wm_np.py`、`export_world_model.py`、`render_footstep_studio.py`、`render_imagination.py`）。
@@ -37,7 +37,7 @@
 
 | 模式 | 开关 / 启动脚本 | ONNX 输入 → 输出（50 Hz） | 核心设计 | 详细文档 | 当前状态 |
 |---|---|---|---|---|---|
-| **Footstep-Walk + Ego-Vision Planner v3.1**（主线） | `--footstep-walk`<br>`train_footstep_walk.sh`<br>`train_ego_footstep_teacher.sh` | Walker: `obs [1, 1395]` + `goal [1, 17]` → `[1, 29]` (IR 9)<br>Planner: 纯 NumPy `.npz` (`EGO_WEIGHT_SCHEMA = 2`) | 170-D 可微世界模型 + 17-D `g_step` + 冻结 `LandabilityHead` + `EgoPathFootstepPlanner` (`K=6`) + 双模 `StanceStateEstimator` | [Ego-Vision v3.1](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)<br>[Footstep 基线](docs/FOOTSTEP_PLANNER.md) | 训练 / 导出 / 1 kHz Sim2Sim（`path_suite` / `ego_suite` / Studio 渲染）已打通；真机 `g1_runner_bridge --mode footstep` 待独立接入 |
+| **Footstep-Walk + Ego-Vision Planner**（`v3.1 → v7` 主线） | `--footstep-walk`<br>`train_footstep_walk.sh`<br>`train_ego_footstep_teacher.sh` | Walker: `obs [1, 1395]` + `goal [1, 17]` → `[1, 29]` (IR 9)<br>Planner: 纯 NumPy `.npz` (`EGO_WEIGHT_SCHEMA = 5`, `12-ch`) | 170-D 可微世界模型 + 17-D `g_step` + 冻结 `LandabilityHead` + `EgoPathFootstepPlanner` (`K=6`, CPA 护栏默认开启) + 双模 `StanceStateEstimator` | [Ego-Vision v3.1→v7](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)<br>[Footstep 基线](docs/FOOTSTEP_PLANNER.md) | 训练 / 导出 / 1 kHz Sim2Sim（`path_suite` / `ego_suite` / Studio 渲染）已打通；真机 `g1_runner_bridge --mode footstep` 待独立接入（见 [触地感知 TODO](docs/SIM2REAL_TOUCHDOWN_TODO.md)） |
 | **Clip Mimic**（最小基座） | 默认 `sm-train` | `obs [1, 930]` (10 帧)<br>`goal [1, 680]` → `[1, 29]` | 133-D 世界模型 + 10 帧参考动作跟踪；作为 `133 -> 170` WM 热启动源与真机 `--mode clip` 基线 | [docs/METHOD.md](docs/METHOD.md)<br>[docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | 训练 / 导出 / Sim2Sim / 真机 `--mode clip` 完整保留 |
 
 > 单步本体观测固定为 **93-D**：`joint_pos (29) + joint_vel (29) + base_ang_vel (3) + projected_gravity (3) + actions (29)`。
@@ -52,10 +52,10 @@
       └──► logs/<run>/ckpt_XXXXXXX.pt
       └──► supermimic.deploy.export (config / onnx IR 9) + scripts/deploy/export_world_model.py (world_model.npz)
 
-[2] 冻结 LandabilityHead 与 Ego-Vision v3.1 规划器训练（GPU, 零 mjlab 依赖）
-    scripts/train/train_landability.py ──► landability_np.npz
-    scripts/train/train_ego_footstep_teacher.sh (Stage 1 离线 A* 示范 BC -> Stage 2 物理/WM 闭环 PPO)
-      └──► ego_teacher_np.npz (EGO_WEIGHT_SCHEMA = 2)
+[2] 冻结 LandabilityHead 与 Ego-Vision 规划器训练（GPU, 零 mjlab 依赖）
+    scripts/train/train_landability.py pipeline ──► landability_np.npz
+    scripts/train/train_ego_footstep_teacher.sh (Stage 1/3 collect -> Stage 2/3 bc -> Stage 3/3 rl)
+      └──► teacher.npz (EGO_WEIGHT_SCHEMA = 5, 12-ch BEV + 2-ch 确认动态速度场)
 
 [3] 1 kHz CPU MuJoCo Sim2Sim 与 Studio 可视化（零 torch / mjlab 依赖）
     scripts/deploy/sim2sim.py --cmd footstep (--footstep-path-suite | --footstep-ego-suite | --ego-planner thin|legacy)
@@ -108,10 +108,13 @@ RUN_NAME=footstep_walk_v3_2gpu bash scripts/train/train_footstep_walk.sh
 #   WARMSTART_WM_CKPT=deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt # 指定热启动 WM 基座
 #   RESUME_CKPT=logs/<run>/ckpt_latest.pt                                # 断点续训
 
-# B. 训练冻结 LandabilityHead（基于 Walker checkpoint）
-uv run python scripts/train/train_landability.py --ckpt logs/<run>/ckpt_latest.pt --out-dir logs/landability
+# B. 训练冻结 LandabilityHead（基于 Walker checkpoint；pipeline 串联 collect -> train -> export）
+uv run python scripts/train/train_landability.py pipeline \
+  --policy-ckpt logs/<run>/ckpt_latest.pt --out-dir logs/landability
 
-# C. 训练 Ego-Vision v3.1 规划器（Stage 1 离线 A* 示范 BC -> Stage 2 闭环 PPO）
+# C. 训练 Ego-Vision 规划器（3 阶段：collect -> bc -> rl）
+#    注：脚本当前默认 OUT_DIR=logs/ego_teacher_v6_multiframe、RL_CPA_MIDSTEP_TRIGGER=0、RL_VEL_DROP_PROB=0.18
+#    v7_vel12_p2_antihes 完整复现参数见 docs/EGO_VISION_PATH_PLANNER_DESIGN.md §10.2
 bash scripts/train/train_ego_footstep_teacher.sh
 
 # D. （可选）Clip Mimic 最小基线训练
@@ -138,10 +141,10 @@ python scripts/deploy/sim2sim.py --cmd footstep --ckpt <deploy_name> --tag fs_ev
   --footstep-feedback estimator --workers 4 --record-dir deploy_artifacts/reports/videos
 
 python scripts/deploy/sim2sim.py --cmd footstep --ckpt <deploy_name> --tag ego_forest \
-  --footstep-ego-suite --ego-teacher-npz <ego_teacher_np.npz> --ego-planner thin \
+  --footstep-planner hybrid --footstep-ego-suite --ego-teacher-npz <teacher.npz> --ego-planner thin \
   --workers 4 --record-dir deploy_artifacts/reports/videos
 
-# 快捷验收封装脚本：
+# 快捷验收封装脚本（默认加载 logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz + footstep_walk_gen2_stable_60k）：
 bash scripts/deploy/eval_ego_footstep.sh
 
 # 3. 离线高速重渲染 Studio 视觉效果 / 世界模型想象 rollout
@@ -193,8 +196,9 @@ python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --stag
 
 | 文档 | 说明 |
 |---|---|
-| [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md) | **主规划器设计**：Ego-Vision v3.1 无分层纯神经路径规划器、纯神经终态双脚对齐与 5 cm `DualESDF` 净空管线 |
+| [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md) | **主规划器设计**：Ego-Vision 无分层纯神经路径规划器（v3.1 设计脉络 → v7 `schema=5` `12-ch` + Option B CPA 主线）、纯神经终态双脚对齐与 5 cm `DualESDF` 净空 |
 | [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | 17-D `g_step` 契约、A* / DCM-DCBF-QP 对照基线、`StanceStateEstimator` 与足背 IMU v2 环形缓冲协议 |
+| [docs/SIM2REAL_TOUCHDOWN_TODO.md](docs/SIM2REAL_TOUCHDOWN_TODO.md) | 真机 `--mode footstep` 接入前触地感知增强待办（250/500 Hz 腿部状态环、摩擦扣除、早触地窗口） |
 | [docs/METHOD.md](docs/METHOD.md) | SuperMimic 可微世界模型与 BPTT 基座实现细节 |
 | [docs/SIM2SIM.md](docs/SIM2SIM.md) | 部署包导出、Sim2Sim 门控与真实 G1 硬件模型选项 |
 | [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | G1 真机操作手册：C++ 桥接、安全检查、状态机、温控与排障 |
@@ -212,34 +216,38 @@ Supermimic_nav/
 ├── LICENSES/                              # 第三方声明与 unitree_sdk2 BSD-3-Clause 全文
 ├── pyproject.toml / uv.lock               # uv 依赖与 `sm-train` 入口
 ├── docs/
-│   ├── EGO_VISION_PATH_PLANNER_DESIGN.md  # Ego-Vision v3.1 主规划器设计定稿
+│   ├── EGO_VISION_PATH_PLANNER_DESIGN.md  # Ego-Vision 主规划器设计（v3.1 → v7 schema=5）
 │   ├── FOOTSTEP_PLANNER.md                # 17-D g_step、A*/QP 基线与足背 IMU v2 协议
+│   ├── SIM2REAL_TOUCHDOWN_TODO.md         # 真机触地感知（Mode A/B）增强待办
 │   ├── METHOD.md / SIM2SIM.md / DEPLOY_G1.md / REFERENCES.md
 ├── src/supermimic/
 │   ├── config.py                          # TrainConfig（footstep_walk + clip mimic）
-│   ├── _legacy_qp.py                      # 历史解析 QP 辅助
-│   ├── data/                              # motion_convert / omni_mirror / recorder / replay_buffer / step_outcome_buffer / landability_collect_mix
+│   ├── _legacy_qp.py                      # 历史解析 QP 的 SciPy SLSQP 惰性回退
+│   ├── data/                              # motion_convert / omni_mirror（prepare_amp_loco 复用） / recorder / replay_buffer / step_outcome_buffer / landability_collect_mix
 │   ├── envs/
 │   │   ├── tracking_env_cfg.py            # mjlab 环境配置
 │   │   ├── footstep_sampler.py            # 8-class gait bout 采样器与 17-D g_step 投影
 │   │   ├── ego_clutter_generator.py       # 静/动障碍物随机森林与 SE(2) 场景采样
-│   │   ├── ego_grid_torch.py              # PyTorch 版局部 2.5D 网格与 DualESDF
+│   │   ├── ego_grid_torch.py              # PyTorch 版局部 12-ch BEV 网格与 DualESDF
 │   │   ├── ego_training_sensors.py        # 训练期头部 D435i / Mid-360 退化传感器仿真
 │   │   ├── rough_tribology.py             # 微粗糙平地与 condim=6 空间摩擦场
+│   │   ├── actions.py / imu_model.py / lock_waist.py / sim_context.py / state_io.py
 │   │   └── mdp/                           # commands / events / motion_library / observations / rewards / terminations
 │   ├── kinematics/                        # g1_fk.py / rotations.py / ego_sensor_geometry.py
 │   ├── world_model/                       # world_model / dynamics / state_spec / wm_trainer / heads / landability / landability_trainer
 │   ├── policy/
 │   │   ├── nets.py                        # Policy / FootstepWalkPolicy / Critic / WM 133->170 热启动
-│   │   ├── ego_footstep_net.py            # EgoFootstepSamplerNet (K=6, ~296.7k)
+│   │   ├── ego_footstep_net.py            # EgoFootstepSamplerNet (K=6, ~297.8k 部署 / 363.9k 总参数)
 │   │   ├── footstep_kinematics_torch.py   # 零 mjlab 依赖的 PyTorch 步态运动学原语
 │   │   └── amp.py                         # 可选 36-D 下肢 AMP 判别器
 │   ├── imagination/                       # rollout / compiled / objective / policy_trainer / footstep_wm_backend
 │   ├── training/                          # loop / schedule / stability / deploy_export / distributed / ego_imitation / ego_physical_rollout / ego_ppo
 │   ├── eval/benchmark.py                  # Clip Mimic 评测与 checkpoint 加载
-│   ├── planner/                           # 纯 NumPy 机载步态规划器（零 torch / mjlab / mujoco）
+│   ├── planner/                           # 纯 NumPy 机载步态规划器（零 torch / mjlab / mujoco / scipy）
 │   │   ├── types.py                       # 单一事实源：G1 几何常量、17-D g_step 编解码与摆动目标锁
-│   │   ├── ego_path_planner.py            # 主部署规划器：EgoPathFootstepPlanner (v3.1)
+│   │   ├── ego_path_planner.py            # 主部署规划器：EgoPathFootstepPlanner (schema=5)
+│   │   ├── ego_cpa_guard.py               # 外置 10 Hz 动态追踪与连续时间 CPA 护栏
+│   │   ├── ego_occ_flow.py                # 可选多帧占据时序前瞻（enable_occ_flow 默认关闭）
 │   │   ├── ego_grid.py / ego_esdf.py / ego_sampler_np.py / path_utils.py
 │   │   ├── landability_np.py              # 纯 NumPy LandabilityHead 推理
 │   │   ├── hybrid_planner.py / footstep_sampler_np.py / path_label_adapter.py  # legacy 对照基线
@@ -280,7 +288,7 @@ Supermimic_nav/
 | **方法论文** | [SuperMimic (arXiv:2610.28480)](https://arxiv.org/abs/2610.28480) | Qiayuan Liao 等（CoRL 2026） | 论文版权归原作者 | 可微世界模型 + 想象 rollout BPTT 方法（**不含论文官方代码**） |
 | **一级上游复现** | [CuboiLeo/SuperMimic-Reproduced](https://github.com/CuboiLeo/SuperMimic-Reproduced) | Yuxi Liu | MIT | `mjlab` / MuJoCo Warp 世界模型、BPTT actor-critic、重置采样器、训练循环与 benchmark |
 | **直接基座仓库** | [NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real)（`v1.1`, commit `f8f60d7`） | Hongyu Ding（NJU R&L Group Embodied Lab） | MIT | `DeployCore`、`sim2sim.py`、C++ `g1_bridge` 与 G1 真机部署栈 |
-| **本仓库（二次开发）** | [antiloafer/Supermimic_nav](https://github.com/antiloafer/Supermimic_nav) | antiloafer | MIT | `footstep_walk`、`EgoPathFootstepPlanner` v3.1、`planner`、`LandabilityHead`、`stance_estimator`、`g1_bridge` v2 足背 IMU 环形缓冲与 Studio 可视化 |
+| **本仓库（二次开发）** | [antiloafer/Supermimic_nav](https://github.com/antiloafer/Supermimic_nav) | antiloafer | MIT | `footstep_walk`、`EgoPathFootstepPlanner`（v3.1 → v7 `schema=5` + CPA 护栏）、`planner`、`LandabilityHead`、`stance_estimator`、`g1_bridge` v2 足背 IMU 环形缓冲与 Studio 可视化 |
 
 ### 6.2 BibTeX 引用
 

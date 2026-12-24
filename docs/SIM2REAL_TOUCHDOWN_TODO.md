@@ -12,7 +12,7 @@
 
 但在真实 Unitree G1 硬件部署（Mode A 无足背 IMU 默认路径）下，直接沿用仿真默认参数存在以下四项 Sim2Real 风险：
 
-1. **50 Hz vs 500 Hz 采样频率落差**：`g1_bridge` 共享内存的 `G1BRingEntry` 目前仅记录按键与 `mode_machine`，未缓存高频腿部状态，`DeployCore.step` 仅在 50 Hz（`dt = 0.02 s`）读取 `G1BSnap` 并调用一次 `StanceStateEstimator.update()`。刚性足底着地冲击尖峰持续通常仅 `5–15 ms`，50 Hz 抽样易漏检 `pelvis_impact`，且会使 `momentum_ko = 60.0` 的广义动量观测器引入明显相位滞后。
+1. **50 Hz vs 500 Hz 采样频率落差**：`g1_bridge` 共享内存的 `G1BRingEntry` 目前仅记录 `idx, t, tick, mode_machine, keys`（不含高频腿部 `q/dq/tau` 与 IMU），且 `g1_runner_bridge.py` 当前仅提供 `--mode clip`；runner 以 50 Hz（`dt = 0.02 s`）读取 `G1BSnap` 并经 `DeployCore.step()` → `FootstepGoalSource.step_goal()` → `update_estimator()` 调用一次 `StanceStateEstimator.update()`。刚性足底着地冲击尖峰持续通常仅 `5–15 ms`，50 Hz 抽样易漏检 `pelvis_impact`，且会使 `momentum_ko = 60.0` 的广义动量观测器引入明显相位滞后。
 2. **真机电机力矩 `tau_est` 摩擦偏置**：`tau_est` 由相电流换算而来，叠加了减速器库仑/粘性摩擦及踝关节并联连杆阻力，而 `_estimate_grf_from_fk` 使用对角近似惯量 `_LEG_EFF_INERTIA_12_T`。摆动腿高速制动时可能产生虚假 `F_z` 脉冲并突破默认的 `LOAD_GATE_FZ_MIN = 45.0 N`。
 3. **缺少早触地（Early Touchdown）提前切步窗口**：当前逻辑必须等 `phi >= 1.0` 才开放切换；在微不平地面或提前落脚场景下（如 `phi = 0.80` 已踩实），剩余时间内会出现短暂的双脚内力对抗。
 4. **Mode A 无法感知支撑脚偏航打滑**：无足背 IMU 时 `dpsi_slip` 恒为 `0`，光滑地面大角转身发生搓地打滑后，会直接影响换脚瞬间计算的 `last_step_delta_yaw` 与局部 BEV 栅格同步滚动精度。
@@ -35,7 +35,7 @@
   * `scripts/deploy/bridge/g1_runner_bridge.py`（`--mode footstep`）
   * `src/supermimic/deploy/core.py`
 * **具体设计**：
-  1. 在 `G1BShm` 中新增 **32 槽腿部状态无锁环形缓冲**（写法直接对齐现有 `G1BFootImuRingEntry` 与 `idx` 原子发布协议）：仅保存触地估计所需字段（`t_rx` + 双腿 12 自由度 `q[12], dq[12], tau[12]` + 骨盆 `quat[4], gyro[3], acc[3]`），单环体积约 `6 KB`，覆盖 `64 ms @ 500 Hz`（大于 3 倍 50 Hz 控制周期）。
+  1. 在 `G1BShm` 中新增 **32 槽腿部状态无锁环形缓冲**（写法直接对齐现有 `G1BFootImuRingEntry` 与 `idx` 原子发布协议）：仅保存触地估计所需字段（`idx` + `t_rx` + 双腿 12 自由度 `q[12], dq[12], tau[12]` + 骨盆 `quat[4], gyro[3], acc[3]`）；若按 `G1BSnap`/`G1BFootImu` 统一使用 `double`，单槽 `384 B`、单环约 `12 KB`（若改用 `float32` 则约 `6.25 KB`），覆盖 `64 ms @ 500 Hz`（大于 3 倍 50 Hz 控制周期）。
   2. `g1_bridge.cpp` 在 `rt/lowstate` 回调中写入该环；`g1_bridge_client.cpp` 与 `g1_bridge_io.py` 暴露只读批量 drain 接口（同步注意 `G1B_VERSION` 与布局对齐校验）。
   3. `g1_runner_bridge.py --mode footstep` 仍以 50 Hz（`20 ms` 周期）运行：每拍先从腿部状态环批量 drain 本周期到达的样本，按 **250 Hz（2 抽 1，约 5 条/拍，`dt = 0.004 s`）** 或 **500 Hz（约 10 条/拍，`dt = 0.002 s`）** 顺序调用 `FootstepGoalSource.update_estimator()`，最后再执行 `DeployCore.step()`（自动命中 `_estimator_updated_this_tick` 跳过重复更新）。
 * **算力预算**：`StanceStateEstimator.update()` 单遍标量 FK `_fast_single_fk_30` 单次耗时 `< 0.15 ms`，按 250 Hz（5 次/拍）总开销约 `0.7 ms / 20 ms`，完全满足机载 Orin NX 实时预算。

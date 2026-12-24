@@ -37,24 +37,24 @@
      - 想象与训练循环：`src/supermimic/imagination/{rollout,compiled,objective,policy_trainer,footstep_wm_backend}.py`、`src/supermimic/training/{loop,schedule,stability,deploy_export,distributed}.py`
    - **入口脚本**：`scripts/train/train_footstep_walk.sh`（默认仅 WM 热启动，可选 `ENABLE_PUSH=1`、`AMP_LIBRARY=...`）、`scripts/train/validate_footstep_stability.sh`、`scripts/train/train_landability.py`。
 
-2. **主部署规划器：Ego-Vision v3.1（`EgoPathFootstepPlanner` + `EgoFootstepSamplerNet` `K=6`）**
-   - **权威文档**：[docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)（修改规划器或训练管线前必读）。
-   - **部署推理侧（纯 NumPy）**：`src/supermimic/planner/{ego_path_planner.py, ego_grid.py, ego_esdf.py, ego_sampler_np.py, path_utils.py, landability_np.py, types.py}`。
+2. **主部署规划器：Ego-Vision（`v3.1 → v7`，`EgoPathFootstepPlanner` + `EgoFootstepSamplerNet` `K=6`）**
+   - **权威文档**：[docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)（修改规划器或训练管线前必读；第 10 节为当前 `schema=5` 主线）。
+   - **部署推理侧（纯 NumPy）**：`src/supermimic/planner/{ego_path_planner.py, ego_cpa_guard.py, ego_occ_flow.py, ego_grid.py, ego_esdf.py, ego_sampler_np.py, path_utils.py, landability_np.py, types.py}`（其中 `ego_occ_flow.py` 默认关闭，`enable_occ_flow = False`）。
    - **核心设计**：
-     - 无分层纯神经单轨规划器，锁定 `local_ref_path (12, 5)`、`EGO_WEIGHT_SCHEMA = 5`（`12-ch = 10-ch 纯物理多帧 BEV + 2-ch 确认动态速度场`、`EGO_VEL_NORM_MPS = 1.20`、零静态挖洞）、`EgoFootstepSamplerNet (~297.8k, K=6, EGO_RAW_DIM=166)`；
+     - 无分层纯神经单轨规划器，锁定 `local_ref_path (12, 5)`、`EGO_WEIGHT_SCHEMA = 5`（`12-ch = 10-ch 纯物理多帧 BEV + 2-ch 确认动态速度场`、`EGO_VEL_NORM_MPS = 1.20`、零静态挖洞）、`EgoFootstepSamplerNet`（`K=6, EGO_RAW_DIM=166`，`obs_dim=40` 时部署参数 **`297,822` / `~297.8k`**，总参数 `363,870` 含训练专属 `blind_occ` `66,048`）；
      - 主线默认启用外置 10 Hz `ExternalDynamicCPATracker` + 连续时间 CPA 护栏（`EgoPathPlannerCfg.enable_cpa_guard = True`, `dyn_intrusion_soft_hard_gate = True`），`eval_ego_footstep.sh` 默认加载 `logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz`；
-     - 真 `O(1)` `HOLD_STEP` 前置短路（`< 0.05 ms`）+ 触地拍懒拉取 `DualESDF`（静态/动态余量统一 `0.05 m`）+ 冻结 `LandabilityHead` 选模 + 4 步解析护栏 + 极端低可行率 LIPM 捕获保险丝；
+     - 真 `O(1)` `HOLD_STEP` 前置短路（设计目标 `< 0.05 ms`；实测 `s0_t0` 中位 `0.02 ms` / 均值 `0.08 ms`）+ 触地拍懒拉取 `DualESDF`（静态/动态余量统一 `0.05 m`）+ 冻结 `LandabilityHead` 选模 + 解析安全护栏（`esdf_horizon_steps = 4`，`_guard()` 推离前 2 步 `steps[:2]`）+ 极端低可行率 LIPM 捕获保险丝；
      - **纯神经终态双脚落点对齐**：终态目标唯一定义为 `(p_L*, p_R*, ψ*)`（单脚容差 `0.06 m / 6°`），包含最后两步在内 100% 由神经网络输出，**彻底废除解析 `closing_snap` 覆写与中点圆距离阈值**。
-   - **训练管线（GPU，3 阶段：`collect` → `bc` → `rl`）**：
+   - **训练管线（GPU，3 阶段：`Stage 1/3 collect` → `Stage 2/3 bc` → `Stage 3/3 rl`）**：
      - `src/supermimic/policy/{ego_footstep_net.py, footstep_kinematics_torch.py}`
      - `src/supermimic/envs/{ego_clutter_generator.py, ego_grid_torch.py, ego_training_sensors.py}`、`src/supermimic/kinematics/ego_sensor_geometry.py`
      - `src/supermimic/training/{ego_imitation.py, ego_physical_rollout.py, ego_ppo.py}`
-     - 入口：`scripts/train/train_ego_footstep_teacher.{sh,py}`；1 kHz 密林验收：`scripts/deploy/eval_ego_footstep.sh`（30×30 m `ego_random_forest`）。
+     - 入口：`scripts/train/train_ego_footstep_teacher.{sh,py}`（注意当前脚本默认 `OUT_DIR=logs/ego_teacher_v6_multiframe`、`RL_CPA_MIDSTEP_TRIGGER=0`、`RL_VEL_DROP_PROB=0.18`，`v7` 复现覆写见设计文档 §10.2）；1 kHz 密林验收：`scripts/deploy/eval_ego_footstep.sh`（30×30 m `ego_random_forest`）。
 
 3. **离线示范与 A/B 对照规划基线（解析 A*/QP + Legacy Hybrid 外壳）**
    - **权威文档**：[docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md)。
    - **关键代码**：`src/supermimic/planner/{spatiotemporal_astar.py, dcm_dcbf_qp.py, terminal_stance.py, hybrid_planner.py, footstep_sampler_np.py, path_label_adapter.py}`、`src/supermimic/_legacy_qp.py`。
-   - **定位**：用于 Stage 1 离线 A* 示范采集（`ego_imitation.py`）、`path_suite` 评测以及 `--ego-planner legacy` / `--footstep-planner astar|hybrid` A/B 性能对照；不再作为主部署演进方向。
+   - **定位**：用于 `collect` 阶段离线 A* 示范采集（`ego_imitation.py`）、`path_suite` 评测以及 `--ego-planner legacy` / `--footstep-planner astar|hybrid` A/B 性能对照；不再作为主部署演进方向。
 
 4. **机载状态估计、1 kHz Sim2Sim 门控与 Studio 可视化**
    - **部署运行时**：`src/supermimic/deploy/{core.py, stance_estimator.py, export.py, imu_model.py, waist_coupling.py, waist_roll.py}`。
@@ -70,7 +70,7 @@
 
 ### 2.2 保留的最小基线与已移除边界
 
-- **保留的最小 Clip Mimic 基线**：`sm-train` 默认配置、`scripts/eval_benchmark.py`、`scripts/play.py`、`scripts/render_video.py`、`scripts/data/{csv_to_npz_batch.py, build_library.py}`、`scripts/deploy/sim2sim.py` Clip 门控与 `sim2sim_ref.py`、`g1_runner_bridge.py --mode clip`。用于维持上游 `133 -> 170` WM 热启动能力与回归验证。
+- **保留的最小 Clip Mimic 基线与共用辅助**：`sm-train` 默认配置、`scripts/eval_benchmark.py`、`scripts/play.py`、`scripts/render_video.py`、`scripts/data/{csv_to_npz_batch.py, build_library.py}`、`src/supermimic/data/omni_mirror.py`（仍被 `scripts/data/prepare_amp_loco.py` 复用）、`scripts/deploy/sim2sim.py` Clip 门控与 `sim2sim_ref.py`、`g1_runner_bridge.py --mode clip`。用于维持上游 `133 -> 170` WM 热启动能力与回归验证。
 - **已在 `footstep-main` 移除（请勿重新引入）**：
   - `Omni-Walk V1`（`--omni-walk`、速度合成器、`--cmd vel`、`--mode vel`）
   - `Free-Walk V2`（`--free-walk`、`WARMSTART_FREE_CKPT`）
@@ -88,7 +88,7 @@
    - 所有 G1 步态几何、足底偏移与运动学边界常量统一定义在 `src/supermimic/planner/types.py`（如 `SOLE_CENTER_OFFSET`、`G1_NOMINAL_STANCE_WIDTH = 0.24`、`G1_MIN_ANTI_CROSSOVER_Y = 0.15`、`G1_V_SWING_MAX = 1.10`、`G1_ELLIPSOID_LIMIT = 1.35` 等），训练、规划、估计三端共享，禁止私自复制常量。
 
 2. **零重依赖机载隔离**
-   - `src/supermimic/planner/*` 与 `src/supermimic/deploy/{core,stance_estimator}.py`：**严禁导入 `torch`、`mjlab`、`mujoco`**；其中 `ego_path_planner.py` 主链同样**严禁导入 `scipy`**（仅旧 `dcm_dcbf_qp.py` 保留退化 SLSQP 回退）。
+   - `src/supermimic/planner/*` 与 `src/supermimic/deploy/{core,stance_estimator}.py`：**严禁导入 `torch`、`mjlab`、`mujoco`**，且 `src/supermimic/planner/*` 同样**严禁导入 `scipy`**（旧 `dcm_dcbf_qp.py` 仅惰性调用 `src/supermimic/_legacy_qp.py` 中的 `scipy.optimize.minimize` 退化 SLSQP 回退）。
    - `scripts/deploy/sim2sim.py`：**严禁导入 `torch`、`mjlab`**。
    - `src/supermimic/policy/footstep_kinematics_torch.py` 与 `src/supermimic/imagination/footstep_wm_backend.py`：**顶层严禁导入 `mjlab`、`mujoco`**（保证 Ego-Vision 规划器训练脚本轻量启动）。
 
@@ -96,11 +96,11 @@
    - `WorldModelCfg`、`StateSpecCfg`、`SimContext`、`ReplayBuffer`、`ReplayRecorder` 中的 **`omni_walk`** 标志用于兼容已有 170-D WorldModel 与 41-D `SimContext` checkpoint 格式，**严禁删改**。
    - `AnalyticHeads.free_walk_termination_features` 与 `EnvCfg.free_push_*` 仍被 `footstep_walk` 复用，**严禁删除**。
 
-4. **Ego-Vision v3.1 训练-部署同构红线**
+4. **Ego-Vision（`schema=5`）训练-部署同构红线**
    - 保持 `EGO_WEIGHT_SCHEMA = 5`（`12-ch`：`0..9` 纯物理多帧 BEV、`10..11` 外置确认动障速度槽 `clip(v/1.20, -1, 1)`、`convs.0` 末通道为 `path_heat`）与 6 输入顺序不变；
    - 部署端（`ego_path_planner.py`）与 RL 训练端（`ego_physical_rollout.py`）均**严禁回流解析 `closing_snap` 覆写最后两步**，且共享 `(0.06 m, 6°)` 纯落脚点 `is_stop` / `MODE_DS_STOP` 门控；
-   - `5 cm` 安全余量（`DualESDF.margin = 0.05`）、摆动足弧 `0.50 / 0.75` 弦净空、步中 `0 < phi < 0.65` 的 `v_swing_max` / `0.14 m` 收缩盒须在训练与部署端严格一致；
-   - Stage 1 示范采集（`ego_imitation.py`）严禁混入 `used_capture_stop = True` 的半路伪停步标签；
+   - `5 cm` 安全余量（`DualESDF.margin = 0.05`）、摆动足弧 `0.50 / 0.75` 弦净空、步中 `v_swing_max` / `0.14 m` 收缩盒（部署 `_guard()` 为 `0.05 < phi <= 0.65`，步中重规划上限 `0.60` ESDF / `0.55` 动态 soft / `0.62` 动态 hard；RL 侧无 `0.05` 下界且上限 `0.60 / 0.62`）须保持同构约束；
+   - `collect` 阶段示范采集（`ego_imitation.py`）严禁混入 `used_capture_stop = True` 的半路伪停步标签；
    - `collect_physics_gpu` 热循环严禁调用 `.item()` / `.cpu()` 触发 CUDA 隐式同步（需通过 `torch.cuda.set_sync_debug_mode("error")` 验证）。
 
 5. **真机与硬件安全红线**
@@ -156,7 +156,7 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run python scripts
   --cmd footstep --ckpt footstep_walk_v3_60k --footstep-profiles fwd \
   --footstep-duration 3.0 --footstep-trials 1 --workers 1 --footstep-out-json /tmp/smoke_footstep.json
 
-# 4. 全仓库测试（约 382 用例；test_ego_teacher_gpu / test_ego_teacher_phase2 / test_hybrid_footstep_planner 耗时较长）
+# 4. 全仓库测试（约 412 用例；test_ego_teacher_gpu / test_ego_teacher_phase2 / test_hybrid_footstep_planner 耗时较长）
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl uv run pytest tests -q
 ```
 
@@ -167,8 +167,9 @@ OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 MUJOCO_GL=egl uv run 
 | 当你要修改…… | 优先阅读 |
 |---|---|
 | 仓库整体流程与入口命令 | [README.md](README.md) / [README_EN.md](README_EN.md) |
-| Ego-Vision v3.1 规划器、感知栅格、ESDF、Stage 1/2 训练与 `ego_random_forest` 验收 | [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md) |
+| Ego-Vision 规划器（v3.1 → v7 `schema=5`）、感知栅格、ESDF、3 阶段 `collect/bc/rl` 训练与 `ego_random_forest` 验收 | [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md) |
 | 17-D `g_step` 协议、运动学常量、A*/QP 基线、`StanceStateEstimator`、足背 IMU v2 协议 | [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) |
+| 真机 `--mode footstep` 触地感知增强待办（250/500 Hz 腿部状态环、摩擦扣除、早触地窗口） | [docs/SIM2REAL_TOUCHDOWN_TODO.md](docs/SIM2REAL_TOUCHDOWN_TODO.md) |
 | Sim2Sim 门控机制、真实 G1 硬件非理想建模选项 | [docs/SIM2SIM.md](docs/SIM2SIM.md) |
 | C++ `g1_bridge`、`g1_runner_bridge.py`、安全状态机与上机流程 | [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) |
 | SuperMimic 可微世界模型与 Clip Mimic 基座原理 | [docs/METHOD.md](docs/METHOD.md) |

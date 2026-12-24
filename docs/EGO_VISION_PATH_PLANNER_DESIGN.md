@@ -2,7 +2,7 @@
 
 > 离散落脚点与机载局部规划器基线见 [FOOTSTEP_PLANNER.md](FOOTSTEP_PLANNER.md)。
 
-> **文档状态**：**v3.1（极简无分层统一架构 + 纯神经终态落脚点对齐 + 5 cm 静态净空定稿版）**。在 v3.0 单一无分层纯神经规划器（`EgoPathFootstepPlanner`）基础上，v3.1 将**终态目标双脚落脚点对 `(p_L*, p_R*, ψ*)`** 确立为终点导航的唯一主目标：**取消“双脚中点距终点圆半径”门控、取消部署与训练端任何解析 `closing_snap` 并脚覆写（最后两步 100% 纯靠神经网络输出）、将静态 `DualESDF` 安全净空余量从 `1 cm` 统一提升至 `5 cm`**，并一次性补齐 Stage 1 示范清洗/链式终态损失、Stage 2 决策期摆动足弦净空、步中改脚空中摆速收缩盒及双脚足底势能/上靶 RL 奖励，实现从训练端到部署端的 100% 落脚点语义同构，同时保持 `17-D g_step`、`FootstepWalkPolicy`、`EGO_WEIGHT_SCHEMA = 2` 及 v1.1 `FootstepSamplerNet (K=4)` 100% 向后兼容。
+> **文档状态**：**第 0–8 节保留 v3.1 架构设计脉络（单轨无分层、纯神经终态双脚对齐、`5 cm` 净空；原 `EGO_WEIGHT_SCHEMA = 2` / `4-ch` 历史细节已标出并修正失实处），第 9 节为已取代的 `schema=3` 历史对照锚点，第 10 节为当前 `footstep-main` 唯一生效的主线实现（`EGO_WEIGHT_SCHEMA = 5`, `12-ch` BEV + 外置 10 Hz `ExternalDynamicCPATracker` / Option B CPA 护栏，`logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz`）。** 底层仍严格保持 `17-D g_step`、`FootstepWalkPolicy` 与 v1.1 `FootstepSamplerNet (K=4)` 100% 向后兼容。
 
 ---
 
@@ -10,10 +10,10 @@
 
 | 编号 | 决策项 | 锁定极简统一方案 | 解决的根因与收益 |
 |---|---|---|---|
-| **D1** | **极简无分层纯神经单轨规划器** | 部署主路径采用独立纯 NumPy `EgoPathFootstepPlanner`（`<= 750` 行）：真 `O(1)` `HOLD_STEP` 前置短路 + 触地拍懒感知 + 单一评分选模（含位置与偏航连续性）+ **`5 cm` 静态 `DualESDF`/动态排斥 4 步解析护栏** + 极低可行率 LIPM 捕获保险丝；**零 QP、零步态 A\*、零 `dcm_deadband`、零解析 `closing_snap` 改脚（含最后两步全程纯神经输出）**。`HybridFootstepPlanner` 仅冻结保留给 v1.1、`path_suite` 与 `--ego-planner legacy` 对照基线 | 消除 5,619 行旧外壳延迟爆炸，根除解析 `closing_snap` 盲踩相对步宽导致的 `10–12 cm` 终态锁死偏差与 `1 cm` 极薄静态余量导致的贴柱擦碰 |
-| **D2** | **唯一几何张量与终态双脚主目标** | 外部契约锁定 `local_ref_path (12, 5) = [x, y, cos_psi, sin_psi, is_terminal]`（`F_stance_td` 下 `3.0 m` 广义弧长前瞻），网络维持 6 输入原顺序与 `EGO_WEIGHT_SCHEMA = 2`。任何带 `is_terminal = 1.0` 的 `SE2Path` 末点 `(p_end, ψ_end)` 唯一映射为标称终态落脚点对 `(p_L*, p_R*, ψ*)`（间距 `w = 0.24 m`）；主动停步与 Watchdog 超时替换为锚定当前双脚中点位姿的 2 点终端 `SE2Path` | 保持网络接口零改动的同时，把终点从模糊的“骨盆/中点圆”精确锚定到左右足底物理落点 |
+| **D1** | **极简无分层纯神经单轨规划器** | 部署主路径采用独立纯 NumPy `EgoPathFootstepPlanner`（当前 **778 行**）：真 `O(1)` `HOLD_STEP` 前置短路 + 触地拍懒感知 + 单一评分选模（含位置与偏航连续性）+ **`5 cm` 静态 `DualESDF`/动态排斥解析护栏**（`esdf_horizon_steps = 4`，`_guard()` 推离前 2 步 `steps[:2]`）+ 极低可行率 LIPM 捕获保险丝；**零 QP、零步态 A\*、零 `dcm_deadband`、零解析 `closing_snap` 改脚（含最后两步全程纯神经输出）**。`HybridFootstepPlanner` 仅冻结保留给 v1.1、`path_suite` 与 `--ego-planner legacy` 对照基线 | 消除 5,619 行旧外壳延迟爆炸，根除解析 `closing_snap` 盲踩相对步宽导致的 `10–12 cm` 终态锁死偏差与 `1 cm` 极薄静态余量导致的贴柱擦碰 |
+| **D2** | **唯一几何张量与终态双脚主目标** | 外部契约锁定 `local_ref_path (12, 5) = [x, y, cos_psi, sin_psi, is_terminal]`（`F_stance_td` 下 `3.0 m` 广义弧长前瞻），网络维持 6 输入原顺序；权重契约由 v3.1 `schema=2`（`4-ch`）演进至当前 **`EGO_WEIGHT_SCHEMA = 5`（`12-ch`）**（详见 §10）。任何带 `is_terminal = 1.0` 的 `SE2Path` 末点 `(p_end, ψ_end)` 唯一映射为标称终态落脚点对 `(p_L*, p_R*, ψ*)`（间距 `w = 0.24 m`）；主动停步与 Watchdog 超时替换为锚定当前双脚中点位姿的 2 点终端 `SE2Path` | 保持网络接口零改动的同时，把终点从模糊的“骨盆/中点圆”精确锚定到左右足底物理落点 |
 | **D3** | **无中点距离阈值的纯落脚点门控** | **彻底废除 `terminal_dist_tol_m` 中点圆门限与 `_capture(..., closing=True)`**。训练与部署共享同一套纯落脚点门控：① 仅在支撑脚已位于 `p_s*` 内且神经网络输出的第一步 `(p_1, ψ_1)` 也落入摆动脚目标 `p_w*` 内（每脚 `<= 0.06 m / 6°`）时允许 `u_1.is_stop = True`（否则强制置 `False` 防半路早产停步）；② 仅当左右足底实测同时落入 `(p_L*, p_R*, ψ*)` 且双足稳态可捕获时锁入 `MODE_DS_STOP` | 彻底消灭在 `0.15–0.30 m` 错位一个脚宽处反复触发 `0.40 s` 驻留、原地踏步到超时的死循环 |
-| **D4** | **紧凑单层网络（`~296.7k`）+ Phase R1 加速感知** | 保持 `EgoFootstepSamplerNet`（`PathHeatmapSplat` + 4 层 CNN + `Linear(60,64)` + `GRUCell(256,128)`，`K=6`、`EGO_RAW_DIM=166`）。搭配方位角折叠 2.5D 射线清理 + 10 Hz 轻量动态前景追踪 + 触地懒拉取 Union-Min 3-ESDF（`DualESDF.margin = 0.05 m`）+ NCHW 单样本快速前向 | 单核实测满足实时门禁：`main_plan_ms < 2.8 ms`、`HOLD_STEP < 0.05 ms` |
+| **D4** | **紧凑单层网络（`~297.8k` 部署 / `363.9k` 总）+ 加速感知** | 保持 `EgoFootstepSamplerNet`（`PathHeatmapSplat` + 4 层 CNN + `Linear(60,64)` + `GRUCell(256,128)`，`K=6`、`EGO_RAW_DIM=166`；`obs_dim=40` 时部署参数 **`297,822`**，训练总参数 **`363,870`** 含 `blind_occ` `66,048`；v3.1 `schema=2` 旧版约 `296.7k`）。搭配方位角折叠 2.5D 射线清理 + 外置 10 Hz `ExternalDynamicCPATracker` + 触地懒拉取纯物理 `DualESDF(margin = 0.05 m)` + NCHW 单样本快速前向 | `HOLD_STEP` 设计 `< 0.05 ms`（§10.2 `s0_t0` 实测中位 `0.02 ms` / 均值 `0.08 ms`），`main_plan_ms` 实测 `2.93 ms`（中位 `2.82 ms`） |
 | **D5** | **无脏停步示范 + 链式终态落脚点 BC** | 基于单一 `sample_unified_se2_scenario` 采样无先验 `intent_path` 与静/动圆柱（平衡覆盖 `0.5–3.5 m` 全向/大转角精确上靶与 `3.5–10.5 m` 密林绕障，确保 `32` 步预算内高比例抵达真终点）；Stage 1 **严禁混入半路 `used_capture_stop` 伪停步样本**，统一 `stop_req` 锚点与 `0.24 m` 初态脚距，并在 BC 损失中加入 **`K=6` 链式展开终态双脚对齐损失** | 根除旧数据集中 `34%–56%` 停步标签偏离 `(p_L*, p_R*) > 10 cm` 的脏监督与多步串联旋转误差累积 |
 | **D6** | **全链路训练-部署落脚点同构 + 足底上靶 RL** | ① RL rollout 删除解析 `close` 覆写，与部署共享纯神经末两步与落脚点门控；② RL `_plan_dual_envelope_penalty_torch` 补齐 **`0.50/0.75` 摆动足弦净空 + `5 cm` 静态/动态余量**；③ RL `mid_step_trigger`（`0 < phi < 0.65`）补齐空中摆动脚 `v_swing_max` / `0.14 m` 收缩盒；④ 删掉骨盆悬停温床 `r_goal_approach` 与 `0.22 m` 骨盆终判，切换为**双脚足底势能推进 $\Delta\Psi_{\text{feet}}$ + 规划步序上靶奖 `r_terminal_plan` + 双脚精确落位大奖 `r_goal_bonus`** | 消除低矮柱扫腿导致的部署期 3 模态全碰、步中瞬移跳靶与骨盆错位停步舒适区 |
 | **D7** | **单一纯圆柱随机森林单阶段 `sim2sim` 验收** | `ego_random_forest`（`30 × 30 m`，`180` 静柱 + `30` 动柱，`180 s` 超时，RealG1 + `uniform_8mm` + 全回合 DR + 头部传感器退化，脚背 IMU 默认关闭）单阶段端到端评估：喂单一直连带末段随机 `goal_yaw` 的 `SE2Path`，换脚刚体对齐 `odom` 时保持规划器内部自管游标与收步锁不被外部骨盆游标覆写 | 直接验证纯视觉单层神经规划器在长程随机密林中的大裕度绕障、纯神经末两步精准上靶与稳态停驻 |
@@ -22,9 +22,9 @@
 
 ## 1. 架构不变量（五条不可违背）
 
-1. **零重依赖机载隔离**：`src/supermimic/planner/`（`ego_path_planner.py`、`ego_grid.py`、`ego_sampler_np.py`、`ego_esdf.py`、`path_utils.py`）与 `src/supermimic/deploy/` 严格零导入 `torch` / `mjlab` / `mujoco` / `scipy`（仅旧 `dcm_dcbf_qp.py` 保留原有退化回退且不被 `ego_path_planner.py` 引用）；`scripts/deploy/sim2sim.py` 严格零导入 `torch` / `mjlab`。
+1. **零重依赖机载隔离**：`src/supermimic/planner/`（`ego_path_planner.py`、`ego_cpa_guard.py`、`ego_occ_flow.py`、`ego_grid.py`、`ego_sampler_np.py`、`ego_esdf.py`、`path_utils.py`）与 `src/supermimic/deploy/` 严格零导入 `torch` / `mjlab` / `mujoco` / `scipy`（旧 `dcm_dcbf_qp.py` 仅惰性调用 `src/supermimic/_legacy_qp.py` 中的 `scipy.optimize.minimize` 退化回退，不被 `ego_path_planner.py` 引用）；`scripts/deploy/sim2sim.py` 严格零导入 `torch` / `mjlab`。
 2. **底层控制与冻结头零破坏**：继续输出标准 `17-D g_step` 给 `FootstepWalkPolicy`；冻结复用 `DynamicsMLP (170-D)` 与 `LandabilityHead_0 (71 -> 8)`。
-3. **全程 `F_stance_td` 自我中心共注册**：`local_grid (4×64×64)`、`local_ref_path (12×5)`、`obs_state` 均表达在排除步内偏航滑移 `dpsi_slip` 的锁定触地支撑脚系 `F_stance_td`。
+3. **全程 `F_stance_td` 自我中心共注册**：`local_grid (当前 12×64×64；v3.1 为 4×64×64)`、`local_ref_path (12×5)`、`obs_state` 均表达在排除步内偏航滑移 `dpsi_slip` 的锁定触地支撑脚系 `F_stance_td`。
 4. **单轨统一、无分层、纯神经收步**：`EgoPathFootstepPlanner` 内部不引入 2D A\* 路径规划层、不引入点足 DCM-QP、不按任务类型分叉逻辑、**不引入解析 `closing_snap` 覆写最后两步落脚点**。
 5. **v1.1 与 A/B 向后兼容**：`HybridFootstepPlanner` 完整保留给 v1.1 `FootstepSamplerNet (K=4)`、`path_suite` 与 `--ego-planner legacy` 对照基线，不破坏任何既有 v1.1 行为。
 
@@ -44,8 +44,8 @@
             ▼ (dp_step, dpsi_step, switched)                                           ▼
     [LocalEgoGridBuilder]                                         [resample_ref_path_5d_np -> (12, 5)]
      ├─ 50 Hz 方位角折叠 2.5D 射线清理                                                  │
-     ├─ 10 Hz 轻量动态前景追踪 (|v|>0.08 m/s)                                           ▼
-     └─ 触地拍懒拉取 local_grid (4×64×64) + DualESDF(margin=0.05m) ─► [NumpyEgoFootstepSampler (~296.7k, K=6)]
+     ├─ 外置 10 Hz ExternalDynamicCPATracker (|v|>=0.10 m/s)                            ▼
+     └─ 触地拍懒拉取 local_grid (12×64×64) + 纯物理 DualESDF(0.05m) ─► [NumpyEgoFootstepSampler (~297.8k, K=6)]
                                                                                        │ (M=3 × K=6，含纯神经最后两步)
                                                                                        ▼
                                                       [运动学/摆速裁剪 + LandabilityHead (B=3) + 含偏航连续性的统一选模]
@@ -65,7 +65,7 @@
 
 ### 3.1 `local_ref_path (12, 5)`、终态落脚点对 `(p_L*, p_R*, ψ*)` 与权重契约
 
-锁定常量：`EGO_PATH_NUM_WAYPOINTS = 12`、`EGO_PATH_WAYPOINT_DIM = 5`、`EGO_PATH_LOOKAHEAD_M = 3.0`、`EGO_PATH_HEATMAP_SIGMA_M = 0.12`、`EGO_HORIZON = 6`、`EGO_HIDDEN_DIM = 128`、`EGO_RAW_DIM = 166`、`EGO_WEIGHT_SCHEMA = 2`（加载 `schema != 2` 的 `.npz` 立即报错）。
+锁定常量：`EGO_PATH_NUM_WAYPOINTS = 12`、`EGO_PATH_WAYPOINT_DIM = 5`、`EGO_PATH_LOOKAHEAD_M = 3.0`、`EGO_PATH_HEATMAP_SIGMA_M = 0.12`、`EGO_HORIZON = 6`、`EGO_HIDDEN_DIM = 128`、`EGO_RAW_DIM = 166`、`EGO_GRID_CHANNELS = 12`、`EGO_VEL_NORM_MPS = 1.20`、`EGO_WEIGHT_SCHEMA = 5`（当前 `load_npz` 拒绝 `version != 5` 的 `.npz`；v3.1 设计初期曾为 `schema=2`）。
 
 - **`local_ref_path` 采样语义**：在当前 `F_stance_td` 下沿 `SE2Path` 广义弧长 `compute_se2_progress_np(..., stationary_yaw_scale=0.5)` 等距采样 `[s_cursor, s_cursor + 3.0] m`，输出 `(12, 5) float32`：`[x_i, y_i, cos(psi_i), sin(psi_i), is_terminal_i]`。
   - **游标投影一致性**：训练端（Stage 1 `ego_imitation.py`、Stage 2 `ego_physical_rollout.py`）与部署端（`ego_path_planner.py`）统一使用双脚中点位姿 `(0.5 * (p_L + p_R), mid_yaw)` 与相同的 `cursor_search_ahead_m = 1.80 m` 单调推进 `s_cursor`（纯原地转向零长弦使用 `weight = 0.25` 推进航向弧长；平移段按弦投影避免到达末点 XY 后因未转完航向将 `wp[0]` 拉回身后）。
@@ -78,18 +78,18 @@
 
 ### 3.2 `StanceStateEstimator` 环缓冲与 `path_utils.py` 薄辅助函数
 
-- `StanceStateEstimator`（`src/supermimic/deploy/stance_estimator.py`）：50 Hz 门控降采样入队（容量 `128`、覆盖 `>= 2.5 s`），记录 `(t_s, base_pos_odom[2], base_yaw_odom)`，通过 `lookup_base_pose(t_obs)` 做 SE(2) 插值。
-- `path_utils.py` 保留薄路径构造/重采样函数；`EgoPathFootstepPlanner.set_path(path, *, s_cursor=None, reset_state=True, is_terminal=True)` 在 `reset_state=False` 且 `s_cursor=None` 时保留现有单调 `_path_s_cursor`，并同步缓存新路径对应的 `_terminal_pair = (p_L*, p_R*, ψ*)`。
+- `StanceStateEstimator`（`src/supermimic/deploy/stance_estimator.py`）：50 Hz 门控降采样入队（容量 `128`、缓冲跨度 `2.56 s`，`pose_ring_max_age_s = 1.5 s` 会拒绝超龄查询），记录 `(t_s, base_pos_odom[2], base_yaw_odom)`，通过 `lookup_base_pose(t_obs)` 做 SE(2) 插值。
+- `path_utils.py` 保留薄路径构造/重采样函数；`EgoPathFootstepPlanner.set_path(path, *, s_cursor=None, reset_state=True, terminal_stance_width=G1_NOMINAL_STANCE_WIDTH, is_terminal=True)` 在 `reset_state=False` 且 `s_cursor=None` 时保留现有单调 `_path_s_cursor`，并同步缓存新路径对应的 `_terminal_pair = (p_L*, p_R*, ψ*)`。此外提供 `set_local_trajectory(..., stop_req=False, timeout_s=2.0)` 与 `set_local_subgoal(..., stop_on_arrival=True, timeout_s=2.0)` 封装。
 
 ---
 
 ## 4. 无分层纯神经规划器（`EgoPathFootstepPlanner`）与 `5 cm` 净空管线
 
-### 4.1 `EgoFootstepSamplerNet`（`~296.7k` 部署参数，6 输入顺序锁定）
+### 4.1 `EgoFootstepSamplerNet`（`obs_dim=40` 时部署参数 `297,822` / `~297.8k`，含训练专属 `blind_occ` 共 `363,870`，6 输入顺序锁定）
 
 | 索引 | 名称 | 形状 | 说明 |
 |---|---|---|---|
-| 0 | `local_grid` | `(B, 4, 64, 64)` | `[occ_low, occ_body, esdf_norm, vis_conf]` |
+| 0 | `local_grid` | `(B, 12, 64, 64)` | 当前 `schema=5`：`[occ_low, occ_body, esdf_norm, vis_conf, scan_{low,body}_{t0,t1,t2}, vx_norm, vy_norm]`（v3.1 `schema=2` 曾为 4 通道） |
 | 1 | `obs_state` | `(B, 34)` 或 `(B, 40)` | 机载可观测状态（可选尾接 `xi_hat[0:6]`） |
 | 2 | `local_ref_path` | `(B, 12, 5)` | `F_stance_td` 下 `[x, y, cos_psi, sin_psi, is_terminal]` |
 | 3 | `step_delta` | `(B, 3)` | 换脚步移 `[dx, dy, dpsi]`；步中重规划填 `0` |
@@ -97,31 +97,33 @@
 | 5 | `h_prev` | `(B, 128)` | GRU 隐状态 |
 | 输出 | `raw_output`, `h_next` | `(B, 166)`, `(B, 128)` | `M=3 × K=6` 候选步 + `first_swing_logit` |
 
-### 4.2 `EgoPathFootstepPlanner` 极简设计（`src/supermimic/planner/ego_path_planner.py`，`<= 750` 行）
+### 4.2 `EgoPathFootstepPlanner` 极简设计（`src/supermimic/planner/ego_path_planner.py`，当前 `778` 行）
 
-1. **真正 `O(1)` 的 `HOLD_STEP` 前置短路（`< 0.05 ms`）**：
+1. **真正 `O(1)` 的 `HOLD_STEP` 前置短路（设计目标 `< 0.05 ms`；实测 `s0_t0` 中位 `0.02 ms` / 均值 `0.08 ms`）**：
    - 若 Watchdog 超时（`t_now > _path_expire_t`），立即将 `self._path` 置为锚定当前双脚中点位姿的 2 点终端路径并标记 `_path_dirty = True`；
    - 若 `_stop_committed` 为 `True` 且无新目标路径跳变，无条件走 `HOLD_STEP` 直至触地进 `MODE_DS_STOP`；
-   - 仅保留 2 个步中重规划触发条件：
-     1. `_path_dirty` 为真时执行一次路径跳变检查（末点终停翻转、前 6 点平均位移 `> 0.35 m` 或偏航跳变 `> 25°`），未跳变则清 `_path_dirty`；
-     2. 动态障碍非空且 `phi < 0.65` 时，`O(N_dyn)` 检查前 2 步是否硬侵入移动柱（`clr_dyn < 0.0`，带 `0.08 s` 冷却与 `0.03 m` 恶化滞回）。
+   - 当前实现包含 **4** 条步中重规划触发路径（另加 `force_replan`）：
+     1. `"path_jump"`：`_path_dirty` 为真时执行一次路径跳变检查（末点终停翻转、前 6 点平均位移 `> 0.35 m` 或偏航跳变 `> 25°`），未跳变则清 `_path_dirty`；
+     2. `"dyn_intrusion"`：动态障碍非空时检查前 2 步是否侵入移动柱（默认 `dyn_intrusion_soft_hard_gate = True`：soft `phi < 0.55, max = 1`，hard `phi < 0.62, max = 2`，恶化滞回 **`dyn_intrusion_hyst_m = 0.05 m`**，硬触发要求 `gap_0 < -0.05` 或相对已提交 CPA 裕度恶化 `> 0.10 m`）；旧单层默认 `dyn_intrusion_phi_max = 0.58`；
+     3. `"occ_intrusion"`：周期 `mid_replan_period_s = 0.10 s`、`phi <= min(0.65, mid_replan_phi_max=0.60)`、`mid_replan_max_per_step = 2`、切换滞回 `mid_replan_hysteresis = 0.15`；
+     4. `"occ_flow_intrusion"`：可选多帧占据流前瞻（`ego_occ_flow.py`，默认 **`enable_occ_flow = False`**）。
 2. **触地拍主推理 + `5 cm` 全高度净空 + 含偏航连续性的统一选模**：
    - 懒拉取 `(local_grid, DualESDF(*get_static_dual_esdf_m(), margin=cfg.obs_safety_margin_m))` → `NumpyEgoFootstepSampler` → 单样本运动学裁剪（anti-crossover `>= 0.15 m`、椭球可达域、`T_1 ∈ [0.30, 0.55] s`、`phi > 0.65` 严锁 `u_1`；当 `0.05 < phi <= 0.65` 步中重规划时同步按空中实时摆动脚 `p_swing` 与剩余时间 `(1 - phi) * T_1` 施加 `v_swing_max = 1.10 m/s` 及 `G1_RETARGET_PERT_CAP = 0.14 m` 收缩盒）→ 批量 `NumpyLandabilityHead (B=3)`；
    - **`5 cm` 统一全高度净空（`DualESDF.margin = 0.05 m`、`obs_safety_margin_m = 0.05 m`）**：
-     - 静态查 `DualESDF` 前 3 步的 4 个包络点：落脚点 `foot_m`（`0.10 + 0.05 = 0.15 m`）、躯干中点 `body_m`（`0.32 + 0.05 = 0.37 m`）、摆动足弧 `0.50` 与 `0.75` 分位弦点 `foot_m`（`0.08 + 0.05 = 0.13 m`）；
-     - 动态查近场前 2 步对移动柱（`|v| > 0.08 m/s`）同半径 + `0.05 m` 余量的双高度/摆动弦净空；
+     - 静态查 `DualESDF` 前 **`4`** 步（`esdf_horizon_steps = 4`）的 4 个包络点：落脚点 `foot_m`（`0.10 + 0.05 = 0.15 m`）、躯干中点 `body_m`（`0.32 + 0.05 = 0.37 m`）、摆动足弧 `0.50` 与 `0.75` 分位弦点 `foot_m`（`0.08 + 0.05 = 0.13 m`）；
+     - 动态查近场前 2 步对移动柱（当前阈值 `dyn_speed_thresh_mps = 0.10 m/s`）同半径 + `0.05 m` 余量的双高度/摆动弦净空（启用 `enable_cpa_guard = True` 时叠加连续时间 CPA 净空检查）；
    - **统一单一评分**（`cont(m)` 同时计入前 4 步落脚点 XY 位置与脚尖偏航跳变 $\text{cont}(m) = \frac{1}{N}\sum_{k=0}^{N-1} 0.85^k (\|p_k - p_k^{\text{prev}}\|_{xy} + 0.25\,|\operatorname{wrap}(\psi_k - \psi_k^{\text{prev}})|)$）：
      $$\text{score}(m) = \log \pi(m) + w_{\text{land}}\, p_{\text{feas}}(m) + w_{\text{clr}}^+\, \min(\text{clr}_m, 0.20) - w_{\text{clr}}^-\, \max(-\text{clr}_m, 0) - w_{\text{cont}}\, \text{cont}(m)$$
 3. **极薄解析安全护栏**：
-   - 所选模态 `clr_m < 0.0`：对未锁定的 `u_1` 与 `u_2` 做 4 步解析投影梯度推离（基于 `5 cm` 余量的 `DualESDF` 足/躯/摆动弧梯度 + 近场动态柱排斥，单步 `<= 0.06 m`，每步回夹运动学与空中摆速合法域），若仍 `< 0` 执行 `O(1)` 局部前/侧向鞍点逃逸试探；
-   - 极端跌倒保险丝：仅当全 3 模态 `p_feasible < 0.35` 时，生成纯 NumPy 1 步 LIPM 捕获步 `capture_stop`（并同样经过 `_guard` 避障投影，防止连续捕获步踩入柱边）。
+   - 所选模态 `clr_m < 0.0`：对未锁定的 `u_1` 与 `u_2` 做解析投影梯度推离（`esdf_push_iters = 4`，基于 `5 cm` 余量的 `DualESDF` 足/躯/摆动弧梯度 + 近场动态柱排斥，单步 `<= 0.06 m`，每步回夹运动学与空中摆速合法域），若仍 `< 0` 执行 `O(1)` 局部前/侧向鞍点逃逸试探；
+   - 极端跌倒保险丝：仅当全 3 模态 `p_feasible < min(0.35, p_feasible_floor)` 时，生成纯 NumPy **2 步** LIPM 捕获链（捕获步 + `(0, w)` 站立步；连续 2 次起按 `0.75` 衰减 `cap_xi_m`，连续 3 次置 `steps[1].is_stop = True`），并同样经过 `_guard` 避障投影，防止连续捕获步踩入柱边。
 4. **纯神经终态末两步与无距离阈值的纯落脚点门控（彻底废除 `closing_snap` 与 `terminal_dist_tol_m`）**：
    - **禁止任何解析并脚覆写**：删除 `_capture(..., closing=True)` 收步路径（`_TIERS` 字典仅保留 `"closing_snap": 0` 兼容评测 JSON 字段）；包含倒数第二步和最后一步并脚在内的全部收官落脚点 **100% 由 `EgoFootstepSamplerNet` 直接输出**。
    - **门控常量**：单脚落位位置容差 `foot_stop_tol_m = 0.06 m`（`6 cm`），单脚落位朝向容差 `foot_stop_yaw_tol_rad = radians(6.0)`（`6°`）。
    - **① 双脚到位 `MODE_DS_STOP` 验收门控**：
      当 `self._path_is_terminal` 为真且路径游标已进入末段前瞻窗（`s_end - cursor <= 3.0 m`，仅用于闭合环路起终点消歧，非距离阈值），在 `mode == MODE_DS_STOP` 或触地初拍（`phi <= 0.08`）直接检验**左右实测足底 `(p_L, ψ_L)` 与 `(p_R, ψ_R)` 是否同时落入各自目标落脚点 `(p_L*, p_R*, ψ*)`**：
      $$\|p_L - p_L^*\|_{xy} \le 0.06\text{ m},\quad \|p_R - p_R^*\|_{xy} \le 0.06\text{ m},\quad |\operatorname{wrap}(\psi_L - \psi^*)| \le 6^\circ,\quad |\operatorname{wrap}(\psi_R - \psi^*)| \le 6^\circ$$
-     且满足双足紧凑稳态（`settled`：`||v_com|| <= 0.36 m/s` 或上一拍已执行收步步序 `landed_stop`）。满足即置 `_in_ds_stop = True`、`_stop_committed = True`，输出规范 `MODE_DS_STOP`。
+     且满足双足紧凑稳态（`settled`：非 `landed_stop` 时还要求 `|dx| <= G1_DS_MAX_STAGGER_X + 0.06` 且 `0.13 <= -dy <= 0.38`，并满足 `||v_com|| <= 0.36 m/s`）。满足即置 `_in_ds_stop = True`、`_stop_committed = True`，输出规范 `MODE_DS_STOP`。
    - **② 神经网络输出步序上的 `is_stop` 落脚点门控**：
      设当前支撑脚为 `s`、摆动脚为 `w = 1 - s`，选定神经模态（经运动学裁剪与必要安全护栏后）的前两步世界/里程计系落点为 `(p_1, ψ_1)` 与 `(p_2, ψ_2)`：
      - **第一步收步门控（`u_1.is_stop`）**：当且仅当处于终停末段前瞻窗（`local_ref_path[-1, 4] > 0.5`）、**当前支撑脚 `s` 已在 `(p_s*, ψ*)` 容差（`0.06 m / 6°`）内**、且**神经网络输出的 `(p_1, ψ_1)` 也落在摆动脚目标 `(p_w*, ψ*)` 容差（`0.06 m / 6°`）内**时，置 `u_1.is_stop = True`、`u_1.ds_duration = ds_dwell_stop_s (0.40 s)` 并置 `_stop_committed = True`；**凡未同时满足上述双脚上靶条件，一律强制置 `u_1.is_stop = False`、`u_1.ds_duration = 0.05 s`**（彻底阻止机器人在离目标脚位还差一个步宽或未转到位时提前触发 `0.40 s` 停步驻留）。
@@ -134,7 +136,7 @@
 
 ### 5.1 兼顾密林脱困与高频终态上靶的场景生成器（`src/supermimic/envs/ego_clutter_generator.py`）
 
-保持单一纯圆柱场景生成器 `sample_unified_se2_scenario(seed, density)`（`N_CYLINDERS = 40`，`30%` 低矮柱 `h ∈ [0.12, 0.20] m`、`70%` 中高柱 `h ∈ [0.30, 1.80] m` 及移动柱 `v ∈ [0.15, 0.65] m/s`，预计算 `0.20 m` 栅格 2D 避障测地场 $\Phi_{\text{geo}}(x, y)$）：
+保持单一纯圆柱场景生成器 `sample_unified_se2_scenario(seed, density)`（`N_CYLINDERS = 40`；模块默认 `low_frac=0.30, dyn_frac=0.16, corridor_dyn_prob=0.35, path_low_pillar_prob=0.0`，`ego_imitation.py` 覆写为 `0.38/0.26/0.50/0.30`，`train_ego_footstep_teacher.sh` RL 默认 `0.38/0.22/0.25->0.60/0.0->0.40`；随机动柱速 `[0.15, 0.65] m/s`、走廊动柱速 `[0.20, 0.58] m/s`，预计算 `0.20 m` 栅格 2D 避障测地场 $\Phi_{\text{geo}}(x, y)$）：
 
 - **意图路径长度与全角度终态分布优化**：在保持单一连续生成器的前提下，合理分配短中程精确上靶场景（`0.0–3.5 m`：原地大角转向、侧移倒脚、倒退、短距绕柱进站）与中长程绕障场景（`3.5–10.5 m`：弧线、S 弯、折角、正面多柱凹兜/鞍点集群 + 末段 `1.0–1.5 m` 平滑过渡到全范围随机 `goal_yaw ∈ [-π, π)`），提高 `is_terminal = True` 占比（`>= 80%`），确保在 **`32` 步**预算内绝大部分终停场景都有充足步数完整走完“绕障 → 多步大角转身/侧向倒脚 → 纯神经末两步精准踩上 `(p_L*, p_R*, ψ*)`”。
 
@@ -154,20 +156,21 @@
    - **纯神经末两步（零解析 `close` 注入）**：彻底删除 `ego_physical_rollout.py` 中 `close = switched_mask & terminal` 的解析并脚覆写；RL rollout 中执行的每一步（含最后两步）100% 来自 `EgoFootstepSamplerNet` 输出；
    - **同构落脚点 `is_stop` 与 `MODE_DS_STOP` 门控**：预计算每个环境的终态目标脚位 `(p_L*, p_R*, ψ*)`；`queue_stop[:, 0]`（触地进 `MODE_DS_STOP`）与 `queue_stop[:, 1]`（写入 `g_step[16]`）严格采用与 `EgoPathFootstepPlanner` 相同的 `(0.06 m, 6°)` 双脚目标槽位门控；`goal_reached` 判据同步锁定为 `is_terminal & (mode == MODE_DS_STOP)` 且实测左右足底同时满足 `||p_L - p_L*|| <= 0.06 m`、`||p_R - p_R*|| <= 0.06 m`、`|ψ_{L,R} - ψ*| <= 6°`；
    - **补齐决策期 `5 cm` 全高度 + 摆动足弦净空惩罚（修复低矮柱扫腿漏项）**：`_plan_dual_envelope_penalty_torch` 同时评估 `u_1..u_6` 的落脚点 `p_foot`、躯干中点 `p_body` 以及**摆动足 `0.50 / 0.75` 分位弦点**（`k=0` 从实时摆动脚 `p_swing` 插值，`k>=1` 从 `q_{k-1}` 插值），对精确动态柱与 `DualESDF` 统一采用 **`0.05 m` 安全余量**（与部署 `_envelope` 100% 对齐）；
-   - **补齐步中改脚空中摆速收缩盒**：当 `mid_step_trigger` 在 `0 < phi < 0.65` 触发时，对解码后的 `u_1` 额外施加从实时摆动脚 `p_swing` 出发的 `v_swing_max * dt_rem` 与 `G1_RETARGET_PERT_CAP = 0.14 m` 收缩裁剪（再回夹支撑脚可达域），消除训练期空中瞬移改靶。
+   - **补齐步中改脚空中摆速收缩盒**：当 `mid_step_trigger` 触发时（ESDF 触发 `0 < phi <= 0.60`，CPA 触发 `phi < 0.55` soft / `0.62` hard，RL 侧无部署 `_guard()` 的 `0.05` 下界），对解码后的 `u_1` 额外施加从实时摆动脚 `p_swing` 出发的 `v_swing_max * dt_rem` 与 `G1_RETARGET_PERT_CAP = 0.14 m` 收缩裁剪（再回夹支撑脚可达域），消除训练期空中瞬移改靶。
+   - *(实现备注)*：`ego_physical_rollout.py:1189`（`_plan_dual_envelope_penalty_torch`）当前仍硬编码动态阈值 `0.08**2`，其余模块已统一为 `0.10 m/s`。
 2. **以落脚点为主目标的无悬停 RL 奖励**：
    - **巡航测地势场 → 近终点双脚足底势能平滑衔接**：
      设双脚足底到终态目标脚位的精确势能为
      $$\Psi_{\text{feet}}(p_L, \psi_L, p_R, \psi_R) = \frac{1}{2}\Big(\|p_L - p_L^*\|_{xy} + \|p_R - p_R^*\|_{xy}\Big) + 0.25\,\Big(|\operatorname{wrap}(\psi_L - \psi^*)| + |\operatorname{wrap}(\psi_R - \psi^*)|\Big)$$
-     当距终点 `> 1.5 m` 时采用宏观 2D 避障测地势能 $\Phi_{\text{geo}}$ 引导绕障；进入 `<= 1.5 m` 终端区后平滑过渡到 $\Psi_{\text{feet}}$，每拍推进奖 $r_{\text{progress}, t} = 4.5 \cdot \min(\max(\Psi_{t-1} - \Psi_t, 0), 0.75\,\Delta t)$。**彻底删除按拍白给正分的骨盆驻留奖 `r_goal_approach`**——在错位位置原地踏步时 $\Delta\Psi_{\text{feet}} \le 0$，不仅零推进分还会持续吃 `r_hesitation` 停滞罚分，只有迈出倒脚/转向步让足底更贴近 `(p_L*, p_R*, ψ*)` 才能拿正奖；
+     当距终点 `> 1.5 m` 时采用宏观 2D 避障测地势能 $\Phi_{\text{geo}}$ 引导绕障；进入 `<= 1.5 m` 终端区后平滑过渡到 $\Psi_{\text{feet}}$，每拍推进奖默认启用 HWM 势能进度（`use_hwm_progress = True`，记 `best_potential - next_potential` 并带近目标回退惩罚），`speed_cap_mps` 在函数签名默认 `0.75`、在 `train_ego_footstep_teacher.{py,sh}` 默认 **`0.58`**。**彻底删除按拍白给正分的骨盆驻留奖 `r_goal_approach`**——在错位位置原地踏步时 $\Delta\Psi_{\text{feet}} \le 0$，不仅零推进分还会持续吃 `r_hesitation` 停滞罚分，只有迈出倒脚/转向步让足底更贴近 `(p_L*, p_R*, ψ*)` 才能拿正奖；
    - **决策期规划步序终态上靶奖（`r_terminal_plan`）**：
-     当 `is_terminal` 且终点进入 `local_ref_path`（`local_ref_path[:, -1, 4] > 0.5`）时，在规划出的 6 步序列（含 `k=0` 与当前支撑脚构成的相邻双脚对 `(q_{k-1}, q_k)`）中评估与对应左右终态脚位 `(p_L*, p_R*, ψ*)` 的最佳双脚配对误差 $e_{\text{pair}}^*$：
-     - 给予平滑且峰值尖锐的上靶成形奖（如 $w_{\text{dock}} \cdot \exp(-6.0\, e_{\text{pair}}^*)$），直接向网络连续均值头提供毫米/厘米级上靶梯度；
-     - 对网络原始采样动作 `act_stops[:, k]` 施加对齐监督：当 `(q_{k-1}, q_k)` 未落入 `(0.06 m, 6°)` 终态槽位却输出 `act_stops[:, k] > 0.5` 时给予早产停步轻罚，当已精准落入终态槽位且输出 `act_stops[:, k] > 0.5` 时给予正向确认奖励；
+     当 `is_terminal` 且终点进入 `local_ref_path`（`local_ref_path[:, -1, 4] > 0.5`）时，在规划出的 6 步序列（含 `k=0` 与当前支撑脚构成的相邻双脚对 `(q_{k-1}, q_k)`）中按单调 HWM `best_scores` 增量评估与对应左右终态脚位 `(p_L*, p_R*, ψ*)` 的双脚配对误差（`0.5 * xy + 0.25 * yaw`）：
+     - 给予平滑且峰值尖锐的上靶成形奖（以 $\exp(-6.0\, e_{\text{pair}})$ 为基线并向前步加权），直接向网络连续均值头提供毫米/厘米级上靶梯度；
+     - 对网络原始采样动作 `act_stops[:, k]` 施加对齐监督：未落入 `(0.06 m, 6°)` 却输出 `> 0.5` 给予早产轻罚（`0.05`），精准落入且输出 `> 0.5` 给予确认奖励（`0.20`）；
    - **双脚精确落位终态大奖（`r_goal_bonus`）**：
-     仅在双脚实测均落入 `(p_L*, p_R*, ψ*)`（`<= 0.06 m / 6°`）并锁入 `MODE_DS_STOP` 时一次性发放，奖励随双脚最大残差 $e_{\max} = \max(\|p_L - p_L^*\|_{xy}, \|p_R - p_R^*\|_{xy})$ 陡峭递增：
-     $$r_{\text{goal\_bonus}} = \Big(3.0 + 3.0 \cdot \max\!\big(0,\; 1 - e_{\max} / 0.06\big)\Big) \cdot \mathbb{I}[\text{goal\_reached}]$$
-   - 保留 `r_clr_phys`、`r_contact`、`r_fall`、`r_yaw_osc`、`r_track`（远离障碍且巡航段温和航向对齐）、`r_landability`、`r_kinematic_overshoot` 与合理放宽的 `KL-to-BC`（如 `kl_bc_target = 0.45`、`w_kl_bc = 0.015`，避免策略被旧 BC 分布锁死而学不出更宽的 `5 cm` 避障裕度与精细倒脚上靶）。
+     仅在双脚实测均落入 `(p_L*, p_R*, ψ*)`（`<= 0.06 m / 6°`）并锁入 `MODE_DS_STOP` 时一次性发放，奖励含精确残差项与早到剩余步折算（`collect_physics_gpu` 传入 `remaining_steps` 时叠加 `+ 4.0 * exp(-35.0 * worst) + step_credit * remaining_steps`）：
+     $$r_{\text{goal\_bonus}} = \Big(3.0 + 3.0 \cdot \max\!\big(0,\; 1 - e_{\max} / 0.06\big) + 4.0\,e^{-35\,e_{\max}} + c_{\text{step}}\,N_{\text{rem}}\Big) \cdot \mathbb{I}[\text{goal\_reached}]$$
+   - 保留 `r_clr_phys`（`.sh` 默认 `body=2.0, leg=3.5, thresh=0.12 m`）、`r_contact`、`r_fall`（`4.5`）、`w_hesitation`（`0.80`）、`w_stall_window`（`0.50`）、`w_near_obs_stride`（`0.80`）、`w_crossover_margin`（`1.5`）、`plan_foot_buffer_m=0.04`、`plan_front_emphasis=True`、`plan_rate_normalize=True`、`r_yaw_osc`、`r_track`、`r_landability`、`r_kinematic_overshoot` 与 `KL-to-BC`（`ego_ppo.py` 默认 `kl_bc_target = 0.45, w_kl_bc = 0.015`，`train_ego_footstep_teacher.{py,sh}` 覆盖默认 `kl_bc_target = 0.40`，另支持 `terminal_kl_boost = 6.0, terminal_kl_radius_m = 0.75`）。
 
 ---
 
@@ -196,7 +199,7 @@
 
 ## 8. 关键工程防坑清单
 
-1. **权重 Schema 与旧版拦截**：`EGO_WEIGHT_SCHEMA = 2`，ONNX 元数据写入 `"contract": "local_ref_path_12x5"`；`load_npz` 遇 `schema != 2` 立即报错。
+1. **权重 Schema 与旧版拦截**：当前主线为 `EGO_WEIGHT_SCHEMA = 5`（`12-ch` BEV），ONNX 元数据写入 `"contract": "local_ref_path_12x5"`、`"obs_dim"`、`"horizon": "6"`、`"schema": "5"`；`load_npz` 遇 `version != 5` 立即报错（PyTorch `load_state_dict_warmstart` 支持从 `schema=2/3/4/5` 手术热启动）。
 2. **500 Hz 降采样与滑移系隔离**：`StanceStateEstimator` 环缓冲按 `>= 0.02 s` 降采样写入；有图全局模式换脚刚体对齐到 `odom` 时严禁传入骨盆投影游标覆写规划器内部 `_path_s_cursor`，也严禁用旧 `_last_pose` 误清已锁定的 `_stop_committed`。
 3. **严禁解析收步回流与早产 `is_stop`**：部署端与 RL 训练端严禁使用 `_capture(..., closing=True)` 或解析并脚替换最后两步落脚点；凡当前支撑脚未在 `p_s*` 内或网络输出 `u_1` 未落在 `p_w*` 内，必须强制屏蔽 `u_1.is_stop = False`，绝不允许半路进入 `0.40 s` 停步驻留或提前切入 `MODE_DS_STOP`。
 4. **Stage 1 严禁混入 `used_capture_stop` 伪停步**：离线示范采集中触发应急捕获步的序列必须丢弃重采，确保数据集中所有 `is_stop = 1` 的末端双脚 100% 精确对齐 `(p_L*, p_R*, ψ*)`。
@@ -206,7 +209,9 @@
 
 ---
 
-## 9. 主线部署锁定基线（`P1-Opt1` + `v5_p2b_r2 u60`，`EGO_WEIGHT_SCHEMA = 3`）
+## 9. 历史对照基线（已由 §10 取代：`P1-Opt1` + `v5_p2b_r2 u60`，`EGO_WEIGHT_SCHEMA = 3`）
+
+> **历史归档说明**：本节已被第 10 节（`EGO_WEIGHT_SCHEMA = 5`、`12-ch`）取代。其中记录的 `P1-Opt1` 旧标志（`scan_bridge_1cell_gaps`、`vel_frontier_gate`、`vacated_blind_cone_guard`、`blind_coast_enable`、`enable_dynamic_evade` / `_evade_dynamic`、`RL_P1_DYN_TRIGGER`）已在 `schema=5` 重构中移除，下方复现命令仅作历史记录保留，不可直接用于当前代码。
 
 在 v3.1 基础上，主线已演进至 **6 通道速度感知 BEV 栅格**（`[occ_low, occ_body, esdf_norm, vis_conf, vx_norm, vy_norm]`、`EGO_WEIGHT_SCHEMA = 3`）并完成 **P0–P2-B 闭环加固**。当前 `footstep-main` 唯一锁定的主部署组合为：
 
@@ -259,11 +264,13 @@
 
 - **感知契约（`EGO_WEIGHT_SCHEMA = 5`, `EGO_GRID_CHANNELS = 12`, `EGO_VEL_NORM_MPS = 1.20`）**：
   - `ch[0..9]`：纯物理多帧 BEV 标量层（`occ_low, occ_body, esdf_norm, vis_conf, scan_{low,body}_{t0,t1,t2}`），`DualESDF` 严格纯物理（零动态挖洞、`margin = 0.05 m`）；
-  - `ch[10..11]`：`vx_norm, vy_norm = clip(v_td / 1.20, -1, 1)`，由外置 10 Hz `ExternalDynamicCPATracker` + `CPAGridPerceptionProvider`（[ego_cpa_guard.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_cpa_guard.py)）仅对 confirmed 动柱在 `vis_conf > 0` 格外部注入；训练端在 `ego_imitation.py` 与 `ego_physical_rollout.py` 使用零 CUDA 同步的 `rasterize_dynamic_vel_channels_torch` 同构生成（含 `sensor_dr` 噪声 `0.05 m/s`、丢管率 `0.22`）；
-  - `convs.0` 输入为 `13` 通道：`[local_grid (0..11), path_heat (12)]`，`EgoFootstepSamplerNet` 约 `297.8k`（`obs_dim = 40`），`load_state_dict_warmstart` 支持从 `schema=2/3/4` 手术扩展并将旧 `path_heat` 正确移位至通道 `12`。
+  - `ch[10..11]`：`vx_norm, vy_norm = clip(v_td / 1.20, -1, 1)`，由外置 10 Hz `ExternalDynamicCPATracker` + `CPAGridPerceptionProvider`（[ego_cpa_guard.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_cpa_guard.py)）仅对 confirmed 动柱在 `vis_conf > 0` 格外部注入；训练端在 `ego_imitation.py` 与 `ego_physical_rollout.py` 使用 `rasterize_dynamic_vel_channels_torch` 同构生成——其中 `ego_imitation.py` 未传入噪声/丢管率（默认 `0.0 / 0.0`），`ego_physical_rollout.py` 与 `train_ego_footstep_teacher.{py,sh}` 默认 `vel_noise_std = 0.05`、**`vel_drop_prob = 0.18`**（仅 `v7` 实验显式覆写为 `0.22`）；
+  - `convs.0` 输入为 `13` 通道：`[local_grid (0..11), path_heat (12)]`，`EgoFootstepSamplerNet`（`obs_dim = 40`）部署参数 `297,822`（`~297.8k`），总参数 `363,870`（含训练专属 `blind_occ` `66,048`），`load_state_dict_warmstart` 支持从 `schema=2/3/4/5` 手术扩展并将旧 `path_heat` 正确移位至通道 `12`。
 - **规划器与权重默认**：
-  - `EgoPathPlannerCfg`（[ego_path_planner.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_path_planner.py)，`778` 行 `<= 780`）：`enable_cpa_guard = True`、`dyn_intrusion_soft_hard_gate = True`；
-  - `scripts/deploy/eval_ego_footstep.sh` 默认加载 **`logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz`**（`sha256: 5ada4a601b993b809bfa27f8ba14e510ecfb24cbe7674be4234552478f7923a4`，`ir_version=8`，`onnx_max_abs_error=5.72e-6`，`numpy_max_abs_error=4.77e-6`；支持 `SM_EGO_PLANNER_CFG_JSON` 覆盖）。
+  - `EgoPathPlannerCfg`（[ego_path_planner.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_path_planner.py)，`778` 行）：`enable_cpa_guard = True`、`dyn_intrusion_soft_hard_gate = True`、`enable_occ_flow = False`（可选多帧占据时序前瞻模块 [ego_occ_flow.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_occ_flow.py)）；
+  - 环境变量覆盖：`sim2sim.py` 同时支持 `SM_EGO_PLANNER_CFG_JSON` 与 `SM_EGO_GRID_CFG_JSON`；
+  - `scripts/deploy/eval_ego_footstep.sh` 默认加载 **`logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz`**（`sha256: 5ada4a601b993b809bfa27f8ba14e510ecfb24cbe7674be4234552478f7923a4`，`ir_version=8`，`onnx_max_abs_error=5.72e-6`，`numpy_max_abs_error=4.77e-6`）；
+  - **训练脚本默认提醒**：`scripts/train/train_ego_footstep_teacher.sh` 当前仍默认 `OUT_DIR=logs/ego_teacher_v6_multiframe`、`RL_CPA_MIDSTEP_TRIGGER=0`、`RL_VEL_DROP_PROB=0.18`、`RL_W_CROSSOVER_MARGIN=1.5`，复现 `v7` 时须按下方命令显式覆写。
 
 ### 10.2 `ego_random_forest` 48 局 `S0–S5` 实测对照（`180 s`, `DORSAL_IMU=0`, `enable_cpa_guard=True`）
 
@@ -275,5 +282,6 @@
 
 - **无争用单进程 `s0_t0` 耗时**：`main_plan_ms = 2.93 ms (med 2.82 ms, p95 3.62 ms)`、`sampler_ms = 0.79 ms`、`landability_ms = 0.14 ms`、`ego_grid_ms = 0.55 ms`、`hold_step_ms = 0.08 ms (med 0.02 ms)`。
 - **晋升门控**：5 项必过全部通过（`surv=45/48>=44`, `conv=44/45>=42`, `hes=10.7%<=12.0%`, `zcol=26/48>=22`, `esc=0`）；副指标 `eff=0.605>=0.57`, `imp>200=4<=5`, `t_main=2.93ms<=3.6ms` 通过，`xov=44`（软线 `<=40`，仍较 `v5` 的 `64` 降 `-31%`）与 `pyaw=19.3°`（软线 `<=13°`，但终点 `mid_yaw=1.20°` 优于 `v5` 的 `1.77°`）记录为后续优化观测项。
-- **`v7_vel12_p2_antihes` 训练复现链**：先由 `v7_vel12_scratch` 从头完成 3 阶段（`2000` 序列 `collect` → `stage1_best.pt@1950` → 400u 双卡 RL），再以 `FINETUNE_FROM=logs/ego_teacher_v7_vel12_scratch/stage2.pt` 执行 60u 去犹豫微调（`RL_USE_HWM_PROGRESS=1, RL_W_HESITATION=0.80, RL_W_STALL_WINDOW=0.50, RL_W_CLR_PHYS_LEG=2.0, RL_W_CLR_PHYS_BODY=1.2, RL_W_CLEARANCE=1.40, RL_LR=1.5e-5, RL_W_KL_BC=0.008, RL_KL_BC_TARGET=0.35, RL_CPA_MIDSTEP_TRIGGER=1, RL_VEL_DROP_PROB=0.22`）。
+- **`v7_vel12_p2_antihes` 训练复现链**（与 `logs/ego_teacher_v7_vel12_p2_antihes/rl.json` 一致）：先由 `v7_vel12_scratch` 从头完成 3 阶段（`2000` 序列 `collect` → `stage1_best.pt@1950` → 400u 双卡 RL），再以 `FINETUNE_FROM=logs/ego_teacher_v7_vel12_scratch/stage2.pt` 执行 60u 去犹豫微调（`SEED=109, RL_ACTOR_WARMUP_UPDATES=5, RL_MIN_LR_RATIO=0.2, RL_SAVE_EVERY=10, RL_USE_HWM_PROGRESS=1, RL_W_HESITATION=0.80, RL_W_STALL_WINDOW=0.50, RL_W_CLR_PHYS_LEG=2.0, RL_W_CLR_PHYS_BODY=1.2, RL_W_CLEARANCE=1.40, RL_W_CROSSOVER_MARGIN=0.0, RL_LR=1.5e-5, RL_W_KL_BC=0.008, RL_KL_BC_TARGET=0.35, RL_CPA_MIDSTEP_TRIGGER=1, RL_VEL_DROP_PROB=0.22, RL_DYN_FRAC=0.26, RL_CORRIDOR_DYN_PROB_START=0.65, RL_CORRIDOR_DYN_PROB=0.65, RL_PATH_LOW_PILLAR_PROB_START=0.45, RL_PATH_LOW_PILLAR_PROB=0.45, RL_DENSITY_START_MIN=0.15, RL_DENSITY_START_MAX=0.42, RL_CURRICULUM_RAMP_FRAC=0.0`）。
+- **新增支撑模块（未单列节）**：`src/supermimic/planner/ego_cpa_guard.py`（外置 10 Hz `ExternalDynamicCPATracker`、连续时间 `cpa_step0_and_plan_clearance_m`、软/硬门控与 `CPAGridPerceptionProvider`）与可选 `src/supermimic/planner/ego_occ_flow.py`（多帧占据时序前瞻，`enable_occ_flow = False`）。
 - **Sim2Sim 到点精度指标**：[sim2sim.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/scripts/deploy/sim2sim.py) 已新增 `terminal_foot_xy_max_m`、`terminal_foot_yaw_max_deg`、`goal_pair_hit_6cm_6deg` 及仅统计存活收敛局的 `goal_acc` / `OVERALL` 输出。

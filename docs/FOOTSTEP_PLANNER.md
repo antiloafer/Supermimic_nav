@@ -2,7 +2,7 @@
 
 > 中文概览见 [README.md](../README.md)。English overview: [README_EN.md](../README_EN.md)。Ego-Vision v3.1 主部署规划器设计见 [EGO_VISION_PATH_PLANNER_DESIGN.md](EGO_VISION_PATH_PLANNER_DESIGN.md)。
 
-> **状态提示**：本子系统为 `footstep-main` 主线基线文档。策略训练脚本（默认仅 WM 热启动自 `e11c_0220000`）、ONNX IR 9 导出、纯 NumPy 机载规划器（主路径 `EgoPathFootstepPlanner` v3.1 + 对照基线 `HierarchicalFootstepPlanner` / `HybridFootstepPlanner`）、双模支撑脚估计器、`FootstepGoalSource`、`g1_bridge` v2 可选足背 IMU 64 槽环形缓冲通道、`scripts/deploy/sim2sim.py`（`--cmd footstep` / `footstep_gate` 1 kHz torque-PD 评测）、`scripts/render_imagination.py` 离散落脚点想象渲染及 Studio 可视化均已集成；`scripts/deploy/bridge/g1_runner_bridge.py` 真机 `--mode footstep` 接入将作为独立任务推进。
+> **状态提示**：本子系统为 `footstep-main` 主线基线文档。策略训练脚本（默认仅 WM 热启动自 `e11c_0220000`）、ONNX IR 9 导出、纯 NumPy 机载规划器（主路径 `EgoPathFootstepPlanner` + 对照基线 `HierarchicalFootstepPlanner` / `HybridFootstepPlanner`）、双模支撑脚估计器、`FootstepGoalSource`、`g1_bridge` v2 可选足背 IMU 64 槽环形缓冲通道、`scripts/deploy/sim2sim.py --cmd footstep`（内部 `footstep_gate` 1 kHz torque-PD 评测）、`scripts/render_imagination.py` 离散落脚点想象渲染及 Studio 可视化均已集成；`scripts/deploy/bridge/g1_runner_bridge.py` 真机 `--mode footstep` 接入将作为独立任务推进（详见 [SIM2REAL_TOUCHDOWN_TODO.md](SIM2REAL_TOUCHDOWN_TODO.md)）。
 
 ---
 
@@ -14,10 +14,10 @@
 |---|---|---|
 | `SOLE_OFFSETS` | heel `(-0.04, 0, -0.035)`<br>center `(+0.04, 0, -0.035)`<br>toe `(+0.12, 0, -0.035)` m | `ankle_roll_link` 局部系下的 3 个标准足底关键点 |
 | `SOLE_CENTER_OFFSET` | `(0.04, 0.0, -0.035)` m | 标准支撑脚原点 |
-| `SOLE_RECT_CORNERS_LOCAL` | `x in [-0.08, +0.08]`，`y in [-0.035, +0.035]` m | 相对 `SOLE_CENTER_OFFSET` 的足底支撑矩形 |
-| `STAND_PELVIS_Z` / `G1_COM_HEIGHT` | `0.757 m` | 3D-LIPM 标称质心高度 |
+| `SOLE_RECT_CORNERS_LOCAL` | `x in [-0.08, +0.08]`，`y in [-0.035, +0.035]` m | 相对 `SOLE_CENTER_OFFSET` 的足底支撑矩形（定义于 `terminal_stance.py`，由 `supermimic.planner` 重新导出） |
+| `STAND_PELVIS_Z` / `G1_COM_HEIGHT` | `0.757 m` | 3D-LIPM 标称质心高度（`G1_COM_HEIGHT` 在 `types.py`；`STAND_PELVIS_Z` 在 `stance_estimator.py`） |
 | `G1_OMEGA_0` | `sqrt(9.81 / 0.757) ≈ 3.5999 rad/s`（`3.59986790`） | 3D-LIPM 自然频率 |
-| `G1_NOMINAL_STANCE_WIDTH` / `NOMINAL_STANCE_WIDTH` | `0.24 m` | 标称双脚横向间距 |
+| `G1_NOMINAL_STANCE_WIDTH` / `NOMINAL_STANCE_WIDTH` | `0.24 m` | 标称双脚横向间距（`NOMINAL_STANCE_WIDTH` 为 `footstep_sampler.py` 别名） |
 | 航向角 `psi` | `atan2(2*(w*z + x*y), 1 - 2*(y^2 + z^2))` | 单位四元数 `q_wxyz = (w, x, y, z)` |
 | 支撑脚航向系 `F_stance` | 原点 = 实时支撑足底中心 `p_stance_sole`<br>`+Z = (0, 0, 1)`，`+X = (cos(psi_stance), sin(psi_stance), 0)` | 重力调平的局部坐标系 |
 
@@ -44,9 +44,9 @@
 
 ---
 
-## 3. 纯 NumPy/SciPy 机载分层局部规划器（`src/supermimic/planner/`）
+## 3. 纯 NumPy 机载分层局部规划器（`src/supermimic/planner/`）
 
-整个 `supermimic.planner` 包**零 PyTorch / mjlab / MuJoCo 依赖**（仅使用 Python 标准库、`numpy` 与 `scipy.optimize.minimize`），可直接部署在 G1 机载 PC2（Orin NX）：
+整个 `supermimic.planner` 包**零 PyTorch / mjlab / MuJoCo / SciPy 导入**（仅使用 Python 标准库与 `numpy`），可直接部署在 G1 机载 PC2（Orin NX）；仅旧 `dcm_dcbf_qp.py` 在退化约束锥时惰性调用 `src/supermimic/_legacy_qp.py` 中的 `scipy.optimize.minimize(method="SLSQP")`（缺 SciPy 时返回 `None`）：
 
 ### 3.1 Anytime 时空 A*（`spatiotemporal_astar.py`）
 
@@ -63,13 +63,13 @@
   并采用**后向归一化仿射映射**（`_build_dcm_matrices`，缩放因子 `s_m = exp(-omega_0 * sum_{j=0}^{m-1} (T_{j+1} + T_DS_j)) <= 1.0`，矩阵元素满足 `|entry| <= 1.0`）消除指数增长带来的 Hessian 病态；末端双支撑捕获约束 `xi_td_N ∈ Conv(p_{N-1}, p_N)`（精确中点等式 + 松弛双足多边形回退），运动学半空间对齐前向 `y_min = 0.151 m` 与落脚系 `F_land` 反向防交叉 **`rev_lim = -0.151 m`**。
 - 线性化离散时间控制障碍函数（DCBF）动态避障约束：
   `h_{k+1}(p_{k+1}) >= (1 - gamma) * h_k(p_k)` 且 `h_k(p_k) >= 0`。
-- 求解器：零空间等式消元 + 纯 NumPy Goldfarb-Idnani 对偶有效集凸 QP（8 变量下设计耗时 `< 1 ms`），退化约束锥自动回退 `scipy.optimize.minimize(method="SLSQP")`。
+- 求解器：零空间等式消元 + 纯 NumPy Goldfarb-Idnani 对偶有效集凸 QP（8 变量下核心求解约 `0.05–0.25 ms`、`DCMFootstepQP` 封装 `< 2 ms`），退化约束锥自动惰性回退 `src/supermimic/_legacy_qp.py` 中的 `scipy.optimize.minimize(method="SLSQP")`。
 - **紧急兜底（`compute_capture_stop_fallback`）**：QP 不可行时立即生成 2 步 Capture-Stop（`u_1 = free_space_proj(xi_td1)`，`u_2 = DS-stop`）。
 - **顶层封装**：`HierarchicalFootstepPlanner`（`astar_period_s = 0.08 s`，可选 `async_astar = False`）串联 `HybridGoalAnchor` + `SpatiotemporalFootstepAStar` + `DCMFootstepQP` + `MidSwingTargetLock`，含收步吸附 `closing_snap_steps`（门控 **`zmp_td >= 0.0`**，确保落地 DCM 位于有向双足底凸包 `Conv(Sole_L, Sole_R)` 内），输出标准 17-D `g_step`。
 
 ### 3.3 操作末端站姿与混合目标锚点（`terminal_stance.py`）
 
-- `compute_manipulation_terminal_stance`：在 G1 逆可达集内求解最优错步双脚终态 `(p_L*, psi_L*, p_R*, psi_R*)`（默认错步上限 **`stagger <= 0.08 m`**，`G1_DS_MAX_STAGGER_X = 0.08 m`，双向防交叉继承 `G1_MIN_ANTI_CROSSOVER_Y = 0.15 m`），联合校验：
+- `compute_manipulation_terminal_stance`：在 G1 逆可达集内求解最优错步双脚终态 `(p_L*, psi_L*, p_R*, psi_R*)`（默认错步限幅 **`stagger_x ∈ [0.06, 0.08] m`**，`G1_DS_MAX_STAGGER_X = 0.08 m`，双向防交叉继承 `G1_MIN_ANTI_CROSSOVER_Y = 0.15 m`），联合校验：
   - 8 顶点双足 ZMP 支撑多边形裕度（`dual_foot_zmp_margin`）；
   - 腰部菱形耦合包络 `|roll| + 1.4 |pitch| <= 0.95`（盒限 `±0.52 rad`）；
   - 非对称髋滚转限位：左 `[-0.5236, +2.9671] rad`，右 `[-2.9671, +0.5236] rad`。
@@ -91,7 +91,7 @@
 ### `FootstepGoalSource` 摆动保护（`src/supermimic/deploy/core.py`）
 
 - 支持 `phi <= 0.65`（`G1_RETARGET_PHI_MAX`）内的收缩可达盒在线重规划（`v_swing_max = 1.10 m/s`、`max_retarget_pert = 0.14 m`、`T_1` 锁定）；
-- 实时执行足背 IMU 偏航打滑反向补偿 `u_1 <- R_z(-dpsi_slip) u_1`，且规划器与脚本队列模式均**始终**调用 `clamp_g_step_u1_bounds_np`（即使 `dpsi_slip == 0`）；
+- 实时执行足背 IMU 偏航打滑反向补偿 `u_1 <- R_z(-dpsi_slip) u_1`：脚本队列模式在 `phi <= 0.70`、规划器模式在 `phi <= 0.65`（或初始锁定时）**始终**调用 `clamp_g_step_u1_bounds_np`（即使 `dpsi_slip == 0`）；规划器模式在 `0.65 < phi <= 0.70` 仅当 `|dpsi_slip| > 0` 时重投影，否则复用已锁定的 `_u1_hard_lock`；
 - **`phi > 0.70`（`G1_FREEZE_PHI_LOCK`）硬件级严格冻结 `u_1`**，防止触地前目标跳变引发失稳；
 - **晚触地等待与规范 DS 驻留**：触地载荷未确认前保持晚摆 **`phi = 0.98`**（而非 OOD `phi = 1.0`）且不提前置位 `_ds_dwell_active`，超时（`max_late_touchdown_s = 0.12 s`）调用 `force_stance_foot`；双支撑驻留对 **`T_DS >= 0.15 s`**（`ds_dwell_min_s`）输出规范 **`MODE_DS_STOP`**（`phi = 1.0, T_rem = 0.0`），对 `< 0.15 s` 的微驻留（如 `0.05 s`）在规划器与脚本队列模式下均直接跳过；
 - **同 tick 换脚视觉帧对齐**：发生同 tick 支撑脚切换时，按 `pre_psi_td + pre_dpsi_slip` 将 `vis_obj_rel_stance` 从换脚前实时支撑系重投影至新落地系，消除近足盲区边界的过期视觉跳变。
@@ -117,7 +117,7 @@ typedef struct {
 } G1BFootImuPkt;          // sizeof == 56 bytes
 ```
 
-共享内存协议已升级至 **`G1B_VERSION = 2u`**：`g1_bridge` 非阻塞读取（每 `rt/lowcmd` tick 上限 `G1B_FOOT_IMU_MAX_PKTS_PER_TICK = 64` 包防风暴），拒绝 `seq` 或时间戳倒退/重复包（计入 **`foot_imu_rx_ooo`** 与 `foot_imu_rx_bad`）；丢弃 `valid == 1` 且含非有限值的报文，对显式 `valid == 0` 故障报文将 NaN/Inf 数值字段清洗为 `0.0`（保留 `valid = 0`、`seq` 与 `timestamp_ns`）。在保留每脚独立单槽 seqlock（`foot_imu_seq[2]` / `foot_imu[2]`）与旧 2 计数器（`foot_imu_rx_ok` / `foot_imu_rx_bad`）的同时，新增每脚 **64 槽无锁环形缓冲**（**`G1B_FOOT_IMU_RING = 64`**，`foot_imu_ring_head[2]` / `foot_imu_ring[2][64]`，覆盖 64 ms @ 1 kHz，避免 50 Hz Python 读者丢帧）：
+共享内存协议已升级至 **`G1B_VERSION = 2u`**：`g1_bridge` 非阻塞读取（每次 `ppoll` 唤醒循环上限 `G1B_FOOT_IMU_MAX_PKTS_PER_TICK = 64` 包防阻塞），拒绝倒退/重复 `seq` 及严格倒退的非零 `timestamp_ns`（`seq` 推进时允许相同时间戳及 `0`；拒收计入 **`foot_imu_rx_ooo`** 与 `foot_imu_rx_bad`）；丢弃 `valid == 1` 且含非有限值的报文，对显式 `valid == 0` 故障报文将 NaN/Inf 数值字段清洗为 `0.0`（保留 `valid = 0`、`seq` 与 `timestamp_ns`）。在保留每脚独立单槽 seqlock（`foot_imu_seq[2]` / `foot_imu[2]`）与旧 2 计数器（`foot_imu_rx_ok` / `foot_imu_rx_bad`）的同时，新增每脚 **64 槽无锁环形缓冲**（**`G1B_FOOT_IMU_RING = 64`**，`foot_imu_ring_head[2]` / `foot_imu_ring[2][64]`，覆盖 64 ms @ 1 kHz，避免 50 Hz Python 读者丢帧）：
 
 - **C 客户端（`scripts/deploy/bridge/g1_bridge_client.cpp`）**：新增 `g1b_foot_imu_ring_capacity`、`g1b_read_foot_imu_ring`、`g1b_foot_imu_counts_v2`（保留全部旧单槽/双计数器符号）。
 - **Python 封装（`scripts/deploy/bridge/g1_bridge_io.py`）**：新增 `FOOT_IMU_RING = 64`、`Bridge.has_foot_imu_ring`、`Bridge.read_foot_imu_ring(foot, cur, out)`、`Bridge.foot_imu_counts_v2()`（对旧版 v1 `.so` 优雅降级：读取 ring 抛 `RuntimeError`，计数返回 `rx_ooo = 0`）。
@@ -134,13 +134,13 @@ typedef struct {
   - 想象 rollout horizon 默认 **`36`**（`0.72 s`），默认启用**闭环预测足底 SE(2) 重锚定**（`ImagStep.step_footstep_closed_loop`）。
 - **相关步态段采样器**：`90%` 相关步态段（**8 类 gait bout**，持续 `4–12` 步）+ `10%` i.i.d. `BOUT_MIXED_RANDOM` + **`enforce_step_feasibility`**（`dv <= 0.75 m/s`、DCM/摆动速自适应拉长 `t_dur ∈ [0.30, 0.55] s`、双向 `0.15 m` 防交叉与 `1.35` 椭球裁剪）。
 - **热启动与默认配置（`RUN_NAME=footstep_walk_v3_2gpu`）**：
-  - **仅 WM 热启动（默认，`--warmstart-wm-ckpt`）**：从通用 BONES-SEED mimic 基座 **`e11c_0220000`** 启动（自动依次探测 `downloads/e11c_0220000/ckpt_e11c_0220000.pt` 与 `deploy_artifacts/e11c_0220000/ckpt_e11c_0220000.pt`；执行 `133 -> 170` Layer-0 手术并补偿摩擦缩放 `0.5 * (0.50 / 0.45)`；新初始化 `FootstepWalkPolicy` 与 Twin `Critic`；显式指定但路径缺失时快速失败）。默认 **`AMP` 关闭**（`AMP_LIBRARY=""` / `amp.amp_library = None`）、**外部推力关闭**（`ENABLE_PUSH=0`）、**`phase1_end = 0.25`**、`phase2_end = 0.60`、**`ramp_end = 0.72`**（保留 28% 冷却期）。可选 `WARMSTART_WM_CKPT=deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt` 做基座消融。
+  - **仅 WM 热启动（默认，`--warmstart-wm-ckpt`）**：从通用 BONES-SEED mimic 基座 **`e11c_0220000`** 启动（自动依次探测 `downloads/e11c_0220000/ckpt_e11c_0220000.pt` 与 `deploy_artifacts/e11c_0220000/ckpt_e11c_0220000.pt`；执行 `133 -> 170` Layer-0 手术并补偿摩擦缩放 `0.5 * (0.50 / 0.45)`；新初始化 `FootstepWalkPolicy` 与 Twin `Critic`；显式指定但路径缺失时快速失败）。默认 **`AMP` 关闭**（`AMP_LIBRARY=""`，`apply_footstep_walk_preset` 将 `amp.amp_library` 置 `None`；注：独立 `AMPCfg` 字段默认值仍保留旧路径 `data/library/amp_loco_v2.pt` 供 `--resume` 兜底）、**外部推力关闭**（`ENABLE_PUSH=0`）、**`phase1_end = 0.25`**、`phase2_end = 0.60`、**`ramp_end = 0.72`**（保留 28% 冷却期）。可选 `WARMSTART_WM_CKPT=deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt` 做基座消融。
 - **余弦课程默认值（`FootstepCurriculumCfg`）**：`step_scale: 0.45 → 0.75 → 1.0`、`retarget_prob: 0.0 → 0.18 → 0.25`、`mu_slide: [0.35, 1.25] → [0.25, 1.35] → [0.20, 1.35]`；仅在 `ENABLE_PUSH=1` 时开启 `push_scale: 0.0 → 0.35 → 0.85`、`imag_push_prob: 0.0 → 0.12 → 0.30`（默认 `0.0`；角推力上限 `footstep_push_dw_max = (0.45, 0.45, 0.60) rad/s`）；仅在显式设置 `AMP_LIBRARY=...` 时启用 `w_amp: 0.20 → 0.15`。
 - **奖励与终止**：
   - **23 项默认奖励**（`lock_waist=True` 且 `w_locked_action != 0` 时额外注册条件项 **`locked_action_l2`** 为第 24 项；`imag_reward_min = -0.25`、`max_step_reward = 0.18`）；核心默认权重（`TrackingRewardCfg`）：`w_footstep_xy = 1.5`、`w_footstep_zyaw = 1.5`、`w_footstep_stance = 1.0`、`w_footstep_clear = -250.0`、`w_footstep_touchdown = -2.5`、`w_footstep_slip = -0.8`、`w_footstep_ds_stand = -1.2`、`w_footstep_flight = -2.0`、`w_footstep_pelvis_yaw = -0.35`、`w_footstep_leg_posture = -0.15`。
   - **6 项终止**：`time_out`、`clip_end`、`root_height`（`0.25 m`）、**`root_tilt = 0.36`**（`50.2°`）、**`footstep_td_miss = 0.30 m`**、**`undesirable_body_contact = 0.12 m`**（7 个躯干/膝/肘/腕刚体）。
 
-### Sim2Sim 评测、想象渲染与回归测试（6 文件 82 用例）
+### Sim2Sim 评测、想象渲染与回归测试（6 文件 84 用例）
 
 ```bash
 # 1. 1 kHz torque-PD Sim2Sim 离散落脚点门控（10 个默认 profile；可选 --footstep-dorsal-imu 开启 Mode B）
@@ -151,7 +151,7 @@ python scripts/deploy/sim2sim.py --cmd footstep --ckpt <deploy_name> --tag fs_ev
 MUJOCO_GL=egl uv run --with imageio --with imageio-ffmpeg python scripts/render_imagination.py \
   --ckpt logs/footstep_walk_v3_2gpu/ckpt_latest.pt --mode compare --reanchor-steps 36 --seconds 8 --tag fs_h36
 
-# 3. 完整 6 文件 Footstep 回归与隔离测试套件（共 82 个收集用例；未设 MUJOCO_GL 时自动启用 EGL）
+# 3. 完整 6 文件 Footstep 回归与隔离测试套件（共 84 个收集用例；未设 MUJOCO_GL 时自动启用 EGL）
 uv run pytest \
   tests/test_footstep_walk.py \
   tests/test_local_planner.py \
@@ -161,4 +161,4 @@ uv run pytest \
   tests/test_footstep_v3_integration.py -q
 ```
 
-> 仅需零 GPU 纯 CPU 规划器/估计器/闭环验证时，可单独运行 `tests/test_local_planner.py`（15）、`tests/test_stance_estimator.py`（15）与 `tests/test_footstep_deploy_e2e.py`（6）。全套 6 文件共 **82** 用例（`25 + 15 + 6 + 15 + 5 + 16`），覆盖：① 屏蔽 `torch`/`mjlab`/`mujoco`（`sim2sim.py` 屏蔽 `torch`/`mjlab`）子进程隔离验证；② PyTorch vs NumPy FK、`g_step` 与统一边界投影对齐；③ ONNX IR ≤ 9 导出与逐步动作对齐（`< 1e-5`）、`phi > 0.70` 冻结、晚摆 `phi = 0.98` 与 `T_DS >= 0.15 s` 规范 `MODE_DS_STOP`；④ `g1_bridge` v2 64 槽足背 IMU 环形缓冲与 v1 `.so` 降级；⑤ 含偏航打滑、`3°` 坡度、摆动蹭地冲击、动态横穿障碍物与 `<= 1.5 m` D435i 切换的闭环仿真；⑥ `sim2sim.py --cmd footstep` 与 `render_imagination.py` 端到端 CLI 及 v3 世界模型/训练集成回归。
+> 仅需零 GPU 纯 CPU 规划器/估计器/闭环验证时，可单独运行 `tests/test_local_planner.py`（15）、`tests/test_stance_estimator.py`（19）与 `tests/test_footstep_deploy_e2e.py`（6）。全套 6 文件共 **84** 用例（`23 + 15 + 6 + 19 + 5 + 16`），覆盖：① 屏蔽 `torch`/`mjlab`/`mujoco`（`sim2sim.py` 屏蔽 `torch`/`mjlab`）子进程隔离验证；② PyTorch vs NumPy FK、`g_step` 与统一边界投影对齐；③ ONNX IR ≤ 9 导出与逐步动作对齐（`< 1e-5`）、`phi > 0.70` 冻结、晚摆 `phi = 0.98` 与 `T_DS >= 0.15 s` 规范 `MODE_DS_STOP`；④ `g1_bridge` v2 64 槽足背 IMU 环形缓冲与 v1 `.so` 降级；⑤ 含偏航打滑、`3°` 坡度、摆动蹭地冲击、动态横穿障碍物与 `<= 1.5 m` D435i 切换的闭环仿真；⑥ `sim2sim.py --cmd footstep` 与 `render_imagination.py` 端到端 CLI 及 v3 世界模型/训练集成回归。

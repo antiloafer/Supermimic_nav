@@ -17,11 +17,13 @@ $EXP --cmd clips  --clip-names walk_forward_stop_001__A026  # used by the standb
 $EXP --cmd mjcf                                             # training-scene MJCF, used by the sim2sim g1 gate
 ```
 
-`config`, `onnx` and `mjcf` all need `data/npz/bones_seed/neutral_idle_loop_001__A081.npz` (the BONES-SEED conversion output).
+`config` and `mjcf` fall back to `data/npz/lafan1/*.npz` or `footstep_walk=True` if `data/npz/bones_seed/neutral_idle_loop_001__A081.npz` is missing (`config` also supports a CPU-only path without any npz). `onnx` does not require `neutral_idle_loop_001__A081.npz` (it only adds real-clip parity inputs when clip npzs already exist in `clips_dir`). Note that for `footstep_walk` checkpoints, `deploy_export.py` automatically downgrades `policy.onnx` to IR 9.
 
 The deploy bundle is just `deploy_artifacts/<name>/{policy.onnx, deploy_config.json}` plus `deploy_artifacts/clips/<clip>.npz`. For the numerical parity test, see `tests/test_deploy_parity.py` under "[How to run](#how-to-run)" below.
 
 ## sim2sim gates overview
+
+> **Scope note**: This file covers the **Clip Mimic** gate suite (`g1`, `g2`, `g3`, `standby`, `g5`, `margins`, `compare`, `lw`, `lw_robust`) and opt-in real-G1 hardware models. `scripts/deploy/sim2sim.py` also implements the **`--cmd footstep`** 1 kHz discrete footstep / Ego-Vision random-forest evaluation pipeline (`--roughness`, `--friction-patches`, `--footstep-*`, `--ego-*`, `--vis-*`), backed by `scripts/deploy/{sim_sensors.py, footstep_vis.py, footstep_wm_np.py, export_world_model.py}` and `src/supermimic/deploy/stance_estimator.py`; see [FOOTSTEP_PLANNER.md](FOOTSTEP_PLANNER.md) and [EGO_VISION_PATH_PLANNER_DESIGN.md](EGO_VISION_PATH_PLANNER_DESIGN.md).
 
 Before going on the robot, every policy must first pass a set of gates in simulation. The script is `scripts/deploy/sim2sim.py`, and it runs in the deploy environment (CPU MuJoCo + onnxruntime, no torch needed). Observations, the goal table, ONNX inference, clamping and the abort criteria all go through the same `DeployCore` (`src/supermimic/deploy/core.py`) that is used on the real robot, so what the simulation tests is exactly the code that runs on the robot. **Everything below is simulation results.** The representative numbers come from early e11 BONES-SEED checkpoints (`ckpt_0100000` / `ckpt_0116000` / `ckpt_0140000` / `ckpt_0144000`), which are **not** in the Release. Only the subsection "[sim2sim results for the Release model](#sim2sim-results-for-the-release-model)" covers `e13i_0291000`.
 
@@ -31,13 +33,13 @@ Before going on the robot, every policy must first pass a set of gates in simula
 |---|---|---|
 | `g1` same model | The exported training-scene MJCF (position actuators = training PD), dt 5 ms, the policy is called once every 4 substeps. Starts from frame 0 of the clip (including reference velocities) and is compared step by step against a rollout in the training environment | Whether failure matches the training environment (failure = training termination condition: pelvis height deviation > 0.25 m or gravity-direction deviation > 0.8); ratio of joint tracking RMSE; first-step obs/goal/action differences; time at which divergence starts (joint RMS > 0.05 rad or horizontal position > 0.10 m); number of clamps |
 | `g2` real model | Unitree's official G1 29-DoF MJCF (torque motors). Here PD is computed at 1 kHz with the training kp/kd from the latest (delayed) target and clipped to effort. The robot starts standing still on the ground in the frame-0 pose | Falls (pelvis height < 0.5 m or tilt > 60°); false aborts (an abort triggered without a fall); maximum tilt; \|tau\|/limit, and the fraction of time with \|tau\| ≤ 0.9 limit; first-step torque; RMSE |
-| `g3` transitions | The runner flow: q0 standing → 4 s cosine interpolation to frame 0 (standing gains) → 1 s HOLD → POLICY (the first target and the training gains take effect at the same time) → END transition (over 1 s, kp/kd ramp linearly to the standing gains and the target ramps to the last-frame pose clipped to the soft limits, with effort clipping every 2 ms) → 2 s hold. The gantry is modeled as a spring-damper on the pelvis (2000 N/m, 200 N·s/m). There are also checks of the per-stage abort thresholds: air (lifted from the torso CoM, 20 kN/m, feet 5 cm off the ground), feet (gantry carries the load throughout), slack (gantry released when the policy starts) | Whether it stays upright, number of aborts, torque rate at each switch (the largest \|τ(t)−τ(t−1 ms)\| over all joints, in Nm/ms), margin to each stage's thresholds |
+| `g3` transitions | The runner flow: q0 standing → 4 s cosine interpolation to frame 0 (standing gains) → 1 s HOLD → POLICY (the first target and the training gains take effect at the same time) → END transition (over 1 s, kp/kd ramp linearly to the standing gains and the target ramps to the last-frame pose clipped to the soft limits, with effort clipping every 2 ms against `cfg.effort_limit`, ignoring `torque_clamp_factor`) → 2 s hold. The gantry is modeled as a spring-damper on the pelvis (2000 N/m, 200 N·s/m). There are also checks of the per-stage abort thresholds: air (lifted from the torso CoM, 20 kN/m, `AIR_D = 1500` N·s/m, feet 5 cm off the ground), feet (gantry carries the load throughout), slack (gantry released when the policy starts) | Whether it stays upright, number of aborts, torque rate at each switch (the largest \|τ(t)−τ(t−1 ms)\| over all joints, in Nm/ms), margin to each stage's thresholds |
 | `standby` policy standby | The runner's current flow: HOLD (gantry) → R1+A → STANDBY_PRE (`static_clip(clip, 0)`, `step(advance=False)`, training gains, **no support of any kind from here on**) → R1+X → `switch_clip(clip, 0)`, history kept, motion starts → after playback `switch_clip(static_clip(clip, last frame))` → STANDBY_POST | Falls, aborts, tilt error during standby, drift and yaw, switch torque rates, whether the R1+X check lets the motion through |
 | `g5` | Timing of `DeployCore.step`, single-threaded | p50 / p99 |
 | `margins` | Statistics along the reference rollout of the fp32 training environment | \|a\| and dq/velocity limit |
 | `compare` | Training MJCF vs. Unitree MJCF | Mass, inertia, armature, damping, frictionloss, joint range, effort |
 | `lw` / `lw_robust` | Paired comparison of the waist-locked and non-locked robot variants, see "[sim2sim evaluation of the waist-locked G1](#sim2sim-evaluation-of-the-waist-locked-g1)" | — |
-| End-to-end (`run_sim_e2e*.sh`) | The real runner connected over DDS to a headless unitree_mujoco G1 simulation (domain 1, `lo`, dt 0.002) | State machine, buttons, watchdog and various fault injections, see "Simulated end-to-end tests (DDS)" in [Real-robot deployment](DEPLOY_G1.md) |
+| End-to-end (`run_sim_e2e_bridge.sh`) | The real runner connected over DDS to a headless unitree_mujoco G1 simulation (domain 1, `lo`, dt 0.002) | State machine, buttons, watchdog and various fault injections, see "Simulated end-to-end tests (DDS)" in [Real-robot deployment](DEPLOY_G1.md) |
 
 `DeployCore` defaults: soft-limit clipping **off**; torque clipping **on**, capped at 1.5 × effort; abort when the tilt error > 20° (0.35 rad), joint velocity > 0.8 × velocity limit, \|a\| > 50, or any non-finite value appears. The runner's `--stage` tightens these (air/feet: 0.3 / 10 / 0.5×; slack: 0.5 / 15 / 1.0×; ground: 0.8 / 50 / 1.5×); for the full table see "Staged safety profiles `--stage` (required)" in [Real-robot deployment](DEPLOY_G1.md).
 
@@ -49,7 +51,7 @@ Before going on the robot, every policy must first pass a set of gates in simula
 | `g2` on the built-in clip set (full sweep, only for the recommended `ckpt_0116000`) | 0 / 5 / 10 / 20 | 0.85 / 1.0 / 1.15 | 0 / 1.8 | 0.6 / 1.0 | core defaults |
 | `g2` in `--clips` mode | 0 / 10 / 20 | 6 (kp, kg) combinations: (1.0,0) (nominal), (0.85,0), (1.15,0), (1.0,1.8), (0.85,1.8), (1.15,1.8) | as in the previous column | 0.6 / 1.0 | `slack`, `ground` |
 | `g3` in `--clips` mode | 0 / 10 / 20 | 1.0 | 0 | — | `slack`, `ground`; the END transition command has 2 ms latency |
-| `standby` | 0 / 10 / 20 | 0.85 / 1.0 / 1.15 (all commanded gains scaled together) | 0 / 1.8 | 0.6 / 1.0 | `slack`, `ground`. 36 runs per clip per profile |
+| `standby` | 0 / 10 / 20 | 0.85 / 1.0 / 1.15 (`kp` scaled only; `kd` unscaled, as in G2) | 0 / 1.8 | 0.6 / 1.0 | `slack`, `ground`. 36 runs per clip per profile |
 
 The built-in clip set has two groups: SAFE is 5 slow motions (`neutral_idle_loop_001__A081`, `idle_loop_002__A060`, `shoulder_clap_004__A041_M`, `itching_left_arm_R_003__A121`, `walk_sideway_090_stop_003__A037`), and HARDER is `wave_R_001__A431`, `jog_sideway_045_loop_002__A025`, `dance_hiphop_alt_stump_R_fast_001__A318_M`.
 
@@ -68,11 +70,11 @@ The built-in clip set has two groups: SAFE is 5 slow motions (`neutral_idle_loop
 
 ```bash
 export G1_DEPLOY_HOME=${G1_DEPLOY_HOME:-~/workspace/g1_deploy}
-source $G1_DEPLOY_HOME/env.sh   # deploy environment; the Unitree MJCF defaults to $G1_DEPLOY_HOME/unitree_mujoco/unitree_robots/g1/scene_29dof.xml and can also be set with G1_UNITREE_XML
+source $G1_DEPLOY_HOME/env.sh   # deploy environment; the Unitree MJCF defaults to $G1_DEPLOY_HOME/unitree_mujoco/unitree_robots/g1/scene_29dof.xml (fallback: deploy_artifacts/unitree_mujoco/...) and can also be set with G1_UNITREE_XML
 
 # Arbitrary clip set (use this for the Release model): results go to sim2sim_<tag>_<ckpt>.json; when --cmd includes report, SIM2SIM_<tag>_<ckpt>.md is written as well
 python scripts/deploy/sim2sim.py --cmd g2,g3,report --clips combo_c4_full_vc_b15f20 --tag combo --ckpt e13i_0291000 --workers 16
-# Policy standby: sim2sim_standby_<tag>_<ckpt>.json and .md are always written together
+# Policy standby: sim2sim_standby[_<tag>]_<ckpt>.json and SIM2SIM_standby[_<tag>]_<ckpt>.md are always written together (<tag> is omitted with default STANDBY_CLIPS, no grid override, and default --tag clips)
 python scripts/deploy/sim2sim.py --cmd standby --clips combo_c4_full_vc_b15f20 --tag combo --ckpt e13i_0291000 --workers 16
 # Full gate suite on the built-in SAFE/HARDER set (g1,g2,g3,g5,margins,compare,report)
 python scripts/deploy/sim2sim.py --cmd all --ckpt <name> --workers 10
@@ -81,17 +83,17 @@ python scripts/deploy/sim2sim.py --cmd all --ckpt <name> --workers 10
 - For setting up the deploy environment (`G1_DEPLOY_HOME`, `env.sh`), see "Deploy environment: `G1_DEPLOY_HOME` and `env.sh`" in [Real-robot deployment](DEPLOY_G1.md).
 - `--ckpt` is a directory name under `deploy_artifacts/`. The default `ckpt_0100000 ckpt_0116000` are early policies that are not in the Release; when using the Release model you must pass it explicitly.
 - All results are written to `deploy_artifacts/reports/`. The built-in set's `report` only summarizes `ckpt_0100000` / `ckpt_0116000` and writes `SIM2SIM.md`; for other models use the `--clips … --tag` mode.
-- Other switches: `--g1` / `--g2` select variants, and `--lock-waist` is for the waist-locked robot. The standby grid can be overridden with `--standby-profiles/-lat/-kps/-mass/-fric`; when overriding, name the report with `--tag`. `--standby-pre-s` / `--standby-post-s` default to 60 / 30 s. `--standby-r1x-window-s` / `-min-s` / `-cap-s` correspond to the runner's `--standby-window-s` / `--standby-min-s`. `--cmd standby_report --standby-json <json>` regenerates the md from a json.
-- **The `g1` gate needs a training-side reference rollout.** Generate it in the training environment (GPU); the file name must be `reports/sim2sim/ref_<tag>_<ckpt>_<tf32|no-tf32>.npz` (the built-in set has no `<tag>_` prefix):
+- Other switches: `--g1` / `--g2` select variants, and `--lock-waist` is for the waist-locked robot. The standby grid can be overridden with `--standby-profiles/-lat/-kps/-mass/-fric`; when overriding, name the report with `--tag`. `--standby-pre-s` / `--standby-post-s` default to 60 / 30 s. `--standby-r1x-window-s` / `-min-s` / `-cap-s` correspond to the runner's `--standby-window-s` / `--standby-min-s`. `--cmd standby_report --standby-json <json>` regenerates the md from a json (without prepending hardware-model headers).
+- **The `g1` gate needs a training-side reference rollout.** Generate it in the training environment (GPU); the file name must be `deploy_artifacts/reports/sim2sim/ref_<tag>_<ckpt>_<tf32|no-tf32>.npz` (the built-in set has no `<tag>_` prefix):
 
   ```bash
-  PYTHONPATH= uv run python scripts/deploy/sim2sim_ref.py --ckpt deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt \
+  PYTHONPATH= uv run python scripts/deploy/sim2sim_ref.py --ckpt deploy_artifacts/ckpts/e13i_0291000.pt \
       --clips combo_c4_full_vc_b15f20 --npz-dir data/npz/custom_combo --no-tf32 \
       --out deploy_artifacts/reports/sim2sim/ref_combo_e13i_0291000_no-tf32.npz
   ```
 
 - **Numerical parity**: `tests/test_deploy_parity.py` (needs CUDA, the BONES-SEED npz, onnxruntime, and the exported `deploy_artifacts/<ckpt>/policy.onnx` and `deploy_artifacts/ckpts/<ckpt>.pt`); select the model with `SM_PARITY_CKPT=<name>` (default `ckpt_0116000`; skipped if it does not exist). It uses an explicit no-safety configuration and covers 4 clips × 200 steps, with tolerances of 1e-4 for obs/goal, 1e-3 for action (core ONNX vs. torch fp32), 1e-5 for q_target, and goal-row misalignment must be 0. This test does **not** cover the default clamping; clamping is checked by the G1 gate.
-- **End-to-end DDS tests**: `bash scripts/deploy/bridge/run_sim_e2e_bridge.sh <test>` tests the C++ bridge runner (run `bridge/build.sh` first). Environment variables are `CKPT`, `CLIPS`, `STAGE` (default ground), `LOCK=1`, `LW_DIRECT`, `SIM_DT`, `E2E_NAME`, `G1_DEPLOY_HOME`. For the test list and results, see "Simulated end-to-end tests (DDS)" in [Real-robot deployment](DEPLOY_G1.md).
+- **End-to-end DDS tests**: `bash scripts/deploy/bridge/run_sim_e2e_bridge.sh <test>` tests the C++ bridge runner (run `bridge/build.sh` first). Environment variables are `CKPT`, `CLIPS`, `STAGE` (default ground), `ARM_KD`, `LOCK=1`, `LW_DIRECT`, `SIM_DT`, `E2E_NAME`, `SM_REPO`, `RUNNER`, `THERMAL_AT`, `THERMAL_LINE`, `G1_DEPLOY_HOME`. For the test list and results, see "Simulated end-to-end tests (DDS)" in [Real-robot deployment](DEPLOY_G1.md).
 
 ## Real-G1 models and extra checks (opt-in)
 
@@ -105,7 +107,7 @@ These options model real-G1 hardware non-idealities (pelvis IMU gyro saturation,
 | `--vel-check-1khz` | `SM_VEL_CHECK_1KHZ=1` | G2 also aborts when any 1 kHz physics sample exceeds the joint-speed threshold (the real runner checks one sample per 50 Hz step). The 1 kHz peaks (`knee_peak_1khz`, `peak_joint_1khz`, `dq_peak_1khz`, `vel_over_1khz_ms`) are recorded in either case |
 
 - The G1 gate compares against the training environment, so its reference rollout must use the same physics. `sim2sim_ref.py` takes the waist coupling and the waist roll range from the checkpoint (what it was trained with), or from `SM_WAIST_COUPLING` / `SM_WAIST_ROLL` when they are set.
-- `--waist-coupling`, `--waist-roll-*` and `--imu-model` cannot be combined with `--lock-waist` or `--cmd lw`.
+- `--waist-coupling` and `--waist-roll-*` cannot be combined with `--lock-waist` or `--cmd lw` / `lw_robust`. `--imu-model` cannot be combined with `--cmd lw` / `lw_robust`, but **is** allowed with `--lock-waist` (writes `sim2sim_lw_imu_<ckpt>.json`).
 - Example:
 
   ```bash

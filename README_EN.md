@@ -24,9 +24,9 @@ A **discrete footstep walking and ego-vision path-conditioned footstep planning 
 Running on `mjlab` / `MuJoCo Warp` with a differentiable world model and imagination BPTT, this repository builds an end-to-end discrete footstep navigation stack for the Unitree G1 29-DoF humanoid:
 
 1. **Footstep Walker (17-D `g_step` low-level controller)**: Velocity-free discrete two-step footstep target `g_step (17-D)` expressed in the gravity-leveled stance frame `F_stance` paired with 15-frame proprioceptive history (`1395-D`), exported as **ONNX IR 9** with zero `torch` / `mjlab` runtime dependency.
-2. **Footstep Planner (Ego-Vision v3.1 primary planner + analytical / hybrid baselines)**:
-   - **Primary deployment track (`--ego-planner thin`)**: Pure-NumPy flat neural planner `EgoPathFootstepPlanner` + `EgoFootstepSamplerNet` (`K=6`, `~296.7k` params, touchdown-lazy `DualESDF` with `5 cm` clearance margin, pure-neural terminal footstep alignment, frozen `LandabilityHead` ranking, and LIPM capture fuse), strictly zero `torch` / `mjlab` / `mujoco` / `scipy`. See [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md).
-   - **Offline demo & A/B baselines**: Retains pure analytical Anytime spatiotemporal A* / DCM-DCBF-QP / terminal stance (`spatiotemporal_astar.py`, `dcm_dcbf_qp.py`, `terminal_stance.py`) and `HybridFootstepPlanner` (`--ego-planner legacy` / `--footstep-planner astar|hybrid`) for Stage 1 offline A* demonstrations and A/B comparisons. See [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md).
+2. **Footstep Planner（Ego-Vision primary planner + analytical / hybrid baselines）**:
+   - **Primary deployment track (`--ego-planner thin`)**: Pure-NumPy flat neural planner `EgoPathFootstepPlanner` + `EgoFootstepSamplerNet` (`K=6`, `~297.8k` deploy params / `363,870` total incl. training-only `blind_occ`, `12-ch` BEV + external 10 Hz `ExternalDynamicCPATracker` & continuous-time CPA guard, touchdown-lazy pure-physics `DualESDF` with `5 cm` clearance margin, pure-neural terminal footstep alignment, frozen `LandabilityHead` ranking, and LIPM capture fuse), strictly zero `torch` / `mjlab` / `mujoco` / `scipy`. Current default locks `v7_vel12_p2_antihes` (`EGO_WEIGHT_SCHEMA = 5`). See [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md).
+   - **Offline demo & A/B baselines**: Retains pure analytical Anytime spatiotemporal A* / DCM-DCBF-QP / terminal stance (`spatiotemporal_astar.py`, `dcm_dcbf_qp.py`, `terminal_stance.py`) and `HybridFootstepPlanner` (`--ego-planner legacy` / `--footstep-planner astar|hybrid`) for `collect`-stage offline A* demonstrations and A/B comparisons. See [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md).
 3. **Onboard estimation & studio visualization**:
    - Dual-mode `StanceStateEstimator` (Mode A sensorless 500 Hz momentum GRF; Mode B optional 1 kHz dorsal-foot 6-axis IMU ZUPT / ground-tilt leveling / stance yaw-slip integration) + C++ `g1_bridge` v2 64-slot lock-free ring buffer.
    - Architectural Studio visualization and pure-NumPy world-model holographic imagination preview (`footstep_vis.py`, `footstep_wm_np.py`, `export_world_model.py`, `render_footstep_studio.py`, `render_imagination.py`).
@@ -37,7 +37,7 @@ Running on `mjlab` / `MuJoCo Warp` with a differentiable world model and imagina
 
 | Mode | Flag / Launcher | ONNX I/O (50 Hz) | Core Design | Design Doc | Status |
 |---|---|---|---|---|---|
-| **Footstep-Walk + Ego-Vision Planner v3.1** (mainline) | `--footstep-walk`<br>`train_footstep_walk.sh`<br>`train_ego_footstep_teacher.sh` | Walker: `obs [1, 1395]` + `goal [1, 17]` → `[1, 29]` (IR 9)<br>Planner: pure-NumPy `.npz` (`EGO_WEIGHT_SCHEMA = 2`) | 170-D world model + 17-D `g_step` + frozen `LandabilityHead` + `EgoPathFootstepPlanner` (`K=6`) + dual-mode `StanceStateEstimator` | [Ego-Vision v3.1](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)<br>[Footstep Baseline](docs/FOOTSTEP_PLANNER.md) | Train / export / 1 kHz Sim2Sim (`path_suite`, `ego_suite`, Studio render) wired; `g1_runner_bridge --mode footstep` pending separate task |
+| **Footstep-Walk + Ego-Vision Planner** (`v3.1 → v7` mainline) | `--footstep-walk`<br>`train_footstep_walk.sh`<br>`train_ego_footstep_teacher.sh` | Walker: `obs [1, 1395]` + `goal [1, 17]` → `[1, 29]` (IR 9)<br>Planner: pure-NumPy `.npz` (`EGO_WEIGHT_SCHEMA = 5`, `12-ch`) | 170-D world model + 17-D `g_step` + frozen `LandabilityHead` + `EgoPathFootstepPlanner` (`K=6`, CPA guard on by default) + dual-mode `StanceStateEstimator` | [Ego-Vision v3.1→v7](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)<br>[Footstep Baseline](docs/FOOTSTEP_PLANNER.md) | Train / export / 1 kHz Sim2Sim (`path_suite`, `ego_suite`, Studio render) wired; `g1_runner_bridge --mode footstep` pending separate task (see [Touchdown TODO](docs/SIM2REAL_TOUCHDOWN_TODO.md)) |
 | **Clip Mimic** (minimal baseline) | default `sm-train` | `obs [1, 930]` (10 frames)<br>`goal [1, 680]` → `[1, 29]` | 133-D world model + 10-frame reference tracking; serves as `133 -> 170` WM warm-start source and `--mode clip` real-robot baseline | [docs/METHOD.md](docs/METHOD.md)<br>[docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | Train / export / Sim2Sim / real `--mode clip` intact |
 
 > Single-step proprioceptive observation is **93-D**: `joint_pos (29) + joint_vel (29) + base_ang_vel (3) + projected_gravity (3) + actions (29)`.
@@ -52,10 +52,10 @@ Running on `mjlab` / `MuJoCo Warp` with a differentiable world model and imagina
       └──► logs/<run>/ckpt_XXXXXXX.pt
       └──► supermimic.deploy.export (config / onnx IR 9) + scripts/deploy/export_world_model.py (world_model.npz)
 
-[2] Frozen LandabilityHead & Ego-Vision v3.1 planner training (GPU, zero mjlab dependency)
-    scripts/train/train_landability.py ──► landability_np.npz
-    scripts/train/train_ego_footstep_teacher.sh (Stage 1 offline A* BC -> Stage 2 physical/WM closed-loop PPO)
-      └──► ego_teacher_np.npz (EGO_WEIGHT_SCHEMA = 2)
+[2] Frozen LandabilityHead & Ego-Vision planner training (GPU, zero mjlab dependency)
+    scripts/train/train_landability.py pipeline ──► landability_np.npz
+    scripts/train/train_ego_footstep_teacher.sh (Stage 1/3 collect -> Stage 2/3 bc -> Stage 3/3 rl)
+      └──► teacher.npz (EGO_WEIGHT_SCHEMA = 5, 12-ch BEV + 2-ch confirmed dynamic velocity)
 
 [3] 1 kHz CPU MuJoCo Sim2Sim & Studio rendering (zero torch / mjlab dependency)
     scripts/deploy/sim2sim.py --cmd footstep (--footstep-path-suite | --footstep-ego-suite | --ego-planner thin|legacy)
@@ -108,10 +108,13 @@ RUN_NAME=footstep_walk_v3_2gpu bash scripts/train/train_footstep_walk.sh
 #   WARMSTART_WM_CKPT=deploy_artifacts/e13i_0291000/ckpt_e13i_0291000.pt # override WM warm-start ckpt
 #   RESUME_CKPT=logs/<run>/ckpt_latest.pt                                # resume training
 
-# B. Train frozen LandabilityHead from Walker checkpoint
-uv run python scripts/train/train_landability.py --ckpt logs/<run>/ckpt_latest.pt --out-dir logs/landability
+# B. Train frozen LandabilityHead from Walker checkpoint (pipeline chains collect -> train -> export)
+uv run python scripts/train/train_landability.py pipeline \
+  --policy-ckpt logs/<run>/ckpt_latest.pt --out-dir logs/landability
 
-# C. Train Ego-Vision v3.1 planner (Stage 1 offline A* BC -> Stage 2 closed-loop PPO)
+# C. Train Ego-Vision planner (3 stages: collect -> bc -> rl)
+#    Note: launcher currently defaults OUT_DIR=logs/ego_teacher_v6_multiframe, RL_CPA_MIDSTEP_TRIGGER=0, RL_VEL_DROP_PROB=0.18
+#    See docs/EGO_VISION_PATH_PLANNER_DESIGN.md §10.2 for exact v7_vel12_p2_antihes overrides
 bash scripts/train/train_ego_footstep_teacher.sh
 
 # D. (Optional) Minimal Clip Mimic baseline
@@ -119,6 +122,8 @@ uv run torchrun --nproc_per_node=2 -m supermimic.scripts.train \
   --run-name lafan1_paper_2gpu --data.npz-dir data/npz/lafan1 \
   --env.num-envs 4096 --policy-trainer.batch-size 2048
 ```
+
+> Stability verification: `bash scripts/train/validate_footstep_stability.sh` runs staged multi-GPU validation (`--schedule.stop-at-iteration`) and saves first-anomaly diagnostics to `logs/<run>/diagnostics/`.
 
 ### Export, Sim2Sim & Studio visualization
 
@@ -136,9 +141,10 @@ python scripts/deploy/sim2sim.py --cmd footstep --ckpt <deploy_name> --tag fs_ev
   --footstep-feedback estimator --workers 4 --record-dir deploy_artifacts/reports/videos
 
 python scripts/deploy/sim2sim.py --cmd footstep --ckpt <deploy_name> --tag ego_forest \
-  --footstep-ego-suite --ego-teacher-npz <ego_teacher_np.npz> --ego-planner thin \
+  --footstep-planner hybrid --footstep-ego-suite --ego-teacher-npz <teacher.npz> --ego-planner thin \
   --workers 4 --record-dir deploy_artifacts/reports/videos
 
+# Default wrapper (loads logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz + footstep_walk_gen2_stable_60k):
 bash scripts/deploy/eval_ego_footstep.sh
 
 # 3. Studio offline rerender & world-model imagination visualization
@@ -186,8 +192,9 @@ python scripts/deploy/bridge/g1_runner_bridge.py --iface <nic> --domain 0 --stag
 
 | Document | Topic |
 |---|---|
-| [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md) | **Primary planner (ZH)**: Ego-Vision v3.1 flat neural planner, pure-neural terminal footstep alignment, 5 cm `DualESDF` |
+| [docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md) | **Primary planner (ZH)**: Ego-Vision flat neural planner (v3.1 lineage → v7 `schema=5` `12-ch` + Option B CPA), pure-neural terminal footstep alignment, 5 cm `DualESDF` |
 | [docs/FOOTSTEP_PLANNER.md](docs/FOOTSTEP_PLANNER.md) | 17-D `g_step` contract, A* / DCM-DCBF-QP baselines, `StanceStateEstimator`, and foot-IMU v2 ring buffer protocol (ZH) |
+| [docs/SIM2REAL_TOUCHDOWN_TODO.md](docs/SIM2REAL_TOUCHDOWN_TODO.md) | Touchdown-perception enhancement TODO for real-robot `--mode footstep` (250/500 Hz leg-state ring, friction compensation, early-TD window) (ZH) |
 | [docs/METHOD.md](docs/METHOD.md) | Base SuperMimic differentiable world model & BPTT implementation details |
 | [docs/SIM2SIM.md](docs/SIM2SIM.md) | Bundle export, Sim2Sim gates, and real-G1 hardware modeling options |
 | [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md) | G1 real-robot manual: C++ bridge, safety checks, state machine, thermal guards, troubleshooting |
@@ -204,28 +211,32 @@ Supermimic_nav/
 ├── LICENSE / LICENSES/
 ├── pyproject.toml / uv.lock
 ├── docs/
-│   ├── EGO_VISION_PATH_PLANNER_DESIGN.md  # Primary Ego-Vision v3.1 planner design
+│   ├── EGO_VISION_PATH_PLANNER_DESIGN.md  # Primary Ego-Vision planner design (v3.1 → v7 schema=5)
 │   ├── FOOTSTEP_PLANNER.md                # 17-D g_step, A*/QP baseline, foot-IMU v2 protocol
+│   ├── SIM2REAL_TOUCHDOWN_TODO.md         # Real-robot touchdown enhancement TODO
 │   └── METHOD.md / SIM2SIM.md / DEPLOY_G1.md / REFERENCES.md
 ├── src/supermimic/
-│   ├── config.py / _legacy_qp.py
-│   ├── data/                              # motion_convert, omni_mirror, recorder, replay_buffer, step_outcome_buffer, landability_collect_mix
-│   ├── envs/                              # tracking_env_cfg, footstep_sampler, ego_clutter_generator, ego_grid_torch, ego_training_sensors, rough_tribology, mdp/
+│   ├── config.py / _legacy_qp.py          # _legacy_qp holds SciPy SLSQP fallback for dcm_dcbf_qp
+│   ├── data/                              # motion_convert, omni_mirror (used by prepare_amp_loco), recorder, replay_buffer, step_outcome_buffer, landability_collect_mix
+│   ├── envs/                              # tracking_env_cfg, footstep_sampler, ego_clutter_generator, ego_grid_torch, ego_training_sensors, rough_tribology, actions, imu_model, lock_waist, sim_context, state_io, mdp/
 │   ├── kinematics/                        # g1_fk, rotations, ego_sensor_geometry
 │   ├── world_model/                       # world_model, dynamics, state_spec, wm_trainer, heads, landability, landability_trainer
-│   ├── policy/                            # nets, ego_footstep_net, footstep_kinematics_torch, amp
+│   ├── policy/                            # nets, ego_footstep_net (K=6, ~297.8k deploy / 363.9k total), footstep_kinematics_torch, amp
 │   ├── imagination/                       # rollout, compiled, objective, policy_trainer, footstep_wm_backend
 │   ├── training/                          # loop, schedule, stability, deploy_export, distributed, ego_imitation, ego_physical_rollout, ego_ppo
 │   ├── eval/benchmark.py
-│   ├── planner/                           # Zero-torch onboard footstep planner (ego_path_planner, ego_grid, ego_esdf, ego_sampler_np, landability_np, hybrid_planner, spatiotemporal_astar, dcm_dcbf_qp, terminal_stance, types, path_utils)
+│   ├── planner/                           # Zero-torch/scipy onboard footstep planner (ego_path_planner, ego_cpa_guard, ego_occ_flow, ego_grid, ego_esdf, ego_sampler_np, landability_np, hybrid_planner, footstep_sampler_np, path_label_adapter, spatiotemporal_astar, dcm_dcbf_qp, terminal_stance, types, path_utils)
 │   ├── deploy/                            # core, stance_estimator, export, imu_model, waist_coupling, waist_roll
 │   └── scripts/train.py
 ├── scripts/
 │   ├── data/                              # csv_to_npz_batch, build_library, prepare_amp_loco
 │   ├── train/                             # train_footstep_walk.sh, train_ego_footstep_teacher.{py,sh}, train_landability.py, validate_footstep_stability.sh, gate_footstep_stability.py
 │   ├── deploy/                            # sim2sim.py, sim2sim_ref.py, eval_ego_footstep.sh, sim_sensors.py, sim_g1_mujoco.py, g1_common.py, footstep_vis.py, footstep_wm_np.py, export_world_model.py, bridge/
-│   └── eval_benchmark.py / eval_push.py / diag_drift.py / play.py / render_*.py / bench_*.py / tb_tail.py
+│   └── eval_benchmark.py / eval_push.py / diag_drift.py / play.py / render_video.py / render_imagination.py / render_footstep_studio.py / bench_*.py / tb_tail.py
 └── tests/
+
+# Runtime directories (ignored by .gitignore, not distributed in Git):
+#   data/  logs/  deploy_artifacts/  deploy_logs/  downloads/
 ```
 
 ---
@@ -237,7 +248,7 @@ Supermimic_nav/
 | Multi-GPU NVML mismatch (driver updated without reboot) | `scripts/train/train_footstep_walk.sh` auto-recovers in two tiers: checks `/usr/local/lib/nvidia-smi-compat/<kernel_ver>/libnvidia-ml.so.1` first, then falls back to `expandable_segments:False` + `SM_DIST_BACKEND=gloo` (`GLOO_SOCKET_IFNAME=lo`). |
 | `sim2sim.py` cannot find `scene_29dof.xml` | Searches `$G1_DEPLOY_HOME/unitree_mujoco/...` then `deploy_artifacts/unitree_mujoco/...`; override via `export G1_UNITREE_XML=/path/to/scene_29dof.xml`. |
 | Offline ONNX export lacks `onnxruntime` | Run via `uv run --with onnxruntime` or pass `--allow-reference-fallback` to `supermimic.deploy.export --cmd onnx`. |
-| Headless rendering OpenGL / GLFW abort | Set `MUJOCO_GL=egl` for `render_video.py`, `render_imagination.py`, `render_footstep_studio.py`, and `sim2sim.py --record-dir`. |
+| Headless rendering OpenGL / GLFW abort | Set `MUJOCO_GL=egl` for `render_video.py`, `render_imagination.py`, `render_footstep_studio.py`, and `sim2sim.py --record-dir`; interactive `scripts/play.py` falls back to `viser`. |
 | `ro_bridge_check.py` reports non-zero foreign `rt/lowcmd` | Unitree's built-in controller is active; switch G1 into Debug mode per [docs/DEPLOY_G1.md](docs/DEPLOY_G1.md). |
 
 ---
@@ -251,7 +262,7 @@ Supermimic_nav/
 | **Method paper** | [SuperMimic (arXiv:2610.28480)](https://arxiv.org/abs/2610.28480) | Qiayuan Liao et al. (CoRL 2026) | Paper © authors | Differentiable world model + BPTT method (**no official code**) |
 | **1st-tier upstream** | [CuboiLeo/SuperMimic-Reproduced](https://github.com/CuboiLeo/SuperMimic-Reproduced) | Yuxi Liu | MIT | World model, BPTT actor-critic, reset sampler, training loop & benchmark on `mjlab` |
 | **Direct fork base** | [NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real](https://github.com/NJU-R-L-Group-Embodied-Lab/SuperMimic-Repro-Sim2Real) (`v1.1`, `f8f60d7`) | Hongyu Ding (NJU R&L Group Embodied Lab) | MIT | `DeployCore`, `sim2sim.py`, C++ `g1_bridge`, G1 runner |
-| **This repository** | [antiloafer/Supermimic_nav](https://github.com/antiloafer/Supermimic_nav) | antiloafer | MIT | `footstep_walk`, `EgoPathFootstepPlanner` v3.1, `planner`, `LandabilityHead`, `stance_estimator`, `g1_bridge` v2 foot-IMU ring, Studio visualization |
+| **This repository** | [antiloafer/Supermimic_nav](https://github.com/antiloafer/Supermimic_nav) | antiloafer | MIT | `footstep_walk`, `EgoPathFootstepPlanner` (v3.1 → v7 `schema=5` + CPA guard), `planner`, `LandabilityHead`, `stance_estimator`, `g1_bridge` v2 foot-IMU ring, Studio visualization |
 
 ### BibTeX
 

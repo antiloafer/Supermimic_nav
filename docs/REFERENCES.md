@@ -2,7 +2,7 @@
 
 > 中文概览见 [README.md](../README.md)。English overview: [README_EN.md](../README_EN.md).
 
-All BibTeX entries for the work this repository uses. Unitree projects and BONES-SEED have no formal citation; see the links in the README acknowledgements and [LICENSES/THIRD_PARTY_NOTICES.md](../LICENSES/THIRD_PARTY_NOTICES.md).
+All BibTeX entries for the work this repository uses (plus archived upstream pipeline entries noted below). Unitree projects and BONES-SEED have no formal citation; see [LICENSES/THIRD_PARTY_NOTICES.md](../LICENSES/THIRD_PARTY_NOTICES.md) for upstream URLs and license notes (and [README.md](../README.md) §6.3 for the license summary). `SONIC` / `NVlabs/GR00T-WholeBodyControl` (keyword list origin) is documented in `LICENSES/THIRD_PARTY_NOTICES.md` and `src/supermimic/data/motion_convert.py`. For this fork (`antiloafer/Supermimic_nav`), see [README.md](../README.md) §6.2.
 
 ## SuperMimic (method paper)
 
@@ -92,7 +92,9 @@ All BibTeX entries for the work this repository uses. Unitree projects and BONES
 }
 ```
 
-## GVHMR, GMR and SMPL-X
+## GVHMR, GMR and SMPL-X (archived on `main` / `archive/full-history-20261217`)
+
+> `tools/video2motion/` has been removed from `footstep-main` and is kept only on `main` / tag `archive/full-history-20261217`. These entries are retained for upstream provenance.
 
 ```bibtex
 @inproceedings{shen2024gvhmr,
