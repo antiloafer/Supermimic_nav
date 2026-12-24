@@ -15,9 +15,13 @@ from supermimic.envs.ego_clutter_generator import (
     advance_cylinders,
     sample_unified_se2_scenario,
 )
-from supermimic.envs.ego_grid_torch import shift_ego_grid_torch
+from supermimic.envs.ego_grid_torch import (
+    rasterize_dynamic_vel_channels_torch,
+    shift_ego_grid_torch,
+)
 from supermimic.envs.ego_training_sensors import CylinderSensors
 from supermimic.kinematics.ego_sensor_geometry import rpy_extrinsic_xyz_to_mat
+from supermimic.planner.ego_grid import EGO_VEL_NORM_MPS
 from supermimic.planner.ego_sampler_np import (
     EGO_HORIZON,
     EGO_INPUT_NAMES,
@@ -146,7 +150,14 @@ def _clean_plan(plan, feet, yaws, target):
 
 def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: int = 12):
     rng = np.random.default_rng(seed)
-    scene = sample_unified_se2_scenario(seed, density=float(rng.uniform(0.05, 0.45)))
+    scene = sample_unified_se2_scenario(
+        seed,
+        density=float(rng.uniform(0.05, 0.45)),
+        low_frac=0.38,
+        dyn_frac=0.26,
+        corridor_dyn_prob=0.50,
+        path_low_pillar_prob=0.30,
+    )
     intent = scene["intent_path"]
     knots = cache_se2_knots(intent)
     cursor = 0.0
@@ -277,6 +288,19 @@ def _demonstrate(seed: int, steps: int, obs_dim: int, device: str, min_steps: in
             obs = np.pad(obs, (0, 6))
         labels, valid = _encode_labels(plan.steps, stance, yaw)
         grid = sensor.grids[0].get_local_grid().copy()
+        if grid.shape[0] >= 12:
+            vel_t = rasterize_dynamic_vel_channels_torch(
+                columns_device.cpu(),
+                torch.as_tensor(feet[ref_foot : ref_foot + 1], dtype=torch.float32),
+                torch.as_tensor([float(yaws[ref_foot])], dtype=torch.float32),
+                torch.from_numpy(grid[3:4]),
+                torch.from_numpy(grid[0:1]),
+                torch.from_numpy(grid[1:2]),
+                speed_thresh_mps=0.10,
+                vel_norm_mps=EGO_VEL_NORM_MPS,
+                require_occ_visible=True,
+            )
+            grid[10:12] = vel_t[0].numpy()
         return {
             "local_grid": grid,
             "obs_state": obs,

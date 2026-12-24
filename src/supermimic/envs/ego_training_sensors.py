@@ -997,7 +997,7 @@ class BatchedGpuCylinderSensors:
                         self._deliver_slot(index, slot, cur_tick, s_pos, c_yaw, s_yaw)
 
     def get_local_grid(self) -> torch.Tensor:
-        """Return ``(B, 10, 64, 64)`` float32 pure-physics multi-frame BEV channels."""
+        """Return ``(B, 12, 64, 64)`` float32 BEV channels (``[10:12]`` stay ``0.0`` here)."""
         return self.grid.get_local_grid()
 
     def get_dual_esdf_m(self) -> tuple[torch.Tensor, torch.Tensor]:

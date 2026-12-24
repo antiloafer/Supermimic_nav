@@ -619,6 +619,12 @@ def _aggregate_rollout_report_ddp(
 
     local_decisions = float(report.get("total_decisions", 0))
     local_within = float(report.get("within_step_decision_frac", 0.0)) * local_decisions
+    local_cpa = float(report.get("cpa_midstep_decision_frac", 0.0)) * local_decisions
+    local_esdf = float(report.get("esdf_midstep_decision_frac", 0.0)) * local_decisions
+    local_vel_env = float(report.get("vel_env_nonzero_frac", 0.0)) * local_decisions
+    local_vel_cell = float(report.get("vel_cell_nonzero_frac", 0.0)) * local_decisions
+    local_vel_abs = float(report.get("vel_abs_nz_sum", 0.0))
+    local_vel_cnt = float(report.get("vel_cnt_nz_sum", 0.0))
     local_pviol = float(report.get("plan_viol_rate", 0.0)) * local_decisions
 
     mean_keys = (
@@ -642,6 +648,12 @@ def _aggregate_rollout_report_ddp(
         float(report.get("env_steps_per_s", 0.0)),
         float(report.get("nonfinite_envs", 0)),
         local_pviol,
+        local_cpa,
+        local_esdf,
+        local_vel_env,
+        local_vel_cell,
+        local_vel_abs,
+        local_vel_cnt,
     ]
     sum_vals.extend(float(report.get(k, 0.0)) for k in mean_keys)
     sum_vals.extend(float(reward_comp.get(k, 0.0)) for k in comp_keys)
@@ -679,7 +691,13 @@ def _aggregate_rollout_report_ddp(
 
     global_nonfinite = round(sum_list[5])
     global_pviol = float(sum_list[6])
-    off = 7
+    global_cpa = float(sum_list[7])
+    global_esdf = float(sum_list[8])
+    global_vel_env = float(sum_list[9])
+    global_vel_cell = float(sum_list[10])
+    global_vel_abs = float(sum_list[11])
+    global_vel_cnt = float(sum_list[12])
+    off = 13
     reduced_means: dict[str, float] = {}
     for idx, key in enumerate(mean_keys):
         reduced_means[key] = float(sum_list[off + idx]) * inv_w
@@ -706,6 +724,11 @@ def _aggregate_rollout_report_ddp(
         "decision_capacity": int(report["decision_capacity"]),
         "max_decisions_used": round(max_list[1]),
         "within_step_decision_frac": float(global_within / max(float(global_dec), 1.0)),
+        "cpa_midstep_decision_frac": float(global_cpa / max(float(global_dec), 1.0)),
+        "esdf_midstep_decision_frac": float(global_esdf / max(float(global_dec), 1.0)),
+        "vel_env_nonzero_frac": float(global_vel_env / max(float(global_dec), 1.0)),
+        "vel_cell_nonzero_frac": float(global_vel_cell / max(float(global_dec), 1.0)),
+        "vel_nonzero_abs_mean": float(global_vel_abs / max(global_vel_cnt, 1.0)),
         "plan_viol_rate": float(global_pviol / max(float(global_dec), 1.0)),
         "contact_rate": reduced_means["contact_rate"],
         "contact_ticks_mean": reduced_means["contact_ticks_mean"],
@@ -844,6 +867,13 @@ def run_rl(args: argparse.Namespace) -> None:
         w_near_obs_stride = float(getattr(args, "w_near_obs_stride", 0.80))
         w_crossover_margin = float(getattr(args, "w_crossover_margin", 1.5))
         crossover_margin_thresh_m = float(getattr(args, "crossover_margin_thresh_m", 0.165))
+        cpa_midstep_trigger = bool(getattr(args, "cpa_midstep_trigger", False))
+        cpa_sigma_v = float(getattr(args, "cpa_sigma_v", 0.04))
+        cpa_speed_thresh_mps = float(getattr(args, "cpa_speed_thresh_mps", 0.10))
+        vel_noise_std = float(getattr(args, "vel_noise_std", 0.05))
+        vel_drop_prob = float(getattr(args, "vel_drop_prob", 0.18))
+        vel_warmstart_npz: Path | None = getattr(args, "vel_warmstart_npz", None)
+        ft_expand_info: tuple[int, int] | None = None
 
         if resumed_from is not None and finetune_from is not None:
             raise ValueError("Specify at most one of --resume and --finetune-from")
@@ -884,7 +914,9 @@ def run_rl(args: argparse.Namespace) -> None:
             hidden_dim_ft = int(ft_ckpt.get("hidden_dim", EGO_HIDDEN_DIM))
             mlp_hidden_ft = tuple(int(w) for w in ft_ckpt.get("mlp_hidden", (256, 128)))
             model = EgoFootstepSamplerNet(obs_dim_ft).to(device)
-            model.load_state_dict(ft_ckpt["teacher"])
+            ft_expand_info = model.load_state_dict_warmstart(
+                ft_ckpt["teacher"], vel_warmstart_npz=vel_warmstart_npz
+            )
             critic = EgoAsymmetricCritic(
                 hidden_dim=hidden_dim_ft, priv_dim=priv_dim_ft, mlp_hidden=mlp_hidden_ft
             ).to(device)
@@ -994,6 +1026,9 @@ def run_rl(args: argparse.Namespace) -> None:
                 f"hwm={use_hwm_progress}, w_hes={w_hesitation:.2f}@{hesitation_speed_thresh_mps:.2f}, "
                 f"stall_win={w_stall_window:.2f}@{stall_window_s:.1f}s, "
                 f"w_stride={w_near_obs_stride:.2f}, w_xov={w_crossover_margin:.2f}@{crossover_margin_thresh_m:.3f}, "
+                f"cpa_trig={cpa_midstep_trigger}(sig={cpa_sigma_v:.2f},v>={cpa_speed_thresh_mps:.2f}), "
+                f"vel_dr=(n={vel_noise_std:.3f},drop={vel_drop_prob:.2f}), "
+                f"conv0_expand={ft_expand_info}(vel_ws={vel_warmstart_npz}), "
                 f"w_clr={args.w_clearance:.2f}, w_cnt={w_contact:.2f}, w_fall={w_fall:.2f}, "
                 f"w_phys={w_clr_phys_body:.1f}/{w_clr_phys_leg:.1f}@{clr_phys_leg_thresh_m:.2f})",
                 flush=True,
@@ -1177,6 +1212,11 @@ def run_rl(args: argparse.Namespace) -> None:
                 w_near_obs_stride=w_near_obs_stride,
                 w_crossover_margin=w_crossover_margin,
                 crossover_margin_thresh_m=crossover_margin_thresh_m,
+                cpa_midstep_trigger=cpa_midstep_trigger,
+                cpa_sigma_v=cpa_sigma_v,
+                cpa_speed_thresh_mps=cpa_speed_thresh_mps,
+                vel_noise_std=vel_noise_std,
+                vel_drop_prob=vel_drop_prob,
                 low_frac=low_frac,
                 dyn_frac=dyn_frac,
                 corridor_dyn_prob=corridor_dyn_prob,
@@ -1416,6 +1456,11 @@ def run_rl(args: argparse.Namespace) -> None:
                         "fall_rate",
                         "nonfinite_envs",
                         "within_step_decision_frac",
+                        "cpa_midstep_decision_frac",
+                        "esdf_midstep_decision_frac",
+                        "vel_env_nonzero_frac",
+                        "vel_cell_nonzero_frac",
+                        "vel_nonzero_abs_mean",
                         "env_steps_per_s",
                         "global_env_steps_per_s",
                         "curriculum_progress",
@@ -1441,6 +1486,8 @@ def run_rl(args: argparse.Namespace) -> None:
                     f"cont={report.get('contact_rate', 0.0):.2f} "
                     f"pviol={report.get('plan_viol_rate', 0.0):.2f} "
                     f"intr={report.get('within_step_decision_frac', 0.0):.3f} "
+                    f"(cpa={report.get('cpa_midstep_decision_frac', 0.0):.3f}/esdf={report.get('esdf_midstep_decision_frac', 0.0):.3f}) "
+                    f"vel=({report.get('vel_env_nonzero_frac', 0.0):.2f}/{report.get('vel_cell_nonzero_frac', 0.0):.4f}/{report.get('vel_nonzero_abs_mean', 0.0):.3f}) "
                     f"kl_bc={update_report.get('kl_bc', 0.0):.4f} "
                     f"w_kl={cur_w_kl_bc:.3f} "
                     f"akl={update_report.get('approx_kl', 0.0):.4f} "
@@ -1728,6 +1775,12 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--w-near-obs-stride", type=float, default=0.80)
     rl.add_argument("--w-crossover-margin", type=float, default=1.5)
     rl.add_argument("--crossover-margin-thresh-m", type=float, default=0.165)
+    rl.add_argument("--cpa-midstep-trigger", action=argparse.BooleanOptionalAction, default=False)
+    rl.add_argument("--cpa-sigma-v", type=float, default=0.04)
+    rl.add_argument("--cpa-speed-thresh-mps", type=float, default=0.10)
+    rl.add_argument("--vel-noise-std", type=float, default=0.05)
+    rl.add_argument("--vel-drop-prob", type=float, default=0.18)
+    rl.add_argument("--vel-warmstart-npz", type=Path, default=None)
     rl.add_argument("--low-frac", type=float, default=0.38)
     rl.add_argument("--dyn-frac", type=float, default=0.22)
     rl.add_argument("--corridor-dyn-prob-start", type=float, default=0.25)
@@ -1810,6 +1863,9 @@ def main(argv: list[str] | None = None) -> None:
         "w_near_obs_stride",
         "w_crossover_margin",
         "crossover_margin_thresh_m",
+        "cpa_sigma_v",
+        "cpa_speed_thresh_mps",
+        "vel_noise_std",
     ):
         if hasattr(args, name):
             val = getattr(args, name)
@@ -1824,6 +1880,7 @@ def main(argv: list[str] | None = None) -> None:
         "corridor_dyn_prob",
         "path_low_pillar_prob_start",
         "path_low_pillar_prob",
+        "vel_drop_prob",
     ):
         if hasattr(args, prob_name):
             val = getattr(args, prob_name)

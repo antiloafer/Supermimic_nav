@@ -61,7 +61,7 @@ EGO_INPUT_NAMES = (
     "h_prev",
 )
 EGO_OUTPUT_NAMES = ("raw_output", "h_next")
-EGO_WEIGHT_SCHEMA = 4
+EGO_WEIGHT_SCHEMA = 5
 
 
 def ego_input_shapes(obs_dim: int) -> tuple[tuple[int, ...], ...]:
@@ -1125,7 +1125,7 @@ class NumpyEgoFootstepSampler:
 
 
 def shift_ego_grid(grid: np.ndarray, delta: np.ndarray) -> np.ndarray:
-    """Nearest-neighbor touchdown-frame resampling for the DS exit hypotheses."""
+    """Nearest-neighbor touchdown-frame resampling (rotating ``[10:12]`` velocity when present)."""
     c, s = np.cos(delta[2]), np.sin(delta[2])
     x, y = np.meshgrid(
         -1.0 + 0.07 * (np.arange(64) + 0.5),
@@ -1139,6 +1139,13 @@ def shift_ego_grid(grid: np.ndarray, delta: np.ndarray) -> np.ndarray:
     if grid.shape[0] > 2:
         shifted[2] = 1.0
     shifted[:, valid] = grid[:, i[valid], j[valid]]
+    if grid.shape[0] >= 12:
+        vx = shifted[10, valid]
+        vy = shifted[11, valid]
+        c_f = np.asarray(c, dtype=shifted.dtype)
+        s_f = np.asarray(s, dtype=shifted.dtype)
+        shifted[10, valid] = c_f * vx + s_f * vy
+        shifted[11, valid] = -s_f * vx + c_f * vy
     return shifted
 
 

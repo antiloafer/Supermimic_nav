@@ -32,6 +32,7 @@ from supermimic.envs.ego_clutter_generator import (
 )
 from supermimic.envs.ego_grid_torch import (
     project_se2_cursor_torch,
+    rasterize_dynamic_vel_channels_torch,
     slice_ref_path_5d_torch,
 )
 from supermimic.envs.ego_training_sensors import BatchedGpuCylinderSensors
@@ -53,7 +54,7 @@ from supermimic.kinematics.rotations import (
     quat_normalize,
     safe_atan2,
 )
-from supermimic.planner.ego_grid import EGO_GRID_CHANNELS
+from supermimic.planner.ego_grid import EGO_GRID_CHANNELS, EGO_VEL_NORM_MPS
 from supermimic.planner.ego_sampler_np import (
     EGO_HIDDEN_DIM,
     EGO_HORIZON,
@@ -1040,6 +1041,24 @@ def _build_priv_state_torch(
     return priv
 
 
+def _cpa_gap_s_torch(
+    q0: torch.Tensor,
+    q1: torch.Tensor,
+    ox_t0: torch.Tensor,
+    vel: torch.Tensor,
+    dt: torch.Tensor,
+    s_min: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized closed-form continuous-time closest point of approach ``(dist, s)``."""
+    inv_dt = 1.0 / dt.clamp_min(1e-6)
+    rv = (q1 - q0).unsqueeze(-2) * inv_dt[..., None, None] - vel
+    r0 = q0.unsqueeze(-2) - ox_t0
+    s = (-(r0 * rv).sum(dim=-1) / (rv.square().sum(dim=-1) + 1e-9)).clamp(
+        min=s_min.unsqueeze(-1), max=dt.unsqueeze(-1)
+    )
+    return (r0 + rv * s.unsqueeze(-1)).norm(dim=-1), s
+
+
 def _cpa_gap_torch(
     q0: torch.Tensor,
     q1: torch.Tensor,
@@ -1049,13 +1068,76 @@ def _cpa_gap_torch(
     s_min: torch.Tensor,
 ) -> torch.Tensor:
     """Vectorized closed-form continuous-time closest point of approach over ``[s_min, dt]``."""
-    inv_dt = 1.0 / dt.clamp_min(1e-6)
-    rv = (q1 - q0).unsqueeze(-2) * inv_dt[..., None, None] - vel
-    r0 = q0.unsqueeze(-2) - ox_t0
-    s = (-(r0 * rv).sum(dim=-1) / (rv.square().sum(dim=-1) + 1e-9)).clamp(
-        min=s_min.unsqueeze(-1), max=dt.unsqueeze(-1)
-    )
-    return (r0 + rv * s.unsqueeze(-1)).norm(dim=-1)
+    return _cpa_gap_s_torch(q0, q1, ox_t0, vel, dt, s_min)[0]
+
+
+def _dynamic_clearance_torch(
+    stance: torch.Tensor,
+    swing: torch.Tensor,
+    queue_pos: torch.Tensor,
+    queue_dur: torch.Tensor,
+    queue_stop: torch.Tensor,
+    queue_len: torch.Tensor,
+    phi: torch.Tensor,
+    columns: torch.Tensor,
+    *,
+    sigma_v: float = 0.04,
+    speed_thresh: float = 0.10,
+    return_step0: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Two-step continuous-time CPA clearance matching ``ego_cpa_guard.cpa_plan_clearance_m``."""
+    if columns.shape[1] == 0:
+        ten = torch.full_like(phi, 10.0)
+        return (ten, ten) if return_step0 else ten
+    xy, r, h, vel = columns[..., :2], columns[..., 2], columns[..., 3], columns[..., 4:6]
+    moving = (r > 0) & (vel.square().sum(-1) > float(speed_thresh) ** 2)
+    sig = float(sigma_v)
+    stance_xy = stance[:, :2]
+    swing_xy = swing[:, :2]
+    result = torch.full_like(phi, 10.0)
+    step0_gap = result
+    elapsed = torch.zeros_like(phi)
+    for k in range(2):
+        end = queue_pos[:, k, :2]
+        valid = moving & (queue_len[:, None] > k)
+        if k:
+            valid = valid & (queue_stop[:, :1] < 0.5)
+        dt_k = (
+            queue_dur[:, k].clamp_min(0.02)
+            if k
+            else ((1.0 - phi) * queue_dur[:, k]).clamp_min(0.02)
+        )
+        on_xy = xy + vel * elapsed[:, None, None]
+
+        centers_end = on_xy + vel * dt_k[:, None, None]
+        gap_foot = (
+            (end[:, None] - centers_end).norm(dim=-1)
+            - r
+            - sig * (elapsed + dt_k)[:, None]
+            - G1_FOOT_COLLISION_RADIUS
+            - _PLAN_MARGIN
+        )
+        result = torch.minimum(result, gap_foot.masked_fill(~valid, 10.0).amin(-1))
+
+        b0 = 0.5 * (stance_xy + swing_xy)
+        b1 = 0.5 * (end + stance_xy)
+        d_b, s_b = _cpa_gap_s_torch(b0, b1, on_xy, vel, dt_k, 0.15 * dt_k)
+        gap_trunk = (
+            d_b - r - sig * (elapsed[:, None] + s_b) - G1_UPPER_BODY_RADIUS - _PLAN_MARGIN
+        )
+        result = torch.minimum(
+            result, gap_trunk.masked_fill(~(valid & (h > G1_LOW_OBS_HEIGHT_MAX)), 10.0).amin(-1)
+        )
+
+        d_sw, s_sw = _cpa_gap_s_torch(swing_xy, end, on_xy, vel, dt_k, 0.25 * dt_k)
+        gap_sw = d_sw - r - sig * (elapsed[:, None] + s_sw) - 0.08 - _PLAN_MARGIN
+        result = torch.minimum(result, gap_sw.masked_fill(~valid, 10.0).amin(-1))
+        if k == 0:
+            step0_gap = result
+
+        swing_xy, stance_xy = stance_xy, end
+        elapsed = elapsed + dt_k + _PLAN_DS_S
+    return (result, step0_gap) if return_step0 else result
 
 
 def _plan_dual_envelope_penalty_torch(
@@ -1316,6 +1398,11 @@ def collect_physics_gpu(
     w_near_obs_stride: float = 0.0,
     w_crossover_margin: float = 0.0,
     crossover_margin_thresh_m: float = 0.165,
+    cpa_midstep_trigger: bool = False,
+    cpa_sigma_v: float = 0.04,
+    cpa_speed_thresh_mps: float = 0.10,
+    vel_noise_std: float = 0.05,
+    vel_drop_prob: float = 0.18,
     low_frac: float = 0.30,
     dyn_frac: float = 0.16,
     corridor_dyn_prob: float = 0.35,
@@ -1569,7 +1656,11 @@ def collect_physics_gpu(
     step_count = torch.zeros((batch,), device=device, dtype=torch.long)
     last_intrusion = torch.full_like(zeros_b, -1e6)
     last_clearance = torch.full_like(zeros_b, 10.0)
+    last_cpa_time = torch.full_like(zeros_b, -1e6)
+    last_cpa_clearance = torch.full_like(zeros_b, 10.0)
     dyn_replan_count_step = torch.zeros((batch,), device=device, dtype=torch.long)
+    cpa_midstep_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
+    esdf_midstep_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
     done = nonfinite.clone()
     fell = nonfinite.clone()
     reached_goal = torch.zeros((batch,), device=device, dtype=torch.bool)
@@ -1597,6 +1688,13 @@ def collect_physics_gpu(
     ever_contact = torch.zeros((batch,), device=device, dtype=torch.bool)
     within_step_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
     plan_viol_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
+    vel_env_nz_decisions = torch.zeros((batch,), device=device, dtype=torch.long)
+    vel_cell_nz_sum = torch.zeros((batch,), device=device, dtype=torch.float32)
+    vel_abs_nz_sum = torch.zeros((batch,), device=device, dtype=torch.float32)
+    vel_cnt_nz_sum = torch.zeros((batch,), device=device, dtype=torch.float32)
+    local_grid_in = torch.zeros(
+        (batch, EGO_GRID_CHANNELS, 64, 64), device=device, dtype=torch.float32
+    )
 
     comp_keys = (
         "progress",
@@ -1867,7 +1965,23 @@ def collect_physics_gpu(
                     switch_trigger | ds_exit_trigger, zeros_l, dyn_replan_count_step
                 )
                 swing = torch.where((mode == MODE_LEFT_SWING)[:, None], p_l, p_r)
-                local_grid = sensor.get_local_grid()
+                base_grid = sensor.get_local_grid()
+                local_grid_in[:, :10].copy_(base_grid[:, :10])
+                rasterize_dynamic_vel_channels_torch(
+                    columns,
+                    stance_pos_td,
+                    stance_yaw_td,
+                    sensor.grid.vis_conf,
+                    sensor.grid.occ_low,
+                    sensor.grid.occ_body,
+                    out_vel=local_grid_in[:, 10:12],
+                    speed_thresh_mps=cpa_speed_thresh_mps,
+                    vel_norm_mps=EGO_VEL_NORM_MPS,
+                    vel_noise_std=float(vel_noise_std) if sensor_dr else 0.0,
+                    vel_drop_prob=float(vel_drop_prob) if sensor_dr else 0.0,
+                    generator=gen if sensor_dr else None,
+                )
+                local_grid = local_grid_in
                 check_mask = (
                     (mode != MODE_DS_STOP)
                     & ~switched_mask
@@ -1887,11 +2001,59 @@ def collect_physics_gpu(
                     stance_pos_td,
                     stance_yaw_td,
                 )
-                esdf_intr = (gap_esdf < 0.0) & (
+                esdf_intr = check_mask & (gap_esdf < 0.0) & (
                     (last_clearance >= 0.0) | (gap_esdf < last_clearance - 0.05)
                 )
-                mid_step_trigger = check_mask & esdf_intr
+                if cpa_midstep_trigger:
+                    gap_cpa, gap0_cpa = _dynamic_clearance_torch(
+                        stance_pos_td,
+                        swing,
+                        queue_pos,
+                        queue_dur,
+                        queue_stop,
+                        queue_len,
+                        phi,
+                        columns,
+                        sigma_v=cpa_sigma_v,
+                        speed_thresh=cpa_speed_thresh_mps,
+                        return_step0=True,
+                    )
+                    cpa_base = (
+                        (mode != MODE_DS_STOP)
+                        & ~switched_mask
+                        & (phi > 0.0)
+                        & (queue_stop[:, 0] < 0.5)
+                        & (gap_cpa < 0.0)
+                        & (
+                            (last_cpa_clearance >= 0.0)
+                            | (gap_cpa < last_cpa_clearance - 0.05)
+                        )
+                        & (t_now - last_cpa_time >= 0.08 - 1e-6)
+                    )
+                    is_hard_cpa = (gap0_cpa < -_PLAN_MARGIN) | (
+                        (last_cpa_clearance < 0.0)
+                        & (gap0_cpa < 0.0)
+                        & (gap_cpa < last_cpa_clearance - 0.10)
+                    )
+                    cpa_soft = (phi < 0.55) & (dyn_replan_count_step < 1)
+                    cpa_hard = (
+                        is_hard_cpa
+                        & (phi < min(G1_RETARGET_PHI_MAX, 0.62))
+                        & (dyn_replan_count_step < 2)
+                    )
+                    cpa_intr = cpa_base & (cpa_soft | cpa_hard)
+                    last_cpa_time = torch.where(cpa_intr, t_now, last_cpa_time)
+                    mid_step_trigger = cpa_intr | esdf_intr
+                else:
+                    cpa_intr = torch.zeros_like(esdf_intr)
+                    mid_step_trigger = esdf_intr
                 dyn_replan_count_step = dyn_replan_count_step + mid_step_trigger.long()
+                cpa_midstep_decisions = cpa_midstep_decisions + (
+                    cpa_intr & active_now & ~bad_tick & (write_idx < t_cap)
+                ).long()
+                esdf_midstep_decisions = esdf_midstep_decisions + (
+                    esdf_intr & ~cpa_intr & active_now & ~bad_tick & (write_idx < t_cap)
+                ).long()
 
                 need_plan = (
                     (ds_exit_trigger | switch_trigger | mid_step_trigger)
@@ -2411,6 +2573,17 @@ def collect_physics_gpu(
                 within_step_decisions = (
                     within_step_decisions + (need_plan & mid_step_trigger).long()
                 )
+                vel_mag = local_grid[:, 10:12].abs().amax(dim=1)
+                vel_nz = vel_mag > 0.0
+                vel_nz_cnt = vel_nz.float().sum(dim=(1, 2))
+                vel_env_nz_decisions = vel_env_nz_decisions + (need_plan & (vel_nz_cnt > 0.0)).long()
+                vel_cell_nz_sum = vel_cell_nz_sum + torch.where(
+                    need_plan, vel_nz_cnt / float(64 * 64), zeros_b
+                )
+                vel_abs_nz_sum = vel_abs_nz_sum + torch.where(
+                    need_plan, vel_mag.sum(dim=(1, 2)), zeros_b
+                )
+                vel_cnt_nz_sum = vel_cnt_nz_sum + torch.where(need_plan, vel_nz_cnt, zeros_b)
 
                 # Commit new plan into gait state & step queue where need_plan
                 commit_walk = need_plan
@@ -2436,6 +2609,24 @@ def collect_physics_gpu(
                 )
                 last_clearance = torch.where(commit_walk, committed_gap, last_clearance)
                 last_intrusion = torch.where(commit_walk, t_now, last_intrusion)
+                if cpa_midstep_trigger:
+                    committed_cpa_gap = _dynamic_clearance_torch(
+                        stance_pos_td,
+                        swing,
+                        queue_pos,
+                        queue_dur,
+                        queue_stop,
+                        queue_len,
+                        phi,
+                        columns,
+                        sigma_v=cpa_sigma_v,
+                        speed_thresh=cpa_speed_thresh_mps,
+                        return_step0=False,
+                    )
+                    last_cpa_clearance = torch.where(
+                        commit_walk, committed_cpa_gap, last_cpa_clearance
+                    )
+                    last_cpa_time = torch.where(commit_walk, t_now, last_cpa_time)
                 h = torch.where(need_plan.unsqueeze(-1), h_next, h)
 
             # 4e. Encode canonical 17-D g_step on GPU & execute frozen low-level policy
@@ -2703,6 +2894,12 @@ def collect_physics_gpu(
     total_touchdowns = int(step_count.sum().item())
     total_decisions = int(write_idx.sum().item())
     total_within_step = int(within_step_decisions.sum().item())
+    total_cpa_midstep = int(cpa_midstep_decisions.sum().item())
+    total_esdf_midstep = int(esdf_midstep_decisions.sum().item())
+    total_vel_env_nz = int(vel_env_nz_decisions.sum().item())
+    total_vel_cell_nz = float(vel_cell_nz_sum.sum().item())
+    total_vel_abs_nz = float(vel_abs_nz_sum.sum().item())
+    total_vel_cnt_nz = float(vel_cnt_nz_sum.sum().item())
     n_terminal = int(is_terminal.sum().item())
     goal_reach_rate = (
         float((reached_goal & is_terminal).float().sum().item() / n_terminal)
@@ -2730,6 +2927,13 @@ def collect_physics_gpu(
         "decision_capacity": t_cap,
         "max_decisions_used": max_used,
         "within_step_decision_frac": (float(total_within_step / max(total_decisions, 1))),
+        "cpa_midstep_decision_frac": (float(total_cpa_midstep / max(total_decisions, 1))),
+        "esdf_midstep_decision_frac": (float(total_esdf_midstep / max(total_decisions, 1))),
+        "vel_env_nonzero_frac": float(total_vel_env_nz / max(total_decisions, 1)),
+        "vel_cell_nonzero_frac": float(total_vel_cell_nz / max(total_decisions, 1)),
+        "vel_nonzero_abs_mean": float(total_vel_abs_nz / max(total_vel_cnt_nz, 1.0)),
+        "vel_abs_nz_sum": total_vel_abs_nz,
+        "vel_cnt_nz_sum": total_vel_cnt_nz,
         "plan_viol_rate": float(plan_viol_decisions.sum().item() / max(total_decisions, 1)),
         "contact_rate": float(ever_contact.float().mean().item()),
         "contact_ticks_mean": float(contact_ticks.float().mean().item()),

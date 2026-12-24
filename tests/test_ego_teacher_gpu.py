@@ -271,7 +271,7 @@ def test_shift_ego_grid_and_ref_path_torch_parity() -> None:
     dev = _device()
     bsz = 6
     grids_np = rng.random((bsz, EGO_GRID_CHANNELS, EGO_GRID_NX, EGO_GRID_NY)).astype(np.float32)
-    grids_np[:, 4:6] = rng.uniform(-1.0, 1.0, (bsz, 2, EGO_GRID_NX, EGO_GRID_NY)).astype(
+    grids_np[:, 10:12] = rng.uniform(-1.0, 1.0, (bsz, 2, EGO_GRID_NX, EGO_GRID_NY)).astype(
         np.float32
     )
     angles_np = rng.uniform(-math.pi, math.pi, (bsz, EGO_PATH_NUM_WAYPOINTS))

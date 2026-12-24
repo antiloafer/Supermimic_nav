@@ -125,28 +125,70 @@ class EgoFootstepSamplerNet(nn.Module):
         )
 
     def load_state_dict_warmstart(
-        self, state_dict: Mapping[str, torch.Tensor], *, strict: bool = True
-    ) -> None:
-        """Load weights with optional 5/7->11 zero-initialized ``convs.0.weight`` expansion.
+        self,
+        state_dict: Mapping[str, torch.Tensor],
+        *,
+        strict: bool = True,
+        vel_warmstart_npz: str | Path | None = None,
+    ) -> tuple[int, int] | None:
+        """Load weights with surgical ``convs.0.weight`` expansion to ``13`` input channels.
 
-        Maps legacy 4-ch or 6-ch BEV weights onto the 10-channel multi-frame scalar BEV layout
-        (channels ``4:10`` zero-initialized, moving ``path_heat`` to the final input channel).
+        Channel contracts (always keeping ``path_heat`` as the final input channel!):
+          * ``schema=2`` (5-ch): ``[0..3 = BEV4, 4 = path_heat]``
+          * ``schema=3`` (7-ch): ``[0..3 = BEV4, 4..5 = vx/vy, 6 = path_heat]``
+          * ``schema=4`` (11-ch): ``[0..9 = BEV10, 10 = path_heat]``
+          * ``schema=5`` (13-ch): ``[0..9 = BEV10, 10..11 = vx/vy, 12 = path_heat]``
+
+        Returns ``(src_in_ch, dst_in_ch)`` if ``convs.0.weight`` was expanded, else ``None``.
         """
         expanded = dict(state_dict)
         w0 = expanded.get("convs.0.weight")
-        target_in = self.convs[0].weight.shape[1]
-        if w0 is not None and w0.ndim == 4 and w0.shape[1] in (5, 7) and target_in == 11:
-            w_new = w0.new_zeros((w0.shape[0], target_in, w0.shape[2], w0.shape[3]))
-            w_new[:, :4] = w0[:, :4]
-            w_new[:, target_in - 1] = w0[:, -1]
-            expanded["convs.0.weight"] = w_new
+        target_in = int(self.convs[0].weight.shape[1])
+        expanded_info: tuple[int, int] | None = None
+        if w0 is not None and w0.ndim == 4 and w0.shape[1] != target_in:
+            src_in = int(w0.shape[1])
+            if target_in == 13 and src_in in (5, 7, 11):
+                w_new = w0.new_zeros((w0.shape[0], target_in, w0.shape[2], w0.shape[3]))
+                if src_in == 11:
+                    w_new[:, :10] = w0[:, :10]
+                    w_new[:, 12] = w0[:, 10]
+                elif src_in == 7:
+                    w_new[:, :4] = w0[:, :4]
+                    w_new[:, 10:12] = w0[:, 4:6]
+                    w_new[:, 12] = w0[:, 6]
+                else:  # src_in == 5
+                    w_new[:, :4] = w0[:, :4]
+                    w_new[:, 12] = w0[:, 4]
+                if vel_warmstart_npz is not None and src_in in (5, 11):
+                    with np.load(vel_warmstart_npz, allow_pickle=False) as vdata:
+                        vw0 = np.asarray(vdata["convs.0.weight"], dtype=np.float32)
+                    if vw0.ndim != 4 or vw0.shape[1] != 7 or vw0.shape[0] != w0.shape[0]:
+                        raise ValueError(
+                            f"vel_warmstart_npz {vel_warmstart_npz} expected 7-ch convs.0.weight "
+                            f"with out_ch={w0.shape[0]}, got {vw0.shape}"
+                        )
+                    w_new[:, 10:12] = torch.from_numpy(vw0[:, 4:6].copy()).to(
+                        device=w0.device, dtype=w0.dtype
+                    )
+                expanded["convs.0.weight"] = w_new
+                expanded_info = (src_in, target_in)
+            elif target_in == 11 and src_in in (5, 7):
+                w_new = w0.new_zeros((w0.shape[0], target_in, w0.shape[2], w0.shape[3]))
+                w_new[:, :4] = w0[:, :4]
+                w_new[:, target_in - 1] = w0[:, -1]
+                expanded["convs.0.weight"] = w_new
+                expanded_info = (src_in, target_in)
         self.load_state_dict(expanded, strict=strict)
+        return expanded_info
 
 
 def warmstart_ego_teacher_from_npz(
-    path: str | Path, *, device: str | torch.device = "cpu"
+    path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+    vel_warmstart_npz: str | Path | None = None,
 ) -> EgoFootstepSamplerNet:
-    """Load an exported ``.npz`` Teacher into the 10-channel PyTorch model."""
+    """Load an exported ``.npz`` Teacher (schema 2/3/4/5) into the 12-channel PyTorch model."""
     with np.load(path, allow_pickle=False) as data:
         obs_dim = int(data["obs_dim"])
         weights = {
@@ -155,7 +197,7 @@ def warmstart_ego_teacher_from_npz(
             if key not in ("version", "obs_dim")
         }
     model = EgoFootstepSamplerNet(obs_dim).to(device)
-    model.load_state_dict_warmstart(weights, strict=False)
+    model.load_state_dict_warmstart(weights, strict=False, vel_warmstart_npz=vel_warmstart_npz)
     return model
 
 

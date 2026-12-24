@@ -71,7 +71,7 @@ def _get_ego_shift_fns() -> tuple[_ShiftGridFn, _ShiftRefPathFn]:
 class EgoRolloutBatch:
     """Compact ``(T, B)`` decision rollout buffer for batched recurrent PPO."""
 
-    local_grid: torch.Tensor  # (T, B, 10, 64, 64) float32 (pre-shift Left-stance when first_swing_mask=True)
+    local_grid: torch.Tensor  # (T, B, 12, 64, 64) float32 (pre-shift Left-stance when first_swing_mask=True)
     obs_state: torch.Tensor  # (T, B, obs_dim) float32
     local_ref_path: torch.Tensor  # (T, B, 12, 5) float32 (pre-shift Left-stance when first_swing_mask=True)
     step_delta: torch.Tensor  # (T, B, 3) float32 (left_to_right when first_swing_mask=True, else stance delta or 0)

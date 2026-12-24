@@ -41,7 +41,8 @@
    - **权威文档**：[docs/EGO_VISION_PATH_PLANNER_DESIGN.md](docs/EGO_VISION_PATH_PLANNER_DESIGN.md)（修改规划器或训练管线前必读）。
    - **部署推理侧（纯 NumPy）**：`src/supermimic/planner/{ego_path_planner.py, ego_grid.py, ego_esdf.py, ego_sampler_np.py, path_utils.py, landability_np.py, types.py}`。
    - **核心设计**：
-     - 无分层纯神经单轨规划器，锁定 `local_ref_path (12, 5)`、`EGO_WEIGHT_SCHEMA = 2`、`EgoFootstepSamplerNet (~296.7k, K=6, EGO_RAW_DIM=166)`；
+     - 无分层纯神经单轨规划器，锁定 `local_ref_path (12, 5)`、`EGO_WEIGHT_SCHEMA = 5`（`12-ch = 10-ch 纯物理多帧 BEV + 2-ch 确认动态速度场`、`EGO_VEL_NORM_MPS = 1.20`、零静态挖洞）、`EgoFootstepSamplerNet (~297.8k, K=6, EGO_RAW_DIM=166)`；
+     - 主线默认启用外置 10 Hz `ExternalDynamicCPATracker` + 连续时间 CPA 护栏（`EgoPathPlannerCfg.enable_cpa_guard = True`, `dyn_intrusion_soft_hard_gate = True`），`eval_ego_footstep.sh` 默认加载 `logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz`；
      - 真 `O(1)` `HOLD_STEP` 前置短路（`< 0.05 ms`）+ 触地拍懒拉取 `DualESDF`（静态/动态余量统一 `0.05 m`）+ 冻结 `LandabilityHead` 选模 + 4 步解析护栏 + 极端低可行率 LIPM 捕获保险丝；
      - **纯神经终态双脚落点对齐**：终态目标唯一定义为 `(p_L*, p_R*, ψ*)`（单脚容差 `0.06 m / 6°`），包含最后两步在内 100% 由神经网络输出，**彻底废除解析 `closing_snap` 覆写与中点圆距离阈值**。
    - **训练管线（GPU，3 阶段：`collect` → `bc` → `rl`）**：
@@ -96,7 +97,7 @@
    - `AnalyticHeads.free_walk_termination_features` 与 `EnvCfg.free_push_*` 仍被 `footstep_walk` 复用，**严禁删除**。
 
 4. **Ego-Vision v3.1 训练-部署同构红线**
-   - 保持 `EGO_WEIGHT_SCHEMA = 2` 与 6 输入顺序不变；
+   - 保持 `EGO_WEIGHT_SCHEMA = 5`（`12-ch`：`0..9` 纯物理多帧 BEV、`10..11` 外置确认动障速度槽 `clip(v/1.20, -1, 1)`、`convs.0` 末通道为 `path_heat`）与 6 输入顺序不变；
    - 部署端（`ego_path_planner.py`）与 RL 训练端（`ego_physical_rollout.py`）均**严禁回流解析 `closing_snap` 覆写最后两步**，且共享 `(0.06 m, 6°)` 纯落脚点 `is_stop` / `MODE_DS_STOP` 门控；
    - `5 cm` 安全余量（`DualESDF.margin = 0.05`）、摆动足弧 `0.50 / 0.75` 弦净空、步中 `0 < phi < 0.65` 的 `v_swing_max` / `0.14 m` 收缩盒须在训练与部署端严格一致；
    - Stage 1 示范采集（`ego_imitation.py`）严禁混入 `used_capture_stop = True` 的半路伪停步标签；

@@ -106,7 +106,7 @@ def test_planner_contracts_and_exports():
     assert EGO_HORIZON == 6
     assert EGO_HIDDEN_DIM == 128
     assert EGO_RAW_DIM == 166
-    assert EGO_WEIGHT_SCHEMA == 4
+    assert EGO_WEIGHT_SCHEMA == 5
     assert EGO_INPUT_NAMES == (
         "local_grid",
         "obs_state",
@@ -117,8 +117,8 @@ def test_planner_contracts_and_exports():
     )
     assert EGO_OUTPUT_NAMES == ("raw_output", "h_next")
 
-    assert ego_input_shapes(34) == ((10, 64, 64), (34,), (12, 5), (3,), (28,), (128,))
-    assert ego_input_shapes(40) == ((10, 64, 64), (40,), (12, 5), (3,), (28,), (128,))
+    assert ego_input_shapes(34) == ((12, 64, 64), (34,), (12, 5), (3,), (28,), (128,))
+    assert ego_input_shapes(40) == ((12, 64, 64), (40,), (12, 5), (3,), (28,), (128,))
     with pytest.raises(ValueError, match="34 or 40"):
         ego_input_shapes(32)
 
@@ -419,10 +419,10 @@ def test_grid_cell_centers_and_splat_ref_path_heatmap_np():
     assert ms_per_call < 2.5, f"splat_ref_path_heatmap_np took {ms_per_call:.3f} ms/call"
 
 
-def _make_v4_weights(obs_dim: int, seed: int = 13) -> dict[str, np.ndarray]:
+def _make_v5_weights(obs_dim: int, seed: int = 13) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     layout = {
-        "convs.0": (16, 11, 3, 3),
+        "convs.0": (16, 13, 3, 3),
         "convs.1": (32, 16, 3, 3),
         "convs.2": (48, 32, 3, 3),
         "convs.3": (64, 48, 3, 3),
@@ -446,11 +446,11 @@ def _make_v4_weights(obs_dim: int, seed: int = 13) -> dict[str, np.ndarray]:
 
 
 @pytest.mark.parametrize("obs_dim", [34, 40])
-def test_numpy_ego_footstep_sampler_schema_v4(tmp_path: Path, obs_dim: int):
-    """Verify schema-v4 forward_raw, parameter count, npz round-trip, and schema-v1/v2/v3 rejection."""
-    weights = _make_v4_weights(obs_dim)
+def test_numpy_ego_footstep_sampler_schema_v5(tmp_path: Path, obs_dim: int):
+    """Verify schema-v5 forward_raw, parameter count, npz round-trip, and schema-v1..v4 rejection."""
+    weights = _make_v5_weights(obs_dim)
     total_params = sum(arr.size for arr in weights.values())
-    assert total_params == (297_534 if obs_dim == 40 else 297_150)
+    assert total_params == (297_822 if obs_dim == 40 else 297_438)
 
     sampler = NumpyEgoFootstepSampler(obs_dim, weights)
     rng = np.random.default_rng(7)
@@ -470,15 +470,15 @@ def test_numpy_ego_footstep_sampler_schema_v4(tmp_path: Path, obs_dim: int):
     np.testing.assert_allclose(raw_0, raw_b[0], atol=1e-5)
     np.testing.assert_allclose(h_0, h_b[0], atol=1e-5)
 
-    # Save & load schema v4 round-trip.
-    v4_path = sampler.save_npz(tmp_path / "teacher_v4.npz")
-    loaded = NumpyEgoFootstepSampler.load_npz(v4_path)
+    # Save & load schema v5 round-trip.
+    v5_path = sampler.save_npz(tmp_path / "teacher_v5.npz")
+    loaded = NumpyEgoFootstepSampler.load_npz(v5_path)
     raw_loaded, h_loaded = loaded.forward_raw(*inputs_b)
     np.testing.assert_allclose(raw_loaded, raw_b, atol=0.0)
     np.testing.assert_allclose(h_loaded, h_b, atol=0.0)
 
-    # Reject schema v1, v2, v3, and missing version.
-    for bad_ver in (1, 2, 3):
+    # Reject schema v1, v2, v3, v4, and missing version.
+    for bad_ver in (1, 2, 3, 4):
         bad_path = tmp_path / f"teacher_v{bad_ver}.npz"
         np.savez_compressed(bad_path, version=bad_ver, obs_dim=obs_dim, **weights)
         with pytest.raises(ValueError, match="Unsupported Teacher weight schema"):
@@ -591,17 +591,19 @@ def test_stance_estimator_ring_lookup_to_ref_path_5d_integration():
     np.testing.assert_allclose(ref_td[:, 4], 0.0, atol=0.0)
 
 
-def test_shift_ego_grid_10ch_pure_scalar_warp_and_zeros_oob():
-    """Verify shift_ego_grid warps all 10 scalar channels with zero vector rotation and zeroes OOB."""
+def test_shift_ego_grid_12ch_scalar_warp_vel_rotation_and_zeros_oob():
+    """Verify shift_ego_grid keeps ch[0..9] scalar, rotates ch[10:12] vel by R(-dpsi), and zeroes OOB."""
     from supermimic.planner.ego_sampler_np import shift_ego_grid
 
-    grid = np.zeros((10, 64, 64), dtype=np.float32)
+    grid = np.zeros((12, 64, 64), dtype=np.float32)
     grid[0, :, :] = 1.0
     grid[2, :, :] = 0.25
     grid[4, :, :] = 1.0
     grid[5, :, :] = 0.5
     grid[6, :, :] = 0.75
     grid[8, :, :] = 0.25
+    grid[10, :, :] = 0.60
+    grid[11, :, :] = -0.20
 
     delta = np.array([0.0, 0.0, math.pi / 2.0], dtype=np.float32)
     shifted = shift_ego_grid(grid, delta)
@@ -610,11 +612,14 @@ def test_shift_ego_grid_10ch_pure_scalar_warp_and_zeros_oob():
     np.testing.assert_allclose(shifted[5, 24:40, 24:40], 0.5, atol=1e-5)
     np.testing.assert_allclose(shifted[6, 24:40, 24:40], 0.75, atol=1e-5)
     np.testing.assert_allclose(shifted[8, 24:40, 24:40], 0.25, atol=1e-5)
+    # Velocity vector rotates by R(-pi/2): (vx, vy) -> (vy, -vx).
+    np.testing.assert_allclose(shifted[10, 24:40, 24:40], -0.20, atol=1e-5)
+    np.testing.assert_allclose(shifted[11, 24:40, 24:40], -0.60, atol=1e-5)
 
-    # Large translation exposes OOB region near x_max (row -1): scalar channels = 0.0, esdf [2] = 1.0.
+    # Large translation exposes OOB region near x_max (row -1): scalar/vel channels = 0.0, esdf [2] = 1.0.
     shifted_t = shift_ego_grid(grid, np.array([1.5, 0.0, 0.35], dtype=np.float32))
     oob_slice = (slice(-3, None), slice(None))
-    for ch in (0, 1, 3, 4, 5, 6, 7, 8, 9):
+    for ch in (0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11):
         np.testing.assert_allclose(shifted_t[ch][oob_slice], 0.0, atol=1e-6)
     np.testing.assert_allclose(shifted_t[2][oob_slice], 1.0, atol=1e-6)
 

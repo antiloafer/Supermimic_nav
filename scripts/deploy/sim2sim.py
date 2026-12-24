@@ -4422,6 +4422,26 @@ def _footstep_run_trial(job: dict) -> dict:
                     and hasattr(trial_planner, "set_perception_provider")
                 ):
                     trial_planner.set_perception_provider(grid_builder)
+                cpa_tracker = None
+                if (
+                    ego_planner == "thin"
+                    and trial_planner is not None
+                    and getattr(getattr(trial_planner, "cfg", None), "enable_cpa_guard", False)
+                ):
+                    from supermimic.planner.ego_cpa_guard import (
+                        CPAGridPerceptionProvider,
+                        ExternalDynamicCPATracker,
+                    )
+
+                    cpa_tracker = ExternalDynamicCPATracker()
+                    trial_planner.set_perception_provider(
+                        CPAGridPerceptionProvider(
+                            grid_builder,
+                            cpa_tracker,
+                            margin=float(trial_planner.cfg.obs_safety_margin_m),
+                            speed_thresh_mps=float(trial_planner.cfg.dyn_speed_thresh_mps),
+                        )
+                    )
                 mount_cfg = ss.G1HeadSensorMountCfg(mid360_inverted=(not mid360_upright))
                 sensor_sim = ss.G1DualSensorSimulator(
                     m,
@@ -5036,6 +5056,7 @@ def _footstep_run_trial(job: dict) -> dict:
                                         torso_odom=torso_odom,
                                         azimuth_fold_clearing=True,
                                         extract_tubes=False,
+                                        cpa_tracker=cpa_tracker,
                                     )
                                 else:
                                     tubes_loc = sensor_sim.update_ego_grid(
@@ -5698,20 +5719,28 @@ def _footstep_run_trial(job: dict) -> dict:
             if oracle_planner is not None and hasattr(oracle_planner, "close"):
                 oracle_planner.close()
 
-    # Final terminal dual-foot accuracy
+    # Final terminal dual-foot accuracy (true MuJoCo world frame)
     p_l_end, psi_l_end = _fs_sole_pose_mj(rob.d, l_ankle_id)
     p_r_end, psi_r_end = _fs_sole_pose_mj(rob.d, r_ankle_id)
     term_err_xy = float("nan")
     term_err_yaw_deg = float("nan")
+    term_foot_xy_max = float("nan")
+    term_foot_yaw_max_deg = float("nan")
+    goal_pair_hit_6cm_6deg: bool | None = None
     if terminal_ref is not None:
         tl_p, tl_y, tr_p, tr_y = terminal_ref
-        term_err_xy = 0.5 * (
-            float(math.hypot(p_l_end[0] - tl_p[0], p_l_end[1] - tl_p[1]))
-            + float(math.hypot(p_r_end[0] - tr_p[0], p_r_end[1] - tr_p[1]))
-        )
-        term_err_yaw_deg = 0.5 * (
-            float(math.degrees(abs(wrap_to_pi_np(psi_l_end - tl_y))))
-            + float(math.degrees(abs(wrap_to_pi_np(psi_r_end - tr_y))))
+        err_l_xy = float(math.hypot(p_l_end[0] - tl_p[0], p_l_end[1] - tl_p[1]))
+        err_r_xy = float(math.hypot(p_r_end[0] - tr_p[0], p_r_end[1] - tr_p[1]))
+        err_l_yaw_deg = float(math.degrees(abs(wrap_to_pi_np(psi_l_end - tl_y))))
+        err_r_yaw_deg = float(math.degrees(abs(wrap_to_pi_np(psi_r_end - tr_y))))
+        term_err_xy = 0.5 * (err_l_xy + err_r_xy)
+        term_err_yaw_deg = 0.5 * (err_l_yaw_deg + err_r_yaw_deg)
+        term_foot_xy_max = max(err_l_xy, err_r_xy)
+        term_foot_yaw_max_deg = max(err_l_yaw_deg, err_r_yaw_deg)
+        goal_pair_hit_6cm_6deg = bool(
+            (fall_step < 0)
+            and (term_foot_xy_max <= 0.06)
+            and (term_foot_yaw_max_deg <= 6.0)
         )
 
     # Path-following terminal & polyline metrics
@@ -6005,6 +6034,9 @@ def _footstep_run_trial(job: dict) -> dict:
         "crossover_violation": bool(crossover_count > 0),
         "terminal_err_xy_m": term_err_xy,
         "terminal_err_yaw_deg": term_err_yaw_deg,
+        "terminal_foot_xy_max_m": term_foot_xy_max,
+        "terminal_foot_yaw_max_deg": term_foot_yaw_max_deg,
+        "goal_pair_hit_6cm_6deg": goal_pair_hit_6cm_6deg,
         "min_obs_foot_clearance_m": min_obs_foot_clr if math.isfinite(min_obs_foot_clr) else None,
         "min_obs_body_clearance_m": min_obs_body_clr if math.isfinite(min_obs_body_clr) else None,
         "min_obs_clearance_m": min_obs_env_clr if math.isfinite(min_obs_env_clr) else None,
@@ -6155,6 +6187,81 @@ def _aggregate_planner_diagnostics(trs: list[dict]) -> dict:
     }
 
 
+def _goal_accuracy_stats(trs: list[dict], *, prefix: str = "") -> dict[str, int | float | None]:
+    """Compute converged-only terminal goal-reaching accuracy (midpoint & dual-foot worst-case)."""
+    conv_trs = [r for r in trs if r.get("ds_converged") and not r.get("fall")]
+    mid_pos_vals = []
+    mid_yaw_vals = []
+    for r in conv_trs:
+        pos_v = r.get("final_dist_to_goal_m")
+        if pos_v is None or not math.isfinite(float(pos_v)):
+            pos_v = r.get("terminal_path_pos_err_m")
+        if pos_v is None or not math.isfinite(float(pos_v)):
+            pos_v = r.get("terminal_err_xy_m")
+        yaw_v = r.get("final_goal_yaw_err_deg")
+        if yaw_v is None or not math.isfinite(float(yaw_v)):
+            yaw_v = r.get("terminal_path_yaw_err_deg")
+        if yaw_v is None or not math.isfinite(float(yaw_v)):
+            yaw_v = r.get("terminal_err_yaw_deg")
+        mid_pos_vals.append(pos_v)
+        mid_yaw_vals.append(yaw_v)
+    mid_pos = _stat_dist(mid_pos_vals)
+    mid_yaw = _stat_dist(mid_yaw_vals)
+    foot_mean_xy = _stat_dist([r.get("terminal_err_xy_m") for r in conv_trs])
+    foot_mean_yaw = _stat_dist([r.get("terminal_err_yaw_deg") for r in conv_trs])
+    foot_max_xy = _stat_dist([r.get("terminal_foot_xy_max_m") for r in conv_trs])
+    foot_max_yaw = _stat_dist([r.get("terminal_foot_yaw_max_deg") for r in conv_trs])
+    hit_trs = [r for r in trs if r.get("goal_pair_hit_6cm_6deg") is not None]
+    hit_cnt = int(sum(1 for r in hit_trs if r.get("goal_pair_hit_6cm_6deg")))
+    hit_rate = float(hit_cnt / len(hit_trs)) if hit_trs else None
+    return {
+        f"{prefix}goal_acc_n_converged": len(conv_trs),
+        f"{prefix}goal_pair_hit_count_6cm_6deg": hit_cnt if hit_trs else None,
+        f"{prefix}goal_pair_hit_rate_6cm_6deg": hit_rate,
+        f"{prefix}conv_goal_dist_mean_m": mid_pos["mean"],
+        f"{prefix}conv_goal_dist_p50_m": mid_pos["p50"],
+        f"{prefix}conv_goal_dist_p95_m": mid_pos["p95"],
+        f"{prefix}conv_goal_dist_max_m": mid_pos["max"],
+        f"{prefix}conv_goal_yaw_err_mean_deg": mid_yaw["mean"],
+        f"{prefix}conv_goal_yaw_err_p50_deg": mid_yaw["p50"],
+        f"{prefix}conv_goal_yaw_err_p95_deg": mid_yaw["p95"],
+        f"{prefix}conv_goal_yaw_err_max_deg": mid_yaw["max"],
+        f"{prefix}conv_term_foot_xy_mean_m": foot_mean_xy["mean"],
+        f"{prefix}conv_term_foot_xy_p95_m": foot_mean_xy["p95"],
+        f"{prefix}conv_term_foot_xy_max_m": foot_mean_xy["max"],
+        f"{prefix}conv_term_foot_yaw_mean_deg": foot_mean_yaw["mean"],
+        f"{prefix}conv_term_foot_yaw_p95_deg": foot_mean_yaw["p95"],
+        f"{prefix}conv_term_foot_yaw_max_deg": foot_mean_yaw["max"],
+        f"{prefix}conv_foot_max_xy_mean_m": foot_max_xy["mean"],
+        f"{prefix}conv_foot_max_xy_p95_m": foot_max_xy["p95"],
+        f"{prefix}conv_foot_max_xy_max_m": foot_max_xy["max"],
+        f"{prefix}conv_foot_max_yaw_mean_deg": foot_max_yaw["mean"],
+        f"{prefix}conv_foot_max_yaw_p95_deg": foot_max_yaw["p95"],
+        f"{prefix}conv_foot_max_yaw_max_deg": foot_max_yaw["max"],
+    }
+
+
+def _fmt_goal_acc_summary(d: dict, n_trials: int, *, prefix: str = "") -> str:
+    n_conv = int(d.get(f"{prefix}goal_acc_n_converged") or 0)
+    hit_cnt = d.get(f"{prefix}goal_pair_hit_count_6cm_6deg")
+    hit_s = "" if hit_cnt is None else f", hit6={int(hit_cnt)}/{n_trials}"
+    if n_conv <= 0 or d.get(f"{prefix}conv_goal_dist_mean_m") is None:
+        return f"goal_acc(conv={n_conv}/{n_trials}{hit_s}): n/a"
+    out = (
+        f"goal_acc(conv={n_conv}/{n_trials}{hit_s}): "
+        f"mid={fmt(d[f'{prefix}conv_goal_dist_mean_m'], 3)}m/{fmt(d[f'{prefix}conv_goal_yaw_err_mean_deg'], 2)}deg"
+        f"(med={fmt(d[f'{prefix}conv_goal_dist_p50_m'], 3)}/{fmt(d[f'{prefix}conv_goal_yaw_err_p50_deg'], 2)},"
+        f"p95={fmt(d[f'{prefix}conv_goal_dist_p95_m'], 3)}/{fmt(d[f'{prefix}conv_goal_yaw_err_p95_deg'], 2)},"
+        f"max={fmt(d[f'{prefix}conv_goal_dist_max_m'], 3)}/{fmt(d[f'{prefix}conv_goal_yaw_err_max_deg'], 2)})"
+    )
+    if d.get(f"{prefix}conv_foot_max_xy_mean_m") is not None:
+        out += (
+            f" foot_max={fmt(d[f'{prefix}conv_foot_max_xy_mean_m'], 3)}m/{fmt(d[f'{prefix}conv_foot_max_yaw_mean_deg'], 2)}deg"
+            f"(max={fmt(d[f'{prefix}conv_foot_max_xy_max_m'], 3)}/{fmt(d[f'{prefix}conv_foot_max_yaw_max_deg'], 2)})"
+        )
+    return out
+
+
 def _aggregate_footstep_profile(name: str, prof: dict, trs: list[dict]) -> dict:
     n = len(trs)
     n_surv = sum(1 for r in trs if not r["fall"])
@@ -6280,6 +6387,7 @@ def _aggregate_footstep_profile(name: str, prof: dict, trs: list[dict]) -> dict:
         "crossover_violations": sum(1 for r in trs if r.get("crossover_violation")),
         "terminal_err_xy_mean_m": term_xy["mean"],
         "terminal_err_yaw_mean_deg": term_yaw["mean"],
+        **_goal_accuracy_stats(trs),
         "min_obs_foot_clearance_m": obs_f["min"],
         "min_obs_body_clearance_m": obs_b["min"],
         "min_obs_clearance_m": obs_env["min"],
@@ -6386,6 +6494,7 @@ def _print_footstep_summary(res: dict, elapsed_s: float) -> None:
                 f"t_plan={fmt(pt.get('med'), 2)}ms t_grid={fmt(gt.get('med'), 2)}ms{timing_extra}",
                 flush=True,
             )
+            print(f"    -> {_fmt_goal_acc_summary(r, int(r['n_trials']))}", flush=True)
         elif r.get("kind") == "path":
             comp_s = "-" if r.get("path_completion_rate") is None else f"{100 * r['path_completion_rate']:.0f}%"
             prog_s = "-" if r.get("path_progress_frac_mean") is None else f"{100 * r['path_progress_frac_mean']:.1f}%"
@@ -6405,6 +6514,7 @@ def _print_footstep_summary(res: dict, elapsed_s: float) -> None:
                 f"t_med={fmt(pt.get('med'), 2)}ms",
                 flush=True,
             )
+            print(f"    -> {_fmt_goal_acc_summary(r, int(r['n_trials']))}", flush=True)
         elif r.get("min_obs_foot_clearance_m") is not None:
             print(
                 f"    -> obstacle clearance: foot_min={fmt(r['min_obs_foot_clearance_m'], 3)}m "
@@ -6421,6 +6531,9 @@ def _print_footstep_summary(res: dict, elapsed_s: float) -> None:
             f"tilt>20={100 * (s['overall_tilt_gt_20_step_rate'] or 0.0):.2f}%, "
             f"plan_med/p99={fmt(pt_all.get('med'), 2)}/{fmt(pt_all.get('p99'), 2)}ms"
         )
+    goal_acc_extra = ""
+    if s.get("overall_goal_pair_hit_count_6cm_6deg") is not None or s.get("overall_conv_goal_dist_mean_m") is not None:
+        goal_acc_extra = f", {_fmt_goal_acc_summary(s, int(s['total_trials']), prefix='overall_')}"
     print(
         f"  OVERALL: {s['total_survived']}/{s['total_trials']} survived ({100 * s['overall_survival_rate']:.1f}%), "
         f"converged {s['total_converged']}/{s['total_trials']}, abort-free {100 * s['overall_abort_free_rate']:.1f}%, "
@@ -6428,7 +6541,7 @@ def _print_footstep_summary(res: dict, elapsed_s: float) -> None:
         f"world_xy mean={fmt(s['overall_world_td_xy_err_mean_m'], 3)}m, slip={fmt(s['overall_stance_slip_xy_rms_mean_m'], 3)}m, "
         f"tilt p95/max={fmt(s['overall_tilt_p95_deg'], 1)}/{fmt(s['overall_max_tilt_deg_max'], 1)}deg, "
         f"crossover={s['crossover_count']}, elbow max={fmt(s['overall_max_elbow_rad_max'], 3)}rad"
-        f"{path_extra}, survived_all={s['survived_all']}",
+        f"{path_extra}{goal_acc_extra}, survived_all={s['survived_all']}",
         flush=True,
     )
 
@@ -6727,6 +6840,7 @@ def footstep_gate(
         "overall_hesitation_time_frac_mean": _finite_mean([r.get("hesitation_time_frac") for r in ego_trials]) if ego_trials else None,
         "overall_final_dist_to_goal_mean_m": _finite_mean([r.get("final_dist_to_goal_m") for r in ego_trials]) if ego_trials else None,
         "overall_time_to_goal_mean_s": _finite_mean([r.get("time_to_goal_s") for r in ego_trials]) if ego_trials else None,
+        **_goal_accuracy_stats(clean_trial_rows, prefix="overall_"),
         "overall_path_lat_err_mean_m": path_lat_all["mean"],
         "overall_path_lat_err_p95_m": path_lat_all["p95"],
         "overall_path_lat_err_max_m": path_lat_all["max"],

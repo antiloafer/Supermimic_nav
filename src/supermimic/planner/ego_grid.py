@@ -1,10 +1,10 @@
-"""Pure-NumPy Pure-Physics 10-Channel Multi-Frame BEV Grid & Exact 2-Pass Dual ESDF.
+"""Pure-NumPy Pure-Physics 12-Channel Multi-Frame BEV Grid & Exact 2-Pass Dual ESDF.
 
 Strictly zero ``torch``, ``mjlab``, ``mujoco``, or ``scipy`` dependencies for onboard Unitree G1
-PC2 (Orin NX) execution (v6 pure-physics multi-frame BEV architecture).
+PC2 (Orin NX) execution (v7 pure-physics multi-frame BEV + external velocity slots).
 
 Key contracts:
-  * ``local_grid`` shape ``(10, 64, 64)`` float32 at ``resolution = 0.07 m/cell`` covering
+  * ``local_grid`` shape ``(12, 64, 64)`` float32 at ``resolution = 0.07 m/cell`` covering
     ``x in [-1.00, +3.48] m`` (``+X`` forward) and ``y in [-2.24, +2.24] m`` (``+Y`` left)
     pinned to touchdown stance frame ``F_stance_td`` intra-step and warped **once** per
     footstep upon ``StanceEstimate.stance_switched``.
@@ -19,6 +19,9 @@ Key contracts:
       - ``7: scan_body_t1`` = ``t - 0.25 s`` body hit snapshot warped to current ``F_stance_td``
       - ``8: scan_low_t2``  = ``t - 0.50 s`` low hit snapshot warped to current ``F_stance_td``
       - ``9: scan_body_t2`` = ``t - 0.50 s`` body hit snapshot warped to current ``F_stance_td``
+  * Channels ``10..11`` (external velocity slots, strictly ``0.0`` inside :class:`LocalEgoGridBuilder`):
+      - ``10: vx_norm`` = ``clip(v_x_td / EGO_VEL_NORM_MPS, -1, 1)`` (injected externally from confirmed tracks)
+      - ``11: vy_norm`` = ``clip(v_y_td / EGO_VEL_NORM_MPS, -1, 1)`` (injected externally from confirmed tracks)
   * Only real 3D ray traversal clears ``L_low / L_body``; unobserved blind cones preserve history
     naturally under ``tau_mem`` exponential decay without heuristic ``vacated`` or ``blind_coast`` patches.
 """
@@ -36,10 +39,11 @@ import numpy as np
 from supermimic.planner.types import DynamicObstacleTube
 
 # ---------------------------------------------------------------------------
-# Locked BEV Grid Constants (v6 10-Channel Multi-Frame BEV)
+# Locked BEV Grid Constants (v7 12-Channel: 10-ch Multi-Frame BEV + 2-ch Vel)
 # ---------------------------------------------------------------------------
 
-EGO_GRID_CHANNELS: int = 10
+EGO_GRID_CHANNELS: int = 12
+EGO_VEL_NORM_MPS: float = 1.20
 EGO_GRID_NX: int = 64
 EGO_GRID_NY: int = 64
 EGO_GRID_RES_M: float = 0.07
@@ -399,7 +403,7 @@ class LocalEgoGridCfg:
             raise ValueError(f"scan_bin_dt_s must be > 0, got {self.scan_bin_dt_s}")
         if int(self.scan_num_bins) != 3:
             raise ValueError(
-                f"scan_num_bins must be 3 for 10-channel local_grid, got {self.scan_num_bins}"
+                f"scan_num_bins must be 3 for 10-ch scalar BEV base, got {self.scan_num_bins}"
             )
 
     @property
@@ -634,7 +638,7 @@ class LocalEgoGridBuilder:
 
     @property
     def local_grid(self) -> np.ndarray:
-        """Return ``(10, 64, 64) float32`` multi-frame BEV channels."""
+        """Return ``(12, 64, 64) float32`` BEV channels (``[10:12]`` stay ``0.0`` here)."""
         self._sync_grid_esdf()
         return self._local_grid
 
@@ -668,7 +672,7 @@ class LocalEgoGridBuilder:
         self._scan_bins_dirty = True
 
     def get_local_grid(self) -> np.ndarray:
-        """Return ``(10, 64, 64) float32`` multi-frame BEV grid."""
+        """Return ``(12, 64, 64) float32`` BEV grid (``[10:12]`` stay ``0.0`` here)."""
         return self.local_grid
 
     def get_dual_esdf_m(self) -> tuple[np.ndarray, np.ndarray]:
@@ -1462,6 +1466,7 @@ __all__ = [
     "EGO_GRID_X_MIN",
     "EGO_GRID_Y_MAX",
     "EGO_GRID_Y_MIN",
+    "EGO_VEL_NORM_MPS",
     "LocalEgoGridBuilder",
     "LocalEgoGridCfg",
     "compute_esdf_2d_np",

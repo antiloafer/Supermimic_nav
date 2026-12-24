@@ -248,3 +248,32 @@
     bash scripts/train/train_ego_footstep_teacher.sh
   ```
 - **后续迭代观察点**：当前锁定组合已将 `zcol` 推高至 `21/48 (43.8%)`、`med_fr` 压降至 `14.5`，残余 `comp` 差距（`8/48`）主要来自激进侧绕时的 `crossover_violation`（脚距瞬时略低于 `0.15 m` 软阈值），可在后续微调中针对性收紧防交叉步惩罚进一步改善。
+
+---
+
+## 10. 当前主线锁定基线：路线 2（`12-ch` 纯物理多帧 BEV + 2-ch 确认动态速度场 + Option B CPA，`EGO_WEIGHT_SCHEMA = 5`）
+
+> 本节取代第 9 节成为当前 `footstep-main` 默认部署主线（第 9 节 `v5_p2b_r2` 保留作历史对照锚点）。
+
+### 10.1 架构与锁定默认
+
+- **感知契约（`EGO_WEIGHT_SCHEMA = 5`, `EGO_GRID_CHANNELS = 12`, `EGO_VEL_NORM_MPS = 1.20`）**：
+  - `ch[0..9]`：纯物理多帧 BEV 标量层（`occ_low, occ_body, esdf_norm, vis_conf, scan_{low,body}_{t0,t1,t2}`），`DualESDF` 严格纯物理（零动态挖洞、`margin = 0.05 m`）；
+  - `ch[10..11]`：`vx_norm, vy_norm = clip(v_td / 1.20, -1, 1)`，由外置 10 Hz `ExternalDynamicCPATracker` + `CPAGridPerceptionProvider`（[ego_cpa_guard.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_cpa_guard.py)）仅对 confirmed 动柱在 `vis_conf > 0` 格外部注入；训练端在 `ego_imitation.py` 与 `ego_physical_rollout.py` 使用零 CUDA 同步的 `rasterize_dynamic_vel_channels_torch` 同构生成（含 `sensor_dr` 噪声 `0.05 m/s`、丢管率 `0.22`）；
+  - `convs.0` 输入为 `13` 通道：`[local_grid (0..11), path_heat (12)]`，`EgoFootstepSamplerNet` 约 `297.8k`（`obs_dim = 40`），`load_state_dict_warmstart` 支持从 `schema=2/3/4` 手术扩展并将旧 `path_heat` 正确移位至通道 `12`。
+- **规划器与权重默认**：
+  - `EgoPathPlannerCfg`（[ego_path_planner.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/src/supermimic/planner/ego_path_planner.py)，`778` 行 `<= 780`）：`enable_cpa_guard = True`、`dyn_intrusion_soft_hard_gate = True`；
+  - `scripts/deploy/eval_ego_footstep.sh` 默认加载 **`logs/ego_teacher_v7_vel12_p2_antihes/teacher.npz`**（`sha256: 5ada4a601b993b809bfa27f8ba14e510ecfb24cbe7674be4234552478f7923a4`，`ir_version=8`，`onnx_max_abs_error=5.72e-6`，`numpy_max_abs_error=4.77e-6`；支持 `SM_EGO_PLANNER_CFG_JSON` 覆盖）。
+
+### 10.2 `ego_random_forest` 48 局 `S0–S5` 实测对照（`180 s`, `DORSAL_IMU=0`, `enable_cpa_guard=True`）
+
+| 配置 | `surv` | `conv` | `zcol` | `ecomp` | `hit6`（双脚≤6cm/6°） | `esc` | `ev` | `i100(i200)` | `eff` | `hes` | `prog` | `xov(v)` | `cs/tot` | `pyaw` | `mid_xy/yaw` | `foot_max xy(max)/yaw(max)` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `v5_p2b_r2` (6-ch 主线旧锚点) | 43/48 | 43/43 | 21 | 8 | — | 0 | 121 | 10(3) | **0.611** | **7.9%** | 95.7% | 64(29) | 193/8412 | **10.5°** | **0.024m**/1.77° | — |
+| `v7s_last_shT` (12-ch 从头 400u) | **45/48** | 39/45 | **28** | **22** | 39/48 | 0 | 84 | 8(4) | 0.522 | 18.8% | 92.9% | **36(17)** | 174/10295 | 19.5° | 0.028m/1.67° | **0.033(0.058)**/1.99°(5.19°) |
+| **`v7p2_last_shT`（新默认）** | **45/48** | **44/45** | **26** | **19** | **44/48 (收敛局 44/44)** | **0** | **78** | **7(4)** | **0.605** | **10.7%** | **95.8%** | 44(19) | **142/8428** | 19.3° | 0.028m/**1.20°** | 0.034(0.060)/**1.51°(4.08°)** |
+
+- **无争用单进程 `s0_t0` 耗时**：`main_plan_ms = 2.93 ms (med 2.82 ms, p95 3.62 ms)`、`sampler_ms = 0.79 ms`、`landability_ms = 0.14 ms`、`ego_grid_ms = 0.55 ms`、`hold_step_ms = 0.08 ms (med 0.02 ms)`。
+- **晋升门控**：5 项必过全部通过（`surv=45/48>=44`, `conv=44/45>=42`, `hes=10.7%<=12.0%`, `zcol=26/48>=22`, `esc=0`）；副指标 `eff=0.605>=0.57`, `imp>200=4<=5`, `t_main=2.93ms<=3.6ms` 通过，`xov=44`（软线 `<=40`，仍较 `v5` 的 `64` 降 `-31%`）与 `pyaw=19.3°`（软线 `<=13°`，但终点 `mid_yaw=1.20°` 优于 `v5` 的 `1.77°`）记录为后续优化观测项。
+- **`v7_vel12_p2_antihes` 训练复现链**：先由 `v7_vel12_scratch` 从头完成 3 阶段（`2000` 序列 `collect` → `stage1_best.pt@1950` → 400u 双卡 RL），再以 `FINETUNE_FROM=logs/ego_teacher_v7_vel12_scratch/stage2.pt` 执行 60u 去犹豫微调（`RL_USE_HWM_PROGRESS=1, RL_W_HESITATION=0.80, RL_W_STALL_WINDOW=0.50, RL_W_CLR_PHYS_LEG=2.0, RL_W_CLR_PHYS_BODY=1.2, RL_W_CLEARANCE=1.40, RL_LR=1.5e-5, RL_W_KL_BC=0.008, RL_KL_BC_TARGET=0.35, RL_CPA_MIDSTEP_TRIGGER=1, RL_VEL_DROP_PROB=0.22`）。
+- **Sim2Sim 到点精度指标**：[sim2sim.py](file:///home/genghaoyang/devel/SuperMimic-Repro-Sim2Real/scripts/deploy/sim2sim.py) 已新增 `terminal_foot_xy_max_m`、`terminal_foot_yaw_max_deg`、`goal_pair_hit_6cm_6deg` 及仅统计存活收敛局的 `goal_acc` / `OVERALL` 输出。

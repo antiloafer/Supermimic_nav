@@ -456,12 +456,17 @@ class G1DualSensorSimulator:
         dynamic_only: bool = False,
         azimuth_fold_clearing: bool | None = None,
         extract_tubes: bool = True,
+        cpa_tracker: Any = None,
     ) -> list[DynamicObstacleTube]:
         """Roll BEV grid on stance switch, decay confidence, and fuse scans in ``F_stance_td``."""
         if stance_switched and step_delta_xy is not None:
             grid_builder.roll_on_stance_switch(step_delta_xy, float(step_delta_yaw))
+            if cpa_tracker is not None:
+                cpa_tracker.roll_on_stance_switch(step_delta_xy, float(step_delta_yaw))
         if dt > 0.0:
             grid_builder.decay_step(dt)
+            if cpa_tracker is not None:
+                cpa_tracker.decay(dt)
 
         use_az_fold = bool(dynamic_only) if azimuth_fold_clearing is None else bool(azimuth_fold_clearing)
         packets = self.step_scans(data, t_now, torso_odom)
@@ -477,6 +482,20 @@ class G1DualSensorSimulator:
                 dpsi_slip=float(dpsi_slip),
                 azimuth_fold_clearing=use_az_fold,
             )
+            if cpa_tracker is not None:
+                cpa_tracker.observe_scan(
+                    orig_st,
+                    ep_st,
+                    hits,
+                    sensor=pkt.sensor,
+                    dpsi_slip=float(dpsi_slip),
+                    ground_plane=grid_builder.last_ground_plane,
+                )
+        if cpa_tracker is not None:
+            t_cluster = time.perf_counter()
+            tubes = cpa_tracker.get_dynamic_tubes(grid_builder, t_now=float(t_now))
+            self.last_cluster_ms = (time.perf_counter() - t_cluster) * 1e3
+            return tubes
         if not extract_tubes:
             self.last_cluster_ms = 0.0
             return []

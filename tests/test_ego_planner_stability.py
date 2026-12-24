@@ -117,7 +117,7 @@ import supermimic.deploy.stance_estimator
 
 b = eg.LocalEgoGridBuilder()
 g = b.get_local_grid()
-assert g.shape == (10, 64, 64)
+assert g.shape == (12, 64, 64)
 
 forbidden = ("torch", "mjlab", "mujoco", "scipy.ndimage")
 leaked = [
@@ -166,7 +166,7 @@ sys.modules["supermimic.planner.ego_grid"] = mod_e
 spec_e.loader.exec_module(mod_e)
 
 b = mod_e.LocalEgoGridBuilder()
-assert b.get_local_grid().shape == (10, 64, 64)
+assert b.get_local_grid().shape == (12, 64, 64)
 """
     p_ego = subprocess.run(
         [sys.executable, "-c", code_ego_zero_scipy],
@@ -716,7 +716,7 @@ def test_multiframe_bev_bins_decay_roll_and_pure_ray_clearing() -> None:
     all_pts = np.concatenate([side_wall, low_box], axis=0)
     builder.integrate_scan(origin, all_pts, np.ones(all_pts.shape[0], dtype=bool), sensor="mid360")
     grid0 = builder.get_local_grid()
-    assert grid0.shape == (10, 64, 64)
+    assert grid0.shape == (12, 64, 64)
     assert bool((grid0[1] > 0.5).any()) and bool((grid0[5] > 0.5).any())
     assert bool((grid0[0] > 0.5).any()) and bool((grid0[4] > 0.5).any())
     esdf_union, esdf_body = builder.get_dual_esdf_m()
@@ -1263,22 +1263,52 @@ def test_sim2sim_ego_forest_randomized_goal_yaw_turn() -> None:
     gen2_ckpt = REPO_ROOT / "deploy_artifacts" / "footstep_walk_gen2_stable_60k" / "policy.onnx"
     land_gen2 = REPO_ROOT / "logs" / "landability_gen2_stable_nopw" / "landability_np.npz"
     if teacher_best.exists() and gen2_ckpt.exists() and land_gen2.exists():
-        job_teacher = {
-            **job_m3,
-            "ckpt": "footstep_walk_gen2_stable_60k",
-            "sampler_npz": None,
-            "teacher_npz": str(teacher_best),
-            "landability_npz": str(land_gen2),
-            "prof_spec": {**prof_turn, "goal_yaw_rad": math.radians(-145.0)},
-        }
-        row_t = sim2sim._footstep_run_trial(job_teacher)
-        assert row_t["fall"] is False
-        assert row_t["n_aborts"] == 0
-        assert row_t["goal_yaw_deg"] == -145.
-        assert float(row_t["final_dist_to_goal_m"]) <= 0.50
-        assert float(row_t["final_goal_yaw_err_deg"]) <= 15.0
-        assert row_t["ds_converged"] is True
-        assert row_t["ego_completed"] is True
+        import tempfile
+
+        from supermimic.planner.ego_sampler_np import EGO_WEIGHT_SCHEMA
+
+        with np.load(teacher_best, allow_pickle=False) as _d:
+            _ver = int(_d["version"]) if "version" in _d else None
+        if _ver == EGO_WEIGHT_SCHEMA:
+            job_teacher = {
+                **job_m3,
+                "ckpt": "footstep_walk_gen2_stable_60k",
+                "sampler_npz": None,
+                "teacher_npz": str(teacher_best),
+                "landability_npz": str(land_gen2),
+                "prof_spec": {**prof_turn, "goal_yaw_rad": math.radians(-145.0)},
+            }
+            row_t = sim2sim._footstep_run_trial(job_teacher)
+            assert row_t["fall"] is False
+            assert row_t["n_aborts"] == 0
+            assert row_t["goal_yaw_deg"] == -145.
+            assert float(row_t["final_dist_to_goal_m"]) <= 0.50
+            assert float(row_t["final_goal_yaw_err_deg"]) <= 15.0
+            assert row_t["ds_converged"] is True
+            assert row_t["ego_completed"] is True
+        else:
+            from supermimic.policy.ego_footstep_net import warmstart_ego_teacher_from_npz
+
+            with tempfile.TemporaryDirectory() as _td:
+                warm_p = warmstart_ego_teacher_from_npz(teacher_best).to_numpy().save_npz(
+                    Path(_td) / "teacher_warm_v5.npz"
+                )
+                job_teacher = {
+                    **job_m3,
+                    "ckpt": "footstep_walk_gen2_stable_60k",
+                    "sampler_npz": None,
+                    "teacher_npz": str(warm_p),
+                    "landability_npz": str(land_gen2),
+                    "prof_spec": {**prof_turn, "goal_yaw_rad": math.radians(-145.0)},
+                }
+                row_t = sim2sim._footstep_run_trial(job_teacher)
+                assert row_t["fall"] is False
+                assert row_t["n_aborts"] == 0
+                assert row_t["goal_yaw_deg"] == -145.
+                assert float(row_t["final_dist_to_goal_m"]) <= 0.50
+                assert float(row_t["final_goal_yaw_err_deg"]) <= 15.0
+                assert row_t["ds_converged"] is True
+                assert row_t["ego_completed"] is True
 
 
 def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown() -> None:
@@ -1324,7 +1354,7 @@ def test_reviewer_regression_turning_arc_crossing_tracks_local_goal_and_cooldown
     pl_esdf = HybridFootstepPlanner(teacher=_PivotTeacher(), cfg=HybridPlannerCfg(step_triggered_hold=True))
     pl_esdf.set_path(_make_straight_path(length_m=3.0))
     occ_esdf = DualESDF(np.full((64, 64), -0.5), np.full((64, 64), -0.5))
-    pl_esdf.set_teacher_perception(np.zeros((10, 64, 64), dtype=np.float32), occ_esdf)
+    pl_esdf.set_teacher_perception(np.zeros((12, 64, 64), dtype=np.float32), occ_esdf)
     ref_fwd = [
         FootstepTarget(FOOT_LEFT, np.array([0.22, 0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),
         FootstepTarget(FOOT_RIGHT, np.array([0.44, -0.12, 0.0]), 0.0, step_duration=0.42, ds_duration=0.04),

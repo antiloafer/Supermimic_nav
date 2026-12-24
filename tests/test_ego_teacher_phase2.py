@@ -200,7 +200,8 @@ def test_dual_esdf_no_dynamic_carving():
     body[20:22, 22:24] = 3.0
     low[29:31, 22:24] = 3.0
     grid.replace_evidence(low, body, np.ones_like(body))
-    assert grid.get_local_grid().shape == (10, 64, 64)
+    assert grid.get_local_grid().shape == (12, 64, 64)
+    assert float(np.abs(grid.get_local_grid()[10:12]).max()) == 0.0
     union, tall = grid.get_dual_esdf_m()
     assert union[20, 22] < 0 and tall[20, 22] < 0
     assert union[29, 22] < 0 and tall[29, 22] > 0
@@ -220,7 +221,7 @@ def test_teacher_multitick_export(tmp_path, obs_dim):
     deploy_params = sum(
         p.numel() for n, p in model.named_parameters() if not n.startswith("blind_occ.")
     )
-    assert deploy_params == (297_534 if obs_dim == 40 else 297_150)
+    assert deploy_params == (297_822 if obs_dim == 40 else 297_438)
 
     result = export_ego_teacher(model, tmp_path)
     assert result["ir_version"] <= 9
@@ -233,10 +234,10 @@ def test_teacher_multitick_export(tmp_path, obs_dim):
     assert props["schema"] == str(EGO_WEIGHT_SCHEMA)
     assert props["obs_dim"] == str(obs_dim)
 
-    # Reject legacy schema-1, schema-2, and schema-3 .npz weights.
+    # Reject legacy schema-1..schema-4 .npz weights.
     with np.load(tmp_path / "teacher.npz", allow_pickle=False) as d:
         payload = {k: d[k] for k in d.files if k != "version"}
-    for bad_ver in (1, 2, 3):
+    for bad_ver in (1, 2, 3, 4):
         bad_npz = tmp_path / f"teacher_v{bad_ver}.npz"
         np.savez_compressed(bad_npz, version=bad_ver, **payload)
         with pytest.raises(ValueError, match="Unsupported Teacher weight schema"):
@@ -668,10 +669,9 @@ def test_chain_alignment_rotates_offsets_and_weights_both_terminal_feet():
     assert pred.grad[0, 0, :2].abs().sum() > 0
 
 
-def test_ego_teacher_warmstart_to_11ch_parity_and_schema_v4_export(tmp_path: Path):
-    """Verify 5/7->11 convs.0 zero-init warmstart preserves static predictions and exports schema 4."""
+def test_ego_teacher_warmstart_to_13ch_parity_and_schema_v5_export(tmp_path: Path):
+    """Verify 5/7/11->13 convs.0 surgical warmstart preserves predictions (path_heat shifted) and exports schema 5."""
     import torch
-    import torch.nn.functional as F
 
     from supermimic.policy.ego_footstep_net import (
         EgoFootstepSamplerNet,
@@ -682,68 +682,275 @@ def test_ego_teacher_warmstart_to_11ch_parity_and_schema_v4_export(tmp_path: Pat
     torch.manual_seed(42)
     ref_model = EgoFootstepSamplerNet(obs_dim=40).eval()
     sd = {k: v.clone() for k, v in ref_model.state_dict().items()}
-    w5 = sd["convs.0.weight"][:, :5].clone()
-    w5[:, 4] = sd["convs.0.weight"][:, 10].clone()  # Legacy v2 channel 4 = path_heat.
-    old_sd = dict(sd)
-    old_sd["convs.0.weight"] = w5
 
-    warm_model = EgoFootstepSamplerNet(obs_dim=40).eval()
-    warm_model.load_state_dict_warmstart(old_sd)
-    torch.testing.assert_close(warm_model.convs[0].weight[:, :4], w5[:, :4], atol=0.0, rtol=0.0)
-    torch.testing.assert_close(warm_model.convs[0].weight[:, 10], w5[:, 4], atol=0.0, rtol=0.0)
+    # 1) Legacy schema=4 (11-ch conv0: [0..9 BEV10, 10 path_heat]) -> 13-ch ([0..9, 10..11 vel=0, 12 path_heat])
+    w11 = sd["convs.0.weight"][:, :11].clone()
+    w11[:, 10] = sd["convs.0.weight"][:, 12].clone()
+    sd_v4 = dict(sd)
+    sd_v4["convs.0.weight"] = w11
+    warm_v4 = EgoFootstepSamplerNet(obs_dim=40).eval()
+    info_v4 = warm_v4.load_state_dict_warmstart(sd_v4)
+    assert info_v4 == (11, 13)
+    torch.testing.assert_close(warm_v4.convs[0].weight[:, :10], w11[:, :10], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v4.convs[0].weight[:, 12], w11[:, 10], atol=0.0, rtol=0.0)
     torch.testing.assert_close(
-        warm_model.convs[0].weight[:, 4:10],
-        torch.zeros_like(warm_model.convs[0].weight[:, 4:10]),
+        warm_v4.convs[0].weight[:, 10:12],
+        torch.zeros_like(warm_v4.convs[0].weight[:, 10:12]),
         atol=0.0,
         rtol=0.0,
     )
 
-    # Save version=2 .npz payload and verify warmstart_ego_teacher_from_npz exact static parity.
-    old_npz = tmp_path / "legacy_v2.npz"
-    np_payload = {k: v.detach().cpu().numpy() for k, v in old_sd.items()}
-    np.savez_compressed(old_npz, version=2, obs_dim=40, **np_payload)
-    loaded_warm = warmstart_ego_teacher_from_npz(old_npz).eval()
-
-    grid10 = torch.randn(2, 10, 64, 64)
-    grid10[:, 4:10] = 0.0
+    # Full end-to-end model parity with vx=vy=0 proves path_heat shifted cleanly from ch 10 -> ch 12!
+    grid12 = torch.randn(2, 12, 64, 64)
+    grid12[:, 10:12] = 0.0
     obs = torch.randn(2, 40)
     path = torch.randn(2, 12, 5)
     mode_emb = torch.randn(2, 3)
     foot_st = torch.randn(2, 28)
     h0 = torch.randn(2, 128)
     with torch.inference_mode():
-        raw_warm, h_warm = loaded_warm(grid10, obs, path, mode_emb, foot_st, h0)
-        assert torch.isfinite(raw_warm).all() and torch.isfinite(h_warm).all()
-        # Recompute convs[0] using old 5-ch weights against [0:4] + heat[10]:
-        grid5 = torch.cat((grid10[:, :4], loaded_warm.path_splat(path)), dim=1)
-        conv0_ref = F.silu(F.conv2d(grid5, w5, bias=old_sd["convs.0.bias"], stride=2, padding=1))
-        conv0_got = F.silu(
-            loaded_warm.convs[0](torch.cat((grid10, loaded_warm.path_splat(path)), dim=1))
+        # Reference forward using original 11-ch conv0 weight (path_heat at index 10)
+        heat = warm_v4.path_splat(path)
+        g11 = torch.cat((grid12[:, :10], heat), dim=1)
+        x = torch.nn.functional.silu(
+            torch.nn.functional.conv2d(g11, w11, bias=sd_v4["convs.0.bias"], stride=2, padding=1)
         )
-        torch.testing.assert_close(conv0_got, conv0_ref, atol=1e-6, rtol=0.0)
+        for conv in warm_v4.convs[1:]:
+            x = torch.nn.functional.silu(conv(x))
+        x = torch.cat((x, warm_v4.grid_coordinates.expand(2, -1, -1, -1)), dim=1)
+        gf = warm_v4.grid_proj(torch.nn.functional.silu(warm_v4.bottleneck(x)).flatten(1))
+        pf = torch.nn.functional.silu(warm_v4.path_fc(path.flatten(1)))
+        sf = torch.nn.functional.silu(
+            warm_v4.state_fc2(
+                torch.nn.functional.silu(warm_v4.state_fc1(torch.cat((obs, mode_emb, foot_st), -1)))
+            )
+        )
+        h_ref = warm_v4.gru(torch.cat((gf, pf, sf), -1), h0)
+        raw_ref = warm_v4.head_out(torch.nn.functional.silu(warm_v4.head_fc(h_ref)))
+        raw_got, h_got = warm_v4(grid12, obs, path, mode_emb, foot_st, h0)
+    torch.testing.assert_close(raw_got, raw_ref, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(h_got, h_ref, atol=1e-6, rtol=0.0)
 
-    # Also verify legacy schema=3 (7-ch conv0) warmstarts cleanly to 11-ch schema=4.
+    # 2) Legacy schema=3 (7-ch conv0) -> 13-ch preserves [0..3], [4..5]->[10..11], [6]->[12], zeros [4..9]
     w7 = sd["convs.0.weight"][:, :7].clone()
-    w7[:, 6] = sd["convs.0.weight"][:, 10].clone()
+    w7[:, 6] = sd["convs.0.weight"][:, 12].clone()
     sd_v3 = dict(sd)
     sd_v3["convs.0.weight"] = w7
-    warm_v3 = EgoFootstepSamplerNet(obs_dim=40).eval()
-    warm_v3.load_state_dict_warmstart(sd_v3)
+    v3_npz = tmp_path / "legacy_v3.npz"
+    np.savez_compressed(v3_npz, version=3, obs_dim=40, **{k: v.numpy() for k, v in sd_v3.items()})
+    warm_v3 = warmstart_ego_teacher_from_npz(v3_npz).eval()
     torch.testing.assert_close(warm_v3.convs[0].weight[:, :4], w7[:, :4], atol=0.0, rtol=0.0)
-    torch.testing.assert_close(warm_v3.convs[0].weight[:, 10], w7[:, 6], atol=0.0, rtol=0.0)
-    torch.testing.assert_close(
-        warm_v3.convs[0].weight[:, 4:10],
-        torch.zeros_like(warm_v3.convs[0].weight[:, 4:10]),
-        atol=0.0,
-        rtol=0.0,
-    )
+    torch.testing.assert_close(warm_v3.convs[0].weight[:, 4:10], torch.zeros_like(warm_v3.convs[0].weight[:, 4:10]), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v3.convs[0].weight[:, 10:12], w7[:, 4:6], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v3.convs[0].weight[:, 12], w7[:, 6], atol=0.0, rtol=0.0)
+
+    # 3) Legacy schema=4 + optional vel_warmstart_npz from 7-ch schema=3 copies [4..5]->[10..11]
+    v4_npz = tmp_path / "legacy_v4.npz"
+    np.savez_compressed(v4_npz, version=4, obs_dim=40, **{k: v.numpy() for k, v in sd_v4.items()})
+    warm_v4_vel = warmstart_ego_teacher_from_npz(v4_npz, vel_warmstart_npz=v3_npz).eval()
+    torch.testing.assert_close(warm_v4_vel.convs[0].weight[:, :10], w11[:, :10], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v4_vel.convs[0].weight[:, 10:12], w7[:, 4:6], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v4_vel.convs[0].weight[:, 12], w11[:, 10], atol=0.0, rtol=0.0)
+
+    # 4) Legacy schema=2 (5-ch conv0) -> 13-ch shifts path_heat 4 -> 12
+    w5 = sd["convs.0.weight"][:, :5].clone()
+    w5[:, 4] = sd["convs.0.weight"][:, 12].clone()
+    sd_v2 = dict(sd)
+    sd_v2["convs.0.weight"] = w5
+    warm_v2 = EgoFootstepSamplerNet(obs_dim=40).eval()
+    assert warm_v2.load_state_dict_warmstart(sd_v2) == (5, 13)
+    torch.testing.assert_close(warm_v2.convs[0].weight[:, :4], w5[:, :4], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v2.convs[0].weight[:, 4:12], torch.zeros_like(warm_v2.convs[0].weight[:, 4:12]), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(warm_v2.convs[0].weight[:, 12], w5[:, 4], atol=0.0, rtol=0.0)
 
     import onnx
 
-    report = export_ego_teacher(ref_model, tmp_path / "exp_v4")
-    graph = onnx.load(tmp_path / "exp_v4" / "teacher.onnx")
+    report = export_ego_teacher(ref_model, tmp_path / "exp_v5")
+    graph = onnx.load(tmp_path / "exp_v5" / "teacher.onnx")
     props = {p.key: p.value for p in graph.metadata_props}
-    assert props["schema"] == "4"
+    assert props["schema"] == "5"
     assert report["ir_version"] <= 9
     assert report["numpy_max_abs_error"] < 1e-5
     assert report["onnx_max_abs_error"] < 1e-5
+
+
+def test_dynamic_clearance_torch_matches_cpa_guard():
+    """Verify GPU _dynamic_clearance_torch matches CPU ego_cpa_guard.cpa_plan_clearance_m."""
+    torch = pytest.importorskip("torch")
+    from supermimic.planner.ego_cpa_guard import cpa_plan_clearance_m, pack_moving_obstacles
+    from supermimic.planner.types import DynamicObstacleTube, FootstepTarget
+    from supermimic.training.ego_physical_rollout import _dynamic_clearance_torch
+
+    obs_sets = [
+        # Env 0: fast tall crossing obstacle + static obstacle (ignored) + slow obstacle (ignored)
+        [
+            DynamicObstacleTube(np.array([0.45, -0.55]), np.array([0.05, 0.55]), 0.14, 0.04, 0.0, 1.5, 1),
+            DynamicObstacleTube(np.array([0.25, 0.0]), np.array([0.0, 0.0]), 0.20, 0.04, 0.0, 1.5, 2),
+            DynamicObstacleTube(np.array([0.30, 0.10]), np.array([0.05, 0.05]), 0.12, 0.04, 0.0, 0.18, 3),
+        ],
+        # Env 1: low moving pillar sweeping across step 1 landing
+        [
+            DynamicObstacleTube(np.array([0.55, 0.35]), np.array([-0.20, -0.45]), 0.11, 0.04, 0.0, 0.18, 4),
+            DynamicObstacleTube(np.array([0.90, -0.60]), np.array([-0.30, 0.50]), 0.16, 0.04, 0.0, 1.6, 5),
+        ],
+        # Env 2: no moving obstacles
+        [
+            DynamicObstacleTube(np.array([0.50, 0.0]), np.array([0.0, 0.0]), 0.15, 0.04, 0.0, 1.5, 6),
+        ],
+    ]
+    stances = np.array([[0.0, 0.0, 0.0], [0.1, -0.05, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+    swings = np.array([[-0.05, 0.24, 0.0], [0.05, -0.28, 0.0], [0.0, 0.24, 0.0]], dtype=np.float32)
+    q_pos = np.array(
+        [
+            [[0.30, 0.22, 0.0], [0.62, -0.02, 0.0]],
+            [[0.38, -0.24, 0.0], [0.70, 0.04, 0.0]],
+            [[0.30, 0.24, 0.0], [0.60, 0.0, 0.0]],
+        ],
+        dtype=np.float32,
+    )
+    q_dur = np.array([[0.42, 0.44], [0.38, 0.40], [0.42, 0.42]], dtype=np.float32)
+    q_stop = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+    q_len = np.array([2, 2, 1], dtype=np.int64)
+    phi = np.array([0.25, 0.40, 0.10], dtype=np.float32)
+
+    cols = np.zeros((3, 3, 6), dtype=np.float32)
+    for b, obs_list in enumerate(obs_sets):
+        for j, o in enumerate(obs_list):
+            cols[b, j] = (o.pos_xy[0], o.pos_xy[1], o.radius, o.height, o.vel_xy[0], o.vel_xy[1])
+
+    gap_all, gap_0 = _dynamic_clearance_torch(
+        torch.from_numpy(stances),
+        torch.from_numpy(swings),
+        torch.from_numpy(q_pos),
+        torch.from_numpy(q_dur),
+        torch.from_numpy(q_stop),
+        torch.from_numpy(q_len),
+        torch.from_numpy(phi),
+        torch.from_numpy(cols),
+        sigma_v=0.04,
+        speed_thresh=0.10,
+        return_step0=True,
+    )
+    for b in range(3):
+        moving = pack_moving_obstacles(obs_sets[b], 0.10)
+        steps = [
+            FootstepTarget(FOOT_LEFT, q_pos[b, k].astype(np.float64), 0.0, float(q_dur[b, k]), 0.05, bool(q_stop[b, k] > 0.5))
+            for k in range(int(q_len[b]))
+        ]
+        ref_all = cpa_plan_clearance_m(moving, stances[b].astype(np.float64), swings[b].astype(np.float64), steps, 0.0, float(phi[b]), horizon_steps=2, margin=0.05)
+        ref_0 = cpa_plan_clearance_m(moving, stances[b].astype(np.float64), swings[b].astype(np.float64), steps[:1], 0.0, float(phi[b]), horizon_steps=1, margin=0.05)
+        assert abs(float(gap_all[b].item()) - ref_all) < 1e-5, (b, gap_all[b].item(), ref_all)
+        assert abs(float(gap_0[b].item()) - ref_0) < 1e-5, (b, gap_0[b].item(), ref_0)
+
+    # Empty obstacle tensor guard
+    empty_all, empty_0 = _dynamic_clearance_torch(
+        torch.from_numpy(stances),
+        torch.from_numpy(swings),
+        torch.from_numpy(q_pos),
+        torch.from_numpy(q_dur),
+        torch.from_numpy(q_stop),
+        torch.from_numpy(q_len),
+        torch.from_numpy(phi),
+        torch.zeros((3, 0, 6), dtype=torch.float32),
+        return_step0=True,
+    )
+    assert torch.allclose(empty_all, torch.full((3,), 10.0))
+    assert torch.allclose(empty_0, torch.full((3,), 10.0))
+
+
+def test_vel_channels_gpu_numpy_parity_and_occlusion_mask():
+    """Verify GPU rasterize_dynamic_vel_channels_torch matches NumPy, masks blind/occluded cells, and applies DR."""
+    import math
+
+    torch = pytest.importorskip("torch")
+    from supermimic.envs.ego_grid_torch import rasterize_dynamic_vel_channels_torch
+    from supermimic.planner.ego_cpa_guard import rasterize_confirmed_vel_channels
+    from supermimic.planner.types import DynamicObstacleTube
+
+    cols = np.array(
+        [
+            # Env 0: moving tall, static, overlapping moving low
+            [
+                [1.0, 0.2, 0.22, 1.0, 0.60, -0.30],
+                [0.8, -0.5, 0.20, 1.0, 0.0, 0.0],
+                [1.26, 0.2, 0.22, 0.16, -0.45, 0.90],
+                [2.2, 0.0, 0.20, 1.0, 0.50, 0.50],  # behind wall (no occ_vis, vis_conf=0)
+            ],
+            # Env 1: rotated stance frame (+pi/2) with clipped velocity
+            [
+                [0.5, 1.0, 0.24, 1.0, 0.0, 1.60],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+        ],
+        dtype=np.float32,
+    )
+    st_pos = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float32)
+    st_yaw = np.array([0.0, math.pi / 2.0], dtype=np.float32)
+
+    vis = np.ones((2, 64, 64), dtype=np.float32)
+    vis[0, 40:, :] = 0.0  # blind behind x > ~1.8 m (covers cylinder 3 at x=2.2)
+    occ_low = np.zeros((2, 64, 64), dtype=np.float32)
+    occ_body = np.zeros((2, 64, 64), dtype=np.float32)
+    # Mark visible occupied pixels on cylinders 0, 2 (env 0) and 0 (env 1)
+    gb = LocalEgoGridBuilder()
+    for b, cx, cy in ((0, 1.0, 0.2), (0, 1.26, 0.2), (1, 1.0, 0.0)):
+        ix, iy = gb.xy_to_indices(cx, cy)
+        occ_body[b, int(ix), int(iy)] = 0.9
+
+    got = rasterize_dynamic_vel_channels_torch(
+        torch.from_numpy(cols),
+        torch.from_numpy(st_pos),
+        torch.from_numpy(st_yaw),
+        torch.from_numpy(vis),
+        torch.from_numpy(occ_low),
+        torch.from_numpy(occ_body),
+        speed_thresh_mps=0.10,
+        require_occ_visible=True,
+    ).numpy()
+
+    for b in range(2):
+        # Reference NumPy includes only the visible moving tubes (excludes static & occluded #3).
+        tubes = [
+            DynamicObstacleTube(cols[b, j, :2], cols[b, j, 4:6], float(cols[b, j, 2]), 0.04, 0.0, float(cols[b, j, 3]), j + 1)
+            for j in range(4)
+            if not (b == 0 and j == 3)
+        ]
+        rx, ry = rasterize_confirmed_vel_channels(
+            tubes, p_td=st_pos[b], psi_td=float(st_yaw[b]), vis_conf=vis[b]
+        )
+        np.testing.assert_allclose(got[b, 0], rx, atol=1e-6)
+        np.testing.assert_allclose(got[b, 1], ry, atol=1e-6)
+    # Unobserved cells strictly zero
+    assert float(np.abs(got[0, :, 40:, :]).max()) == 0.0
+
+    # Even if vis_conf=1 everywhere, occluded cylinder lacking occ_vis remains strictly 0.0.
+    vis_all = torch.ones((1, 64, 64), dtype=torch.float32)
+    occ_zero = torch.zeros((1, 64, 64), dtype=torch.float32)
+    got_occ = rasterize_dynamic_vel_channels_torch(
+        torch.from_numpy(cols[:1]),
+        torch.from_numpy(st_pos[:1]),
+        torch.from_numpy(st_yaw[:1]),
+        vis_all,
+        occ_zero,
+        occ_zero,
+        require_occ_visible=True,
+    )
+    assert float(got_occ.abs().max().item()) == 0.0
+
+    # DR noise never contaminates static pillar (only moving cylinders).
+    col_static = torch.tensor([[[1.0, 0.0, 0.25, 1.0, 0.0, 0.0]]], dtype=torch.float32)
+    got_st = rasterize_dynamic_vel_channels_torch(
+        col_static,
+        torch.zeros((1, 3)),
+        torch.zeros((1,)),
+        vis_all,
+        torch.ones((1, 64, 64)),
+        occ_zero,
+        vel_noise_std=0.10,
+        vel_drop_prob=0.0,
+    )
+    assert float(got_st.abs().max().item()) == 0.0
+
+

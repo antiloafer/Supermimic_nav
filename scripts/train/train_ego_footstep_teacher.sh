@@ -84,6 +84,12 @@ RL_STALL_WINDOW_S=${RL_STALL_WINDOW_S:-2.0}
 RL_W_NEAR_OBS_STRIDE=${RL_W_NEAR_OBS_STRIDE:-0.80}
 RL_W_CROSSOVER_MARGIN=${RL_W_CROSSOVER_MARGIN:-1.5}
 RL_CROSSOVER_MARGIN_THRESH_M=${RL_CROSSOVER_MARGIN_THRESH_M:-0.165}
+RL_CPA_MIDSTEP_TRIGGER=${RL_CPA_MIDSTEP_TRIGGER:-0}
+RL_CPA_SIGMA_V=${RL_CPA_SIGMA_V:-0.04}
+RL_CPA_SPEED_THRESH_MPS=${RL_CPA_SPEED_THRESH_MPS:-0.10}
+RL_VEL_NOISE_STD=${RL_VEL_NOISE_STD:-0.05}
+RL_VEL_DROP_PROB=${RL_VEL_DROP_PROB:-0.18}
+RL_VEL_WARMSTART_NPZ=${RL_VEL_WARMSTART_NPZ:-}
 RL_LOW_FRAC=${RL_LOW_FRAC:-0.38}
 RL_DYN_FRAC=${RL_DYN_FRAC:-0.22}
 RL_CORRIDOR_DYN_PROB_START=${RL_CORRIDOR_DYN_PROB_START:-0.25}
@@ -299,6 +305,10 @@ if [ "$SKIP_RL" != "1" ]; then
   if [ "$RL_USE_HWM_PROGRESS" = "1" ] || [ "${RL_USE_HWM_PROGRESS,,}" = "true" ]; then
     hwm_flag="--use-hwm-progress"
   fi
+  cpa_trig_flag="--no-cpa-midstep-trigger"
+  if [ "$RL_CPA_MIDSTEP_TRIGGER" = "1" ] || [ "${RL_CPA_MIDSTEP_TRIGGER,,}" = "true" ]; then
+    cpa_trig_flag="--cpa-midstep-trigger"
+  fi
 
   rl_args=(
     --out "$OUT_DIR"
@@ -344,6 +354,11 @@ if [ "$SKIP_RL" != "1" ]; then
     --w-near-obs-stride "$RL_W_NEAR_OBS_STRIDE"
     --w-crossover-margin "$RL_W_CROSSOVER_MARGIN"
     --crossover-margin-thresh-m "$RL_CROSSOVER_MARGIN_THRESH_M"
+    "$cpa_trig_flag"
+    --cpa-sigma-v "$RL_CPA_SIGMA_V"
+    --cpa-speed-thresh-mps "$RL_CPA_SPEED_THRESH_MPS"
+    --vel-noise-std "$RL_VEL_NOISE_STD"
+    --vel-drop-prob "$RL_VEL_DROP_PROB"
     --low-frac "$RL_LOW_FRAC"
     --dyn-frac "$RL_DYN_FRAC"
     --corridor-dyn-prob-start "$RL_CORRIDOR_DYN_PROB_START"
@@ -363,6 +378,10 @@ if [ "$SKIP_RL" != "1" ]; then
     "$sync_flag"
     --export
   )
+  if [ -n "$RL_VEL_WARMSTART_NPZ" ]; then
+    [ -f "$RL_VEL_WARMSTART_NPZ" ] || { echo "[train_ego_teacher] missing RL_VEL_WARMSTART_NPZ: $RL_VEL_WARMSTART_NPZ" >&2; exit 1; }
+    rl_args+=(--vel-warmstart-npz "$RL_VEL_WARMSTART_NPZ")
+  fi
   if [ -n "$RESUME_CKPT" ]; then
     rl_args+=(--resume "$RESUME_CKPT")
     if [ -f "$STAGE1_CKPT" ]; then

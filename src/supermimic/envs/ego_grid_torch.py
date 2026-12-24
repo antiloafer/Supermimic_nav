@@ -14,6 +14,7 @@ from supermimic.planner.ego_grid import (
     EGO_GRID_RES_M,
     EGO_GRID_X_MIN,
     EGO_GRID_Y_MIN,
+    EGO_VEL_NORM_MPS,
     LocalEgoGridBuilder,
     LocalEgoGridCfg,
 )
@@ -1140,7 +1141,7 @@ def shift_ego_grid_torch(grid: torch.Tensor, delta: torch.Tensor) -> torch.Tenso
     Parameters
     ----------
     grid:
-        ``(*lead, 10, 64, 64)`` float32 BEV grid tensor.
+        ``(*lead, 12, 64, 64)`` float32 BEV grid tensor (rotates ``[10:12]`` when ``C >= 12``).
     delta:
         ``(*lead, 3)`` float32 pose shift ``(dx, dy, dpsi)`` of new frame in old frame.
     """
@@ -1176,7 +1177,120 @@ def shift_ego_grid_torch(grid: torch.Tensor, delta: torch.Tensor) -> torch.Tenso
     if c_ch > 2:
         default[:, 2] = 1.0
     shifted = torch.where(valid.unsqueeze(1), gathered, default)
+    if c_ch >= 12:
+        vx = shifted[:, 10]
+        vy = shifted[:, 11]
+        c_rot = c.to(dtype=shifted.dtype)
+        s_rot = s.to(dtype=shifted.dtype)
+        vx_new = torch.where(valid, c_rot * vx + s_rot * vy, 0.0)
+        vy_new = torch.where(valid, -s_rot * vx + c_rot * vy, 0.0)
+        if c_ch == 12:
+            shifted = torch.cat((shifted[:, :10], vx_new.unsqueeze(1), vy_new.unsqueeze(1)), dim=1)
+        else:
+            shifted = torch.cat(
+                (shifted[:, :10], vx_new.unsqueeze(1), vy_new.unsqueeze(1), shifted[:, 12:]),
+                dim=1,
+            )
     return shifted.reshape(*lead_shape, c_ch, nx, ny)
+
+
+def rasterize_dynamic_vel_channels_torch(
+    columns: torch.Tensor,
+    stance_pos_td: torch.Tensor,
+    stance_yaw_td: torch.Tensor,
+    vis_conf: torch.Tensor,
+    occ_low: torch.Tensor | None = None,
+    occ_body: torch.Tensor | None = None,
+    *,
+    out_vel: torch.Tensor | None = None,
+    speed_thresh_mps: float = 0.10,
+    vel_norm_mps: float = EGO_VEL_NORM_MPS,
+    occ_binary_thresh: float = 0.50,
+    require_occ_visible: bool = True,
+    vel_noise_std: float = 0.0,
+    vel_drop_prob: float = 0.0,
+    generator: torch.Generator | None = None,
+    chunk_size: int = 8,
+) -> torch.Tensor:
+    """Zero-sync vectorized rasterization of moving cylinder velocities into ``(B, 2, Nx, Ny)``.
+
+    Matches :func:`supermimic.planner.ego_cpa_guard.rasterize_confirmed_vel_channels` in
+    ``F_stance_td`` without touching occupancy or ``DualESDF``. When ``vis_conf`` is provided,
+    unobserved cells (``vis_conf <= 0``) remain strictly ``0.0``. When ``require_occ_visible`` is
+    True and ``occ_low``/``occ_body`` are supplied, cylinders lacking any visible occupied cell
+    within ``r + EGO_GRID_RES_M`` are masked out to avoid leaking velocities behind walls.
+    """
+    bsz, nx, ny = vis_conf.shape
+    dev = vis_conf.device
+    if out_vel is None:
+        out_vel = torch.zeros((bsz, 2, nx, ny), device=dev, dtype=torch.float32)
+    else:
+        out_vel.zero_()
+    m_cyl = int(columns.shape[1])
+    if bsz == 0 or m_cyl == 0:
+        return out_vel
+
+    x_c, y_c = _get_shift_grid_centers(dev, nx, ny)  # (Nx, Ny)
+    c_st = torch.cos(stance_yaw_td).to(dtype=torch.float32).unsqueeze(-1)
+    s_st = torch.sin(stance_yaw_td).to(dtype=torch.float32).unsqueeze(-1)
+    dxy = columns[..., :2].to(dtype=torch.float32) - stance_pos_td[:, None, :2].to(dtype=torch.float32)
+    cx_td = c_st * dxy[..., 0] + s_st * dxy[..., 1]
+    cy_td = -s_st * dxy[..., 0] + c_st * dxy[..., 1]
+    r_td = columns[..., 2].to(dtype=torch.float32)
+    v_w = columns[..., 4:6].to(dtype=torch.float32)
+    vx_td = c_st * v_w[..., 0] + s_st * v_w[..., 1]
+    vy_td = -s_st * v_w[..., 0] + c_st * v_w[..., 1]
+
+    thr_sq = float(speed_thresh_mps) ** 2
+    moving = (r_td > 0.0) & ((vx_td * vx_td + vy_td * vy_td) > thr_sq)
+    if vel_drop_prob > 0.0:
+        keep = torch.rand((bsz, m_cyl), device=dev, generator=generator) >= float(vel_drop_prob)
+        moving = moving & keep
+    if vel_noise_std > 0.0:
+        std_f = float(vel_noise_std)
+        vx_td = vx_td + torch.randn((bsz, m_cyl), device=dev, generator=generator) * std_f
+        vy_td = vy_td + torch.randn((bsz, m_cyl), device=dev, generator=generator) * std_f
+
+    inv_norm = 1.0 / max(float(vel_norm_mps), 1e-6)
+    vx_n = (vx_td * inv_norm).clamp(-1.0, 1.0)
+    vy_n = (vy_td * inv_norm).clamp(-1.0, 1.0)
+
+    vis_ok = vis_conf > 0.0
+    occ_vis: torch.Tensor | None = None
+    if require_occ_visible and occ_low is not None and occ_body is not None:
+        occ_thr = float(occ_binary_thresh)
+        occ_vis = ((occ_low > occ_thr) | (occ_body > occ_thr)) & vis_ok
+
+    best_d2 = torch.full((bsz, nx, ny), float("inf"), device=dev, dtype=torch.float32)
+    out_vx = out_vel[:, 0]
+    out_vy = out_vel[:, 1]
+    step = max(1, int(chunk_size))
+    x_g = x_c.unsqueeze(0)  # (1, 1, Nx, 1)
+    y_g = y_c.unsqueeze(0)  # (1, 1, 1, Ny)
+    vis_u = vis_ok.unsqueeze(1)
+    occ_u = None if occ_vis is None else occ_vis.unsqueeze(1)
+
+    for s in range(0, m_cyl, step):
+        e = min(s + step, m_cyl)
+        dx = x_g - cx_td[:, s:e, None, None]
+        dy = y_g - cy_td[:, s:e, None, None]
+        d2 = dx * dx + dy * dy
+        rk = r_td[:, s:e, None, None]
+        mk = moving[:, s:e, None, None]
+        in_disk = (d2 <= rk * rk) & mk & vis_u
+        if occ_u is not None:
+            r_vis = rk + float(EGO_GRID_RES_M)
+            near_occ = ((d2 <= r_vis * r_vis) & occ_u).any(dim=(2, 3))
+            in_disk = in_disk & near_occ[:, :, None, None]
+        d2_masked = d2.masked_fill(~in_disk, float("inf"))
+        chunk_d2, chunk_arg = d2_masked.min(dim=1)
+        take = chunk_d2 < best_d2
+        best_d2 = torch.where(take, chunk_d2, best_d2)
+        c_vx = vx_n[:, s:e].gather(1, chunk_arg.reshape(bsz, -1)).reshape(bsz, nx, ny)
+        c_vy = vy_n[:, s:e].gather(1, chunk_arg.reshape(bsz, -1)).reshape(bsz, nx, ny)
+        out_vx.copy_(torch.where(take, c_vx, out_vx))
+        out_vy.copy_(torch.where(take, c_vy, out_vy))
+    return out_vel
 
 
 def shift_ref_path_torch(ref_path: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
@@ -2333,7 +2447,7 @@ class BatchedTorchEgoGrid:
         return self._esdf_body_m
 
     def get_local_grid(self) -> torch.Tensor:
-        """Return ``(B, 10, 64, 64)`` float32 pure-physics multi-frame BEV channels."""
+        """Return ``(B, 12, 64, 64)`` float32 BEV channels (``[10:12]`` stay ``0.0`` here)."""
         self._sync_esdf_and_grid()
         if self._scan_bins_dirty:
             self._local_grid[:, 4:10].copy_(self._scan_bins.transpose(0, 1))
@@ -2516,6 +2630,7 @@ __all__ = [
     "batched_esdf_2d_torch",
     "fuse_grid_scans",
     "project_se2_cursor_torch",
+    "rasterize_dynamic_vel_channels_torch",
     "sample_path_point_at_s_torch",
     "shift_ego_grid_torch",
     "shift_ref_path_torch",

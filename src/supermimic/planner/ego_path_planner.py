@@ -9,17 +9,14 @@ from time import perf_counter
 
 import numpy as np
 
+from . import ego_cpa_guard as ecg
 from . import ego_sampler_np as es
+from . import landability_np as lnp
 from . import path_utils as pu
 from . import types as ft
 from .ego_esdf import DualESDF
+from .ego_occ_flow import compute_future_occ_points_np, min_point_clearance_m
 from .footstep_sampler_np import extract_landability_obs_core_np
-from .landability_np import (
-    NumpyLandabilityHead,
-    anchor_landability_core_np,
-    contact_or_zeros_np,
-    rotate_xy_np,
-)
 from .types import FootstepPlan, FootstepTarget
 
 _TIERS = (
@@ -60,6 +57,24 @@ class EgoPathPlannerCfg:
     mid_replan_period_s: float = 0.10
     mid_replan_max_per_step: int = 2
     mid_replan_hysteresis: float = 0.15
+    enable_occ_flow: bool = False
+    occ_flow_horizon_steps: int = 2
+    occ_flow_r_max_sq: int = 25
+    occ_flow_min_support: int = 2
+    occ_flow_min_new_frac: float = 0.0
+    occ_flow_body_only: bool = True
+    occ_flow_hyst_m: float = 0.05
+    enable_cpa_guard: bool = True
+    dyn_speed_thresh_mps: float = 0.10
+    dyn_horizon_steps: int = 2
+    dyn_intrusion_hyst_m: float = 0.05
+    dyn_intrusion_phi_max: float = 0.58
+    dyn_intrusion_max_per_step: int = 2
+    dyn_intrusion_soft_hard_gate: bool = True
+    dyn_intrusion_phi_soft_max: float = 0.55
+    dyn_intrusion_soft_max_per_step: int = 1
+    dyn_intrusion_hard_phi_max: float = 0.62
+    dyn_intrusion_hard_drop_m: float = 0.10
 
 
 @dataclass
@@ -118,7 +133,7 @@ def _envelope_probes(stance: np.ndarray, swing: np.ndarray, step: FootstepTarget
 
 
 class EgoPathFootstepPlanner:
-    """Thin pure-physics single-track SE(2) footstep planner using 10-ch multi-frame BEV."""
+    """Thin pure-physics single-track SE(2) footstep planner using 12-ch BEV + confirmed vel."""
 
     accepts_hybrid_state = True
 
@@ -136,7 +151,7 @@ class EgoPathFootstepPlanner:
     def from_npz(cls, teacher_npz: str | Path, *, landability_npz=None, cfg=None, **cfg_overrides):
         head = None
         if str(landability_npz).strip().lower() not in ("", "none"):
-            head = NumpyLandabilityHead.load_npz(landability_npz)
+            head = lnp.NumpyLandabilityHead.load_npz(landability_npz)
         sampler = es.NumpyEgoFootstepSampler.load_npz(teacher_npz)
         return cls(sampler, landability=head, cfg=cfg, **cfg_overrides)
 
@@ -200,8 +215,10 @@ class EgoPathFootstepPlanner:
         self._last_feet = self._last_pose = self._plan = self._teacher_start = None
         self._step_id = self._committed_ref = self._commit_swing = self._esdf = None
         self._last_phi, self._commit_gap, self._mid_replan_count_step = 0.0, 10.0, 0
+        self._commit_fut_gap, self._commit_cpa_gap, self._consecutive_cs = 10.0, 10.0, 0
+        self._fut_pts, self._moving = (None, None), []
         self._stop_committed = self._in_ds_stop = self._path_dirty = self._manual = False
-        self._last_mid_check_time = -math.inf
+        self._last_mid_check_time = self._last_cpa_time = -math.inf
         self._hidden = np.zeros(es.EGO_HIDDEN_DIM, np.float32)
         self._grid = np.zeros((es.EGO_GRID_CHANNELS, 64, 64), np.float32)
         self._grid[2] = 1.0
@@ -218,11 +235,9 @@ class EgoPathFootstepPlanner:
         self._path_expire_t = self._teacher_start = None
         self._path_is_terminal, self._path_dirty, self._path_s_cursor = True, True, 0.0
 
-    def _on_target(self, foot, p, yaw):
+    def _pos_ok(self, foot, p, yaw):
         tgt = self._terminal_pair[foot]
-        pos_ok = math.hypot(p[0] - tgt[0], p[1] - tgt[1]) <= self.cfg.foot_stop_tol_m
-        yaw_ok = abs(math.remainder(yaw - self._terminal_pair[2], math.tau)) <= self.cfg.foot_stop_yaw_tol_rad
-        return pos_ok and yaw_ok
+        return math.hypot(p[0] - tgt[0], p[1] - tgt[1]) <= self.cfg.foot_stop_tol_m and abs(math.remainder(yaw - self._terminal_pair[2], math.tau)) <= self.cfg.foot_stop_yaw_tol_rad
 
     def _aligned(self, cursor, locked=None):
         if self.path is None:
@@ -232,11 +247,11 @@ class EgoPathFootstepPlanner:
         feet = list(self._last_feet)
         if locked:
             feet[locked.foot] = locked.pos, locked.yaw
-        return all(self._on_target(i, *foot) for i, foot in enumerate(feet))
+        return all(self._pos_ok(i, *foot) for i, foot in enumerate(feet))
 
     def _settled(self, velocity):
         (left, yaw), (right, _) = self._last_feet
-        dx, dy = rotate_xy_np(*(right[:2] - left[:2]), yaw)
+        dx, dy = lnp.rotate_xy_np(*(right[:2] - left[:2]), yaw)
         compact = abs(dx) <= ft.G1_DS_MAX_STAGGER_X + 0.06 and 0.13 <= -dy <= 0.38
         landed = self._stop_committed and self._plan is not None and self._plan.steps[0].is_stop
         return landed or (compact and (velocity is None or math.hypot(*velocity[:2]) <= 0.36))
@@ -297,6 +312,13 @@ class EgoPathFootstepPlanner:
     def set_perception_provider(self, provider): self._perception_provider, self._manual = provider, False
     def set_teacher_perception(self, grid, esdf): self._grid, self._esdf, self._manual = np.asarray(grid, np.float32), esdf, True
 
+    def _refresh_occ_flow(self):
+        c = self.cfg
+        self._fut_pts = compute_future_occ_points_np(
+            self._grid, r_max_sq=c.occ_flow_r_max_sq, min_support=c.occ_flow_min_support,
+            min_new_frac=c.occ_flow_min_new_frac, body_only=c.occ_flow_body_only,
+        ) if c.enable_occ_flow else (None, None)
+
     def _pull(self):
         p = self._perception_provider
         if p is not None and not self._manual:
@@ -304,37 +326,31 @@ class EgoPathFootstepPlanner:
             else:
                 esdf_fn = getattr(p, "get_dual_esdf_m", None) or p.get_static_dual_esdf_m
                 self._grid, self._esdf = p.get_local_grid(), DualESDF(*esdf_fn(), margin=self.cfg.obs_safety_margin_m)
+        self._refresh_occ_flow()
 
-    def set_obstacles(self, obstacles): _ = obstacles
+    def set_obstacles(self, obstacles):
+        self._moving = ecg.pack_moving_obstacles(obstacles, self.cfg.dyn_speed_thresh_mps) if self.cfg.enable_cpa_guard else []
+
     def set_local_obstacles(self, local_tubes, p_td, psi_td, t_now=0.0):
-        _ = p_td, psi_td, t_now
-        return list(local_tubes)
+        world = ecg.local_tubes_to_world(local_tubes, p_td, psi_td, t_now) if self.cfg.enable_cpa_guard else list(local_tubes)
+        self.set_obstacles(world)
+        return world
 
     def _update_pose(self, pose, now):
         self._last_pose = pose
-        if self._path_expire_t is not None and now > self._path_expire_t:
-            self.set_path(pu.terminal_pose_path(*pose), reset_state=False)
+        if self._path_expire_t is not None and now > self._path_expire_t: self.set_path(pu.terminal_pose_path(*pose), reset_state=False)
 
     def _project(self, pose):
-        if self.path is None:
-            return 0.0, 0.0, 0.0
-        return pu.project_se2_cursor_np(
-            self._knots, *pose, self.path_s_cursor, self.cfg.cursor_search_ahead_m
-        )
+        return (0.0, 0.0, 0.0) if self.path is None else pu.project_se2_cursor_np(self._knots, *pose, self.path_s_cursor, self.cfg.cursor_search_ahead_m)
 
     def _reference(self, p, yaw, cursor):
-        return pu.resample_ref_path_5d_np(
-            self.path, p, yaw, s_cursor=cursor, is_terminal=self._path_is_terminal, knots=self._knots
-        )
+        return pu.resample_ref_path_5d_np(self.path, p, yaw, s_cursor=cursor, is_terminal=self._path_is_terminal, knots=self._knots)
 
     def _jump(self, ref):
         a, b = self._committed_ref[:6], ref[:6]
         delta = np.linalg.norm(a[:, :2] - b[:, :2], axis=1)
         angle = np.arctan2(a[:, 2] * b[:, 3] - a[:, 3] * b[:, 2], (a[:, 2:4] * b[:, 2:4]).sum(1))
-        return (
-            self._committed_ref[-1, 4] != ref[-1, 4] or a[0, 4] != b[0, 4]
-            or delta.mean() > 0.35 or np.abs(angle).mean() > math.radians(25)
-        )
+        return (self._committed_ref[-1, 4] != ref[-1, 4] or a[0, 4] != b[0, 4] or delta.mean() > 0.35 or np.abs(angle).mean() > math.radians(25))
 
     def _envelope(self, stance, swing, step, frame):
         esdf = self._esdf
@@ -345,6 +361,24 @@ class EgoPathFootstepPlanner:
             if (gap := d - r - esdf.margin) < best[0]: best = gap, gx, gy
         return best
 
+    def _cpa_clr(self, frame, swing, steps, now, phi, *, locked=False):
+        return 10.0 if not (self.cfg.enable_cpa_guard and self._moving) else ecg.cpa_plan_clearance_m(
+            self._moving, frame.pos, swing, steps, now, phi,
+            horizon_steps=self.cfg.dyn_horizon_steps, margin=self.cfg.obs_safety_margin_m, locked=locked,
+        )
+
+    def _future_clearance(self, frame, swing, steps, *, max_steps=None, locked=False):
+        pts_u, pts_b = self._fut_pts
+        if pts_u is None and pts_b is None: return 10.0
+        n, m, stance, gap = (self.cfg.occ_flow_horizon_steps if max_steps is None else int(max_steps)), self.cfg.obs_safety_margin_m, frame.pos, 10.0
+        for i, step in enumerate(steps[:n]):
+            if i or not locked:
+                for qx, qy, r, trunk in _envelope_probes(stance, swing, step):
+                    gap = min(gap, min_point_clearance_m(pts_b if trunk else pts_u, *lnp.rotate_xy_np(qx - frame.pos[0], qy - frame.pos[1], frame.yaw), r, m))
+            if step.is_stop: break
+            swing, stance = stance, step.pos
+        return gap
+
     def _clearance(self, frame, swing, steps, *, max_steps=None, locked=False):
         if self._esdf is None: return 10.0
         n, stance, gap = (self.cfg.esdf_horizon_steps if max_steps is None else int(max_steps)), frame.pos, 10.0
@@ -353,6 +387,13 @@ class EgoPathFootstepPlanner:
             if step.is_stop: break
             swing, stance = stance, step.pos
         return gap
+
+    def _guard_env(self, stance, swing, step, frame, idx, dt):
+        g, gx, gy = self._envelope(stance, swing, step, frame)
+        if self.cfg.enable_cpa_guard and self._moving and idx < self.cfg.dyn_horizon_steps:
+            dg, dgx, dgy = ecg.cpa_step_envelope(self._moving, stance, swing, step, step.t_start, dt, margin=self.cfg.obs_safety_margin_m)
+            if dg < g: return dg, dgx, dgy
+        return g, gx, gy
 
     def _guard(self, frame, swing, steps, phi, locked):
         """Project each free target back into its predecessor's reachable set after every push."""
@@ -366,27 +407,24 @@ class EgoPathFootstepPlanner:
                     cap = min(ft.G1_RETARGET_PERT_CAP, self.cfg.v_swing_max * dt)
                     s = min(1.0, cap / max(1e-9, math.hypot(dx, dy)))
                     x, y = swing[0] + dx * s, swing[1] + dy * s
-                u = np.array([*rotate_xy_np(x - stance.pos[0], y - stance.pos[1], stance.yaw), 0.0])
+                u = np.array([*lnp.rotate_xy_np(x - stance.pos[0], y - stance.pos[1], stance.yaw), 0.0])
                 pos, yaw = ft.clamp_u1_local_np(step.foot, u, step.yaw - stance.yaw)
                 step.pos, step.yaw = ft.local_to_world_pose_np(pos, yaw, stance.pos, stance.yaw)
 
             if i or not locked:
                 project(*step.pos[:2])
-                gap, gx, gy = self._envelope(stance.pos, swing, step, frame)
+                gap, gx, gy = self._guard_env(stance.pos, swing, step, frame, i, dt)
                 for _ in range(self.cfg.esdf_push_iters if gap < 0.0 else 0):
-                    if gap >= 0.0:
-                        break
+                    if gap >= 0.0: break
                     s = min(self.cfg.esdf_push_step_max_m, 0.01 - gap) / max(1e-9, math.hypot(gx, gy))
                     project(step.pos[0] + s * gx, step.pos[1] + s * gy)
-                    gap, gx, gy = self._envelope(stance.pos, swing, step, frame)
+                    gap, gx, gy = self._guard_env(stance.pos, swing, step, frame, i, dt)
                 if gap < 0.0:
                     base, best = step.pos, (gap, step.pos, step.yaw)
                     for dx, dy in ((0.12, 0.0), (-0.12, 0.0), (0.06, 0.10), (0.06, -0.10)):
-                        rx, ry = rotate_xy_np(dx, dy, -stance.yaw)
+                        rx, ry = lnp.rotate_xy_np(dx, dy, -stance.yaw)
                         project(base[0] + rx, base[1] + ry)
-                        g_try = self._envelope(stance.pos, swing, step, frame)[0]
-                        if g_try > best[0]:
-                            best = g_try, step.pos, step.yaw
+                        if (g_try := self._guard_env(stance.pos, swing, step, frame, i, dt)[0]) > best[0]: best = g_try, step.pos, step.yaw
                     _, step.pos, step.yaw = best
             swing, stance = stance.pos, step
 
@@ -394,7 +432,7 @@ class EgoPathFootstepPlanner:
         p, a, obs = stance.pos, stance.yaw, np.zeros(self.teacher.obs_dim, np.float32)
         obs[mode], obs[3:6] = 1.0, (math.sin(math.pi * phi), math.cos(math.pi * phi), duration * (1 - phi))
         delta = math.remainder(yaw - a, math.tau)
-        obs[6:11] = (*rotate_xy_np(*(swing[:2] - p[:2]), a), swing[2] - p[2], math.cos(delta), math.sin(delta))
+        obs[6:11] = (*lnp.rotate_xy_np(*(swing[:2] - p[:2]), a), swing[2] - p[2], math.cos(delta), math.sin(delta))
         if state["swing_vel_local"] is not None:
             obs[11:14] = state["swing_vel_local"]
         if mode == ft.MODE_DS_STOP:
@@ -406,8 +444,8 @@ class EgoPathFootstepPlanner:
             ay = math.atan2(active[4], active[3]) if (active_yaw is None and len(active) >= 5) else active_yaw
             obs[17:19] = math.cos(ay or 0.0), math.sin(ay or 0.0)
         pos, vel = state["com_pos_xy"], state["com_vel_xy"]
-        obs[19:21] = 0.5 * obs[6:8] if pos is None else rotate_xy_np(*(pos[:2] - p[:2]), a)
-        obs[21], obs[30], obs[26:28] = ft.G1_COM_HEIGHT, -1.0, rotate_xy_np(*(xi - p[:2]), a)
+        obs[19:21] = 0.5 * obs[6:8] if pos is None else lnp.rotate_xy_np(*(pos[:2] - p[:2]), a)
+        obs[21], obs[30], obs[26:28] = ft.G1_COM_HEIGHT, -1.0, lnp.rotate_xy_np(*(xi - p[:2]), a)
         for key, i in (("pelvis_pos_local", 19), ("proj_grav_b", 28), ("ang_vel_b", 31)):
             if state[key] is not None:
                 vals = state[key][:3]
@@ -417,11 +455,11 @@ class EgoPathFootstepPlanner:
         if state["v_com_local"] is not None:
             obs[24:26] = state["v_com_local"][:2]
         elif vel is not None:
-            obs[24:26] = rotate_xy_np(*vel[:2], a)
+            obs[24:26] = lnp.rotate_xy_np(*vel[:2], a)
         else:
             obs[24:26] = self.cfg.omega_0 * (obs[26:28] - obs[19:21])
         if len(obs) == 40:
-            obs[34:] = contact_or_zeros_np(state["xi_contact_hat"])
+            obs[34:] = lnp.contact_or_zeros_np(state["xi_contact_hat"])
         return obs
 
     def _infer(self, obs, ref, delta, history, phi, duration, startup=False, locked=False):
@@ -449,9 +487,9 @@ class EgoPathFootstepPlanner:
         if self.landability is None:
             return [1.0] * n, 0.0
         start, buf = perf_counter(), self._land_buf
-        buf[:n, :29] = core if left is None else [anchor_landability_core_np(core, left, t) for t in rows[:, 0, 4]]
+        buf[:n, :29] = core if left is None else [lnp.anchor_landability_core_np(core, left, t) for t in rows[:, 0, 4]]
         buf[:n, 29:41], buf[:n, 41:53] = _STAND if q is None else q, 0.0 if dq is None else dq
-        buf[:n, 53:59], buf[:n, 59:65] = contact_or_zeros_np(contact), rows[:, 0]
+        buf[:n, 53:59], buf[:n, 59:65] = lnp.contact_or_zeros_np(contact), rows[:, 0]
         buf[:n, 65:69], buf[:n, 69], buf[:n, 70] = rows[:, 1, :4], rows[:, 1, 5], 1.0
         buf[:n][rows[:, 0, 5] >= 0.5, 65:] = (0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
         return self.landability.predict(buf[:n])[:, 0].tolist(), (perf_counter() - start) * 1e3
@@ -460,7 +498,7 @@ class EgoPathFootstepPlanner:
     def _steps_to_local_pair(frame: FootstepTarget, steps: list[FootstepTarget]) -> np.ndarray:
         rows, p_st, y_st = np.zeros((2, 6), dtype=np.float32), frame.pos, frame.yaw
         for k, s in enumerate(steps[:2]):
-            u, v = rotate_xy_np(*(s.pos[:2] - p_st[:2]), y_st)
+            u, v = lnp.rotate_xy_np(*(s.pos[:2] - p_st[:2]), y_st)
             ang = math.remainder(s.yaw - y_st, math.tau)
             rows[k] = (u, v, math.cos(ang), math.sin(ang), s.step_duration, float(s.is_stop))
             p_st, y_st = s.pos, s.yaw
@@ -468,10 +506,7 @@ class EgoPathFootstepPlanner:
 
     def _score_candidate(self, pi_logit: float, p_land: float, gap: float, cont: float) -> float:
         c = self.cfg
-        return (
-            float(pi_logit) + c.w_land * p_land + c.w_clr_pos * min(gap, 0.20)
-            - c.w_clr_neg * max(-gap, 0.0) - c.w_cont * cont
-        )
+        return float(pi_logit) + c.w_land * p_land + c.w_clr_pos * min(gap, 0.20) - c.w_clr_neg * max(-gap, 0.0) - c.w_cont * cont
 
     def choose_initial_swing_mode(
         self, p_left, psi_left, p_right, psi_right, *,
@@ -502,7 +537,7 @@ class EgoPathFootstepPlanner:
             if k == 0 and locked is not None:
                 (x, y, z), yaw, t, stop = locked.pos.tolist(), locked.yaw, locked.step_duration, locked.is_stop
             else:
-                u, v = rotate_xy_np(dx, dy, -yaw)
+                u, v = lnp.rotate_xy_np(dx, dy, -yaw)
                 x, y, yaw = x + u, y + v, yaw + math.atan2(s, c)
                 t = duration if (k == 0 and duration is not None) else t
             ds = self.cfg.ds_dwell_stop_s if stop else self.cfg.ds_dwell_default_s
@@ -513,21 +548,21 @@ class EgoPathFootstepPlanner:
 
     def _capture(self, frame, xi, phi, now, duration, locked):
         t = duration or 0.34
-        dx, dy = rotate_xy_np(*(xi - frame.pos[:2]), frame.yaw)
-        xi_norm, cap_xi_m = math.hypot(dx, dy), 0.45
+        dx, dy = lnp.rotate_xy_np(*(xi - frame.pos[:2]), frame.yaw)
+        cap_xi_m = 0.45 if self._consecutive_cs < 2 else max(0.15, 0.45 * (0.75 ** (self._consecutive_cs - 1)))
+        xi_norm = math.hypot(dx, dy)
         if xi_norm > cap_xi_m:
-            scale = cap_xi_m / xi_norm
-            dx, dy = dx * scale, dy * scale
+            dx, dy = dx * (cap_xi_m / xi_norm), dy * (cap_xi_m / xi_norm)
         f = math.exp(self.cfg.omega_0 * max(0.02, t * (1 - phi)))
         w = (1 - 2 * frame.foot) * ft.G1_NOMINAL_STANCE_WIDTH
         return self._chain(frame, [(f * dx, f * dy, 1.0, 0.0, t, False), (0.0, w, 1.0, 0.0, 0.36, False)], now, phi, locked, duration)
 
     def _gate(self, frame, steps, terminal, locked):
         one, two = steps[:2]
-        hit = bool(terminal) and self._on_target(one.foot, one.pos, one.yaw)
+        hit = bool(terminal) and self._pos_ok(one.foot, one.pos, one.yaw)
         if not locked:
-            one.is_stop = hit and self._on_target(frame.foot, frame.pos, frame.yaw)
-        two.is_stop = one.is_stop or (hit and self._on_target(two.foot, two.pos, two.yaw))
+            one.is_stop = hit and self._pos_ok(frame.foot, frame.pos, frame.yaw)
+        two.is_stop = one.is_stop or (hit and self._pos_ok(two.foot, two.pos, two.yaw))
         shift = 0.0
         for step in steps:
             step.t_start += shift
@@ -553,31 +588,30 @@ class EgoPathFootstepPlanner:
         return self._record(plan, diag, start)
 
     def _check_midstep_hold(self, old, mode, left, right, pose, phi, t_now, p_swing_est, force_replan):
-        """Return ``(hold_now, reason, pulled_this_tick, mid_old_gap)`` when continuing a step."""
+        """Return ``(hold_now, reason, pulled_this_tick, mid_old_eff_gap)`` when continuing a step."""
         cfg, pulled, mid_old_gap, trigger = self.cfg, False, 10.0, None
         if not self._stop_committed and force_replan:
             return False, "force", False, mid_old_gap
         if self._path_dirty and not self._stop_committed:
             cursor, _, _ = self._project(pose)
-            frame = old.stance_foot
-            if old.steps[0].is_stop or self._jump(self._reference(frame.pos, frame.yaw, cursor)):
-                trigger = "path_jump"
+            if old.steps[0].is_stop or self._jump(self._reference(old.stance_foot.pos, old.stance_foot.yaw, cursor)): trigger = "path_jump"
             self._path_dirty = False
         phi_lim = min(cfg.phi_retarget_max, cfg.mid_replan_phi_max)
-        if (
-            not trigger and not self._stop_committed and phi <= phi_lim
-            and self._mid_replan_count_step < cfg.mid_replan_max_per_step
-            and not old.steps[0].is_stop
-            and (t_now - self._last_mid_check_time) >= cfg.mid_replan_period_s - 1e-9
-        ):
-            self._pull()
-            pulled, self._last_mid_check_time = True, t_now
-            sw_def = left if mode == ft.MODE_LEFT_SWING else right
-            sw = _pos3(p_swing_est) if p_swing_est is not None else (self._commit_swing if self._commit_swing is not None else sw_def)
-            mid_old_gap = self._clearance(old.stance_foot, sw, old.steps, max_steps=2)
-            esdf_intr = mid_old_gap < 0.0 and (self._commit_gap >= 0.0 or mid_old_gap < self._commit_gap - 0.05)
-            if esdf_intr:
-                trigger = "occ_intrusion"
+        cpa_phi_lim = min(cfg.phi_retarget_max, max(cfg.dyn_intrusion_phi_soft_max, cfg.dyn_intrusion_hard_phi_max) if cfg.dyn_intrusion_soft_hard_gate else cfg.dyn_intrusion_phi_max)
+        if not trigger and not self._stop_committed and phi <= max(phi_lim, cpa_phi_lim) and self._mid_replan_count_step < max(cfg.mid_replan_max_per_step, cfg.dyn_intrusion_max_per_step) and not old.steps[0].is_stop:
+            sw = _pos3(p_swing_est) if p_swing_est is not None else (self._commit_swing if self._commit_swing is not None else (left if mode == ft.MODE_LEFT_SWING else right))
+            hit_cpa, cpa_g = ecg.should_trigger_cpa_midstep(self._moving, old.stance_foot.pos, sw, old.steps, t_now, phi, self._last_cpa_time, self._mid_replan_count_step, self._commit_cpa_gap, cfg)
+            if hit_cpa:
+                self._last_cpa_time, mid_old_gap, trigger = t_now, cpa_g, "dyn_intrusion"
+            if not trigger and phi <= phi_lim and self._mid_replan_count_step < cfg.mid_replan_max_per_step and (t_now - self._last_mid_check_time) >= cfg.mid_replan_period_s - 1e-9:
+                self._pull()
+                pulled, self._last_mid_check_time = True, t_now
+                mid_old_gap = self._clearance(old.stance_foot, sw, old.steps, max_steps=2)
+                esdf_intr = mid_old_gap < 0.0 and (self._commit_gap >= 0.0 or mid_old_gap < self._commit_gap - 0.05)
+                mid_fut_gap = self._future_clearance(old.stance_foot, sw, old.steps, max_steps=cfg.occ_flow_horizon_steps)
+                flow_intr = mid_fut_gap < 0.0 and (self._commit_fut_gap >= 0.0 or mid_fut_gap < self._commit_fut_gap - cfg.occ_flow_hyst_m)
+                mid_old_gap = min(mid_old_gap, mid_fut_gap)
+                trigger = "occ_intrusion" if esdf_intr else ("occ_flow_intrusion" if flow_intr else None)
         return (trigger is None), ("new_step" if trigger is None else trigger), pulled, mid_old_gap
 
     def plan_step(
@@ -630,7 +664,7 @@ class EgoPathFootstepPlanner:
             phi, pulled = 0.0, True
         if mode == ft.MODE_DS_STOP or reached:
             self._stop_committed, self._plan, self._teacher_start = True, None, None
-            self._in_ds_stop, diag.u1_locked = True, True
+            self._in_ds_stop, diag.u1_locked, self._consecutive_cs = True, True, 0
             l_t = FootstepTarget(ft.FOOT_LEFT, left, psi_left, 0.0, self.cfg.ds_dwell_stop_s, True)
             r_t = FootstepTarget(ft.FOOT_RIGHT, right, psi_right, 0.0, self.cfg.ds_dwell_stop_s, True)
             plan = FootstepPlan(
@@ -656,8 +690,9 @@ class EgoPathFootstepPlanner:
                 pos, yaw = ft.local_to_world_pose_np(_pos3(active_u1_local), ang, ps, a)
                 locked = FootstepTarget(mode, pos, yaw, min(0.55, max(0.30, active_t1_dur or 0.42)), is_stop=bool(active_stop_1))
         diag.replanned, diag.u1_locked = True, locked is not None
+        intruded = reason in ("occ_intrusion", "occ_flow_intrusion", "dyn_intrusion")
         prev = old.steps[1:] if old and old.mode != mode else (old.steps if old else [])
-        h_saved = self._hidden.copy() if reason == "occ_intrusion" else None
+        h_saved = self._hidden.copy() if intruded else None
         if startup is None or startup[3] != (mode == ft.MODE_LEFT_SWING):
             if same and (locked or active_u1_local is None):
                 active_u1_local, active_u1_yaw = ft.world_to_local_pose_np(old.steps[0].pos, old.steps[0].yaw, ps, a)
@@ -676,8 +711,10 @@ class EgoPathFootstepPlanner:
                 row[0, 5], row[1, 5] = plan_steps[0].is_stop, plan_steps[1].is_stop
         probs_list, diag.landability_ms = self._eval_land(core, rows, first_left, q_legs, dq_legs, xi_contact_hat)
         probs = tuple(probs_list)
-        gaps = tuple(self._clearance(frame, swing, p, locked=locked is not None) for p in plans)
-        intruded = reason == "occ_intrusion"
+        gaps_static = tuple(self._clearance(frame, swing, p, locked=locked is not None) for p in plans)
+        gaps_fut = tuple(self._future_clearance(frame, swing, p, locked=locked is not None) for p in plans)
+        gaps_cpa = tuple(self._cpa_clr(frame, swing, p, t_now, phi, locked=locked is not None) for p in plans)
+        gaps = tuple(min(gs, gf, gc) for gs, gf, gc in zip(gaps_static, gaps_fut, gaps_cpa, strict=True))
 
         def eval_cand(idx, steps_c, gap_c, p_land_c, check_cont=True):
             cont = (
@@ -691,10 +728,11 @@ class EgoPathFootstepPlanner:
         scores = [eval_cand(i, plans[i], gaps[i], probs[i]) for i in range(3)]
         diag.mode_ranking = tuple(sorted(range(3), key=scores.__getitem__, reverse=True))
         m = diag.mode_ranking[0]
-        if intruded and old is not None and locked is None:
+        if intruded and reason != "dyn_intrusion" and old is not None and locked is None:
             old_m = 0 if old.diagnostics.selected_mode is None else int(old.diagnostics.selected_mode)
             old_p = self._eval_land(core, self._steps_to_local_pair(frame, old.steps)[None], None, q_legs, dq_legs, xi_contact_hat)[0][0]
-            score_old = eval_cand(old_m, old.steps, self._clearance(frame, swing, old.steps), old_p, check_cont=False)
+            old_gap_eff = min(self._clearance(frame, swing, old.steps), self._future_clearance(frame, swing, old.steps), self._cpa_clr(frame, swing, old.steps, t_now, phi))
+            score_old = eval_cand(old_m, old.steps, old_gap_eff, old_p, check_cont=False)
             if scores[m] <= score_old + self.cfg.mid_replan_hysteresis and gaps[m] <= mid_old_gap + 0.02:
                 if h_saved is not None:
                     self._hidden = h_saved
@@ -705,16 +743,21 @@ class EgoPathFootstepPlanner:
         if max(probs) < float(np.float32(min(0.35, self.cfg.p_feasible_floor))):
             diag.fallback_tier, diag.qp_feasible = "capture_stop", False
             steps = self._capture(frame, xi, phi, t_now, duration, locked)
+            self._consecutive_cs += 1
         else:
-            diag.fallback_tier, steps = "sampler_qp", plans[m]
-        if not diag.qp_feasible or gaps[m] < 0 or 0.05 < phi <= self.cfg.phi_retarget_max:
+            diag.fallback_tier, steps, self._consecutive_cs = "sampler_qp", plans[m], 0
+        if not diag.qp_feasible or (gaps[m] if self.cfg.enable_cpa_guard else gaps_static[m]) < 0 or 0.05 < phi <= self.cfg.phi_retarget_max:
             self._guard(frame, swing, steps, phi, locked is not None)
             self._gate(frame, steps, diag.qp_feasible and terminal, locked)
+        if not diag.qp_feasible and self._consecutive_cs >= 3 and len(steps) >= 2:
+            steps[1].is_stop, steps[1].ds_duration, steps[1].t_end = True, self.cfg.ds_dwell_stop_s, steps[1].t_start + steps[1].step_duration + self.cfg.ds_dwell_stop_s
 
         self._stop_committed = steps[0].is_stop
         self._mid_replan_count_step += int(intruded)
-        self._last_mid_check_time, self._commit_swing = t_now, swing.copy()
+        self._last_mid_check_time, self._last_cpa_time, self._commit_swing = t_now, t_now, swing.copy()
         self._commit_gap = self._clearance(frame, swing, steps, max_steps=2, locked=locked is not None)
+        self._commit_fut_gap = self._future_clearance(frame, swing, steps, max_steps=self.cfg.occ_flow_horizon_steps, locked=locked is not None)
+        self._commit_cpa_gap = self._cpa_clr(frame, swing, steps, t_now, phi, locked=locked is not None)
 
         plan = FootstepPlan(
             mode, frame, steps, phi, (1 - phi) * steps[0].step_duration, xi, np.stack((xi, xi)),
